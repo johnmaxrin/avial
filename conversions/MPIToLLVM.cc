@@ -59,15 +59,27 @@ std::pair<Value, Value> getRawPtrAndSize(const Location loc,
       loc, rewriter.getI64Type(), memRef, 2);
   Value resPtr =
       rewriter.create<LLVM::GEPOp>(loc, ptrType, elType, dataPtr, offset);
-  Value size;
-  if (cast<LLVM::LLVMStructType>(memRef.getType()).getBody().size() > 3) {
-    size = rewriter.create<LLVM::ExtractValueOp>(loc, memRef,
-                                                 ArrayRef<int64_t>{3, 0});
-    size = rewriter.create<LLVM::TruncOp>(loc, rewriter.getI32Type(), size);
+  auto descriptorType = cast<LLVM::LLVMStructType>(memRef.getType());
+  Value count;
+  if (descriptorType.getBody().size() > 3) {
+    auto sizesType = cast<LLVM::LLVMArrayType>(descriptorType.getBody()[3]);
+    const unsigned rank = sizesType.getNumElements();
+    if (rank == 0) {
+      count = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
   } else {
-    size = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
+      Value total = rewriter.create<LLVM::ExtractValueOp>(
+          loc, memRef, ArrayRef<int64_t>{3, 0});
+      for (unsigned dim = 1; dim < rank; ++dim) {
+        Value extent = rewriter.create<LLVM::ExtractValueOp>(
+            loc, memRef, ArrayRef<int64_t>{3, static_cast<int64_t>(dim)});
+        total = rewriter.create<LLVM::MulOp>(loc, total, extent);
   }
-  return {resPtr, size};
+      count = rewriter.create<LLVM::TruncOp>(loc, rewriter.getI32Type(), total);
+    }
+  } else {
+    count = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
+  }
+  return {resPtr, count};
 }
 
 /// When lowering the mpi dialect to functions calls certain details
@@ -398,7 +410,7 @@ public:
 std::unique_ptr<MPIImplTraits> MPIImplTraits::get(ModuleOp &moduleOp) {
   auto attr = dlti::query(*&moduleOp, {"MPI:Implementation"}, true);
   if (failed(attr))
-    return std::make_unique<MPICHImplTraits>(moduleOp);
+    return std::make_unique<OMPIImplTraits>(moduleOp);
   auto strAttr = dyn_cast<StringAttr>(attr.value());
   if (strAttr && strAttr.getValue() == "OpenMPI")
     return std::make_unique<OMPIImplTraits>(moduleOp);

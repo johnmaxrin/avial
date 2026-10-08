@@ -18,6 +18,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/OpenMP/OpenMPDialect.h"
 
@@ -852,10 +853,16 @@ struct ConvertDhirToMPIPass
     : public mlir::dhir::impl::ConvertDhirToMPIPassBase<ConvertDhirToMPIPass> {
   using ConvertDhirToMPIPassBase::ConvertDhirToMPIPassBase;
 
-  void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<mlir::gpu::GPUDialect, mlir::memref::MemRefDialect,
-                    mlir::arith::ArithDialect, mlir::scf::SCFDialect,
-                    mlir::func::FuncDialect, mlir::mpi::MPIDialect,
+            void getDependentDialects(DialectRegistry &registry) const override
+            {
+                registry.insert<
+                    mlir::gpu::GPUDialect,
+                    mlir::memref::MemRefDialect,
+                    mlir::arith::ArithDialect,
+                    mlir::scf::SCFDialect,
+                    mlir::func::FuncDialect,
+                    mlir::mpi::MPIDialect,
+                    mlir::math::MathDialect,
                     mlir::LLVM::LLVMDialect>();
   }
 
@@ -876,6 +883,7 @@ struct ConvertDhirToMPIPass
     target.addLegalDialect<mlir::affine::AffineDialect>();
     target.addLegalDialect<mlir::omp::OpenMPDialect>();
     target.addLegalDialect<mlir::gpu::GPUDialect>();
+                target.addLegalDialect<mlir::math::MathDialect>();
 
     target.addIllegalOp<dhir::ScheduleOp>();
 

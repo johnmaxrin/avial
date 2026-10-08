@@ -53,6 +53,7 @@
 #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
+#include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
 
 #include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
 #include "mlir/Conversion/GPUCommon/GPUCommonPass.h"
@@ -124,6 +125,7 @@ int main(int argc, char *argv[]) {
   registry.insert<mlir::omp::OpenMPDialect>();
   registry.insert<mlir::mpi::MPIDialect>();
   registry.insert<mlir::linalg::LinalgDialect>();
+    registry.insert<mlir::dhir::DhirDialect>();
 
   MLIRContext context;
   context.allowUnregisteredDialects();
@@ -138,6 +140,7 @@ int main(int argc, char *argv[]) {
   registerConvertMemRefToLLVMInterface(registry);
   registerConvertOpenMPToLLVMInterface(registry);
   mlir::vector::registerConvertVectorToLLVMInterface(registry);
+    mlir::registerConvertMathToLLVMInterface(registry);
 
   // Register target interfaces
   NVVM::registerNVVMTargetInterfaceExternalModels(registry);
