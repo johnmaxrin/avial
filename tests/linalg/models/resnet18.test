@@ -1,0 +1,5 @@
+# REQUIRES: tier3, mpi
+# XFAIL: *
+# DHIR-CATEGORY: model (conv/window + pooling + reductions); progress tracker.
+# RUN: python3 %S/resnet18.py --out %model_cache/resnet18
+# RUN: %run_mpi %model_cache/resnet18/resnet18.mlir --driver %S/resnet18_driver.c --np 4 -- %model_cache/resnet18/resnet18
