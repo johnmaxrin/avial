@@ -63,13 +63,21 @@ std::pair<Value, Value> getRawPtrAndSize(const Location loc,
       loc, rewriter.getI64Type(), memRef, 2);
   Value resPtr =
       rewriter.create<LLVM::GEPOp>(loc, ptrType, elType, dataPtr, offset);
-  Value size;
-  if (cast<LLVM::LLVMStructType>(memRef.getType()).getBody().size() > 3) {
-    size = rewriter.create<LLVM::ExtractValueOp>(loc, memRef,
-                                                 ArrayRef<int64_t>{3, 0});
-    size = rewriter.create<LLVM::TruncOp>(loc, rewriter.getI32Type(), size);
-  } else {
-    size = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
+  // Element count = product of all dimension sizes (descriptor field 3 holds
+  // one size per dimension). Using only dimension 0 sent 100 floats instead of
+  // 100x300 for a 2-D row block. Like upstream MLIR, this assumes the memref is
+  // contiguous, which holds for the row blocks DHIR sends.
+  Value size = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(1));
+  auto body = cast<LLVM::LLVMStructType>(memRef.getType()).getBody();
+  if (body.size() > 3) {
+    int64_t rank = cast<LLVM::LLVMArrayType>(body[3]).getNumElements();
+    for (int64_t i = 0; i < rank; ++i) {
+      Value dim = rewriter.create<LLVM::ExtractValueOp>(
+          loc, memRef, ArrayRef<int64_t>{3, i});
+      dim = rewriter.create<LLVM::TruncOp>(loc, rewriter.getI32Type(), dim);
+      size = rewriter.create<LLVM::MulOp>(loc, dim, size);
+    }
   }
   return {resPtr, size};
 }
@@ -879,7 +887,7 @@ struct AllReduceOpLowering : public ConvertOpToLLVMPattern<mpi::AllReduceOp> {
 
 /// Implement the interface to convert Func to LLVM.
 struct FuncToLLVMDialectInterface : public ConvertToLLVMPatternInterface {
-  using ConvertToLLVMPatternInterface::ConvertToLLVMPatternInterface;
+  FuncToLLVMDialectInterface(Dialect *dialect) : ConvertToLLVMPatternInterface(dialect) {}
   /// Hook for derived dialect interface to provide conversion patterns
   /// and mark dialect legal for the conversion target.
   void populateConvertToLLVMConversionPatterns(

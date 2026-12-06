@@ -253,7 +253,7 @@ mlir::Value materializeOpFoldResult(OpFoldResult ofr, ConversionPatternRewriter 
         return val;
     if (auto attr = mlir::dyn_cast<mlir::Attribute>(ofr))
     {
-        mlir::IntegerAttr intAttr = mlir::dyn_cast<mlir::IntegerAttr>(ofr.get<Attribute>());
+        mlir::IntegerAttr intAttr = mlir::dyn_cast<mlir::IntegerAttr>(attr);
         return rewriter.create<arith::ConstantIndexOp>(rewriter.getUnknownLoc(), intAttr.getValue().getSExtValue());
     }
 
