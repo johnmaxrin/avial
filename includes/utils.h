@@ -28,20 +28,22 @@
 #include "json.hpp"
 #include "system_config.h"
 
-void attachDLTISpec(mlir::ModuleOp module, mlir::MLIRContext *context, SystemTopology);
-llvm::SmallVector<mlir::TargetDeviceSpecAttr> extractTargetDeviceSpecs(mlir::ModuleOp module);
-mlir::Attribute getDeviceAttribute(mlir::TargetDeviceSpecAttr deviceSpec, llvm::StringRef key);
+void attachDLTISpec(mlir::ModuleOp module, mlir::MLIRContext *context,
+                    SystemTopology);
+llvm::SmallVector<mlir::TargetDeviceSpecAttr>
+extractTargetDeviceSpecs(mlir::ModuleOp module);
+mlir::Attribute getDeviceAttribute(mlir::TargetDeviceSpecAttr deviceSpec,
+                                   llvm::StringRef key);
 SystemTopology parseSystemConfig(llvm::StringRef configFile);
 
 mlir::FailureOr<llvm::SmallVector<mlir::TargetDeviceSpecAttr>>
 getTargetDevices(mlir::Operation *anchor);
 
-struct DeviceChunk
-{
-    int64_t start;
-    int64_t end;
-    mlir::TargetDeviceSpecAttr device;
-    int deviceIndex;
+struct DeviceChunk {
+  int64_t start;
+  int64_t end;
+  mlir::TargetDeviceSpecAttr device;
+  int deviceIndex;
 };
 
 mlir::FailureOr<llvm::SmallVector<DeviceChunk>>
@@ -55,18 +57,17 @@ mlir::Value makeSliceAlongDim(mlir::RewriterBase &rw, mlir::Location loc,
                               mlir::Value v, int64_t dim, int64_t start,
                               int64_t size);
 
-struct TaskSpec
-{
-    mlir::TargetDeviceSpecAttr device;
-    llvm::SmallVector<mlir::Value> reads;
-    llvm::SmallVector<mlir::Value> writes;
-    llvm::SmallVector<mlir::Value> bases;
-    int64_t outStart = 0;
-    int64_t outEnd = 0;
-    mlir::IntegerAttr repId;
-    bool needBroadcast = false;
-    std::string name;
-    std::optional<bool> partitioned;
+struct TaskSpec {
+  mlir::TargetDeviceSpecAttr device;
+  llvm::SmallVector<mlir::Value> reads;
+  llvm::SmallVector<mlir::Value> writes;
+  llvm::SmallVector<mlir::Value> bases;
+  int64_t outStart = 0;
+  int64_t outEnd = 0;
+  mlir::IntegerAttr repId;
+  bool needBroadcast = false;
+  std::string name;
+  std::optional<bool> partitioned;
 };
 
 // Body block contains only dhir.yield; insert the body before its terminator.
@@ -79,13 +80,9 @@ getTaskOutputRegion(mlir::OpBuilder &b, mlir::Location loc, mlir::Value written,
 
 mlir::LogicalResult checkContiguousForMPI(mlir::Location loc, mlir::Value buf);
 
-mlir::LogicalResult generateBroadcastCommunication(
-    mlir::OpBuilder &rewriter,
-    mlir::Location loc,
-    llvm::SmallVectorImpl<mlir::Value> &toBroadcast,
-    mlir::Value rank,
-    mlir::Value rootRank,
-    mlir::Value comm,
-    mlir::Type retVal,
-    mlir::Value tag,
-    mlir::Value numRanks);
+mlir::LogicalResult
+generateBroadcastCommunication(mlir::OpBuilder &rewriter, mlir::Location loc,
+                               llvm::SmallVectorImpl<mlir::Value> &toBroadcast,
+                               mlir::Value rank, mlir::Value rootRank,
+                               mlir::Value comm, mlir::Type retVal,
+                               mlir::Value tag, mlir::Value numRanks);

@@ -6,4 +6,4 @@
 #define GET_TYPEDEF_CLASSES
 #include "dialect/Types.h.inc"
 
-#endif  // DHIRDIALECT_TYPES_H
+#endif // DHIRDIALECT_TYPES_H

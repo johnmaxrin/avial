@@ -23,10 +23,6 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include <memory>
 
-
-
-
-
 using namespace mlir;
 
 namespace {
@@ -633,16 +629,14 @@ struct BarrierOpLowering : public ConvertOpToLLVMPattern<mpi::Barrier> {
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
 
     // LLVM Function type representing `i32 MPI_Comm_rank(ptr, ptr)`
-    auto rankFuncType =
-        LLVM::LLVMFunctionType::get(i32, {comm.getType()});
+    auto rankFuncType = LLVM::LLVMFunctionType::get(i32, {comm.getType()});
     // get or create function declaration:
     LLVM::LLVMFuncOp initDecl = getOrDefineFunction(
         moduleOp, loc, rewriter, "MPI_Barrier", rankFuncType);
 
     // replace with function call
-    auto callOp = rewriter.create<LLVM::CallOp>(
-        loc, initDecl, ValueRange{comm});
-
+    auto callOp =
+        rewriter.create<LLVM::CallOp>(loc, initDecl, ValueRange{comm});
 
     rewriter.replaceOp(op, callOp.getResult());
 
@@ -902,9 +896,11 @@ void mpi::populateMPIToLLVMConversionPatterns(LLVMTypeConverter &converter,
   converter.addConversion([](mpi::CommType type) {
     return IntegerType::get(type.getContext(), 64);
   });
-  patterns.add<CommRankOpLowering, CommSplitOpLowering, CommWorldOpLowering,
-               FinalizeOpLowering, InitOpLowering, SendOpLowering,
-               RecvOpLowering, AllReduceOpLowering, CommSizeOpLowering, BarrierOpLowering>(converter);
+  patterns
+      .add<CommRankOpLowering, CommSplitOpLowering, CommWorldOpLowering,
+           FinalizeOpLowering, InitOpLowering, SendOpLowering, RecvOpLowering,
+           AllReduceOpLowering, CommSizeOpLowering, BarrierOpLowering>(
+          converter);
 }
 
 void mpi::registerConvertMPIToLLVMInterface(DialectRegistry &registry) {

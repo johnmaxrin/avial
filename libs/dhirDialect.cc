@@ -2,8 +2,6 @@
 #include "includes/dhirOps.h"
 #include "includes/dhirTypes.h"
 
-
-
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Attributes.h"
@@ -21,29 +19,22 @@
 
 #include "dialect/Enums.cpp.inc"
 
-namespace mlir
-{
-    namespace dhir
-    {
+namespace mlir {
+namespace dhir {
 
-        void DhirDialect::initialize()
-        {
+void DhirDialect::initialize() {
 
-            addTypes<
+  addTypes<
 #define GET_TYPEDEF_LIST
 #include "dialect/Types.cpp.inc"
-                >();
+      >();
 
-            addOperations<
+  addOperations<
 #define GET_OP_LIST
 #include "dialect/Ops.cpp.inc"
-                >();
-        }
-
-
-        
-
-
-    }
-
+      >();
 }
+
+} // namespace dhir
+
+} // namespace mlir

@@ -68,228 +68,217 @@ using namespace std;
 using namespace mlir;
 
 // Command-line options
-static llvm::cl::opt<std::string> inpFileName(
-    llvm::cl::Positional,
-    llvm::cl::desc("<MLIR Input File>"),
-    llvm::cl::Required);
+static llvm::cl::opt<std::string>
+    inpFileName(llvm::cl::Positional, llvm::cl::desc("<MLIR Input File>"),
+                llvm::cl::Required);
 
-static llvm::cl::opt<std::string> configFileName(
-    llvm::cl::Positional,
-    llvm::cl::desc("<Cluster Config File>"),
-    llvm::cl::Required);
+static llvm::cl::opt<std::string>
+    configFileName(llvm::cl::Positional,
+                   llvm::cl::desc("<Cluster Config File>"), llvm::cl::Required);
 
+static llvm::cl::opt<bool>
+    dhirToMPI("dhir-to-mpi", llvm::cl::desc("Enable DHIR to MPI conversion"),
+              llvm::cl::init(false));
 
-static llvm::cl::opt<bool> dhirToMPI(
-    "dhir-to-mpi",
-    llvm::cl::desc("Enable DHIR to MPI conversion"),
-    llvm::cl::init(false));
+static llvm::cl::opt<bool>
+    lowerReplicate("lower-replicate",
+                   llvm::cl::desc("Enable replicate operation lowering"),
+                   llvm::cl::init(false));
 
-static llvm::cl::opt<bool> lowerReplicate(
-    "lower-replicate",
-    llvm::cl::desc("Enable replicate operation lowering"),
-    llvm::cl::init(false));
+static llvm::cl::opt<bool>
+    lowerConverge("lower-converge",
+                  llvm::cl::desc("Enable converge operation lowering"),
+                  llvm::cl::init(false));
 
-static llvm::cl::opt<bool> lowerConverge(
-    "lower-converge",
-    llvm::cl::desc("Enable converge operation lowering"),
-    llvm::cl::init(false));
+static llvm::cl::opt<bool>
+    affineTodhir("affine-to-dhir",
+                 llvm::cl::desc("Enable Affine to DHIR conversion"),
+                 llvm::cl::init(false));
 
-static llvm::cl::opt<bool> affineTodhir(
-    "affine-to-dhir",
-    llvm::cl::desc("Enable Affine to DHIR conversion"),
-    llvm::cl::init(false));
+static llvm::cl::opt<bool>
+    stdTodhir("std-to-dhir",
+              llvm::cl::desc("Enable Std Dialects to DHIR conversion"),
+              llvm::cl::init(false));
 
-static llvm::cl::opt<bool> stdTodhir(
-    "std-to-dhir",
-    llvm::cl::desc("Enable Std Dialects to DHIR conversion"),
-    llvm::cl::init(false));
+static llvm::cl::opt<bool>
+    linalgTodhir("linalg-to-dhir",
+                 llvm::cl::desc("Enable Linalg to DHIR conversion"),
+                 llvm::cl::init(false));
 
-static llvm::cl::opt<bool> linalgTodhir(
-    "linalg-to-dhir",
-    llvm::cl::desc("Enable Linalg to DHIR conversion"),
-    llvm::cl::init(false));
+static llvm::cl::opt<bool>
+    lowerTollvm("lower-to-llvm", llvm::cl::desc("Lower everything to LLVM IR"),
+                llvm::cl::init(false));
 
-static llvm::cl::opt<bool> lowerTollvm(
-    "lower-to-llvm",
-    llvm::cl::desc("Lower everything to LLVM IR"),
-    llvm::cl::init(false));
+int main(int argc, char *argv[]) {
+  // Parse command-line options
+  llvm::cl::ParseCommandLineOptions(argc, argv, "DHIR OPT Tool\n");
 
-int main(int argc, char *argv[])
-{
-    // Parse command-line options
-    llvm::cl::ParseCommandLineOptions(argc, argv, "DHIR OPT Tool\n");
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::func::FuncDialect>();
+  registry.insert<mlir::memref::MemRefDialect>();
+  registry.insert<mlir::scf::SCFDialect>();
+  registry.insert<mlir::arith::ArithDialect>();
+  registry.insert<mlir::DLTIDialect>();
+  registry.insert<mlir::affine::AffineDialect>();
+  registry.insert<mlir::math::MathDialect>();
+  registry.insert<mlir::omp::OpenMPDialect>();
+  registry.insert<mlir::mpi::MPIDialect>();
+  registry.insert<mlir::linalg::LinalgDialect>();
 
-    mlir::DialectRegistry registry;
-    registry.insert<mlir::func::FuncDialect>();
-    registry.insert<mlir::memref::MemRefDialect>();
-    registry.insert<mlir::scf::SCFDialect>();
-    registry.insert<mlir::arith::ArithDialect>();
-    registry.insert<mlir::DLTIDialect>();
-    registry.insert<mlir::affine::AffineDialect>();
-    registry.insert<mlir::math::MathDialect>();
-    registry.insert<mlir::omp::OpenMPDialect>();
-    registry.insert<mlir::mpi::MPIDialect>();
-    registry.insert<mlir::linalg::LinalgDialect>();
+  MLIRContext context;
+  context.allowUnregisteredDialects();
+  context.getOrLoadDialect<mlir::DLTIDialect>();
+  context.printOpOnDiagnostic(true);
 
-    MLIRContext context;
-    context.allowUnregisteredDialects();
-    context.getOrLoadDialect<mlir::DLTIDialect>();
-    context.printOpOnDiagnostic(true);
+  registerConvertNVVMToLLVMInterface(registry);
+  ub::registerConvertUBToLLVMInterface(registry);
+  registerConvertFuncToLLVMInterface(registry);
+  cf::registerConvertControlFlowToLLVMInterface(registry);
+  arith::registerConvertArithToLLVMInterface(registry);
+  registerConvertMemRefToLLVMInterface(registry);
+  registerConvertOpenMPToLLVMInterface(registry);
+  mlir::vector::registerConvertVectorToLLVMInterface(registry);
 
-    registerConvertNVVMToLLVMInterface(registry);
-    ub::registerConvertUBToLLVMInterface(registry);
-    registerConvertFuncToLLVMInterface(registry);
-    cf::registerConvertControlFlowToLLVMInterface(registry);
-    arith::registerConvertArithToLLVMInterface(registry);
-    registerConvertMemRefToLLVMInterface(registry);
-    registerConvertOpenMPToLLVMInterface(registry);
-    mlir::vector::registerConvertVectorToLLVMInterface(registry);
+  // Register target interfaces
+  NVVM::registerNVVMTargetInterfaceExternalModels(registry);
 
-    // Register target interfaces
-    NVVM::registerNVVMTargetInterfaceExternalModels(registry);
+  // Register translations - CRITICAL for GPU module conversion
+  mlir::registerBuiltinDialectTranslation(registry);
+  mlir::registerNVVMDialectTranslation(registry);
+  mlir::registerLLVMDialectTranslation(registry);
+  mlir::registerGPUDialectTranslation(registry);
 
-    // Register translations - CRITICAL for GPU module conversion
-    mlir::registerBuiltinDialectTranslation(registry);
-    mlir::registerNVVMDialectTranslation(registry);
-    mlir::registerLLVMDialectTranslation(registry);
-    mlir::registerGPUDialectTranslation(registry);
+  context.appendDialectRegistry(registry);
 
-    context.appendDialectRegistry(registry);
+  // Open input file
+  std::string errorMsg;
+  auto mlirFile = mlir::openInputFile(inpFileName, &errorMsg);
 
-    // Open input file
-    std::string errorMsg;
-    auto mlirFile = mlir::openInputFile(inpFileName, &errorMsg);
+  if (!mlirFile) {
+    llvm::errs() << "Failed to open file: " << errorMsg << "\n";
+    return 1;
+  }
 
-    if (!mlirFile)
-    {
-        llvm::errs() << "Failed to open file: " << errorMsg << "\n";
-        return 1;
-    }
+  SystemTopology sys_topo = parseSystemConfig(configFileName);
 
-    SystemTopology sys_topo = parseSystemConfig(configFileName);
+  llvm::SourceMgr sourceMgr;
+  sourceMgr.AddNewSourceBuffer(std::move(mlirFile), llvm::SMLoc());
 
-    llvm::SourceMgr sourceMgr;
-    sourceMgr.AddNewSourceBuffer(std::move(mlirFile), llvm::SMLoc());
+  // Parse MLIR module
+  OwningOpRef<ModuleOp> module =
+      mlir::parseSourceFile<mlir::ModuleOp>(sourceMgr, &context);
 
-    // Parse MLIR module
-    OwningOpRef<ModuleOp> module = mlir::parseSourceFile<mlir::ModuleOp>(sourceMgr, &context);
+  if (!module) {
+    llvm::errs() << "Failed to parse the MLIR file.\n";
+    return 2;
+  }
 
-    if (!module)
-    {
-        llvm::errs() << "Failed to parse the MLIR file.\n";
-        return 2;
-    }
+  // Add DLTI specifications
+  attachDLTISpec(llvm::dyn_cast<mlir::ModuleOp>(module->getOperation()),
+                 &context, sys_topo);
+  auto vec = extractTargetDeviceSpecs(
+      llvm::dyn_cast<mlir::ModuleOp>(module->getOperation()));
 
-    // Add DLTI specifications
-    attachDLTISpec(llvm::dyn_cast<mlir::ModuleOp>(module->getOperation()), &context, sys_topo);
-    auto vec = extractTargetDeviceSpecs(llvm::dyn_cast<mlir::ModuleOp>(module->getOperation()));
+  // Set up pass manager
+  PassManager pm(&context);
+  // context.disableMultithreading();
+  // pm.enableIRPrinting();
 
-    // Set up pass manager
-    PassManager pm(&context);
-    // context.disableMultithreading();
-    // pm.enableIRPrinting();
+  if (affineTodhir) {
+    pm.addPass(mlir::dhir::createConvertAffineToDhirPass());
+    pm.addPass(mlir::createLowerAffinePass());
+  }
 
-    if (affineTodhir)
-    {
-        pm.addPass(mlir::dhir::createConvertAffineToDhirPass());
-        pm.addPass(mlir::createLowerAffinePass());
-    }
+  if (linalgTodhir) {
+    pm.addPass(mlir::dhir::createConvertLinalgToDhirPass());
+    pm.addPass(mlir::createConvertLinalgToLoopsPass());
+  }
 
-    if (linalgTodhir)
-    {
-        pm.addPass(mlir::dhir::createConvertLinalgToDhirPass());
-        pm.addPass(mlir::createConvertLinalgToLoopsPass());
-    }
+  if (stdTodhir)
+    pm.addPass(mlir::dhir::createConvertStdToDhirPass());
 
-    if (stdTodhir)
-        pm.addPass(mlir::dhir::createConvertStdToDhirPass());
+  if (lowerReplicate) {
+    pm.addPass(mlir::dhir::createLowerReplicateOpPass());
+  }
 
-    if (lowerReplicate)
-    {
-        pm.addPass(mlir::dhir::createLowerReplicateOpPass());
-    }
+  if (lowerConverge) {
+    pm.addPass(mlir::dhir::createLowerConvergeOpPass());
+  }
 
-    if(lowerConverge)
-    {
-        pm.addPass(mlir::dhir::createLowerConvergeOpPass());
-    }
+  if (dhirToMPI) {
+    pm.addPass(createSelectiveGPUConversionPass());
+    pm.addPass(mlir::dhir::createConvertDhirToMPIPass());
 
-    if (dhirToMPI)
-    {
-        pm.addPass(createSelectiveGPUConversionPass());
-        pm.addPass(mlir::dhir::createConvertDhirToMPIPass());
+    // GPU Related lowering
 
-        // GPU Related lowering
+    // pm.nest<func::FuncOp>().addPass(createGpuMapParallelLoopsPass());
+    pm.addPass(mlir::createConvertParallelLoopToGpuPass());
+    pm.addPass(createGpuKernelOutliningPass());
 
-        // pm.nest<func::FuncOp>().addPass(createGpuMapParallelLoopsPass());
-        pm.addPass(mlir::createConvertParallelLoopToGpuPass());
-        pm.addPass(createGpuKernelOutliningPass());
+    // Attach NVVM target with correct libdevice path
+    GpuNVVMAttachTargetOptions gputargetOptions;
+    gputargetOptions.chip = "sm_61";
+    gputargetOptions.triple = "nvptx64-nvidia-cuda";
+    pm.addPass(createGpuNVVMAttachTarget(gputargetOptions));
+    pm.nest<mlir::gpu::GPUModuleOp>().addPass(mlir::createLowerAffinePass());
+    pm.nest<mlir::gpu::GPUModuleOp>().addPass(createSCFToControlFlowPass());
+    pm.nest<mlir::gpu::GPUModuleOp>().addPass(
+        mlir::memref::createExpandStridedMetadataPass());
+    pm.nest<mlir::gpu::GPUModuleOp>().addPass(createConvertGpuOpsToNVVMOps());
+    pm.nest<mlir::gpu::GPUModuleOp>().addPass(
+        createArithToLLVMConversionPass());
+    pm.nest<mlir::gpu::GPUModuleOp>().addPass(createConvertIndexToLLVMPass());
+    pm.nest<mlir::gpu::GPUModuleOp>().addPass(createUBToLLVMConversionPass());
 
-        // Attach NVVM target with correct libdevice path
-        GpuNVVMAttachTargetOptions gputargetOptions;
-        gputargetOptions.chip = "sm_61";
-        gputargetOptions.triple = "nvptx64-nvidia-cuda";
-        pm.addPass(createGpuNVVMAttachTarget(gputargetOptions));
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(mlir::createLowerAffinePass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(createSCFToControlFlowPass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(mlir::memref::createExpandStridedMetadataPass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(createConvertGpuOpsToNVVMOps());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(createArithToLLVMConversionPass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(createConvertIndexToLLVMPass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(createUBToLLVMConversionPass());
+    // Multi-Core Related Passes
+    pm.addPass(mlir::createConvertSCFToOpenMPPass());
+  }
 
-        // Multi-Core Related Passes
-        pm.addPass(mlir::createConvertSCFToOpenMPPass());
-    }
+  if (lowerTollvm) {
 
-    if (lowerTollvm)
-    {
+    pm.addNestedPass<func::FuncOp>(createGpuAsyncRegionPass());
+    pm.addPass(mlir::createGpuDecomposeMemrefsPass());
+    pm.addPass(createGpuToLLVMConversionPass());
 
-        pm.addNestedPass<func::FuncOp>(createGpuAsyncRegionPass());
-        pm.addPass(mlir::createGpuDecomposeMemrefsPass());
-        pm.addPass(createGpuToLLVMConversionPass());
+    pm.addPass(createConvertNVVMToLLVMPass());
 
-        pm.addPass(createConvertNVVMToLLVMPass());
+    pm.addPass(mlir::memref::createExpandStridedMetadataPass());
+    pm.addPass(createSCFToControlFlowPass());
+    pm.addPass(createConvertMPItoLLVM());
+    pm.addPass(createArithToLLVMConversionPass());
+    pm.addPass(mlir::createConvertIndexToLLVMPass());
 
-        pm.addPass(mlir::memref::createExpandStridedMetadataPass());
-        pm.addPass(createSCFToControlFlowPass());
-        pm.addPass(createConvertMPItoLLVM());
-        pm.addPass(createArithToLLVMConversionPass());
-        pm.addPass(mlir::createConvertIndexToLLVMPass());
+    pm.addPass(mlir::createLowerAffinePass());
 
-        pm.addPass(mlir::createLowerAffinePass());
+    // pm.addPass(createUBToLLVMConversionPass());
 
-        // pm.addPass(createUBToLLVMConversionPass());
+    pm.addPass(createConvertToLLVMPass());
+    pm.addPass(createGpuModuleToBinaryPass());
 
-        pm.addPass(createConvertToLLVMPass());
-        pm.addPass(createGpuModuleToBinaryPass());
+    pm.addPass(mlir::createConvertOpenMPToLLVMPass());
+    pm.addPass(createFinalizeMemRefToLLVMConversionPass());
 
-        pm.addPass(mlir::createConvertOpenMPToLLVMPass());
-        pm.addPass(createFinalizeMemRefToLLVMConversionPass());
+    pm.addPass(createConvertFuncToLLVMPass());
+    pm.addPass(createConvertControlFlowToLLVMPass());
+    pm.addPass(mlir::createReconcileUnrealizedCastsPass());
 
-        pm.addPass(createConvertFuncToLLVMPass());
-        pm.addPass(createConvertControlFlowToLLVMPass());
-        pm.addPass(mlir::createReconcileUnrealizedCastsPass());
+    // pm.addPass(createCanonicalizerPass());
+  }
 
-        // pm.addPass(createCanonicalizerPass());
-    }
+  // Run passes
+  if (failed(pm.run(module->getOperation()))) {
+    llvm::errs() << "Failed to run passes\n";
+    return 1;
+  }
 
-    // Run passes
-    if (failed(pm.run(module->getOperation())))
-    {
-        llvm::errs() << "Failed to run passes\n";
-        return 1;
-    }
+  // Verify the module
+  if (failed(mlir::verify(module->getOperation()))) {
+    llvm::errs() << "Module verification failed\n";
+    return 1;
+  }
 
-    // Verify the module
-    if (failed(mlir::verify(module->getOperation())))
-    {
-        llvm::errs() << "Module verification failed\n";
-        return 1;
-    }
+  // Print the transformed module
+  module->print(llvm::outs());
 
-    // Print the transformed module
-    module->print(llvm::outs());
-
-    return 0;
+  return 0;
 }

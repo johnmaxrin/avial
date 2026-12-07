@@ -23,7 +23,8 @@ namespace dhir {
 #define GEN_PASS_DEF_CONVERTLINALGTODHIRPASS
 #include "dialect/Passes.h.inc"
 
-// linalg.index is tile-relative after slicing; shift it back to the global index.
+// linalg.index is tile-relative after slicing; shift it back to the global
+// index.
 static void rebaseLinalgIndex(Operation *tiled, int64_t dim, int64_t offset,
                               RewriterBase &rw) {
   if (offset == 0)
@@ -51,9 +52,11 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
 
   for (Type t : raw->getOperandTypes())
     if (isa<TensorType>(t))
-      return op->emitError("linalg-to-dhir requires bufferized (memref) linalg ops");
+      return op->emitError(
+          "linalg-to-dhir requires bufferized (memref) linalg ops");
 
-  // Must run before any IR changes: it inspects the later, still-unconverted linalg ops.
+  // Must run before any IR changes: it inspects the later, still-unconverted
+  // linalg ops.
   bool needBroadcast = false;
   for (Value out : op.getDpsInits())
     if (doesOutputNeedBroadcast(raw, out))
@@ -114,7 +117,8 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     auto task = createTaskShell(rw, loc, spec);
     rw.setInsertionPoint(task.getRegion().front().getTerminator());
 
-    // Rewire by operand position: one buffer may appear twice with different views.
+    // Rewire by operand position: one buffer may appear twice with different
+    // views.
     Operation *tiled = rw.clone(*raw);
     for (auto [i, v] : llvm::enumerate(views))
       tiled->setOperand(i, v);
