@@ -1,0 +1,76 @@
+name: Linalg Tests
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tiers:
+        description: "Lit test tiers to run"
+        required: false
+        default: "0,1,2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linalg-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      LLVM_VER: "23"
+      DHIR_BUILD_DIR: ${{ runner.temp }}/dhir-build
+      DHIR_TEST_OUTPUT: ${{ runner.temp }}/lit-output
+      LIT_TIERS: ${{ inputs.tiers || '0,1,2' }}
+      OMP_NUM_THREADS: "2"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MLIR 23 (apt.llvm.org), MPI, and test dependencies
+        run: |
+          . /etc/os-release
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc > /dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-${LLVM_VER} main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-${LLVM_VER}.list
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config openmpi-bin libopenmpi-dev libhwloc-dev python3-pip \
+            llvm-${LLVM_VER}-dev llvm-${LLVM_VER}-tools \
+            libmlir-${LLVM_VER}-dev mlir-${LLVM_VER}-tools clang-${LLVM_VER} libomp-${LLVM_VER}-dev
+          python3 -m pip install --break-system-packages lit psutil
+          echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=/usr/lib/llvm-${LLVM_VER}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Verify toolchain
+        run: |
+          mlir-opt --version
+          mlir-translate --version
+          command -v FileCheck && FileCheck --version
+          clang --version && clang++ --version
+          ls -la "/usr/lib/llvm-${LLVM_VER}/lib"/libmlir_c_runner_utils*
+          lit --version
+          mpirun --version
+
+      - name: Build dhir-opt and runtime
+        run: |
+          cmake -G Ninja -B "$DHIR_BUILD_DIR" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR="/usr/lib/llvm-${LLVM_VER}/lib/cmake/llvm" \
+            -DMLIR_DIR="/usr/lib/llvm-${LLVM_VER}/lib/cmake/mlir"
+          ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime
+
+      - name: Run linalg test suite
+        run: lit -sv tests -Dtiers="$LIT_TIERS" --timeout=120
+
+      - name: Upload lit artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lit-output
+          path: ${{ runner.temp }}/lit-output
+          if-no-files-found: ignore
