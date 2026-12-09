@@ -1,5 +1,5 @@
 // REQUIRES: tier1, mpi
-// DHIR-CATEGORY: broadcast-loop (5x4 producer -> scf.for memref.load+store -> consumer matmul).
+// DHIR-CATEGORY: broadcast-loop (producer -> load/store loop -> consumer).
 // RUN: %run_mpi %s --driver %S/mem_load_bcast_driver.c --np 4
 
 func.func @mem_load_bcast(%a: memref<5x3xf32>, %b: memref<3x4xf32>, %t: memref<5x4xf32>,

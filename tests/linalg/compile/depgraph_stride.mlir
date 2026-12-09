@@ -1,6 +1,6 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: depgraph-regression
-// Non-unit stride-2 subview must alias overlapping contiguous subview and schedule across two levels.
+// A stride-2 subview overlapping a contiguous one must force two levels.
 // RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi | FileCheck %s
 
 #map = affine_map<(d0, d1) -> (d0, d1)>

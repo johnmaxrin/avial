@@ -24,7 +24,7 @@ struct TaskOpInfo {
   int64_t repId;   // Which replicate this task came from
   bool insideLoop; // Whether this task is inside a loop
 
-  // Non-task memory ops (staging copies, lowered fill/map loops) run on every node without communication.
+  // Non-task memory op (e.g. memref.copy): runs on every rank, never communicates.
   bool isMemoryOp = false;
   bool touchesUnknownMemory = false;
 
@@ -40,7 +40,7 @@ inline bool isDefinedInside(mlir::Operation *op, mlir::Value val)
   return owner && op->isAncestor(owner);
 }
 
-// Collect external memref read/write/free effects via MemoryEffectOpInterface; returns true if op has external/unknown memory effects.
+// Collect memrefs `op` reads/writes outside itself; true if it has any (or unknown) effects.
 inline bool collectMemoryEffects(mlir::Operation *op,
                                  llvm::SmallVectorImpl<mlir::Value> &reads,
                                  llvm::SmallVectorImpl<mlir::Value> &writes,
@@ -160,7 +160,7 @@ MemRefAccess getMemRefAccess(mlir::Value val) {
       mlir::Value source = subviewOp.getSource();
       access.baseMemRef = getUnderlyingMemRef(source);
 
-      // Conservatively treat subviews of views, dynamic subviews, or non-unit strides as whole-buffer accesses.
+      // Nested, dynamic or strided subviews: treat as whole-buffer accesses.
       bool sourceIsView =
           mlir::isa_and_nonnull<mlir::ViewLikeOpInterface>(
               source.getDefiningOp());
@@ -318,9 +318,7 @@ namespace mlir
                   mlir::isa<mlir::scf::ForOp>(&o)
                       ? "multiple task loops in a schedule are not supported"
                       : "nested dhir.task inside non-loop op is not supported");
-            // Looped schedules (e.g. Polybench) emit all levels inside one task loop, so any
-            // separate non-task loop has ambiguous pre/in-body/post placement; reject conservatively
-            // here while !hasLoop schedules clone pure loops and schedule effectful loops.
+            // A non-task loop has no well-defined place relative to the task loop.
             if (mlir::isa<mlir::scf::ForOp>(&o))
               return o.emitOpError("non-task loop inside a looped schedule is not supported");
             if (seenTaskLoop)

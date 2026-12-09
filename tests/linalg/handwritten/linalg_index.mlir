@@ -1,5 +1,5 @@
 // REQUIRES: tier1, mpi
-// DHIR-CATEGORY: index-rebase (linalg.index along sliced dim 0 must rebase per chunk).
+// DHIR-CATEGORY: index-rebase (linalg.index on the sliced dim).
 // RUN: %run_mpi %s --driver %S/linalg_index_driver.c --np 4
 
 #id = affine_map<(i, j) -> (i, j)>

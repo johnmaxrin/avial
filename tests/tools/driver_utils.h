@@ -1,4 +1,4 @@
-// Shared helpers for MPI C drivers using expanded memref args (alloc, aligned, offset, sizes..., strides...; incompatible with emit_c_interface).
+// Helpers for MPI C drivers. Memrefs are passed as expanded descriptor args (no emit_c_interface).
 #pragma once
 #include <mpi.h>
 #include <math.h>

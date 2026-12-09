@@ -1,4 +1,4 @@
 # REQUIRES: tier3, mpi
-# DHIR-CATEGORY: model (batch-5 conv/window + pooling + reductions); progress tracker.
+# DHIR-CATEGORY: model (ResNet-18, batch 5).
 # RUN: %python %S/resnet18.py --out %model_cache/resnet18
 # RUN: %run_mpi %model_cache/resnet18/resnet18.mlir --driver %S/resnet18_driver.c --np 4 -- %model_cache/resnet18/resnet18

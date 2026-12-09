@@ -555,7 +555,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
             if (info.isMemoryOp)
                 memoryOps.insert(info.op);
 
-        // Clone pure/order-independent ops into the prologue; tasks and memory ops emit by level below.
+        // Prologue: everything except tasks and memory ops (those are emitted per level below).
         auto &scheduleOps = op.getBodyRegion().front().getOperations();
         for (auto it = scheduleOps.begin(); it != scheduleOps.end(); ++it)
         {

@@ -1,5 +1,5 @@
 // REQUIRES: tier1, mpi
-// DHIR-CATEGORY: broadcast-unpartitioned (unpartitioned producer -> memref.copy -> partitioned consumer).
+// DHIR-CATEGORY: broadcast-unpartitioned (unpartitioned producer -> copy -> consumer).
 // RUN: %run_mpi %s --driver %S/unpart_copy_bcast_driver.c --np 4
 
 #id = affine_map<(i, j) -> (i, j)>

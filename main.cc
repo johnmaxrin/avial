@@ -330,9 +330,7 @@ int main(int argc, char *argv[])
     return 1;
   }
 
-    // mlir-translate --mlir-to-llvmir rejects non-LLVM keys in dlti.dl_spec, so strip
-    // "MPI:Implementation" unconditionally (even if user-supplied in the input module)
-    // once --lower-to-llvm has consumed it.
+    // mlir-translate rejects non-LLVM dl_spec keys, so drop MPI:Implementation once lowered.
     if (lowerTollvm)
         updateMpiImplDLTI(*module, &context, std::nullopt);
 

@@ -1,5 +1,5 @@
 // REQUIRES: tier1, mpi
-// DHIR-CATEGORY: pad-fill-copy-conv (exercises pure-init fill skip + staging memref.copy order).
+// DHIR-CATEGORY: pad-fill-copy-conv (pure-init fill + staging copy order).
 // 5x3x8x8 padded to 5x3x10x10 * 4x3x3x3 -> 5x4x8x8.
 // RUN: %run_mpi %s --driver %S/pad_conv2d_driver.c --np 4
 

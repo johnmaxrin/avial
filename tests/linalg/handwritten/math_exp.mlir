@@ -1,5 +1,5 @@
 // REQUIRES: tier1, mpi
-// DHIR-CATEGORY: math-lowering (math.exp inside partitioned linalg.generic lowers to LLVM).
+// DHIR-CATEGORY: math-lowering (math.exp in a partitioned generic).
 // RUN: %run_mpi %s --driver %S/math_exp_driver.c --np 4
 
 #id = affine_map<(i, j) -> (i, j)>

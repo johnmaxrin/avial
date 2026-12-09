@@ -67,8 +67,7 @@ inline int64_t chooseParallelDim(linalg::LinalgOp op) {
   return d;
 }
 
-        // Optimization: skip side-effect-free pure initializers so they replicate locally
-        // instead of emitting partitioned tasks, gathers, and barriers.
+        // Pure initializers (fill, input-less map/generic) run locally on every rank: no task or gather.
         inline bool isPureInitLinalgOp(linalg::LinalgOp op)
         {
             if (isa<linalg::FillOp>(op))

@@ -1,5 +1,5 @@
 // REQUIRES: tier1, mpi
-// DHIR-CATEGORY: broadcast (producer -> memref.copy -> consumer matmul RHS; checks every rank's copy).
+// DHIR-CATEGORY: broadcast (producer -> copy -> consumer RHS, checked on every rank).
 // RUN: %run_mpi %s --driver %S/matmul_copy_bcast_driver.c --np 4
 
 func.func @matmul_copy_bcast(%a: memref<5x3xf32>, %b: memref<3x4xf32>, %t: memref<5x4xf32>,

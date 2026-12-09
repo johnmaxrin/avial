@@ -1,6 +1,6 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: depgraph-regression
-// Post-task memref.load feeding a prologue-hoisted pure op must fail instead of reordering before tasks.
+// A post-task memref.load feeding a hoisted pure op must error, not be reordered.
 // RUN: not %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi 2>&1 | FileCheck %s
 
 // CHECK: error: 'memref.load' op has results used by prologue-hoisted op; hoisting would reorder it before tasks

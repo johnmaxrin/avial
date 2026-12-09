@@ -1,6 +1,6 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: depgraph-regression
-// Non-task scf.for coexisting with a task-wrapping scf.for must error rather than being silently dropped.
+// A non-task scf.for next to the task loop must error, not be dropped.
 // RUN: not %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi 2>&1 | FileCheck %s
 
 // CHECK: error: 'scf.for' op non-task loop inside a looped schedule is not supported

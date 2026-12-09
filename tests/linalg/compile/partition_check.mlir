@@ -1,6 +1,6 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: partition-check
-// Verify exact linalg-to-dhir chunking, unpartitioned fallbacks, broadcast flags, and pure-init filtering.
+// Exact chunking, unpartitioned fallbacks, broadcast flags and pure-init skipping.
 // RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir | FileCheck %s
 
 // CHECK-LABEL: func.func @matmul_fill

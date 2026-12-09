@@ -1,5 +1,5 @@
 // REQUIRES: tier1, mpi
-// DHIR-CATEGORY: broadcast-view (collapse_shape + subview + memref.copy after partitioned producer).
+// DHIR-CATEGORY: broadcast-view (collapse_shape/subview copy after a producer).
 // RUN: %run_mpi %s --driver %S/view_copy_bcast_driver.c --np 4
 
 func.func @view_copy_bcast(%a: memref<5x4xf32>, %b: memref<5x4xf32>,

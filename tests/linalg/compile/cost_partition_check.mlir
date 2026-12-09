@@ -1,6 +1,6 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: cost-partition-check
-// Verify exact floor-plus-remainder chunks [6, 2, 0, 2] for N=10 over costs [0.25, 0.90, 1.5, 0.55].
+// N=10 over costs [0.25, 0.90, 1.5, 0.55] must split into [6, 2, 0, 2].
 // RUN: %dhir_opt %s %config_4_costs --linalg-to-dhir | FileCheck %s
 
 // CHECK-LABEL: func.func @matmul_cost

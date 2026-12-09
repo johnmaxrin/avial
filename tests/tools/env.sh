@@ -22,7 +22,7 @@ fi
 # Step 1: mlir-opt bufferization with trailing memref out-params for C drivers.
 DHIR_BUFFERIZE_FLAGS=${DHIR_BUFFERIZE_FLAGS:-"--one-shot-bufferize=bufferize-function-boundaries --buffer-results-to-out-params=modify-public-functions=true"}
 
-# Step 2: dhir-opt lowering pipeline, listed in the order dhir-opt runs it (flag order is ignored).
+# Step 2: dhir-opt flags, in the order it runs them.
 # --skip-mpi-init omits MPI_Init so C drivers manage the MPI lifecycle.
 DHIR_PIPELINE=${DHIR_PIPELINE:-"--mpi-impl=openmpi --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm"}
 DHIR_CONFIG=${DHIR_CONFIG:-$TESTS_DIR/configs/system_config_4_cpu.json}
@@ -33,24 +33,18 @@ DHIR_MPIRUN_FLAGS=${DHIR_MPIRUN_FLAGS:---oversubscribe}   # root in CI also need
 
 die() { echo "error: $*" >&2; exit 2; }
 
+# Per-test work dirs go under the lit output dir; kept only on failure.
 dh_init_work() {
-  local kind=$1 name=${2:-test}
-  DHIR_WORK=$(mktemp -d)
-  DHIR_FAIL_TAG="failed_${kind}_${name}_$$"
+  local root=${DHIR_TEST_OUTPUT:-$BUILD_DIR/lit_output}/work
+  mkdir -p "$root"
+  DHIR_WORK=$(mktemp -d "$root/$1_${2:-test}.XXXXXX")
   trap 'dh_cleanup_work $?' EXIT
 }
 
 dh_cleanup_work() {
-  local rc=$1
-  if [[ ${DHIR_KEEP_WORK:-0} == 1 ]]; then
-    echo "kept ${DHIR_FAIL_TAG#failed_} work dir: $DHIR_WORK" >&2
-    return
+  if [[ $1 -ne 0 || ${DHIR_KEEP_WORK:-0} == 1 ]]; then
+    echo "kept work dir: $DHIR_WORK" >&2
+  else
+    rm -rf "$DHIR_WORK"
   fi
-  if [[ $rc -ne 0 && -n ${DHIR_TEST_OUTPUT:-} ]]; then
-    local dest="$DHIR_TEST_OUTPUT/$DHIR_FAIL_TAG"
-    mkdir -p "$dest"
-    cp -a "$DHIR_WORK"/. "$dest"/ 2>/dev/null || true
-    echo "saved failed artifacts to: $dest" >&2
-  fi
-  rm -rf "$DHIR_WORK"
 }

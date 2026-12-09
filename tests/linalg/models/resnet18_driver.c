@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
 
   int bad = 0;
   if (rank == 0) {
-    // Calibrated against batch-5 PyTorch/DHIR run: spread=5.40762, min row_diff=0.432018, max_abs=3.8147e-06.
+    // Measured: spread 5.41, min row_diff 0.43, max_abs 3.8e-6.
     bad = dh_compare(out, want, N_OUT, 1e-4f, 1e-4f);
     float min_v = out[0], max_v = out[0];
     for (int i = 0; i < N_OUT; i++) {

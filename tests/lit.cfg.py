@@ -11,6 +11,7 @@ config.suffixes = [".mlir", ".test"]
 config.test_source_root = os.path.dirname(os.path.abspath(__file__))
 repo = os.path.dirname(config.test_source_root)
 config.test_exec_root = os.environ.get("DHIR_TEST_OUTPUT", os.path.join(repo, "build", "lit_output"))
+config.environment["DHIR_TEST_OUTPUT"] = config.test_exec_root  # scripts put work dirs here
 
 # Old/unrelated material that has no RUN lines. Add dirs here as you migrate them.
 config.excludes = ["polybench", "dhir", "mixed", "manual", "configs", "tools", "__pycache__"]

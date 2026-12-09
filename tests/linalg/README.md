@@ -25,7 +25,7 @@ The runtime tests need `mpirun`, `mpicc` (OpenMPI), hwloc, `mlir-opt`, `mlir-tra
 
 Useful environment variables (see `tests/tools/env.sh` for all of them):
 - `DHIR_BUILD_DIR`: build tree holding `bin/dhir-opt` and `libdhir_runtime.a` (default `build/`).
-- `DHIR_TEST_OUTPUT`: lit output dir. Failing runs copy their work dir here.
+- `DHIR_TEST_OUTPUT`: lit output dir (default `build/lit_output`). Each run's work dir goes under `work/`, and is kept on failure.
 - `DHIR_KEEP_WORK=1`: keep every work dir (bufferized/lowered MLIR, `.ll`, binary).
 - `DHIR_MODEL_CACHE`: tier-3 export cache (default `~/.cache/dhir-models`). It is regenerated when `resnet18.py` changes.
 - `DHIR_PIPELINE`, `DHIR_CONFIG`: override the dhir-opt flags or the cluster config.

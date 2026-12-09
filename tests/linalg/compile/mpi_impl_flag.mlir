@@ -1,7 +1,6 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: cli-dlti
-// --mpi-impl merges MPI:Implementation without clobbering existing DLTI entries or dhir.target_devices;
-// lowering strips MPI:Implementation before LLVM IR translation while restoring MPICH fallback when omitted.
+// --mpi-impl keeps other DLTI entries; --lower-to-llvm strips it (MPICH when omitted).
 // RUN: %dhir_opt %s %config_4_cpu --mpi-impl=openmpi --std-to-dhir --linalg-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=KEEP_DLTI
 // RUN: %dhir_opt %s %config_4_cpu --mpi-impl=openmpi --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm | FileCheck %s --check-prefix=OPENMPI
 // RUN: %dhir_opt %s %config_4_cpu --mpi-impl=mpich --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm | FileCheck %s --check-prefix=MPICH
