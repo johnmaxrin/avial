@@ -1,8 +1,8 @@
 # lit config for the DHIR test suite.
-#   lit -sv tests -Dtiers=0,1        # CI per-PR
-#   lit -sv tests -Dtiers=0,1,2      # nightly (default)
-#   lit -sv tests -Dtiers=0,1,2,3    # + whole models (needs torch/torchvision/torch-mlir)
-import os, shutil
+#   lit -sv tests -Dtiers=0,1,2      # CI per-PR (default)
+#   lit -sv tests -Dtiers=0,1,2,3    # + whole models (pip deps: tests/linalg/models/requirements.txt)
+# Tests may include an optional `DHIR-CATEGORY: <tag>` comment describing what the test covers.
+import os, shutil, sys
 import lit.formats
 
 config.name = "DHIR"
@@ -18,20 +18,40 @@ config.excludes = ["polybench", "dhir", "mixed", "manual", "configs", "tools", "
 # Tier selection -> features, used as "// REQUIRES: tier1" in test files.
 tiers = lit_config.params.get("tiers", "0,1,2")
 for t in tiers.split(","):
-    config.available_features.add("tier" + t.strip())
+    if t.strip():
+        config.available_features.add("tier" + t.strip())
 if shutil.which(os.environ.get("MPIRUN", "mpirun")):
     config.available_features.add("mpi")
 
+if os.environ.get("CI"):
+    if not shutil.which(os.environ.get("MPIRUN", "mpirun")):
+        lit_config.fatal("mpirun not found in CI")
+    if not shutil.which("FileCheck"):
+        lit_config.fatal("FileCheck not found in CI")
+
 # lit wipes the environment; pass through what the scripts / MPI need.
 for k, v in os.environ.items():
-    if k in ("PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "VIRTUAL_ENV", "CC", "CXX") or \
-       k.startswith(("DHIR_", "MLIR_", "OMPI_", "PMIX_", "PRTE_", "MPICH_", "HYDRA_", "I_MPI_", "UCX_")):
+    if k in ("PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "VIRTUAL_ENV", "CC", "CXX",
+             "MPIRUN", "MPICC", "MPICXX") or \
+       k.startswith(("DHIR_", "MLIR_", "OMPI_", "OMP_", "PMIX_", "PRTE_", "MPICH_", "HYDRA_", "I_MPI_", "UCX_")):
         config.environment[k] = v
 
 tools = os.path.join(config.test_source_root, "tools")
 cache = os.environ.get("DHIR_MODEL_CACHE", os.path.expanduser("~/.cache/dhir-models"))
+build_dir = os.environ.get("DHIR_BUILD_DIR", os.path.join(repo, "build"))
+dhir_opt = os.environ.get("DHIR_OPT", os.path.join(build_dir, "bin", "dhir-opt"))
+config_4_cpu = os.path.join(config.test_source_root, "configs", "system_config_4_cpu.json")
+config_4_costs = os.path.join(config.test_source_root, "configs", "system_config_4_cpu_with_costs.json")
+venv_python = os.path.join(repo, ".venv-linalg-tests", "bin", "python3")
+python_exe = os.environ.get("DHIR_PYTHON") or (
+    venv_python if os.access(venv_python, os.X_OK) else sys.executable
+)
 config.substitutions += [
     ("%lower_to_llvmir", "bash " + os.path.join(tools, "lower_linalg_to_llvmir.sh")),
     ("%run_mpi", "bash " + os.path.join(tools, "build_and_run_mpi.sh")),
     ("%model_cache", cache),
+    ("%dhir_opt", dhir_opt),
+    ("%config_4_cpu", config_4_cpu),
+    ("%config_4_costs", config_4_costs),
+    ("%python", python_exe),
 ]

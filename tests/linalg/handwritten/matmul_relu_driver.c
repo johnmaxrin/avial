@@ -10,18 +10,11 @@ int main(int argc, char **argv) {
 
   float a[M * K], b[K * N], tmp[M * N] = {0}, out[M * N] = {0};
   float want[M * N] = {0};
-  for (int i = 0; i < M * K; ++i)
-    a[i] = (float)((i * 3) % 7 - 3) / 4.0f;
-  for (int i = 0; i < K * N; ++i)
-    b[i] = (float)((i * 5) % 9 - 4) / 4.0f;
-  for (int i = 0; i < M; ++i) {
-    for (int j = 0; j < N; ++j) {
-      for (int k = 0; k < K; ++k)
-        want[i * N + j] += a[i * K + k] * b[k * N + j];
-      if (want[i * N + j] < 0.0f)
-        want[i * N + j] = 0.0f;
-    }
-  }
+  dh_pattern(a, M * K, 3, 7);
+  dh_pattern(b, K * N, 5, 9);
+  dh_matmul_ref(a, b, want, M, K, N);
+  for (int i = 0; i < M * N; ++i)
+    if (want[i] < 0.0f) want[i] = 0.0f;
 
   matmul_relu(MR2(a, M, K), MR2(b, K, N), MR2(tmp, M, N), MR2(out, M, N));
 

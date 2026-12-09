@@ -1,17 +1,13 @@
 #!/usr/bin/env bash
-# usage: lower_linalg_to_llvmir.sh in.mlir out.ll
-# linalg (tensors or memrefs) -> mlir-opt bufferize -> dhir-opt -> strip MPI_Init/Finalize -> LLVM IR.
-# No MPI needed to run this.
+# Usage: lower_linalg_to_llvmir.sh in.mlir out.ll (linalg -> bufferize -> dhir-opt -> LLVM IR).
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 in=$(realpath "$1"); out=$(realpath -m "$2")
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+dh_init_work lower "$(basename "$in" .mlir)"
 
-"$MLIR_OPT" "$in" $DHIR_BUFFERIZE_FLAGS > "$work/bufferized.mlir"
-"$DHIR_OPT" "$work/bufferized.mlir" "$DHIR_CONFIG" $DHIR_PIPELINE > "$work/lowered.mlir"
+read -ra buf_flags <<< "$DHIR_BUFFERIZE_FLAGS"
+read -ra pipe_flags <<< "$DHIR_PIPELINE"
 
-grep -Ev "$DHIR_STRIP_MPI_REGEX" "$work/lowered.mlir" > "$work/stripped.mlir" || true
-removed=$(( $(wc -l < "$work/lowered.mlir") - $(wc -l < "$work/stripped.mlir") ))
-echo "[lower] removed $removed MPI init/finalize line(s) from kernel" >&2
-
-"$MLIR_TRANSLATE" --mlir-to-llvmir "$work/stripped.mlir" -o "$out"
+"$MLIR_OPT" "$in" "${buf_flags[@]}" > "$DHIR_WORK/bufferized.mlir"
+"$DHIR_OPT" "$DHIR_WORK/bufferized.mlir" "$DHIR_CONFIG" "${pipe_flags[@]}" > "$DHIR_WORK/lowered.mlir"
+"$MLIR_TRANSLATE" --mlir-to-llvmir "$DHIR_WORK/lowered.mlir" -o "$out"

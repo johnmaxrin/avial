@@ -1,0 +1,25 @@
+// REQUIRES: tier0
+// DHIR-CATEGORY: control-flow
+// Pure scf.for in a !hasLoop schedule must be cloned into the prologue so results remain defined.
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s --check-prefix=MPI_IR
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm | FileCheck %s
+
+// MPI_IR-LABEL: func.func @pure_for_index
+// MPI_IR: scf.for
+// MPI_IR: arith.addi
+// MPI_IR: memref.subview
+// MPI_IR: mpi.barrier
+
+// CHECK: llvm.func @pure_for_index
+func.func @pure_for_index(%in: memref<8x4xf32>, %out: memref<4x4xf32>) {
+  %c0 = arith.constant 0 : index
+  %c2 = arith.constant 2 : index
+  %c1 = arith.constant 1 : index
+  %off = scf.for %i = %c0 to %c2 step %c1 iter_args(%acc = %c0) -> (index) {
+    %next = arith.addi %acc, %c2 : index
+    scf.yield %next : index
+  }
+  %sv = memref.subview %in[%off, 0] [4, 4] [1, 1] : memref<8x4xf32> to memref<4x4xf32, strided<[4, 1], offset: ?>>
+  linalg.add ins(%sv, %sv : memref<4x4xf32, strided<[4, 1], offset: ?>>, memref<4x4xf32, strided<[4, 1], offset: ?>>) outs(%out : memref<4x4xf32>)
+  return
+}

@@ -1,0 +1,8 @@
+# Python deps for tier 3 (and for regenerating tier 2 via generated/blocks/gen_mlp.py).
+#   python3 -m venv .venv-linalg-tests && .venv-linalg-tests/bin/pip install -r tests/linalg/models/requirements.txt
+# lit.cfg.py picks up .venv-linalg-tests automatically (override with DHIR_PYTHON).
+--extra-index-url https://download.pytorch.org/whl/cpu
+--find-links https://github.com/llvm/torch-mlir-release/releases/expanded_assets/dev-wheels
+torch==2.14.1+cpu
+torchvision==0.29.1+cpu
+torch-mlir==20261001
