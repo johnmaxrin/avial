@@ -4,13 +4,16 @@ void mem_load_bcast(MR2_T, MR2_T, MR2_T, MR2_T, MR2_T, MR2_T);
 
 int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
-  int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
   float a[M1 * K1], b[K1 * N1], t[M1 * N1] = {0}, copy[M1 * N1];
-  float x[M2 * M1], out[M2 * N1] = {0}, t_want[M1 * N1] = {0}, want[M2 * N1] = {0};
+  float x[M2 * M1], out[M2 * N1] = {0}, t_want[M1 * N1] = {0},
+                             want[M2 * N1] = {0};
   dh_pattern(a, M1 * K1, 7, 11);
   dh_pattern(b, K1 * N1, 5, 13);
-  for (int i = 0; i < M1 * N1; i++) copy[i] = 99.0f;
+  for (int i = 0; i < M1 * N1; i++)
+    copy[i] = 99.0f;
   dh_pattern(x, M2 * M1, 3, 9);
 
   dh_matmul_ref(a, b, t_want, M1, K1, N1);

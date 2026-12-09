@@ -5,7 +5,8 @@ void pool2d(MR4_T, MR2_T, MR4_T);
 
 int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
-  int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
   static float in[N * C * IH * IW];
   static float window[KH * KW] = {0};
@@ -13,7 +14,8 @@ int main(int argc, char **argv) {
   for (int n = 0; n < N; n++)
     for (int i = 0; i < C * IH * IW; i++) {
       int idx = n * C * IH * IW + i;
-      in[idx] = (n == 0) ? -(float)(i % 7 + 1) / 4.0f : (float)((idx * 7) % 11 - 5) / 4.0f;
+      in[idx] = (n == 0) ? -(float)(i % 7 + 1) / 4.0f
+                         : (float)((idx * 7) % 11 - 5) / 4.0f;
     }
 
   int has_neg = 0;
@@ -24,13 +26,19 @@ int main(int argc, char **argv) {
           float m = -FLT_MAX;
           for (int kh = 0; kh < KH; kh++)
             for (int kw = 0; kw < KW; kw++) {
-              float v = in[((n * C + c) * IH + (2 * oh + kh)) * IW + (2 * ow + kw)];
-              if (v > m) m = v;
+              float v =
+                  in[((n * C + c) * IH + (2 * oh + kh)) * IW + (2 * ow + kw)];
+              if (v > m)
+                m = v;
             }
-          if (m < 0.0f) has_neg = 1;
+          if (m < 0.0f)
+            has_neg = 1;
           want[((n * C + c) * OH + oh) * OW + ow] = m;
         }
-  if (!has_neg) { fprintf(stderr, "pool2d_driver: expected negative reference window\n"); MPI_Abort(MPI_COMM_WORLD, 2); }
+  if (!has_neg) {
+    fprintf(stderr, "pool2d_driver: expected negative reference window\n");
+    MPI_Abort(MPI_COMM_WORLD, 2);
+  }
 
   pool2d(MR4(in, N, C, IH, IW), MR2(window, KH, KW), MR4(out, N, C, OH, OW));
 

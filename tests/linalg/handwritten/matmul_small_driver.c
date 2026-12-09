@@ -4,7 +4,8 @@ void matmul_small(MR2_T, MR2_T, MR2_T);
 
 int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
-  int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
   float a[M * K], b[K * N], c[M * N] = {0}, want[M * N] = {0};
   dh_pattern(a, M * K, 7, 11);

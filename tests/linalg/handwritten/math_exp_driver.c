@@ -4,11 +4,12 @@ void math_exp(MR2_T, MR2_T);
 
 int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
-  int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
   float in[N], out[N], want[N];
   for (int i = 0; i < N; i++) {
-    out[i] = 99.0f;  // sentinel: a missing gather leaves it
+    out[i] = 99.0f; // sentinel: a missing gather leaves it
     in[i] = (float)(i % 9 - 4) * 0.5f;
     want[i] = expf(in[i]);
   }

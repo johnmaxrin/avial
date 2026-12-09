@@ -4,7 +4,8 @@ void matmul_odd(MR2_T, MR2_T, MR2_T);
 
 int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
-  int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
   float A[M * K], B[K * N], C[M * N] = {0}, want[M * N] = {0};
   dh_pattern(A, M * K, 7, 11);

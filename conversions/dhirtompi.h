@@ -194,14 +194,19 @@ struct LowerMPIDialectToLLVMPass
   void runOnOperation() override {
     ModuleOp module = getOperation();
 
-        // MPI handle constants differ between implementations; say when we fall back to MPICH.
-        bool hasMpiOps = module.walk([](Operation *o) {
-                                   return isa<mpi::MPIDialect>(o->getDialect()) ? WalkResult::interrupt()
-                                                                               : WalkResult::advance();
-                               }).wasInterrupted();
-        if (hasMpiOps && failed(dlti::query(module, {"MPI:Implementation"}, false)))
-            module.emitWarning() << "no \"MPI:Implementation\" in DLTI, defaulting to MPICH "
-                                    "(pass --mpi-impl to dhir-opt)";
+    // MPI handle constants differ between implementations; say when we fall
+    // back to MPICH.
+    bool hasMpiOps = module
+                         .walk([](Operation *o) {
+                           return isa<mpi::MPIDialect>(o->getDialect())
+                                      ? WalkResult::interrupt()
+                                      : WalkResult::advance();
+                         })
+                         .wasInterrupted();
+    if (hasMpiOps && failed(dlti::query(module, {"MPI:Implementation"}, false)))
+      module.emitWarning()
+          << "no \"MPI:Implementation\" in DLTI, defaulting to MPICH "
+             "(pass --mpi-impl to dhir-opt)";
 
     // Step 1: Set up conversion target
     MLIRContext *context = &getContext();
@@ -414,12 +419,11 @@ static Value createRuntimeTopology(ModuleOp module,
   return topology;
 }
 
-struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
-{
-    bool emitMpiInit;
+struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
+  bool emitMpiInit;
 
-    ConvertScheduleOp(MLIRContext *ctx, bool emitMpiInit = true)
-        : OpConversionPattern(ctx), emitMpiInit(emitMpiInit) {}
+  ConvertScheduleOp(MLIRContext *ctx, bool emitMpiInit = true)
+      : OpConversionPattern(ctx), emitMpiInit(emitMpiInit) {}
 
   LogicalResult
   matchAndRewrite(mlir::dhir::ScheduleOp op, OpAdaptor adaptor,
@@ -427,8 +431,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
 
     // Do the dependence analysis.
     DependencyGraph dependencyGraph;
-        if (failed(dependencyGraph.build(op)))
-          return failure();
+    if (failed(dependencyGraph.build(op)))
+      return failure();
     dependencyGraph.printDiGraph();
     dependencyGraph.schedule();
 
@@ -472,8 +476,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
 
     // MPI Boilerplate
     auto retVal = mlir::mpi::RetvalType::get(rewriter.getContext());
-        if (emitMpiInit)
-    rewriter.create<mlir::mpi::InitOp>(loc, retVal);
+    if (emitMpiInit)
+      rewriter.create<mlir::mpi::InitOp>(loc, retVal);
     auto comm = rewriter.create<mlir::mpi::CommWorldOp>(
         loc, mlir::mpi::CommType::get(rewriter.getContext()));
     auto rank = rewriter.create<mpi::CommRankOp>(loc, rewriter.getI32Type(),
@@ -546,43 +550,44 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
     for (auto [idx, dev] : llvm::enumerate(devicesAttr))
       deviceToIndex[dev] = idx;
 
-        auto resolveNodeIndex = [&](dhir::TaskOp taskOp) -> FailureOr<int> {
-            auto devIt = deviceToIndex.find(taskOp.getTarget());
-            if (devIt == deviceToIndex.end())
-                return taskOp.emitError("task target device not found in dhir.target_devices");
-            return devIt->second;
-        };
+    auto resolveNodeIndex = [&](dhir::TaskOp taskOp) -> FailureOr<int> {
+      auto devIt = deviceToIndex.find(taskOp.getTarget());
+      if (devIt == deviceToIndex.end())
+        return taskOp.emitError(
+            "task target device not found in dhir.target_devices");
+      return devIt->second;
+    };
 
-        // Find the top-level scf.for wrapping tasks (ignoring non-task loops).
-        mlir::scf::ForOp outerLoop = findTaskLoop(op);
-        if (outerLoop)
-            DHIR_DEPGRAPH_LOG(llvm::errs() << "Found scf.for loop wrapping tasks\n");
+    // Find the top-level scf.for wrapping tasks (ignoring non-task loops).
+    mlir::scf::ForOp outerLoop = findTaskLoop(op);
+    if (outerLoop)
+      DHIR_DEPGRAPH_LOG(llvm::errs() << "Found scf.for loop wrapping tasks\n");
 
-        // In straight-line schedules, non-task memory ops are scheduled in levels rather than cloned
-        // into the prologue (a looped schedule has none: build() leaves them in the prologue).
-        llvm::DenseSet<Operation *> memoryOps;
-        for (auto &info : dependencyGraph.tasks)
-            if (info.isMemoryOp)
-                memoryOps.insert(info.op);
+    // In straight-line schedules, non-task memory ops are scheduled in levels
+    // rather than cloned into the prologue (a looped schedule has none: build()
+    // leaves them in the prologue).
+    llvm::DenseSet<Operation *> memoryOps;
+    for (auto &info : dependencyGraph.tasks)
+      if (info.isMemoryOp)
+        memoryOps.insert(info.op);
 
-        // Prologue: everything except tasks, the task loop and scheduled memory ops (emitted per level below).
-        auto &scheduleOps = op.getBodyRegion().front().getOperations();
-        for (auto it = scheduleOps.begin(); it != scheduleOps.end(); ++it)
-        {
-            if (mlir::isa<mlir::dhir::TaskOp>(*it) ||
-                mlir::isa<mlir::dhir::YieldOp>(*it) ||
-                (outerLoop && &*it == outerLoop.getOperation()) ||
-                memoryOps.count(&*it))
+    // Prologue: everything except tasks, the task loop and scheduled memory ops
+    // (emitted per level below).
+    auto &scheduleOps = op.getBodyRegion().front().getOperations();
+    for (auto it = scheduleOps.begin(); it != scheduleOps.end(); ++it) {
+      if (mlir::isa<mlir::dhir::TaskOp>(*it) ||
+          mlir::isa<mlir::dhir::YieldOp>(*it) ||
+          (outerLoop && &*it == outerLoop.getOperation()) ||
+          memoryOps.count(&*it))
         continue;
 
-            rewriter.clone(*it, mapping);
+      rewriter.clone(*it, mapping);
     }
 
     // If there's a loop, clone it and set insertion point inside
     mlir::scf::ForOp newForOp = nullptr;
-        if (outerLoop)
-        {
-            DHIR_DEPGRAPH_LOG(llvm::errs() << "Cloning scf.for loop structure\n");
+    if (outerLoop) {
+      DHIR_DEPGRAPH_LOG(llvm::errs() << "Cloning scf.for loop structure\n");
 
       // Map loop bounds
       Value lowerBound = mapping.lookupOrDefault(outerLoop.getLowerBound());
@@ -613,30 +618,31 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
       // This is where we'll insert task execution and communication
       rewriter.setInsertionPoint(loopBody->getTerminator());
 
-            DHIR_DEPGRAPH_LOG(llvm::errs() << "Insertion point set inside loop body\n");
+      DHIR_DEPGRAPH_LOG(llvm::errs()
+                        << "Insertion point set inside loop body\n");
     }
 
-        DHIR_DEPGRAPH_LOG(llvm::errs() << "Size: " << dependencyGraph.levelVector.size() << "\n");
+    DHIR_DEPGRAPH_LOG(
+        llvm::errs() << "Size: " << dependencyGraph.levelVector.size() << "\n");
 
     // Lower the tasks (they will be inserted at current insertion point)
     for (std::vector<TaskOpInfo *> level : dependencyGraph.levelVector) {
       llvm::DenseMap<Value, Value> gpuBufferMap;
       llvm::SmallVector<Value> toBroadcast;
 
-            for (auto task : level)
-            {
-                // Run non-task memory ops unconditionally on every node in scheduled level order.
-                if (task->isMemoryOp)
-                {
-                    rewriter.clone(*task->op, mapping);
-                    continue;
-                }
+      for (auto task : level) {
+        // Run non-task memory ops unconditionally on every node in scheduled
+        // level order.
+        if (task->isMemoryOp) {
+          rewriter.clone(*task->op, mapping);
+          continue;
+        }
 
-                auto taskOp = dyn_cast<dhir::TaskOp>(task->op);
-                auto nodeIdxOr = resolveNodeIndex(taskOp);
-                if (failed(nodeIdxOr))
-                    return failure();
-                int targetNodeIdx = *nodeIdxOr;
+        auto taskOp = dyn_cast<dhir::TaskOp>(task->op);
+        auto nodeIdxOr = resolveNodeIndex(taskOp);
+        if (failed(nodeIdxOr))
+          return failure();
+        int targetNodeIdx = *nodeIdxOr;
 
         auto targetNode =
             rewriter.create<arith::ConstantIntOp>(loc, targetNodeIdx, 32);
@@ -759,25 +765,24 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
       auto tag = rewriter.create<mlir::arith::ConstantOp>(
           loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
 
-            for (auto task : level)
-            {
-                // Memory ops never communicate.
-                if (task->isMemoryOp)
-                    continue;
+      for (auto task : level) {
+        // Memory ops never communicate.
+        if (task->isMemoryOp)
+          continue;
 
-                auto taskOp = dyn_cast<mlir::dhir::TaskOp>(task->op);
-                auto nodeIdxOr = resolveNodeIndex(taskOp);
-                if (failed(nodeIdxOr))
-                    return failure();
-                int targetNodeIdx = *nodeIdxOr;
+        auto taskOp = dyn_cast<mlir::dhir::TaskOp>(task->op);
+        auto nodeIdxOr = resolveNodeIndex(taskOp);
+        if (failed(nodeIdxOr))
+          return failure();
+        int targetNodeIdx = *nodeIdxOr;
 
         llvm::ArrayRef outRanges = taskOp.getOutRanges();
 
         // Get the base buffer from mapping (now subviews are in mapping!)
         Value buffer = mapping.lookupOrNull(task->writes[0]);
 
-                if (!buffer)
-                    return taskOp.emitError("task output buffer not found in mapping");
+        if (!buffer)
+          return taskOp.emitError("task output buffer not found in mapping");
 
         auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
         bool isPartitioned = !partAttr || partAttr.getValue();
@@ -791,7 +796,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
         } else {
           subBuffer = buffer;
         }
-                if (failed(checkContiguousForMPI(rewriter, loc, subBuffer)))
+        if (failed(checkContiguousForMPI(rewriter, loc, subBuffer)))
           return failure();
 
         // gather non-root results onto node 0
@@ -853,8 +858,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
       toBroadcast.clear();
     }
 
-        // Final barrier and return go after the task loop (if any), at the end of the function.
-        rewriter.setInsertionPointToEnd(block);
+    // Final barrier and return go after the task loop (if any), at the end of
+    // the function.
+    rewriter.setInsertionPointToEnd(block);
     rewriter.create<mpi::Barrier>(loc, retVal, comm->getResult(0));
     rewriter.create<func::ReturnOp>(loc);
     rewriter.eraseOp(op);
@@ -863,10 +869,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
   }
 };
 
-namespace mlir
-{
-    namespace dhir
-    {
+namespace mlir {
+namespace dhir {
 #define GEN_PASS_DECL_CONVERTDHIRTOMPIPASS
 #define GEN_PASS_DEF_CONVERTDHIRTOMPIPASS
 #include "dialect/Passes.h.inc"
@@ -875,17 +879,11 @@ struct ConvertDhirToMPIPass
     : public mlir::dhir::impl::ConvertDhirToMPIPassBase<ConvertDhirToMPIPass> {
   using ConvertDhirToMPIPassBase::ConvertDhirToMPIPassBase;
 
-            void getDependentDialects(DialectRegistry &registry) const override
-            {
-                registry.insert<
-                    mlir::gpu::GPUDialect,
-                    mlir::memref::MemRefDialect,
-                    mlir::arith::ArithDialect,
-                    mlir::scf::SCFDialect,
-                    mlir::func::FuncDialect,
-                    mlir::mpi::MPIDialect,
-                    mlir::math::MathDialect,
-                    mlir::cf::ControlFlowDialect,
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<mlir::gpu::GPUDialect, mlir::memref::MemRefDialect,
+                    mlir::arith::ArithDialect, mlir::scf::SCFDialect,
+                    mlir::func::FuncDialect, mlir::mpi::MPIDialect,
+                    mlir::math::MathDialect, mlir::cf::ControlFlowDialect,
                     mlir::LLVM::LLVMDialect>();
   }
 
@@ -906,8 +904,8 @@ struct ConvertDhirToMPIPass
     target.addLegalDialect<mlir::affine::AffineDialect>();
     target.addLegalDialect<mlir::omp::OpenMPDialect>();
     target.addLegalDialect<mlir::gpu::GPUDialect>();
-                target.addLegalDialect<mlir::math::MathDialect>();
-                target.addLegalDialect<mlir::cf::ControlFlowDialect>();
+    target.addLegalDialect<mlir::math::MathDialect>();
+    target.addLegalDialect<mlir::cf::ControlFlowDialect>();
 
     target.addIllegalOp<dhir::ScheduleOp>();
 
@@ -949,7 +947,7 @@ struct ConvertDhirToMPIPass
     // module->dump();
 
     RewritePatternSet patterns(context);
-                patterns.add<ConvertScheduleOp>(context, emitMpiInit);
+    patterns.add<ConvertScheduleOp>(context, emitMpiInit);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
       signalPassFailure();

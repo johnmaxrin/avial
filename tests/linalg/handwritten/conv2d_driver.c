@@ -4,9 +4,11 @@ void conv2d(MR4_T, MR4_T, MR4_T);
 
 int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
-  int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
-  // Quarter-integer data: products and sums are exact in f32, so summation order can't change the result.
+  // Quarter-integer data: products and sums are exact in f32, so summation
+  // order can't change the result.
   static float in[N * IC * IH * IW], w[OC * IC * KH * KW];
   static float out[N * OC * OH * OW] = {0}, want[N * OC * OH * OW] = {0};
   dh_pattern(in, N * IC * IH * IW, 7, 11);
@@ -25,7 +27,8 @@ int main(int argc, char **argv) {
           want[((n * OC + oc) * OH + oh) * OW + ow] = acc;
         }
 
-  conv2d(MR4(in, N, IC, IH, IW), MR4(w, OC, IC, KH, KW), MR4(out, N, OC, OH, OW));
+  conv2d(MR4(in, N, IC, IH, IW), MR4(w, OC, IC, KH, KW),
+         MR4(out, N, OC, OH, OW));
 
   int bad = rank == 0 ? dh_compare(out, want, N * OC * OH * OW, 0.0f, 0.0f) : 0;
   return dh_finish(rank, bad);

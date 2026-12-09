@@ -4,7 +4,8 @@ void view_copy_bcast(MR2_T, MR2_T, MR2_T, MR2_T, MR1_T, MR2_T, MR2_T);
 
 int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
-  int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
   float a[N1], b[N1], t1[N1], t2[N1], c1[N1], c2[N2], out[N2];
   float want1[N1], want2[N2], want_out[N2];

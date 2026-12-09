@@ -4,7 +4,8 @@ void conv2d_unpart(MR4_T, MR4_T, MR4_T);
 
 int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
-  int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
   static float in[IC * IH * IW], w[OC * IC * KH * KW];
   static float out[OC * OH * OW] = {0}, want[OC * OH * OW] = {0};
@@ -23,7 +24,8 @@ int main(int argc, char **argv) {
         want[(oc * OH + oh) * OW + ow] = acc;
       }
 
-  conv2d_unpart(MR4(in, 1, IC, IH, IW), MR4(w, OC, IC, KH, KW), MR4(out, 1, OC, OH, OW));
+  conv2d_unpart(MR4(in, 1, IC, IH, IW), MR4(w, OC, IC, KH, KW),
+                MR4(out, 1, OC, OH, OW));
 
   int bad = rank == 0 ? dh_compare(out, want, OC * OH * OW, 0.0f, 0.0f) : 0;
   return dh_finish(rank, bad);

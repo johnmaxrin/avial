@@ -49,7 +49,8 @@ static LLVM::LLVMFuncOp getOrDefineFunction(ModuleOp &moduleOp,
       moduleOp, loc, rewriter, name, name, type, LLVM::Linkage::External);
 }
 
-// Assumes contiguous row-major storage after the memref offset and element count <= INT32_MAX.
+// Assumes contiguous row-major storage after the memref offset and element
+// count <= INT32_MAX.
 std::pair<Value, Value> getRawPtrAndSize(const Location loc,
                                          ConversionPatternRewriter &rewriter,
                                          Value memRef, Type elType) {
@@ -67,14 +68,14 @@ std::pair<Value, Value> getRawPtrAndSize(const Location loc,
     const unsigned rank = sizesType.getNumElements();
     if (rank == 0) {
       count = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
-  } else {
+    } else {
       Value total = rewriter.create<LLVM::ExtractValueOp>(
           loc, memRef, ArrayRef<int64_t>{3, 0});
       for (unsigned dim = 1; dim < rank; ++dim) {
         Value extent = rewriter.create<LLVM::ExtractValueOp>(
             loc, memRef, ArrayRef<int64_t>{3, static_cast<int64_t>(dim)});
         total = rewriter.create<LLVM::MulOp>(loc, total, extent);
-  }
+      }
       count = rewriter.create<LLVM::TruncOp>(loc, rewriter.getI32Type(), total);
     }
   } else {
@@ -83,8 +84,9 @@ std::pair<Value, Value> getRawPtrAndSize(const Location loc,
   return {resPtr, count};
 }
 
-// True only for layouts provably non-contiguous from static strides. Dynamic strides pass here;
-// dhir-to-mpi guards those with a runtime check (checkContiguousForMPI).
+// True only for layouts provably non-contiguous from static strides. Dynamic
+// strides pass here; dhir-to-mpi guards those with a runtime check
+// (checkContiguousForMPI).
 static bool hasNonContiguousStaticLayout(MemRefType type) {
   if (type.getRank() == 0)
     return false;
@@ -100,7 +102,8 @@ static bool hasNonContiguousStaticLayout(MemRefType type) {
     if (shape[d] != 1 && !ShapedType::isDynamic(expectedStride) &&
         !ShapedType::isDynamic(strides[d]) && strides[d] != expectedStride)
       return true;
-    if (ShapedType::isDynamic(shape[d]) || ShapedType::isDynamic(expectedStride))
+    if (ShapedType::isDynamic(shape[d]) ||
+        ShapedType::isDynamic(expectedStride))
       expectedStride = ShapedType::kDynamic;
     else
       expectedStride *= shape[d];
@@ -110,9 +113,12 @@ static bool hasNonContiguousStaticLayout(MemRefType type) {
 
 static LogicalResult checkContiguousMemRef(Operation *op, MemRefType type) {
   if (hasNonContiguousStaticLayout(type))
-    return op->emitError("non-contiguous strided memref is not supported in MPI lowering");
-  if (type.hasStaticShape() && type.getNumElements() > std::numeric_limits<int32_t>::max())
-    return op->emitError("memref has more elements than an MPI count (int32) can hold");
+    return op->emitError(
+        "non-contiguous strided memref is not supported in MPI lowering");
+  if (type.hasStaticShape() &&
+      type.getNumElements() > std::numeric_limits<int32_t>::max())
+    return op->emitError(
+        "memref has more elements than an MPI count (int32) can hold");
   return success();
 }
 
