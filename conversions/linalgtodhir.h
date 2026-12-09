@@ -154,8 +154,13 @@ struct ConvertLinalgToDhirPass
     IRRewriter rewriter(&getContext());
     int64_t repId = nextRepId(module);
     for (linalg::LinalgOp op : ops)
+    {
+      if (isPureInitLinalgOp(op))
+        continue;
+
       if (failed(lowerLinalgOpToTasks(op, *devicesOr, repId++, rewriter)))
         return signalPassFailure();
+  }
   }
 };
 

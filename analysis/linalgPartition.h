@@ -4,6 +4,8 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/AffineMap.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "includes/utils.h"
 
 namespace mlir {
 namespace dhir {
@@ -65,29 +67,109 @@ inline int64_t chooseParallelDim(linalg::LinalgOp op) {
   return d;
 }
 
-inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
+        // Optimization: skip side-effect-free pure initializers so they replicate locally
+        // instead of emitting partitioned tasks, gathers, and barriers.
+        inline bool isPureInitLinalgOp(linalg::LinalgOp op)
+        {
+            if (isa<linalg::FillOp>(op))
+                return true;
+            if (op.getNumDpsInputs() != 0)
+                return false;
+            if (isa<linalg::MapOp>(op))
+                return true;
+            if (auto gen = dyn_cast<linalg::GenericOp>(op.getOperation()))
+            {
+                Block *body = gen.getBody();
+                return llvm::all_of(
+                    body->getArguments().drop_front(op.getNumDpsInputs()),
+                    [](BlockArgument arg) { return arg.use_empty(); });
+            }
+            return false;
+        }
+
+        inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out)
+        {
   Operation *scope = producer->getParentOfType<func::FuncOp>();
   if (!scope)
     scope = producer->getParentOp();
   if (!scope)
     return false;
 
+            Value baseOut = getUnderlyingMemRef(out);
   bool producerPartitioned = chooseParallelDim(producer) >= 0;
   bool seen = false, need = false;
-  scope->walk([&](linalg::LinalgOp op) {
-    if (op.getOperation() == producer.getOperation()) {
+            auto touchesBaseOut = [&](ValueRange values) {
+                return llvm::any_of(values, [&](Value v) {
+                    return getUnderlyingMemRef(v) == baseOut;
+                });
+            };
+            scope->walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
+                if (op == scope)
+                    return WalkResult::advance();
+                if (op == producer.getOperation())
+                {
       seen = true;
-      return;
+                    return WalkResult::skip();
     }
-    if (!seen || need)
-      return;
-    int64_t dp = chooseParallelDim(op);
-    for (OpOperand &opd : op->getOpOperands()) {
-      if (opd.get() != out || dp < 0)
+                if (!seen)
+                    return isa<dhir::TaskOp>(op) ? WalkResult::skip() : WalkResult::advance();
+
+                if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op))
+                {
+                    if (!isPureInitLinalgOp(linalgOp))
+                    {
+                        int64_t dp = chooseParallelDim(linalgOp);
+                        for (OpOperand &opd : linalgOp->getOpOperands())
+                        {
+                            if (getUnderlyingMemRef(opd.get()) != baseOut || dp < 0)
         continue;
-      if (!producerPartitioned || getOperandSliceDim(op, opd, dp) != 0)
+                            if (!producerPartitioned || opd.get() != out ||
+                                getOperandSliceDim(linalgOp, opd, dp) != 0)
+                            {
         need = true;
+                                return WalkResult::interrupt();
     }
+                        }
+                    }
+                    return WalkResult::skip();
+                }
+
+                if (isa<ViewLikeOpInterface>(op) || op->hasTrait<OpTrait::IsTerminator>())
+                    return WalkResult::advance();
+
+                if (op->getNumRegions() > 0 && touchesBaseOut(op->getOperands()))
+                {
+                    need = true;
+                    return WalkResult::interrupt();
+                }
+
+                auto effectsOpt = getEffectsRecursively(op);
+                if (!effectsOpt)
+                {
+                    if (touchesBaseOut(op->getOperands()))
+                    {
+                        need = true;
+                        return WalkResult::interrupt();
+                    }
+                    return WalkResult::skip();
+                }
+
+                if (op->getNumRegions() > 0)
+                    return WalkResult::advance();
+
+                for (const auto &inst : *effectsOpt)
+                {
+                    if (!isa<MemoryEffects::Read>(inst.getEffect()))
+                        continue;
+                    Value val = inst.getValue();
+                    if ((val && getUnderlyingMemRef(val) == baseOut) ||
+                        (!val && touchesBaseOut(op->getOperands())))
+                    {
+                        need = true;
+                        return WalkResult::interrupt();
+                    }
+                }
+                return WalkResult::advance();
   });
   return need;
 }

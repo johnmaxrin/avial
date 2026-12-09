@@ -10,6 +10,7 @@
 #include "includes/dhirOps.h"
 #include "includes/dhirTypes.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/IR/IRMapping.h"
 #include <fstream>
@@ -73,6 +74,19 @@ struct TaskSpec {
 // Body block contains only dhir.yield; insert the body before its terminator.
 mlir::dhir::TaskOp createTaskShell(mlir::RewriterBase &rw, mlir::Location loc,
                                    const TaskSpec &spec);
+
+// Unwrap view-like ops down to the underlying memref buffer.
+inline mlir::Value getUnderlyingMemRef(mlir::Value val)
+{
+    while (mlir::Operation *defOp = val.getDefiningOp())
+    {
+        auto view = mlir::dyn_cast<mlir::ViewLikeOpInterface>(defOp);
+        if (!view)
+            break;
+        val = view.getViewSource();
+    }
+    return val;
+}
 
 mlir::FailureOr<mlir::Value>
 getTaskOutputRegion(mlir::OpBuilder &b, mlir::Location loc, mlir::Value written,

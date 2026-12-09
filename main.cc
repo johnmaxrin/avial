@@ -24,7 +24,6 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/OpenMP/OpenMPDialect.h"
@@ -110,9 +109,65 @@ static llvm::cl::opt<bool>
     lowerTollvm("lower-to-llvm", llvm::cl::desc("Lower everything to LLVM IR"),
                 llvm::cl::init(false));
 
-int main(int argc, char *argv[]) {
+static llvm::cl::opt<bool> skipMpiInit(
+    "skip-mpi-init",
+    llvm::cl::desc("Skip emitting MPI_Init inside lowered schedule functions"),
+    llvm::cl::init(false));
+
+static llvm::cl::opt<bool> debugDepGraph(
+    "debug-depgraph",
+    llvm::cl::desc("Enable dependency graph construction and scheduling logs"),
+    llvm::cl::init(false));
+
+static llvm::cl::opt<std::string> mpiImpl(
+    "mpi-impl",
+    llvm::cl::desc("MPI implementation for lowering (openmpi or mpich)"),
+    llvm::cl::init(""));
+
+// Set or remove "MPI:Implementation" in module's dlti.dl_spec while preserving other entries.
+static void updateMpiImplDLTI(ModuleOp module, MLIRContext *ctx,
+                              std::optional<StringRef> implValue)
+{
+    OpBuilder builder(ctx);
+    StringAttr keyAttr = builder.getStringAttr("MPI:Implementation");
+    SmallVector<DataLayoutEntryInterface> entries;
+    if (auto oldSpec = module->getAttrOfType<DataLayoutSpecAttr>(
+            DLTIDialect::kDataLayoutAttrName))
+    {
+        for (DataLayoutEntryInterface entry : oldSpec.getEntries())
+            if (entry.getKey() != DataLayoutEntryKey(keyAttr))
+                entries.push_back(entry);
+    }
+    if (implValue)
+        entries.push_back(DataLayoutEntryAttr::get(keyAttr, builder.getStringAttr(*implValue)));
+
+    if (entries.empty())
+        module->removeAttr(DLTIDialect::kDataLayoutAttrName);
+    else
+        module->setAttr(DLTIDialect::kDataLayoutAttrName,
+                        DataLayoutSpecAttr::get(ctx, entries));
+}
+
+int main(int argc, char *argv[])
+{
   // Parse command-line options
   llvm::cl::ParseCommandLineOptions(argc, argv, "DHIR OPT Tool\n");
+    mlir::dhir::depGraphDebugEnabled() = debugDepGraph;
+
+    std::optional<StringRef> requestedMpiImpl;
+    if (!mpiImpl.empty())
+    {
+        if (mpiImpl == "openmpi")
+            requestedMpiImpl = "OpenMPI";
+        else if (mpiImpl == "mpich")
+            requestedMpiImpl = "MPICH";
+        else
+        {
+            llvm::errs() << "Invalid --mpi-impl value '" << mpiImpl
+                         << "' (expected 'openmpi' or 'mpich')\n";
+            return 1;
+        }
+    }
 
   mlir::DialectRegistry registry;
   registry.insert<mlir::func::FuncDialect>();
@@ -177,10 +232,9 @@ int main(int argc, char *argv[]) {
   }
 
   // Add DLTI specifications
-  attachDLTISpec(llvm::dyn_cast<mlir::ModuleOp>(module->getOperation()),
-                 &context, sys_topo);
-  auto vec = extractTargetDeviceSpecs(
-      llvm::dyn_cast<mlir::ModuleOp>(module->getOperation()));
+    attachDLTISpec(*module, &context, sys_topo);
+    if (requestedMpiImpl)
+        updateMpiImplDLTI(*module, &context, requestedMpiImpl);
 
   // Set up pass manager
   PassManager pm(&context);
@@ -210,7 +264,9 @@ int main(int argc, char *argv[]) {
 
   if (dhirToMPI) {
     pm.addPass(createSelectiveGPUConversionPass());
-    pm.addPass(mlir::dhir::createConvertDhirToMPIPass());
+        mlir::dhir::ConvertDhirToMPIPassOptions mpiOpts;
+        mpiOpts.emitMpiInit = !skipMpiInit;
+        pm.addPass(mlir::dhir::createConvertDhirToMPIPass(mpiOpts));
 
     // GPU Related lowering
 
@@ -273,6 +329,12 @@ int main(int argc, char *argv[]) {
     llvm::errs() << "Failed to run passes\n";
     return 1;
   }
+
+    // mlir-translate --mlir-to-llvmir rejects non-LLVM keys in dlti.dl_spec, so strip
+    // "MPI:Implementation" unconditionally (even if user-supplied in the input module)
+    // once --lower-to-llvm has consumed it.
+    if (lowerTollvm)
+        updateMpiImplDLTI(*module, &context, std::nullopt);
 
   // Verify the module
   if (failed(mlir::verify(module->getOperation()))) {

@@ -49,6 +49,7 @@ static LLVM::LLVMFuncOp getOrDefineFunction(ModuleOp &moduleOp,
       moduleOp, loc, rewriter, name, name, type, LLVM::Linkage::External);
 }
 
+// Assumes contiguous row-major storage after the memref offset and element count <= INT32_MAX.
 std::pair<Value, Value> getRawPtrAndSize(const Location loc,
                                          ConversionPatternRewriter &rewriter,
                                          Value memRef, Type elType) {
@@ -80,6 +81,35 @@ std::pair<Value, Value> getRawPtrAndSize(const Location loc,
     count = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
   }
   return {resPtr, count};
+}
+
+static bool hasNonContiguousStaticLayout(MemRefType type) {
+  if (type.getRank() == 0)
+    return false;
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(type.getStridesAndOffset(strides, offset)))
+    return true;
+  ArrayRef<int64_t> shape = type.getShape();
+  if (llvm::is_contained(shape, 0))
+    return false;
+  int64_t expectedStride = 1;
+  for (int64_t d = type.getRank() - 1; d >= 0; --d) {
+    if (shape[d] != 1 && !ShapedType::isDynamic(expectedStride) &&
+        !ShapedType::isDynamic(strides[d]) && strides[d] != expectedStride)
+      return true;
+    if (ShapedType::isDynamic(shape[d]) || ShapedType::isDynamic(expectedStride))
+      expectedStride = ShapedType::kDynamic;
+    else
+      expectedStride *= shape[d];
+  }
+  return false;
+}
+
+static LogicalResult checkContiguousMemRef(Operation *op, MemRefType type) {
+  if (hasNonContiguousStaticLayout(type))
+    return op->emitError("non-contiguous strided memref is not supported in MPI lowering");
+  return success();
 }
 
 /// When lowering the mpi dialect to functions calls certain details
@@ -408,9 +438,9 @@ public:
 };
 
 std::unique_ptr<MPIImplTraits> MPIImplTraits::get(ModuleOp &moduleOp) {
-  auto attr = dlti::query(*&moduleOp, {"MPI:Implementation"}, true);
+  auto attr = dlti::query(*&moduleOp, {"MPI:Implementation"}, false);
   if (failed(attr))
-    return std::make_unique<OMPIImplTraits>(moduleOp);
+    return std::make_unique<MPICHImplTraits>(moduleOp);
   auto strAttr = dyn_cast<StringAttr>(attr.value());
   if (strAttr && strAttr.getValue() == "OpenMPI")
     return std::make_unique<OMPIImplTraits>(moduleOp);
@@ -735,6 +765,8 @@ struct SendOpLowering : public ConvertOpToLLVMPattern<mpi::SendOp> {
     auto moduleOp = op->getParentOfType<ModuleOp>();
 
     // get MPI_COMM_WORLD, dataType and pointer
+    if (failed(checkContiguousMemRef(op, op.getRef().getType())))
+      return failure();
     auto [dataPtr, size] =
         getRawPtrAndSize(loc, rewriter, adaptor.getRef(), elemType);
     auto mpiTraits = MPIImplTraits::get(moduleOp);
@@ -787,6 +819,8 @@ struct RecvOpLowering : public ConvertOpToLLVMPattern<mpi::RecvOp> {
     auto moduleOp = op->getParentOfType<ModuleOp>();
 
     // get MPI_COMM_WORLD, dataType, status_ignore and pointer
+    if (failed(checkContiguousMemRef(op, op.getRef().getType())))
+      return failure();
     auto [dataPtr, size] =
         getRawPtrAndSize(loc, rewriter, adaptor.getRef(), elemType);
     auto mpiTraits = MPIImplTraits::get(moduleOp);
@@ -840,6 +874,9 @@ struct AllReduceOpLowering : public ConvertOpToLLVMPattern<mpi::AllReduceOp> {
     Type ptrType = LLVM::LLVMPointerType::get(context);
     auto moduleOp = op->getParentOfType<ModuleOp>();
     auto mpiTraits = MPIImplTraits::get(moduleOp);
+    if (failed(checkContiguousMemRef(op, op.getSendbuf().getType())) ||
+        failed(checkContiguousMemRef(op, op.getRecvbuf().getType())))
+      return failure();
     auto [sendPtr, sendSize] =
         getRawPtrAndSize(loc, rewriter, adaptor.getSendbuf(), elemType);
     auto [recvPtr, recvSize] =
@@ -885,7 +922,8 @@ struct AllReduceOpLowering : public ConvertOpToLLVMPattern<mpi::AllReduceOp> {
 
 /// Implement the interface to convert Func to LLVM.
 struct FuncToLLVMDialectInterface : public ConvertToLLVMPatternInterface {
-  using ConvertToLLVMPatternInterface::ConvertToLLVMPatternInterface;
+  explicit FuncToLLVMDialectInterface(Dialect *dialect)
+      : ConvertToLLVMPatternInterface(dialect) {}
   /// Hook for derived dialect interface to provide conversion patterns
   /// and mark dialect legal for the conversion target.
   void populateConvertToLLVMConversionPatterns(
