@@ -268,18 +268,56 @@ static bool getStaticSubview(Value v, Value &base,
   return true;
 }
 
-LogicalResult checkContiguousForMPI(Location loc, Value buf) {
+// Assert at runtime that `buf` is row-major contiguous (unit dims and empty
+// buffers may have any stride). Used when its strides are not static, so
+// neither we nor MPIToLLVM can check them.
+static void emitRuntimeContiguityAssert(OpBuilder &b, Location loc, Value buf,
+                                        int64_t rank) {
+  auto md = b.create<memref::ExtractStridedMetadataOp>(loc, buf);
+  Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  Value ok = b.create<arith::ConstantIntOp>(loc, 1, 1);
+  Value empty = b.create<arith::ConstantIntOp>(loc, 0, 1);
+  Value expected = one;
+  for (int64_t d = rank - 1; d >= 0; --d) {
+    Value size = md.getSizes()[d];
+    Value stride = md.getStrides()[d];
+    Value unitDim =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, size, one);
+    Value match = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, stride,
+                                          expected);
+    ok = b.create<arith::AndIOp>(loc, ok,
+                                 b.create<arith::OrIOp>(loc, unitDim, match));
+    empty = b.create<arith::OrIOp>(
+        loc, empty,
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, size, zero));
+    expected = b.create<arith::MulIOp>(loc, expected, size);
+  }
+  ok = b.create<arith::OrIOp>(loc, ok, empty);
+  b.create<cf::AssertOp>(
+      loc, ok, "dhir: non-contiguous memref passed to an MPI transfer");
+}
+
+LogicalResult checkContiguousForMPI(OpBuilder &b, Location loc, Value buf) {
   Value base;
   SmallVector<int64_t> offs, sizes, shape;
   bool unit = true;
-  // TODO: Prove runtime contiguity for dynamic memrefs before MPI transfer
-  if (!getStaticSubview(buf, base, offs, sizes, shape, unit))
-    return success();
-  if (!unit || !isContiguousRegion(offs, sizes, shape))
+  if (getStaticSubview(buf, base, offs, sizes, shape, unit) &&
+      (!unit || !isContiguousRegion(offs, sizes, shape)))
     return emitError(loc)
            << "MPI transfer of a non-contiguous memref region is not supported "
               "(partition dimension must be the outermost dimension of the "
               "output)";
+
+  // Static strides are checked when lowering MPI ops to LLVM; dynamic ones only
+  // at runtime.
+  auto type = cast<MemRefType>(buf.getType());
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (type.getRank() > 0 &&
+      succeeded(type.getStridesAndOffset(strides, offset)) &&
+      llvm::any_of(strides, ShapedType::isDynamic))
+    emitRuntimeContiguityAssert(b, loc, buf, type.getRank());
   return success();
 }
 
@@ -420,7 +458,7 @@ generateBroadcastCommunication(OpBuilder &rewriter, Location loc,
       }
       buf = rewriter.create<memref::SubViewOp>(loc, e.base, offs, szs, strs);
     }
-    if (failed(checkContiguousForMPI(loc, buf)))
+    if (failed(checkContiguousForMPI(rewriter, loc, buf)))
       return failure();
     emitBroadcastOfRegion(rewriter, loc, buf, rank, rootRank, comm, retVal, tag,
                           numRanks);

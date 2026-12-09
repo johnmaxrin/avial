@@ -10,6 +10,7 @@
 #include "includes/dhirOps.h"
 #include "includes/dhirTypes.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/IR/IRMapping.h"
 #include <fstream>
@@ -17,6 +18,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/MPI/IR/MPI.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/MLIRContext.h"
@@ -74,11 +76,25 @@ struct TaskSpec {
 mlir::dhir::TaskOp createTaskShell(mlir::RewriterBase &rw, mlir::Location loc,
                                    const TaskSpec &spec);
 
+// Unwrap view-like ops down to the underlying memref buffer.
+inline mlir::Value getUnderlyingMemRef(mlir::Value val) {
+  while (mlir::Operation *defOp = val.getDefiningOp()) {
+    auto view = mlir::dyn_cast<mlir::ViewLikeOpInterface>(defOp);
+    if (!view)
+      break;
+    val = view.getViewSource();
+  }
+  return val;
+}
+
 mlir::FailureOr<mlir::Value>
 getTaskOutputRegion(mlir::OpBuilder &b, mlir::Location loc, mlir::Value written,
                     llvm::ArrayRef<int64_t> outRanges);
 
-mlir::LogicalResult checkContiguousForMPI(mlir::Location loc, mlir::Value buf);
+// Errors on statically non-contiguous subviews; emits a runtime assert when
+// strides are dynamic.
+mlir::LogicalResult checkContiguousForMPI(mlir::OpBuilder &b,
+                                          mlir::Location loc, mlir::Value buf);
 
 mlir::LogicalResult
 generateBroadcastCommunication(mlir::OpBuilder &rewriter, mlir::Location loc,

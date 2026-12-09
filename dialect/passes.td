@@ -1,6 +1,11 @@
 def ConvertDhirToMPIPass : Pass<"dhir-to-mpi">{
   let summary = "DHIR to MPI";
 
+  let options = [
+    Option<"emitMpiInit", "emit-mpi-init", "bool", "true",
+           "Emit MPI_Init inside lowered schedule functions">
+  ];
+
   let dependentDialects = ["mlir::dhir::DhirDialect", 
   "::mlir::scf::SCFDialect", "::mlir::memref::MemRefDialect", "mlir::arith::ArithDialect", "mlir::LLVM::LLVMDialect", "mlir::func::FuncDialect", "mlir::mpi::MPIDialect", "mlir::omp::OpenMPDialect"];
 

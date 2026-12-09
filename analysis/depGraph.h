@@ -1,10 +1,15 @@
+#pragma once
+
 #include "mlir/Conversion/Passes.h"
 #include "mlir/Pass/PassManager.h"
 
 #include "includes/dhirDialect.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "includes/dhirOps.h"
+#include "includes/utils.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 
 enum class TargetType { CPU, GPU };
 
@@ -12,17 +17,90 @@ struct TaskOpInfo {
   mlir::Operation *op;
   llvm::SmallVector<mlir::Value> reads;
   llvm::SmallVector<mlir::Value> writes;
-  llvm::SmallVector<mlir::Value> actualBuffer;
 
   llvm::SmallVector<TaskOpInfo *> deps;
   TargetType target;
 
   int64_t repId;   // Which replicate this task came from
-  bool insideLoop; // Whether this task is inside a loop
+  bool insideLoop; // Whether this task is in the task loop body (all tasks of a
+                   // looped schedule are)
+
+  // Non-task memory op (e.g. memref.copy): runs on every rank, never
+  // communicates.
+  bool isMemoryOp = false;
+  bool touchesUnknownMemory = false; // Conflicts with every other task
 
   bool isGPU() const { return target == TargetType::GPU; }
   bool isCPU() const { return target == TargetType::CPU; }
 };
+
+inline bool isDefinedInside(mlir::Operation *op, mlir::Value val) {
+  mlir::Operation *owner = val.getDefiningOp()
+                               ? val.getDefiningOp()
+                               : val.getParentRegion()->getParentOp();
+  return owner && op->isAncestor(owner);
+}
+
+// Collect memrefs `op` reads/writes outside itself; true if it touches any
+// external memref or has unknown effects. Region ops with memref operands are
+// conservatively treated as read+write.
+inline bool collectMemoryEffects(mlir::Operation *op,
+                                 llvm::SmallVectorImpl<mlir::Value> &reads,
+                                 llvm::SmallVectorImpl<mlir::Value> &writes,
+                                 bool &touchesUnknown) {
+  auto effectsOpt = mlir::getEffectsRecursively(op);
+  if (!effectsOpt) {
+    touchesUnknown = true;
+    for (mlir::Value operand : op->getOperands()) {
+      if (mlir::isa<mlir::MemRefType>(operand.getType())) {
+        reads.push_back(operand);
+        writes.push_back(operand);
+      }
+    }
+    return true;
+  }
+
+  for (const auto &inst : *effectsOpt) {
+    auto *eff = inst.getEffect();
+    bool isRead = mlir::isa<mlir::MemoryEffects::Read>(eff);
+    bool isWrite =
+        mlir::isa<mlir::MemoryEffects::Write, mlir::MemoryEffects::Free>(eff);
+    if (!isRead && !isWrite)
+      continue;
+
+    mlir::Value val = inst.getValue();
+    if (!val || !mlir::isa<mlir::MemRefType>(val.getType())) {
+      touchesUnknown = true;
+      continue;
+    }
+
+    if (isDefinedInside(op, val)) {
+      val = getUnderlyingMemRef(val);
+      if (isDefinedInside(op, val))
+        continue;
+    }
+
+    if (isRead)
+      reads.push_back(val);
+    if (isWrite)
+      writes.push_back(val);
+  }
+
+  // Region ops: count every memref operand as read+write, since e.g.
+  // loop-carried iter_args hide the underlying aliases behind region block
+  // arguments.
+  if (op->getNumRegions() > 0) {
+    for (mlir::Value operand : op->getOperands()) {
+      if (!mlir::isa<mlir::MemRefType>(operand.getType()))
+        continue;
+      if (!llvm::is_contained(reads, operand))
+        reads.push_back(operand);
+      if (!llvm::is_contained(writes, operand))
+        writes.push_back(operand);
+    }
+  }
+  return !reads.empty() || !writes.empty() || touchesUnknown;
+}
 
 TargetType getTargetTypeFromAttr(mlir::Attribute attr) {
 
@@ -71,23 +149,33 @@ MemRefAccess getMemRefAccess(mlir::Value val) {
   MemRefAccess access;
   access.isSubview = false;
 
-  // Check if this is a subview
   if (auto defOp = val.getDefiningOp()) {
     if (auto subviewOp = mlir::dyn_cast<mlir::memref::SubViewOp>(defOp)) {
-      access.isSubview = true;
-      access.baseMemRef = subviewOp.getSource();
+      mlir::Value source = subviewOp.getSource();
+      access.baseMemRef = getUnderlyingMemRef(source);
 
-      // Extract offsets
-      auto offsetsAttr = subviewOp.getStaticOffsets();
-      for (auto offset : offsetsAttr)
-        access.offsets.push_back(offset);
+      // Nested, dynamic or strided subviews: treat as whole-buffer accesses.
+      bool sourceIsView = mlir::isa_and_nonnull<mlir::ViewLikeOpInterface>(
+          source.getDefiningOp());
+      bool hasDynamicOrStrided =
+          llvm::any_of(subviewOp.getStaticOffsets(),
+                       mlir::ShapedType::isDynamic) ||
+          llvm::any_of(subviewOp.getStaticSizes(),
+                       mlir::ShapedType::isDynamic) ||
+          !llvm::all_of(subviewOp.getStaticStrides(),
+                        [](int64_t s) { return s == 1; });
 
-      // Extract sizes
-      auto sizesAttr = subviewOp.getStaticSizes();
-      for (auto size : sizesAttr)
-        access.sizes.push_back(size);
+      if (!sourceIsView && !hasDynamicOrStrided) {
+        access.isSubview = true;
+        for (auto offset : subviewOp.getStaticOffsets())
+          access.offsets.push_back(offset);
+        for (auto size : subviewOp.getStaticSizes())
+          access.sizes.push_back(size);
+      }
+    } else if (mlir::isa<mlir::ViewLikeOpInterface>(defOp)) {
+      access.baseMemRef = getUnderlyingMemRef(val);
     } else {
-      // Not a subview, just a regular memref
+      // Not a view, just a regular memref
       access.baseMemRef = val;
     }
   } else {
@@ -124,25 +212,67 @@ bool memoryAccessesConflict(mlir::Value val1, mlir::Value val2) {
 namespace mlir {
 namespace dhir {
 
+// Set by dhir-opt --debug-depgraph (LLVM_DEBUG is compiled out in release LLVM
+// builds).
+inline bool &depGraphDebugEnabled() {
+  static bool enabled = false;
+  return enabled;
+}
+
+#define DHIR_DEPGRAPH_LOG(STMT)                                                \
+  do {                                                                         \
+    if (::mlir::dhir::depGraphDebugEnabled()) {                                \
+      STMT;                                                                    \
+    }                                                                          \
+  } while (0)
+
+// Return the first top-level scf.for containing a dhir.task, or nullptr.
+inline mlir::scf::ForOp findTaskLoop(mlir::dhir::ScheduleOp schedule) {
+  for (mlir::Operation &innerOp : schedule.getBody().front().getOperations()) {
+    if (auto forOp = mlir::dyn_cast<mlir::scf::ForOp>(innerOp)) {
+      bool containsTask = false;
+      forOp.getBody()->walk([&](mlir::dhir::TaskOp) { containsTask = true; });
+      if (containsTask)
+        return forOp;
+    }
+  }
+  return nullptr;
+}
+
 struct DependencyGraph {
   std::vector<TaskOpInfo> tasks;
   std::vector<mlir::memref::AllocaOp> allocs;
   std::vector<std::vector<TaskOpInfo *>> levelVector;
 
-  bool hasLoop;             // Whether tasks are inside a loop
-  mlir::scf::ForOp forLoop; // The loop containing tasks (if any)
+  bool hasLoop; // Whether tasks are inside a loop
 
-  void build(dhir::ScheduleOp schedule) {
-    llvm::errs() << "-- Building task dependency graph\n";
+  static TaskOpInfo makeTaskInfo(dhir::TaskOp task, bool insideLoop) {
+    TaskOpInfo info;
+    info.target = getTargetTypeFromAttr(task->getAttr("target"));
+    info.op = task.getOperation();
+    info.insideLoop = insideLoop;
+    auto repIdAttr = task->getAttrOfType<mlir::IntegerAttr>("repId");
+    info.repId = repIdAttr ? repIdAttr.getInt() : -1;
+    for (auto in : task.getInputs())
+      info.reads.push_back(in);
+    for (auto out : task.getOutputs())
+      info.writes.push_back(out);
+    return info;
+  }
 
-    hasLoop = false;
+  static bool containsTaskOp(mlir::Operation &op) {
+    bool found = false;
+    op.walk([&](TaskOp) { found = true; });
+    return found;
+  }
 
-    // Check if tasks are inside a for loop
-    schedule.getBody().walk([&](mlir::scf::ForOp loop) {
-      hasLoop = true;
-      forLoop = loop;
-      llvm::errs() << "Found tasks inside scf.for loop\n";
-    });
+  mlir::LogicalResult build(dhir::ScheduleOp schedule) {
+    DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Building task dependency graph\n");
+
+    mlir::scf::ForOp taskLoop = findTaskLoop(schedule);
+    hasLoop = static_cast<bool>(taskLoop);
+    if (hasLoop)
+      DHIR_DEPGRAPH_LOG(llvm::errs() << "Found tasks inside scf.for loop\n");
 
     // Collect allocations
     for (memref::AllocaOp alloc :
@@ -151,90 +281,155 @@ struct DependencyGraph {
         allocs.push_back(alloc);
     }
 
-    // Collect all tasks (they may be inside a loop)
-    schedule.getBody().walk([&](TaskOp task) {
-      TaskOpInfo info;
-      info.target = getTargetTypeFromAttr(task->getAttr("target"));
-      info.op = task.getOperation();
-      info.insideLoop = hasLoop;
+    mlir::Block *schedBlock = &schedule.getBody().front();
+    if (hasLoop) {
+      // dhir-to-mpi emits every task inside the cloned task loop and hoists the
+      // other ops around it, so only shapes where that keeps program order are
+      // accepted.
+      bool seenTaskLoop = false;
+      for (mlir::Operation &o : schedBlock->getOperations()) {
+        if (&o == taskLoop.getOperation()) {
+          seenTaskLoop = true;
+          continue;
+        }
+        if (mlir::isa<mlir::dhir::YieldOp>(&o))
+          continue;
+        if (mlir::isa<TaskOp>(&o))
+          return o.emitOpError(
+              "outside the task loop is not supported in a looped schedule; "
+              "it would run on every iteration");
+        if (o.getNumRegions() > 0 && containsTaskOp(o))
+          return o.emitOpError(
+              mlir::isa<mlir::scf::ForOp>(&o)
+                  ? "multiple task loops in a schedule are not supported"
+                  : "nested dhir.task inside non-loop op is not supported");
+        // A non-task loop has no well-defined place relative to the task loop.
+        if (mlir::isa<mlir::scf::ForOp>(&o))
+          return o.emitOpError(
+              "non-task loop inside a looped schedule is not supported");
+        if (seenTaskLoop) {
+          llvm::SmallVector<mlir::Value> r, w;
+          bool unk = false;
+          if (collectMemoryEffects(&o, r, w, unk))
+            return o.emitOpError()
+                   << (unk ? "has unknown memory effects"
+                           : "has memory effects")
+                   << " after task loop; hoisting would reorder it";
+        }
+      }
 
-      // Get repId
-      auto repIdAttr = task->getAttrOfType<mlir::IntegerAttr>("repId");
-      info.repId = repIdAttr ? repIdAttr.getInt() : -1;
+      // Inside the loop, non-task ops are cloned ahead of all tasks.
+      bool seenTask = false;
+      for (mlir::Operation &o : taskLoop.getBody()->getOperations()) {
+        if (auto task = mlir::dyn_cast<TaskOp>(&o)) {
+          seenTask = true;
+          tasks.push_back(makeTaskInfo(task, true));
+          continue;
+        }
+        if (o.hasTrait<mlir::OpTrait::IsTerminator>())
+          continue;
+        if (o.getNumRegions() > 0 && containsTaskOp(o))
+          return o.emitOpError(
+              "nested dhir.task inside the task loop body is not supported");
+        if (seenTask) {
+          llvm::SmallVector<mlir::Value> r, w;
+          bool unk = false;
+          if (collectMemoryEffects(&o, r, w, unk))
+            return o.emitOpError() << (unk ? "has unknown memory effects"
+                                           : "has memory effects")
+                                   << " after a dhir.task in the task loop; "
+                                      "hoisting would reorder it";
+        }
+      }
+    } else {
+      // Walk straight-line schedule body in program order, interleaving tasks
+      // with non-task memory ops (including effectful scf.for loops); pure
+      // loops stay in the prologue.
+      llvm::DenseSet<mlir::Operation *> scheduledOps;
+      for (mlir::Operation &o : schedBlock->getOperations()) {
+        if (auto task = mlir::dyn_cast<TaskOp>(&o)) {
+          tasks.push_back(makeTaskInfo(task, false));
+          scheduledOps.insert(&o);
+          continue;
+        }
 
-      // Get inputs and outputs
-      for (auto in : task.getInputs())
-        info.reads.push_back(in);
+        if (mlir::isa<mlir::dhir::YieldOp>(&o))
+          continue;
 
-      for (auto out : task.getOutputs())
-        info.writes.push_back(out);
+        if (o.getNumRegions() > 0 && containsTaskOp(o))
+          return o.emitOpError(
+              "nested dhir.task inside non-loop op is not supported");
 
-      for (auto actual : task.getOutputs())
-        info.actualBuffer.push_back(actual);
+        TaskOpInfo info;
+        if (!collectMemoryEffects(&o, info.reads, info.writes,
+                                  info.touchesUnknownMemory))
+          continue;
 
-      tasks.push_back(std::move(info));
-    });
+        info.op = &o;
+        info.target = TargetType::CPU;
+        info.isMemoryOp = true;
+        info.insideLoop = false;
+        info.repId = -1;
+        scheduledOps.insert(&o);
+        tasks.push_back(std::move(info));
+      }
 
-    llvm::errs() << "Collected " << tasks.size() << " tasks\n";
+      auto topLevelInSchedule = [&](mlir::Operation *u) -> mlir::Operation * {
+        while (u && u->getBlock() != schedBlock)
+          u = u->getParentOp();
+        return u;
+      };
+      for (const TaskOpInfo &info : tasks) {
+        if (!info.isMemoryOp)
+          continue;
+        for (mlir::Value res : info.op->getResults()) {
+          for (mlir::Operation *user : res.getUsers()) {
+            mlir::Operation *topUser = topLevelInSchedule(user);
+            if (topUser && !scheduledOps.count(topUser))
+              return info.op->emitOpError(
+                  "has results used by prologue-hoisted op; hoisting would "
+                  "reorder it before tasks");
+          }
+        }
+      }
+    }
+
+    DHIR_DEPGRAPH_LOG(llvm::errs()
+                      << "Collected " << tasks.size() << " tasks\n");
 
     // Build the dependency graph
     buildDependencies();
+    return mlir::success();
   }
 
   void buildDependencies() {
-    llvm::errs() << "-- Analyzing task dependencies\n";
+    DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Analyzing task dependencies\n");
 
     for (size_t i = 0; i < tasks.size(); ++i) {
       for (size_t j = i + 1; j < tasks.size(); ++j) {
-        bool depends = false;
-
         int64_t repIdI = tasks[i].repId;
         int64_t repIdJ = tasks[j].repId;
 
-        llvm::errs() << "\nChecking dependency: Task " << i
-                     << " (repId=" << repIdI << ") -> Task " << j
-                     << " (repId=" << repIdJ << ")\n";
+        DHIR_DEPGRAPH_LOG(llvm::errs() << "\nChecking dependency: Task " << i
+                                       << " (repId=" << repIdI << ") -> Task "
+                                       << j << " (repId=" << repIdJ << ")\n");
 
-        // Dependency rules based on repId and loop context
-        if (hasLoop) {
-          // Tasks are inside a loop - different rules apply
+        // Same repId means the same replicate: those tasks run in parallel.
+        bool sameReplicate = !tasks[i].isMemoryOp && !tasks[j].isMemoryOp &&
+                             repIdI >= 0 && repIdI == repIdJ;
 
-          if (repIdI == repIdJ) {
-            // Same repId means same replicate (iteration)
-            // These tasks can execute in parallel within the same iteration
-            llvm::errs()
-                << "  Same repId - no dependency (parallel within iteration)\n";
-            continue;
-          } else {
-            // Different repId means different replicates
-            // Check for loop-carried dependencies
-
-            // If repIdI < repIdJ, task i executes before task j in each
-            // iteration Need to check if j depends on i's output from the SAME
-            // iteration
-
-            depends = checkMemoryDependency(tasks[i], tasks[j]);
-
-            if (depends) {
-              llvm::errs() << "  Loop-carried dependency detected (repId "
-                           << repIdI << " -> " << repIdJ << ")\n";
-            }
-          }
+        bool depends = usesResultsOf(tasks[i], tasks[j]);
+        if (depends) {
+          DHIR_DEPGRAPH_LOG(llvm::errs() << "  SSA def-use dependency\n");
+        } else if (sameReplicate) {
+          DHIR_DEPGRAPH_LOG(llvm::errs() << "  Same repId - no dependency\n");
+          continue;
         } else {
-          // Tasks are NOT inside a loop
-          // Standard sequential dependency checking
-
-          if (repIdI == repIdJ) {
-            // Same repId - these are from the same replicate, no dependency
-            llvm::errs() << "  Same repId - no dependency\n";
-            continue;
-          }
-
           depends = checkMemoryDependency(tasks[i], tasks[j]);
-
-          if (depends) {
-            llvm::errs() << "  Sequential dependency detected\n";
-          }
+          if (depends)
+            DHIR_DEPGRAPH_LOG(llvm::errs()
+                              << (hasLoop ? "  Loop-carried" : "  Sequential")
+                              << " dependency detected\n");
         }
 
         if (depends) {
@@ -247,19 +442,34 @@ struct DependencyGraph {
           std::string nameJ =
               nameAttrJ ? nameAttrJ.getValue().str() : "unnamed";
 
-          llvm::errs() << "  ✓ Dependency: " << nameI << " (repId=" << repIdI
-                       << ") -> " << nameJ << " (repId=" << repIdJ << ")\n";
+          DHIR_DEPGRAPH_LOG(llvm::errs()
+                            << "  ✓ Dependency: " << nameI
+                            << " (repId=" << repIdI << ") -> " << nameJ
+                            << " (repId=" << repIdJ << ")\n");
         }
       }
     }
   }
 
+  // True if `consumer` (or an op nested in it) uses a result of `producer`.
+  static bool usesResultsOf(const TaskOpInfo &producer,
+                            const TaskOpInfo &consumer) {
+    for (mlir::Value res : producer.op->getResults())
+      for (mlir::Operation *user : res.getUsers())
+        if (consumer.op->isAncestor(user))
+          return true;
+    return false;
+  }
+
   bool checkMemoryDependency(TaskOpInfo &taskI, TaskOpInfo &taskJ) {
+    if (taskI.touchesUnknownMemory || taskJ.touchesUnknownMemory)
+      return true;
+
     // Check Read-After-Write (RAW): task j reads what task i writes
     for (auto outi : taskI.writes) {
       for (auto inj : taskJ.reads) {
         if (memoryAccessesConflict(outi, inj)) {
-          llvm::errs() << "    RAW dependency detected\n";
+          DHIR_DEPGRAPH_LOG(llvm::errs() << "    RAW dependency detected\n");
           return true;
         }
       }
@@ -270,7 +480,7 @@ struct DependencyGraph {
     for (auto outi : taskI.writes) {
       for (auto outj : taskJ.writes) {
         if (memoryAccessesConflict(outi, outj)) {
-          llvm::errs() << "    WAW dependency detected\n";
+          DHIR_DEPGRAPH_LOG(llvm::errs() << "    WAW dependency detected\n");
           return true;
         }
       }
@@ -280,7 +490,7 @@ struct DependencyGraph {
     for (auto ini : taskI.reads) {
       for (auto outj : taskJ.writes) {
         if (memoryAccessesConflict(ini, outj)) {
-          llvm::errs() << "    WAR dependency detected\n";
+          DHIR_DEPGRAPH_LOG(llvm::errs() << "    WAR dependency detected\n");
           return true;
         }
       }
@@ -290,6 +500,8 @@ struct DependencyGraph {
   }
 
   void printDiGraph() {
+    if (!depGraphDebugEnabled())
+      return;
     llvm::errs() << "\n-- Task Dependency Graph (DOT format) --\n";
     llvm::errs() << "digraph TaskGraph {\n";
     llvm::errs() << "  rankdir=LR;\n";
@@ -351,7 +563,8 @@ struct DependencyGraph {
   }
 
   void schedule() {
-    llvm::errs() << "-- Scheduling tasks using topological sort\n";
+    DHIR_DEPGRAPH_LOG(llvm::errs()
+                      << "-- Scheduling tasks using topological sort\n");
 
     std::map<TaskOpInfo *, int> inDegree;
     std::map<TaskOpInfo *, int> outDegree;
@@ -383,14 +596,17 @@ struct DependencyGraph {
         break;
       }
 
-      llvm::errs() << "Level " << level << ": " << currentLevel.size()
-                   << " tasks\n";
+      if (depGraphDebugEnabled()) {
+        llvm::errs() << "Level " << level << ": " << currentLevel.size()
+                     << " tasks\n";
 
-      // Print tasks in this level
-      for (auto *t : currentLevel) {
-        auto nameAttr = t->op->getAttrOfType<mlir::StringAttr>("name");
-        std::string name = nameAttr ? nameAttr.getValue().str() : "unnamed";
-        llvm::errs() << "  - Task " << name << " (repId=" << t->repId << ")\n";
+        // Print tasks in this level
+        for (auto *t : currentLevel) {
+          auto nameAttr = t->op->getAttrOfType<mlir::StringAttr>("name");
+          std::string name = nameAttr ? nameAttr.getValue().str() : "unnamed";
+          llvm::errs() << "  - Task " << name << " (repId=" << t->repId
+                       << ")\n";
+        }
       }
 
       // Mark tasks as scheduled and update in-degrees
@@ -410,7 +626,8 @@ struct DependencyGraph {
       level++;
     }
 
-    llvm::errs() << "Scheduling complete: " << level << " levels\n";
+    DHIR_DEPGRAPH_LOG(llvm::errs()
+                      << "Scheduling complete: " << level << " levels\n");
   }
 };
 

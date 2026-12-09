@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Usage: build_and_run_mpi.sh kernel.mlir --driver driver.c [--np N] [--config path.json] [-- driver-args...]
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$here/env.sh"
+
+mlir=$(realpath "$1"); shift
+driver=""; np=4; cfg=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --driver) driver=$(realpath "$2"); shift 2;;
+    --np) np=$2; shift 2;;
+    --config) cfg=$(realpath "$2"); shift 2;;
+    --) shift; break;;
+    *) die "unknown arg $1";;
+  esac
+done
+[[ -n $driver ]] || die "--driver required"
+export DHIR_CONFIG="${cfg:-$TESTS_DIR/configs/system_config_${np}_cpu.json}"
+[[ -f $DHIR_CONFIG ]] || die "no $DHIR_CONFIG for np=$np"
+
+dh_init_work mpi "$(basename "$mlir" .mlir)"
+read -ra ld_flags <<< "$DHIR_LDFLAGS"
+read -ra mpirun_flags <<< "$DHIR_MPIRUN_FLAGS"
+
+bash "$here/lower_linalg_to_llvmir.sh" "$mlir" "$DHIR_WORK/kernel.ll"
+"$MPICC" -g -I"$here" -c "$driver" -o "$DHIR_WORK/driver.o"
+"$MPICXX" -g "$DHIR_WORK/driver.o" "$DHIR_WORK/kernel.ll" "${ld_flags[@]}" -o "$DHIR_WORK/prog"
+
+cd "$DHIR_WORK"
+"$MPIRUN" "${mpirun_flags[@]}" -np "$np" "$DHIR_WORK/prog" "$@"
