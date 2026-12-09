@@ -194,6 +194,15 @@ struct LowerMPIDialectToLLVMPass
   void runOnOperation() override {
     ModuleOp module = getOperation();
 
+        // MPI handle constants differ between implementations; say when we fall back to MPICH.
+        bool hasMpiOps = module.walk([](Operation *o) {
+                                   return isa<mpi::MPIDialect>(o->getDialect()) ? WalkResult::interrupt()
+                                                                               : WalkResult::advance();
+                               }).wasInterrupted();
+        if (hasMpiOps && failed(dlti::query(module, {"MPI:Implementation"}, false)))
+            module.emitWarning() << "no \"MPI:Implementation\" in DLTI, defaulting to MPICH "
+                                    "(pass --mpi-impl to dhir-opt)";
+
     // Step 1: Set up conversion target
     MLIRContext *context = &getContext();
 
@@ -549,13 +558,14 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
         if (outerLoop)
             DHIR_DEPGRAPH_LOG(llvm::errs() << "Found scf.for loop wrapping tasks\n");
 
-        // Non-task memory ops are scheduled in levels rather than cloned into the prologue.
+        // In straight-line schedules, non-task memory ops are scheduled in levels rather than cloned
+        // into the prologue (a looped schedule has none: build() leaves them in the prologue).
         llvm::DenseSet<Operation *> memoryOps;
         for (auto &info : dependencyGraph.tasks)
             if (info.isMemoryOp)
                 memoryOps.insert(info.op);
 
-        // Prologue: everything except tasks and memory ops (those are emitted per level below).
+        // Prologue: everything except tasks, the task loop and scheduled memory ops (emitted per level below).
         auto &scheduleOps = op.getBodyRegion().front().getOperations();
         for (auto it = scheduleOps.begin(); it != scheduleOps.end(); ++it)
         {
@@ -766,10 +776,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
         // Get the base buffer from mapping (now subviews are in mapping!)
         Value buffer = mapping.lookupOrNull(task->writes[0]);
 
-        if (!buffer) {
-          llvm::errs() << "ERROR: Buffer not found in mapping\n";
-          return failure();
-        }
+                if (!buffer)
+                    return taskOp.emitError("task output buffer not found in mapping");
 
         auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
         bool isPartitioned = !partAttr || partAttr.getValue();
@@ -783,7 +791,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
         } else {
           subBuffer = buffer;
         }
-        if (failed(checkContiguousForMPI(loc, subBuffer)))
+                if (failed(checkContiguousForMPI(rewriter, loc, subBuffer)))
           return failure();
 
         // gather non-root results onto node 0
@@ -877,6 +885,7 @@ struct ConvertDhirToMPIPass
                     mlir::func::FuncDialect,
                     mlir::mpi::MPIDialect,
                     mlir::math::MathDialect,
+                    mlir::cf::ControlFlowDialect,
                     mlir::LLVM::LLVMDialect>();
   }
 
@@ -898,6 +907,7 @@ struct ConvertDhirToMPIPass
     target.addLegalDialect<mlir::omp::OpenMPDialect>();
     target.addLegalDialect<mlir::gpu::GPUDialect>();
                 target.addLegalDialect<mlir::math::MathDialect>();
+                target.addLegalDialect<mlir::cf::ControlFlowDialect>();
 
     target.addIllegalOp<dhir::ScheduleOp>();
 

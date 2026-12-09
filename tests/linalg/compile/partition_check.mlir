@@ -203,3 +203,42 @@ func.func @iter_arg_bcast(%a: memref<5x4xf32>, %t: memref<5x4xf32>, %out: memref
   }
   return
 }
+
+// A generic body that loads the producer's buffer is not pure-init, and the producer broadcasts.
+// CHECK-LABEL: func.func @captured_read_bcast
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-NOT: needBroadcast = true
+// CHECK: memref.load %arg1
+func.func @captured_read_bcast(%a: memref<5x4xf32>, %t: memref<5x4xf32>, %r: memref<5x4xf32>,
+                               %o: memref<5x4xf32>) {
+  linalg.add ins(%a, %a : memref<5x4xf32>, memref<5x4xf32>) outs(%t : memref<5x4xf32>)
+  linalg.generic {indexing_maps = [#id], iterator_types = ["parallel", "parallel"]}
+      outs(%r : memref<5x4xf32>) {
+  ^bb0(%y: f32):
+    %i = linalg.index 0 : index
+    %j = linalg.index 1 : index
+    %c4 = arith.constant 4 : index
+    %ri = arith.subi %c4, %i : index
+    %v = memref.load %t[%ri, %j] : memref<5x4xf32>
+    linalg.yield %v : f32
+  }
+  linalg.add ins(%r, %r : memref<5x4xf32>, memref<5x4xf32>) outs(%o : memref<5x4xf32>)
+  return
+}
+
+// In a loop, the consumer of %t comes first and reads the previous iteration's %t.
+// CHECK-LABEL: func.func @loop_carried_bcast
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-NOT: "dhir.task"
+func.func @loop_carried_bcast(%a: memref<5x3xf32>, %b: memref<3x4xf32>, %t: memref<5x4xf32>,
+                              %x: memref<5x5xf32>, %y: memref<5x4xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  scf.for %i = %c0 to %c3 step %c1 {
+    linalg.matmul ins(%x, %t : memref<5x5xf32>, memref<5x4xf32>) outs(%y : memref<5x4xf32>)
+    linalg.matmul ins(%a, %b : memref<5x3xf32>, memref<3x4xf32>) outs(%t : memref<5x4xf32>)
+  }
+  return
+}

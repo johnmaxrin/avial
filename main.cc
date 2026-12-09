@@ -116,12 +116,12 @@ static llvm::cl::opt<bool> skipMpiInit(
 
 static llvm::cl::opt<bool> debugDepGraph(
     "debug-depgraph",
-    llvm::cl::desc("Enable dependency graph construction and scheduling logs"),
+    llvm::cl::desc("Print dependency-graph, scheduling and dhir-to-mpi debug logs (incl. DOT graph) to stderr"),
     llvm::cl::init(false));
 
 static llvm::cl::opt<std::string> mpiImpl(
     "mpi-impl",
-    llvm::cl::desc("MPI implementation for lowering (openmpi or mpich)"),
+    llvm::cl::desc("MPI implementation for lowering: openmpi or mpich (default: module DLTI value, else MPICH)"),
     llvm::cl::init(""));
 
 // Set or remove "MPI:Implementation" in module's dlti.dl_spec while preserving other entries.
@@ -221,6 +221,8 @@ int main(int argc, char *argv[])
 
   llvm::SourceMgr sourceMgr;
   sourceMgr.AddNewSourceBuffer(std::move(mlirFile), llvm::SMLoc());
+    // Without a handler MLIR prints only errors; this also surfaces warnings.
+    SourceMgrDiagnosticHandler diagHandler(sourceMgr, &context);
 
   // Parse MLIR module
   OwningOpRef<ModuleOp> module =
@@ -330,7 +332,8 @@ int main(int argc, char *argv[])
     return 1;
   }
 
-    // mlir-translate rejects non-LLVM dl_spec keys, so drop MPI:Implementation once lowered.
+    // mlir-translate rejects non-LLVM dl_spec keys; drop the MPI:Implementation key dhir-opt relies on once
+    // lowered (other user keys are left alone).
     if (lowerTollvm)
         updateMpiImplDLTI(*module, &context, std::nullopt);
 

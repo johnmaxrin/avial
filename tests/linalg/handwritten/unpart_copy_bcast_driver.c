@@ -6,11 +6,12 @@ int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
   int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
-  float in[N], t[N], b[N], out[N] = {0}, b_want[N], want[N];
+  float in[N], t[N], b[N], out[N], b_want[N], want[N];
   for (int i = 0; i < N; i++) {
     in[i] = (float)((i * 7) % 11 - 5) / 4.0f;
     t[i] = 99.0f;
     b[i] = 99.0f;
+    out[i] = 99.0f;
   }
   for (int i = 0; i < R; i++)
     for (int j = 0; j < C; j++) {

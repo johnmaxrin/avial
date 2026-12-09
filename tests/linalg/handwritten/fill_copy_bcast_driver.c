@@ -9,7 +9,7 @@ int main(int argc, char **argv) {
   float x[M * K], src[K * N], b[K * N], out[M * N] = {0};
   float b_want[K * N], want[M * N] = {0};
   dh_pattern(x, M * K, 7, 11);
-  // Pre-seed src and b with sentinel so partial fill on ranks 1..3 corrupts matmul RHS.
+  // Sentinel src/b: if the fill doesn't run in full on every rank, b keeps 99s and the per-rank b check fails.
   for (int i = 0; i < K * N; i++) { src[i] = 99.0f; b[i] = 99.0f; b_want[i] = 2.0f; }
 
   for (int i = 0; i < M; i++)

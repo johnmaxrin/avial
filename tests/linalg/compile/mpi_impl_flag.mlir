@@ -4,7 +4,8 @@
 // RUN: %dhir_opt %s %config_4_cpu --mpi-impl=openmpi --std-to-dhir --linalg-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=KEEP_DLTI
 // RUN: %dhir_opt %s %config_4_cpu --mpi-impl=openmpi --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm | FileCheck %s --check-prefix=OPENMPI
 // RUN: %dhir_opt %s %config_4_cpu --mpi-impl=mpich --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm | FileCheck %s --check-prefix=MPICH
-// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm | FileCheck %s --check-prefix=DEFAULT
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm 2> %t.stderr | FileCheck %s --check-prefix=DEFAULT
+// RUN: FileCheck %s --check-prefix=WARN --input-file=%t.stderr
 
 // KEEP_DLTI: module attributes
 // KEEP_DLTI-SAME: dhir.target_devices =
@@ -22,6 +23,8 @@
 // MPICH-SAME: "test.key" = 42 : i32
 // MPICH-NOT: MPI:Implementation
 // MPICH: 1140850688
+
+// WARN: warning: no "MPI:Implementation" in DLTI, defaulting to MPICH
 
 // DEFAULT: module attributes
 // DEFAULT-SAME: dhir.target_devices =

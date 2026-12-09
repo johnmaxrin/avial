@@ -6,7 +6,7 @@ int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
   int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
-  // Quarter-integers: products and sums stay exact in f32, so only ordering could differ.
+  // Quarter-integer data: products and sums are exact in f32, so summation order can't change the result.
   static float in[N * IC * IH * IW], w[OC * IC * KH * KW];
   static float out[N * OC * OH * OW] = {0}, want[N * OC * OH * OW] = {0};
   dh_pattern(in, N * IC * IH * IW, 7, 11);

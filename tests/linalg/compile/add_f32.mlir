@@ -1,6 +1,6 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: parallel
-// Compile-only smoke test: tensor linalg -> bufferize -> dhir-opt -> LLVM IR. No MPI.
+// Compile-only smoke test: tensor linalg -> bufferize -> dhir-opt -> LLVM IR (MPI calls checked, no mpirun).
 // RUN: %lower_to_llvmir %s %t.ll
 // RUN: FileCheck %s --input-file=%t.ll
 

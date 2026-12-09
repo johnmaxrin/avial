@@ -22,11 +22,11 @@ struct TaskOpInfo {
   TargetType target;
 
   int64_t repId;   // Which replicate this task came from
-  bool insideLoop; // Whether this task is inside a loop
+  bool insideLoop;  // Whether this task is in the task loop body (all tasks of a looped schedule are)
 
   // Non-task memory op (e.g. memref.copy): runs on every rank, never communicates.
   bool isMemoryOp = false;
-  bool touchesUnknownMemory = false;
+  bool touchesUnknownMemory = false;  // Conflicts with every other task
 
   bool isGPU() const { return target == TargetType::GPU; }
   bool isCPU() const { return target == TargetType::CPU; }
@@ -40,7 +40,8 @@ inline bool isDefinedInside(mlir::Operation *op, mlir::Value val)
   return owner && op->isAncestor(owner);
 }
 
-// Collect memrefs `op` reads/writes outside itself; true if it has any (or unknown) effects.
+// Collect memrefs `op` reads/writes outside itself; true if it touches any external memref or has
+// unknown effects. Region ops with memref operands are conservatively treated as read+write.
 inline bool collectMemoryEffects(mlir::Operation *op,
                                  llvm::SmallVectorImpl<mlir::Value> &reads,
                                  llvm::SmallVectorImpl<mlir::Value> &writes,
@@ -89,7 +90,8 @@ inline bool collectMemoryEffects(mlir::Operation *op,
       writes.push_back(val);
   }
 
-  // Loop-carried memref iter_args hide underlying aliases behind region block arguments.
+  // Region ops: count every memref operand as read+write, since e.g. loop-carried iter_args hide
+  // the underlying aliases behind region block arguments.
   if (op->getNumRegions() > 0)
   {
     for (mlir::Value operand : op->getOperands())
@@ -302,6 +304,8 @@ namespace mlir
         mlir::Block *schedBlock = &schedule.getBody().front();
         if (hasLoop)
         {
+          // dhir-to-mpi emits every task inside the cloned task loop and hoists the other ops
+          // around it, so only shapes where that keeps program order are accepted.
           bool seenTaskLoop = false;
           for (mlir::Operation &o : schedBlock->getOperations())
           {
@@ -310,9 +314,11 @@ namespace mlir
               seenTaskLoop = true;
               continue;
             }
-            // Top-level TaskOps outside taskLoop (e.g. syr2k) remain valid alongside it.
-            if (mlir::isa<TaskOp, mlir::dhir::YieldOp>(&o))
+            if (mlir::isa<mlir::dhir::YieldOp>(&o))
               continue;
+            if (mlir::isa<TaskOp>(&o))
+              return o.emitOpError("outside the task loop is not supported in a looped schedule; "
+                                   "it would run on every iteration");
             if (o.getNumRegions() > 0 && containsTaskOp(o))
               return o.emitOpError(
                   mlir::isa<mlir::scf::ForOp>(&o)
@@ -330,9 +336,30 @@ namespace mlir
                                        << " after task loop; hoisting would reorder it";
             }
           }
-    schedule.getBody().walk([&](TaskOp task) {
-            tasks.push_back(makeTaskInfo(task, hasLoop));
-    });
+
+          // Inside the loop, non-task ops are cloned ahead of all tasks.
+          bool seenTask = false;
+          for (mlir::Operation &o : taskLoop.getBody()->getOperations())
+          {
+            if (auto task = mlir::dyn_cast<TaskOp>(&o))
+            {
+              seenTask = true;
+              tasks.push_back(makeTaskInfo(task, true));
+              continue;
+            }
+            if (o.hasTrait<mlir::OpTrait::IsTerminator>())
+              continue;
+            if (o.getNumRegions() > 0 && containsTaskOp(o))
+              return o.emitOpError("nested dhir.task inside the task loop body is not supported");
+            if (seenTask)
+            {
+              llvm::SmallVector<mlir::Value> r, w;
+              bool unk = false;
+              if (collectMemoryEffects(&o, r, w, unk))
+                return o.emitOpError() << (unk ? "has unknown memory effects" : "has memory effects")
+                                       << " after a dhir.task in the task loop; hoisting would reorder it";
+            }
+          }
         }
         else
         {
@@ -399,62 +426,36 @@ namespace mlir
       {
         DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Analyzing task dependencies\n");
 
-    for (size_t i = 0; i < tasks.size(); ++i) {
-      for (size_t j = i + 1; j < tasks.size(); ++j) {
-        bool depends = false;
-
+        for (size_t i = 0; i < tasks.size(); ++i)
+        {
+          for (size_t j = i + 1; j < tasks.size(); ++j)
+          {
         int64_t repIdI = tasks[i].repId;
         int64_t repIdJ = tasks[j].repId;
 
             DHIR_DEPGRAPH_LOG(llvm::errs() << "\nChecking dependency: Task " << i << " (repId=" << repIdI 
                          << ") -> Task " << j << " (repId=" << repIdJ << ")\n");
 
+            // Same repId means the same replicate: those tasks run in parallel.
             bool sameReplicate = !tasks[i].isMemoryOp && !tasks[j].isMemoryOp &&
                                  repIdI >= 0 && repIdI == repIdJ;
 
-        // Dependency rules based on repId and loop context
-        if (hasLoop) {
-          // Tasks are inside a loop - different rules apply
-
-              if (sameReplicate)
-              {
-                // Same repId means same replicate (iteration)
-                // These tasks can execute in parallel within the same iteration
-                DHIR_DEPGRAPH_LOG(llvm::errs() << "  Same repId - no dependency (parallel within iteration)\n");
-            continue;
-          } else {
-            // Different repId means different replicates
-            // Check for loop-carried dependencies
-
-            // If repIdI < repIdJ, task i executes before task j in each
-            // iteration Need to check if j depends on i's output from the SAME
-            // iteration
-
-            depends = checkMemoryDependency(tasks[i], tasks[j]);
-
+            bool depends = usesResultsOf(tasks[i], tasks[j]);
                 if (depends)
                 {
-                  DHIR_DEPGRAPH_LOG(llvm::errs() << "  Loop-carried dependency detected (repId " 
-                                                 << repIdI << " -> " << repIdJ << ")\n");
+              DHIR_DEPGRAPH_LOG(llvm::errs() << "  SSA def-use dependency\n");
             }
-          }
-        } else {
-          // Tasks are NOT inside a loop
-          // Standard sequential dependency checking
-
-              if (sameReplicate)
-              {
-            // Same repId - these are from the same replicate, no dependency
+            else if (sameReplicate)
+            {
                 DHIR_DEPGRAPH_LOG(llvm::errs() << "  Same repId - no dependency\n");
             continue;
           }
-
-          depends = checkMemoryDependency(tasks[i], tasks[j]);
-
-              if (depends)
+            else
               {
-                DHIR_DEPGRAPH_LOG(llvm::errs() << "  Sequential dependency detected\n");
-          }
+              depends = checkMemoryDependency(tasks[i], tasks[j]);
+              if (depends)
+                DHIR_DEPGRAPH_LOG(llvm::errs() << (hasLoop ? "  Loop-carried" : "  Sequential")
+                                               << " dependency detected\n");
         }
 
         if (depends) {
@@ -473,6 +474,16 @@ namespace mlir
       }
     }
   }
+
+      // True if `consumer` (or an op nested in it) uses a result of `producer`.
+      static bool usesResultsOf(const TaskOpInfo &producer, const TaskOpInfo &consumer)
+      {
+        for (mlir::Value res : producer.op->getResults())
+          for (mlir::Operation *user : res.getUsers())
+            if (consumer.op->isAncestor(user))
+              return true;
+        return false;
+      }
 
       bool checkMemoryDependency(TaskOpInfo &taskI, TaskOpInfo &taskJ)
       {

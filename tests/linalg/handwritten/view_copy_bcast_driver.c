@@ -6,7 +6,7 @@ int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
   int rank; MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
-  float a[N1], b[N1], t1[N1], t2[N1], c1[N1], c2[N2], out[N2] = {0};
+  float a[N1], b[N1], t1[N1], t2[N1], c1[N1], c2[N2], out[N2];
   float want1[N1], want2[N2], want_out[N2];
   for (int i = 0; i < N1; i++) {
     a[i] = (float)((i * 7) % 11 - 5) / 4.0f;
@@ -18,6 +18,7 @@ int main(int argc, char **argv) {
   }
   for (int i = 0; i < N2; i++) {
     c2[i] = 99.0f;
+    out[i] = 99.0f;
     want2[i] = a[i + C] + want1[i + C];
     want_out[i] = 2.0f * want2[i];
   }

@@ -83,6 +83,8 @@ std::pair<Value, Value> getRawPtrAndSize(const Location loc,
   return {resPtr, count};
 }
 
+// True only for layouts provably non-contiguous from static strides. Dynamic strides pass here;
+// dhir-to-mpi guards those with a runtime check (checkContiguousForMPI).
 static bool hasNonContiguousStaticLayout(MemRefType type) {
   if (type.getRank() == 0)
     return false;
@@ -109,6 +111,8 @@ static bool hasNonContiguousStaticLayout(MemRefType type) {
 static LogicalResult checkContiguousMemRef(Operation *op, MemRefType type) {
   if (hasNonContiguousStaticLayout(type))
     return op->emitError("non-contiguous strided memref is not supported in MPI lowering");
+  if (type.hasStaticShape() && type.getNumElements() > std::numeric_limits<int32_t>::max())
+    return op->emitError("memref has more elements than an MPI count (int32) can hold");
   return success();
 }
 
@@ -446,7 +450,7 @@ std::unique_ptr<MPIImplTraits> MPIImplTraits::get(ModuleOp &moduleOp) {
     return std::make_unique<OMPIImplTraits>(moduleOp);
   if (!strAttr || strAttr.getValue() != "MPICH")
     moduleOp.emitWarning() << "Unknown \"MPI:Implementation\" value in DLTI ("
-                           << strAttr.getValue() << "), defaulting to MPICH";
+                           << attr.value() << "), defaulting to MPICH";
   return std::make_unique<MPICHImplTraits>(moduleOp);
 }
 

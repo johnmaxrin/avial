@@ -18,6 +18,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/MPI/IR/MPI.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/MLIRContext.h"
@@ -92,7 +93,8 @@ mlir::FailureOr<mlir::Value>
 getTaskOutputRegion(mlir::OpBuilder &b, mlir::Location loc, mlir::Value written,
                     llvm::ArrayRef<int64_t> outRanges);
 
-mlir::LogicalResult checkContiguousForMPI(mlir::Location loc, mlir::Value buf);
+// Errors on statically non-contiguous subviews; emits a runtime assert when strides are dynamic.
+mlir::LogicalResult checkContiguousForMPI(mlir::OpBuilder &b, mlir::Location loc, mlir::Value buf);
 
 mlir::LogicalResult
 generateBroadcastCommunication(mlir::OpBuilder &rewriter, mlir::Location loc,

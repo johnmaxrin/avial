@@ -22,13 +22,20 @@ jobs:
     timeout-minutes: 30
     env:
       LLVM_VER: "23"
-      DHIR_BUILD_DIR: ${{ runner.temp }}/dhir-build
-      DHIR_TEST_OUTPUT: ${{ runner.temp }}/lit-output
       LIT_TIERS: ${{ inputs.tiers || '0,1,2' }}
       OMP_NUM_THREADS: "2"
+    defaults:
+      run:
+        shell: bash  # bash -eo pipefail
 
     steps:
       - uses: actions/checkout@v4
+
+      # The runner context is not available in job-level env, so derive these here.
+      - name: Set build and output dirs
+        run: |
+          echo "DHIR_BUILD_DIR=$RUNNER_TEMP/dhir-build" >> "$GITHUB_ENV"
+          echo "DHIR_TEST_OUTPUT=$RUNNER_TEMP/lit-output" >> "$GITHUB_ENV"
 
       - name: Install MLIR 23 (apt.llvm.org), MPI, and test dependencies
         run: |
@@ -50,8 +57,9 @@ jobs:
         run: |
           mlir-opt --version
           mlir-translate --version
-          command -v FileCheck && FileCheck --version
-          clang --version && clang++ --version
+          FileCheck --version
+          clang --version
+          clang++ --version
           ls -la "/usr/lib/llvm-${LLVM_VER}/lib"/libmlir_c_runner_utils*
           lit --version
           mpirun --version

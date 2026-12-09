@@ -1,7 +1,7 @@
 # lit config for the DHIR test suite.
 #   lit -sv tests -Dtiers=0,1,2      # CI per-PR (default)
 #   lit -sv tests -Dtiers=0,1,2,3    # + whole models (pip deps: tests/linalg/models/requirements.txt)
-# Tests may include an optional `DHIR-CATEGORY: <tag>` comment describing what the test covers.
+# Tests may carry a `DHIR-CATEGORY: <tag>` comment; it is informational only (nothing reads it).
 import os, shutil, sys
 import lit.formats
 
@@ -13,16 +13,21 @@ repo = os.path.dirname(config.test_source_root)
 config.test_exec_root = os.environ.get("DHIR_TEST_OUTPUT", os.path.join(repo, "build", "lit_output"))
 config.environment["DHIR_TEST_OUTPUT"] = config.test_exec_root  # scripts put work dirs here
 
-# Old/unrelated material that has no RUN lines. Add dirs here as you migrate them.
+# Dirs without lit RUN lines (legacy suites and support files). Remove a legacy dir once its tests have RUN lines.
 config.excludes = ["polybench", "dhir", "mixed", "manual", "configs", "tools", "__pycache__"]
 
 # Tier selection -> features, used as "// REQUIRES: tier1" in test files.
-tiers = lit_config.params.get("tiers", "0,1,2")
-for t in tiers.split(","):
-    if t.strip():
-        config.available_features.add("tier" + t.strip())
+# A bad value would mark every test UNSUPPORTED and still pass, so reject it.
+tiers_param = lit_config.params.get("tiers", "0,1,2")
+tiers = [t.strip() for t in tiers_param.split(",") if t.strip()]
+if not tiers or any(t not in ("0", "1", "2", "3") for t in tiers):
+    lit_config.fatal(f"bad tiers={tiers_param!r}: expected a comma-separated subset of 0,1,2,3")
+for t in tiers:
+    config.available_features.add("tier" + t)
 if shutil.which(os.environ.get("MPIRUN", "mpirun")):
     config.available_features.add("mpi")
+elif tiers != ["0"]:
+    lit_config.warning("mpirun not found: runtime tests (tiers 1-3) will be UNSUPPORTED")
 
 if os.environ.get("CI"):
     if not shutil.which(os.environ.get("MPIRUN", "mpirun")):

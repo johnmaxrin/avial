@@ -4,6 +4,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/AffineMap.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "includes/utils.h"
 
@@ -67,23 +68,19 @@ inline int64_t chooseParallelDim(linalg::LinalgOp op) {
   return d;
 }
 
-        // Pure initializers (fill, input-less map/generic) run locally on every rank: no task or gather.
+        // Pure initializers are not turned into tasks; they later run on every rank as non-task ops.
+        // That is fill, or an input-less map/generic whose body ignores its outs and touches no memory.
         inline bool isPureInitLinalgOp(linalg::LinalgOp op)
         {
             if (isa<linalg::FillOp>(op))
                 return true;
-            if (op.getNumDpsInputs() != 0)
-                return false;
-            if (isa<linalg::MapOp>(op))
-                return true;
-            if (auto gen = dyn_cast<linalg::GenericOp>(op.getOperation()))
-            {
-                Block *body = gen.getBody();
-                return llvm::all_of(
-                    body->getArguments().drop_front(op.getNumDpsInputs()),
-                    [](BlockArgument arg) { return arg.use_empty(); });
-            }
+            if (op.getNumDpsInputs() != 0 || !isa<linalg::MapOp, linalg::GenericOp>(op))
             return false;
+            Block *body = op.getBlock();
+            return llvm::all_of(body->getArguments().drop_front(op.getNumDpsInputs()),
+                                [](BlockArgument arg) { return arg.use_empty(); }) &&
+                   llvm::all_of(body->without_terminator(),
+                                [](Operation &o) { return isMemoryEffectFree(&o); });
         }
 
         inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out)
@@ -93,6 +90,12 @@ inline int64_t chooseParallelDim(linalg::LinalgOp op) {
     scope = producer->getParentOp();
   if (!scope)
     return false;
+
+            // In a loop, ops before the producer read its output on the next iteration.
+            Operation *loop = nullptr;
+            for (Operation *p = producer->getParentOp(); p && p != scope; p = p->getParentOp())
+                if (isa<LoopLikeOpInterface>(p))
+                    loop = p;
 
             Value baseOut = getUnderlyingMemRef(out);
   bool producerPartitioned = chooseParallelDim(producer) >= 0;
@@ -110,7 +113,9 @@ inline int64_t chooseParallelDim(linalg::LinalgOp op) {
       seen = true;
                     return WalkResult::skip();
     }
-                if (!seen)
+                if (op->isAncestor(producer))
+                    return WalkResult::advance();
+                if (!seen && !(loop && loop->isAncestor(op)))
                     return isa<dhir::TaskOp>(op) ? WalkResult::skip() : WalkResult::advance();
 
                 if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op))
@@ -118,6 +123,18 @@ inline int64_t chooseParallelDim(linalg::LinalgOp op) {
                     if (!isPureInitLinalgOp(linalgOp))
                     {
                         int64_t dp = chooseParallelDim(linalgOp);
+                        // A partitioned consumer whose body captures the buffer reads all of it.
+                        bool bodyReads = false;
+                        if (dp >= 0)
+                            linalgOp->walk([&](Operation *inner) {
+                                if (inner != op && touchesBaseOut(inner->getOperands()))
+                                    bodyReads = true;
+                            });
+                        if (bodyReads)
+                        {
+                            need = true;
+                            return WalkResult::interrupt();
+                        }
                         for (OpOperand &opd : linalgOp->getOpOperands())
                         {
                             if (getUnderlyingMemRef(opd.get()) != baseOut || dp < 0)
