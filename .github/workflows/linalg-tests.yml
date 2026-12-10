@@ -1,4 +1,4 @@
-name: Linalg Tests
+name: linalg-to-dhir tests
 
 on:
   pull_request:
@@ -17,7 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  linalg-test-suite:
+    name: linalg-test-suite
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
