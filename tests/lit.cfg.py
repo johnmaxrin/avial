@@ -1,6 +1,7 @@
 # lit config for the DHIR test suite.
-#   lit -sv tests -Dtiers=0,1,2      # CI per-PR (default)
-#   lit -sv tests -Dtiers=0,1,2,3    # + whole models (pip deps: tests/linalg/models/requirements.txt)
+#   lit -sv tests                    # tiers 0,1,2 (default)
+#   lit -sv tests -Dtiers=0,1,2,3    # what CI runs per PR
+# Tiers 2-3 export from PyTorch; pip deps are in tests/linalg/requirements.txt.
 # Tests may carry a `DHIR-CATEGORY: <tag>` comment; it is informational only (nothing reads it).
 import os, shutil, sys
 import lit.formats
