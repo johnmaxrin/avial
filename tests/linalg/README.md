@@ -9,7 +9,7 @@ run just the dhir-opt passes they check.
 |------|-------|----------------|
 | 0 | `compile/` | FileCheck on dhir-opt output: partitioning, broadcast flags, depgraph and MPI lowering, plus negative checks. No MPI run. |
 | 1 | `handwritten/` | One lowering feature per kernel (odd sizes, idle ranks, cost weights, broadcast, views, padding, …), checked numerically against a C reference. |
-| 2 | `generated/blocks/`, `handwritten/matmul_relu` | Small composed blocks. `mlp` is exported from PyTorch; its outputs are committed. |
+| 2 | `generated/blocks/`, `handwritten/matmul_relu` | Small composed blocks. `mlp` is exported from PyTorch into the lit output dir on every run. |
 | 3 | `models/` | Whole models: PyTorch → torch-mlir → DHIR → executable (ResNet-18, batch 5). |
 
 Tiers are lit features (`// REQUIRES: tierN`), so a test's directory is about where it came from, not its tier.
@@ -18,9 +18,11 @@ Tiers are lit features (`// REQUIRES: tierN`), so a test's directory is about wh
 
 ```sh
 cmake -G Ninja -B build -DMLIR_DIR=... -DLLVM_DIR=... && ninja -C build dhir-opt dhir_runtime
-lit -sv tests -Dtiers=0,1,2        # what CI runs
-lit -sv tests -Dtiers=3            # needs models/requirements.txt (torch, torchvision, torch-mlir)
+python3 -m venv .venv-linalg-tests && .venv-linalg-tests/bin/pip install -r tests/linalg/requirements.txt
+lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 ```
+
+Tiers 2 and 3 need torch, torchvision and torch-mlir from `requirements.txt`; tiers 0 and 1 only need `lit`.
 
 The tests need `FileCheck`; the runtime tests also need `mpirun`, `mpicc`/`mpicxx` (OpenMPI, since the pipeline
 passes `--mpi-impl=openmpi`), clang, hwloc, `mlir-opt`, `mlir-translate` and `libmlir_c_runner_utils`.
@@ -30,11 +32,12 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_TEST_OUTPUT`: lit output dir (default `build/lit_output`). Each run's work dir goes under `work/`, and is kept on failure.
 - `DHIR_KEEP_WORK=1`: keep every work dir (bufferized/lowered MLIR, `.ll`, binary).
 - `DHIR_MODEL_CACHE`: tier-3 export cache (default `~/.cache/dhir-models`). It is regenerated when `resnet18.py` changes.
-- `DHIR_PYTHON`: Python for tier 3 (default `.venv-linalg-tests` if present, else lit's Python).
+- `DHIR_PYTHON`: Python for tiers 2-3 (default `.venv-linalg-tests` if present, else lit's Python).
 - `DHIR_PIPELINE`: override the dhir-opt flags. Runtime tests pick their cluster config per test (`--config`,
   default `configs/system_config_<np>_cpu.json`); `DHIR_CONFIG` only applies to `tools/lower_linalg_to_llvmir.sh`.
 
 ## Regenerating
 
-- Tier 2 `mlp`: `python3 tests/linalg/generated/blocks/gen_mlp.py`, then commit the `.mlir` and `.bin` files.
-- Tier 3: automatic, done by the first RUN line of `models/resnet18.test`.
+Nothing generated is committed. The first RUN line of each test regenerates its inputs:
+- Tier 2 `mlp`: `generated/blocks/gen_mlp.py` writes into the test's `%t` dir on every run.
+- Tier 3: `models/resnet18.py` writes into `DHIR_MODEL_CACHE`, and is skipped while the cache matches the script.

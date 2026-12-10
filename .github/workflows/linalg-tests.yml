@@ -7,7 +7,7 @@ on:
       tiers:
         description: "Lit test tiers to run"
         required: false
-        default: "0,1,2"
+        default: "0,1,2,3"
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 30
     env:
       LLVM_VER: "23"
-      LIT_TIERS: ${{ inputs.tiers || '0,1,2' }}
+      LIT_TIERS: ${{ inputs.tiers || '0,1,2,3' }}
       OMP_NUM_THREADS: "2"
     defaults:
       run:
@@ -36,8 +36,9 @@ jobs:
         run: |
           echo "DHIR_BUILD_DIR=$RUNNER_TEMP/dhir-build" >> "$GITHUB_ENV"
           echo "DHIR_TEST_OUTPUT=$RUNNER_TEMP/lit-output" >> "$GITHUB_ENV"
+          echo "DHIR_MODEL_CACHE=$RUNNER_TEMP/dhir-models" >> "$GITHUB_ENV"
 
-      - name: Install MLIR 23 (apt.llvm.org), MPI, and test dependencies
+      - name: Install MLIR 23 (apt.llvm.org) and MPI
         run: |
           . /etc/os-release
           sudo install -d -m 0755 /etc/apt/keyrings
@@ -46,12 +47,24 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-${LLVM_VER}.list
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build pkg-config openmpi-bin libopenmpi-dev libhwloc-dev python3-pip \
+            cmake ninja-build pkg-config openmpi-bin libopenmpi-dev libhwloc-dev \
             llvm-${LLVM_VER}-dev llvm-${LLVM_VER}-tools \
             libmlir-${LLVM_VER}-dev mlir-${LLVM_VER}-tools clang-${LLVM_VER} libomp-${LLVM_VER}-dev
-          python3 -m pip install --break-system-packages lit psutil
           echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=/usr/lib/llvm-${LLVM_VER}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: tests/linalg/requirements.txt
+
+      # lit, torch and torch-mlir. lit.cfg.py picks up .venv-linalg-tests for %python (tiers 2-3).
+      - name: Install Python test dependencies
+        run: |
+          python -m venv .venv-linalg-tests
+          .venv-linalg-tests/bin/pip install -r tests/linalg/requirements.txt
+          echo "$PWD/.venv-linalg-tests/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain
         run: |
@@ -63,6 +76,7 @@ jobs:
           ls -la "/usr/lib/llvm-${LLVM_VER}/lib"/libmlir_c_runner_utils*
           lit --version
           mpirun --version
+          python -c "import torch, torchvision, torch_mlir; print('torch', torch.__version__)"
 
       - name: Build dhir-opt and runtime
         run: |
@@ -73,7 +87,7 @@ jobs:
           ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime
 
       - name: Run linalg test suite
-        run: lit -sv tests -Dtiers="$LIT_TIERS" --timeout=120
+        run: lit -sv tests -Dtiers="$LIT_TIERS" --timeout=300
 
       - name: Upload lit artifacts on failure
         if: failure()
