@@ -41,6 +41,7 @@
 #include "conversions/linalgtodhir.h"
 #include "conversions/lowerConvergeOp.h"
 #include "conversions/lowerReplicateOp.h"
+#include "conversions/mathToLibm.h"
 #include "conversions/stdtodhir.h"
 #include "conversions/topology.h"
 
@@ -95,6 +96,10 @@ void buildDhirLowerToLLVMPipeline(OpPassManager &pm) {
   pm.addPass(createConvertIndexToLLVMPass());
   pm.addPass(createLowerAffinePass());
 
+  pm.addPass(createConvertToLLVMPass());
+  pm.addPass(dhir::createLowerRemainingMathToLibmPass());
+  // dhir-lower-math-to-libm leaves func.call and func.func behind and, for
+  // vector ops, the vector.extract and vector.insert of the unrolling.
   pm.addPass(createConvertToLLVMPass());
   pm.addPass(createGpuModuleToBinaryPass());
   pm.addPass(createConvertOpenMPToLLVMPass());
