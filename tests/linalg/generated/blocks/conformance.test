@@ -1,0 +1,8 @@
+# REQUIRES: tier2, mpi
+# DHIR-CATEGORY: harness (frontends/common/conformance.py runs export, driver generation, DHIR and mpirun).
+# RUN: rm -rf %t && %python %frontends/common/conformance.py --models mlp --np 4,8 --work %t --report %t/report.md | FileCheck %s
+# RUN: FileCheck %s --input-file=%t/report.md
+
+# CHECK: | model | frontend | np | status | max abs diff | seconds | reason |
+# CHECK: | mlp | torch | 4 | PASS | {{[0-9.e+-]+}} |
+# CHECK: | mlp | torch | 8 | PASS | {{[0-9.e+-]+}} |

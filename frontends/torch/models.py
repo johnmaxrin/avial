@@ -1,0 +1,74 @@
+"""PyTorch models that export.py knows by name.
+
+Each entry builds a model in eval mode and its example inputs. Weights and
+inputs are random but seeded, so an export is reproducible.
+"""
+import torch
+import torch.nn as nn
+
+
+class MLP(nn.Module):
+    def __init__(self, d=8, h=16):
+        super().__init__()
+        self.fc1, self.fc2 = nn.Linear(d, h), nn.Linear(h, d)
+
+    def forward(self, x):
+        return self.fc2(torch.relu(self.fc1(x)))
+
+
+class TransformerBlock(nn.Module):
+    """Pre-LN block: embedding, 4-head self-attention, GELU MLP."""
+
+    def __init__(self, d=64, heads=4, vocab=100):
+        super().__init__()
+        self.emb = nn.Embedding(vocab, d)
+        self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.attn = nn.MultiheadAttention(d, heads, batch_first=True)
+        self.fc1, self.fc2 = nn.Linear(d, 4 * d), nn.Linear(4 * d, d)
+
+    def forward(self, ids):
+        x = self.emb(ids)
+        y = self.ln1(x)
+        a, _ = self.attn(y, y, y, need_weights=False)
+        x = x + a
+        y = self.ln2(x)
+        return x + self.fc2(nn.functional.gelu(self.fc1(y)))
+
+
+def mlp():
+    # Batch 6 is not divisible by 4 ranks.
+    return MLP(), (torch.randn(6, 8),)
+
+
+def resnet18():
+    import torchvision
+
+    return torchvision.models.resnet18(weights=None), (torch.randn(5, 3, 64, 64),)
+
+
+def transformer_block():
+    return TransformerBlock(), (torch.randint(0, 100, (2, 16)),)
+
+
+MODELS = {
+    "mlp": mlp,
+    "resnet18": resnet18,
+    "transformer_block": transformer_block,
+}
+
+
+def build(name, seed=0):
+    """Returns (model, inputs) for a model of MODELS."""
+    if name not in MODELS:
+        raise KeyError(f"unknown model {name!r}; known: {', '.join(MODELS)}")
+    torch.manual_seed(seed)
+    model, inputs = MODELS[name]()
+    return model.eval(), inputs
+
+
+def run(name, seed=0):
+    """Returns (model, inputs, outputs) for a model of MODELS, outputs as a tuple."""
+    model, inputs = build(name, seed)
+    with torch.no_grad():
+        outputs = model(*inputs)
+    return model, inputs, outputs if isinstance(outputs, tuple) else (outputs,)

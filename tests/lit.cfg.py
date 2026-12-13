@@ -73,6 +73,7 @@ config.substitutions += [
     ("%lower_to_llvmir", "bash " + os.path.join(tools, "lower_linalg_to_llvmir.sh")),
     ("%run_mpi", "bash " + os.path.join(tools, "build_and_run_mpi.sh")),
     ("%model_cache", cache),
+    ("%frontends", os.path.join(repo, "frontends")),
     ("%dhir_opt", dhir_opt),
     ("%config_4_cpu", config_4_cpu),
     ("%config_4_costs", config_4_costs),

@@ -1,5 +1,6 @@
 # REQUIRES: tier2, mpi
 # DHIR-CATEGORY: composed (matmul + bias + relu + matmul)
-# Fixtures are exported from PyTorch into %t (under the lit output dir) on every run.
-# RUN: rm -rf %t && %python %S/gen_mlp.py --out %t
-# RUN: %run_mpi %t/mlp.mlir --driver %S/mlp_driver.c --np 4 -- %t/mlp
+# Exported from PyTorch into %t on every run; the driver is generated from the signature.
+# RUN: rm -rf %t && %python %frontends/torch/export.py --model mlp --out %t
+# RUN: %python %frontends/common/emit_driver.py %t/mlp.mlir -o %t/mlp_driver.c
+# RUN: %run_mpi %t/mlp.mlir --driver %t/mlp_driver.c --np 4 -- %t/mlp

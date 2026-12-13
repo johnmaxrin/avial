@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Run models through a frontend and DHIR, and check them against the framework.
+
+  conformance.py --models mlp,resnet18 --np 2,4 --work DIR [--report results.md]
+
+For each model: export it (frontends/<frontend>/export.py, cached in DIR), generate
+its driver (emit_driver.py), then for each rank count compile it with DHIR's test
+pipeline (tests/tools/build_and_run_mpi.sh, which uses the cluster config for that
+count unless --config is given) and run it under mpirun. Prints one table row per
+run and exits non-zero unless every run passes.
+"""
+import argparse
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+RUN_MPI = REPO / "tests" / "tools" / "build_and_run_mpi.sh"
+REASON = re.compile(r"error:|Assertion|mismatch|cannot|FAIL|not found")
+
+
+def first_reason(text):
+    for line in text.splitlines():
+        if REASON.search(line):
+            return line.strip()[:160]
+    lines = [l for l in text.splitlines() if l.strip()]
+    return lines[-1].strip()[:160] if lines else ""
+
+
+def run(cmd, timeout):
+    start = time.monotonic()
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout + p.stderr, time.monotonic() - start
+    except subprocess.TimeoutExpired:
+        return None, f"timed out after {timeout}s", time.monotonic() - start
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--models", required=True, help="comma-separated model names")
+    ap.add_argument("--frontend", default="torch", help="directory under frontends/")
+    ap.add_argument("--np", default="4", help="comma-separated rank counts")
+    ap.add_argument("--config", type=pathlib.Path,
+                    help="cluster config for every run (default: per rank count)")
+    ap.add_argument("--work", required=True, type=pathlib.Path)
+    ap.add_argument("--report", type=pathlib.Path, help="also write the table here")
+    ap.add_argument("--timeout", type=int, default=900, help="seconds per step")
+    args = ap.parse_args()
+
+    exporter = REPO / "frontends" / args.frontend / "export.py"
+    rows = []
+
+    def record(model, np, status, diff="", seconds=0.0, reason=""):
+        row = f"| {model} | {args.frontend} | {np} | {status} | {diff} | {seconds:.1f} | {reason} |"
+        rows.append(row)
+        print(row, flush=True)
+
+    print("| model | frontend | np | status | max abs diff | seconds | reason |")
+    print("|---|---|---|---|---|---|---|")
+    for model in args.models.split(","):
+        out = args.work / model
+        rc, log, secs = run([sys.executable, str(exporter), "--model", model, "--out", str(out)],
+                            args.timeout)
+        if rc != 0:
+            record(model, "-", "EXPORT FAILED", seconds=secs, reason=first_reason(log))
+            continue
+        driver = out / f"{model}_driver.c"
+        rc, log, _ = run([sys.executable, str(HERE / "emit_driver.py"), str(out / f"{model}.mlir"),
+                          "-o", str(driver)], args.timeout)
+        if rc != 0:
+            record(model, "-", "DRIVER FAILED", reason=first_reason(log))
+            continue
+        for np in args.np.split(","):
+            cmd = ["bash", str(RUN_MPI), str(out / f"{model}.mlir"), "--driver", str(driver),
+                   "--np", np]
+            if args.config:
+                cmd += ["--config", str(args.config)]
+            rc, log, secs = run(cmd + ["--", str(out / model)], args.timeout)
+            diffs = re.findall(r"max abs diff (\S+)", log)
+            status = "PASS" if rc == 0 else ("TIMEOUT" if rc is None else "FAIL")
+            record(model, np, status, " ".join(diffs), secs,
+                   "" if rc == 0 else first_reason(log))
+
+    if args.report:
+        args.report.write_text("| model | frontend | np | status | max abs diff | seconds | reason |\n"
+                               "|---|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
+    sys.exit(0 if all("| PASS |" in r for r in rows) else 1)
+
+
+if __name__ == "__main__":
+    main()
