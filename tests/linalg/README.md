@@ -46,3 +46,5 @@ Nothing generated is committed. Models come from `frontends/torch/export.py` (se
 their C drivers are generated from the entry function's signature by `frontends/common/emit_driver.py`:
 - Tier 2 `mlp`: exported into the test's `%t` dir on every run.
 - Tier 3: exported into `DHIR_MODEL_CACHE`, and skipped while the export there is current.
+- `*_onnx` tests take the same models through ONNX (`frontends/onnx/`); they need the `onnx` lit
+  feature, which `onnx` and `onnxscript` from `requirements.txt` provide.

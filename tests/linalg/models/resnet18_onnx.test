@@ -1,0 +1,5 @@
+# REQUIRES: tier3, mpi, onnx
+# DHIR-CATEGORY: model (ResNet-18, batch 5, through ONNX; checked against PyTorch).
+# RUN: %python %frontends/onnx/export.py --model resnet18 --out %model_cache/resnet18_onnx
+# RUN: %python %frontends/common/emit_driver.py %model_cache/resnet18_onnx/resnet18.mlir --function resnet18 -o %t.driver.c
+# RUN: %run_mpi %model_cache/resnet18_onnx/resnet18.mlir --driver %t.driver.c --np 4 -- %model_cache/resnet18_onnx/resnet18
