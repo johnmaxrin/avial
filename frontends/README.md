@@ -8,6 +8,8 @@ write.
 frontends/
   torch/export.py         PyTorch -> tensor-level MLIR (torch-mlir), inputs, golden outputs
   torch/models.py         the models export.py knows by name
+  onnx/import_onnx.py     ONNX file -> tensor-level MLIR (torch-mlir's ONNX importer)
+  onnx/export.py          a torch/models.py model through torch.onnx.export and import_onnx.py
   common/artifacts.py     the files an exporter writes, golden-output checks, export cache
   common/emit_driver.py   C driver for a model's entry function, from its signature
   common/conformance.py   models x rank counts: export, compile, run, compare
@@ -51,6 +53,14 @@ $py frontends/common/conformance.py --models mlp,resnet18,transformer_block --np
 
 `export.py --output-type tosa|stablehlo` writes the other torch-mlir backends; the DHIR pipeline
 takes `linalg-on-tensors`.
+
+## ONNX
+
+`onnx/export.py --model NAME --out DIR` writes the same files as the torch exporter, with the inputs
+and golden outputs PyTorch computes, so `conformance.py --frontend onnx` compares the ONNX path with
+the FX one. For an ONNX file that does not come from the zoo, `onnx/import_onnx.py model.onnx --name
+NAME -o NAME.mlir` writes the module; its inputs and golden outputs come from whatever ran the model.
+The import upgrades the model to opset 20 (`--opset`) and needs static input shapes.
 
 ## Model status
 
