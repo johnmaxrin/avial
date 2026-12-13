@@ -33,7 +33,8 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_BUILD_DIR`: build tree holding `bin/dhir-opt` and `libdhir_runtime.a` (default `build/`).
 - `DHIR_TEST_OUTPUT`: lit output dir (default `build/lit_output`). Each run's work dir goes under `work/`, and is kept on failure.
 - `DHIR_KEEP_WORK=1`: keep every work dir (bufferized/lowered MLIR, `.ll`, binary).
-- `DHIR_MODEL_CACHE`: tier-3 export cache (default `~/.cache/dhir-models`). It is regenerated when `resnet18.py` changes.
+- `DHIR_MODEL_CACHE`: tier-3 export cache (default `~/.cache/dhir-models`). It is regenerated when the scripts in
+  `frontends/torch/` or the torch packages change.
 - `DHIR_PYTHON`: Python for tiers 2-3 (default `.venv-linalg-tests` if present, else lit's Python).
 - `DHIR_MPI_IMPL`: `openmpi` or `mpich`, to override the detection. Tests can require it as a lit feature.
 - `DHIR_PIPELINE`: override the dhir-opt flags. Runtime tests pick their cluster config per test (`--config`,
@@ -41,6 +42,7 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 
 ## Regenerating
 
-Nothing generated is committed. The first RUN line of each test regenerates its inputs:
-- Tier 2 `mlp`: `generated/blocks/gen_mlp.py` writes into the test's `%t` dir on every run.
-- Tier 3: `models/resnet18.py` writes into `DHIR_MODEL_CACHE`, and is skipped while the cache matches the script.
+Nothing generated is committed. Models come from `frontends/torch/export.py` (see `frontends/README.md`), and
+their C drivers are generated from the entry function's signature by `frontends/common/emit_driver.py`:
+- Tier 2 `mlp`: exported into the test's `%t` dir on every run.
+- Tier 3: exported into `DHIR_MODEL_CACHE`, and skipped while the export there is current.

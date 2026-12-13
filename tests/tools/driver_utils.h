@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define MR1(p, n) (p), (p), (int64_t)0, (int64_t)(n), (int64_t)1
 #define MR2(p, r, c)                                                           \
@@ -41,7 +42,9 @@ static void dh_matmul_ref(const float *a, const float *b, float *c, int m,
     }
 }
 
-static float *dh_read(const char *prefix, const char *suffix, size_t n) {
+// Reads n elements of elem_size bytes from <prefix><suffix>.
+static void *dh_read_raw(const char *prefix, const char *suffix,
+                         size_t elem_size, size_t n) {
   char path[1024];
   snprintf(path, sizeof path, "%s%s", prefix, suffix);
   FILE *f = fopen(path, "rb");
@@ -49,17 +52,21 @@ static float *dh_read(const char *prefix, const char *suffix, size_t n) {
     fprintf(stderr, "cannot open %s\n", path);
     MPI_Abort(MPI_COMM_WORLD, 2);
   }
-  float *buf = (float *)malloc(n * sizeof(float));
+  void *buf = malloc(n * elem_size);
   if (!buf) {
     fprintf(stderr, "oom reading %s\n", path);
     MPI_Abort(MPI_COMM_WORLD, 2);
   }
-  if (fread(buf, sizeof(float), n, f) != n) {
+  if (fread(buf, elem_size, n, f) != n) {
     fprintf(stderr, "short read %s\n", path);
     MPI_Abort(MPI_COMM_WORLD, 2);
   }
   fclose(f);
   return buf;
+}
+
+static float *dh_read(const char *prefix, const char *suffix, size_t n) {
+  return (float *)dh_read_raw(prefix, suffix, sizeof(float), n);
 }
 
 // returns number of mismatching elements (NaN counts as a mismatch)
@@ -75,6 +82,51 @@ static int dh_compare(const float *got, const float *want, size_t n, float rtol,
     }
   }
   return bad;
+}
+
+static int dh_compare_f64(const double *got, const double *want, size_t n,
+                          double rtol, double atol) {
+  int bad = 0;
+  for (size_t i = 0; i < n; i++) {
+    double d = fabs(got[i] - want[i]);
+    if (!(d <= atol + rtol * fabs(want[i]))) {
+      if (bad < 5)
+        fprintf(stderr, "mismatch[%zu]: got %g want %g\n", i, got[i], want[i]);
+      bad++;
+    }
+  }
+  return bad;
+}
+
+// Exact comparison of n elements of elem_size bytes (integers, booleans).
+static int dh_compare_exact(const void *got, const void *want, size_t elem_size,
+                            size_t n) {
+  const unsigned char *g = (const unsigned char *)got;
+  const unsigned char *w = (const unsigned char *)want;
+  int bad = 0;
+  for (size_t i = 0; i < n; i++)
+    if (memcmp(g + i * elem_size, w + i * elem_size, elem_size) != 0) {
+      if (bad < 5)
+        fprintf(stderr, "mismatch[%zu]\n", i);
+      bad++;
+    }
+  return bad;
+}
+
+// Prints the largest absolute difference of output `index` (float or double).
+static void dh_report_max_diff(int index, const void *got, const void *want,
+                               size_t n, size_t elem_size) {
+  double max_diff = 0.0;
+  for (size_t i = 0; i < n; i++) {
+    double g = elem_size == sizeof(double) ? ((const double *)got)[i]
+                                           : ((const float *)got)[i];
+    double w = elem_size == sizeof(double) ? ((const double *)want)[i]
+                                           : ((const float *)want)[i];
+    double d = fabs(g - w);
+    if (!(d <= max_diff)) // NaN propagates
+      max_diff = d;
+  }
+  printf("output %d: max abs diff %g\n", index, max_diff);
 }
 
 // Every rank contributes its error count; fail if any rank found a mismatch.
