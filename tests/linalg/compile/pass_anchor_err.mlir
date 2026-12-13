@@ -11,6 +11,7 @@
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(convert-dhir-to-mpi))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-attach-topology))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-strip-mpi-dlti))" 2>&1 | FileCheck %s
+// RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-lower-math-to-libm))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-map-gpu-tasks))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-convert-mpi-to-llvm))" 2>&1 | FileCheck %s
 

@@ -113,3 +113,25 @@ def LowerMPIDialectToLLVMPass
     none). Applies the finalize-memref-to-llvm patterns too.
   }];
 }
+
+def LowerRemainingMathToLibmPass
+    : Pass<"dhir-lower-math-to-libm", "::mlir::ModuleOp"> {
+  let summary = "Lower math ops to libm calls; run after convert-to-llvm to "
+                "catch the ones it leaves";
+  let description = [{
+    Converts every math op it finds, so it is meant to run after
+    convert-to-llvm, which lowers the math ops that map to LLVM intrinsics.
+    The ones left, such as math.erf (from GELU), become calls to libm. Unlike
+    convert-math-to-libm this does not fold the rest of the module, so modules
+    without such ops are left unchanged.
+
+    The calls are func.call (llvm.call to a libm function the module already
+    has as an llvm.func), and a vector op is unrolled into one call per
+    element, assembled with vector.extract and vector.insert, so
+    convert-to-llvm has to run again afterwards. Math ops that libm has no
+    function for (math.ipowi), on scalable vectors or tensors, or in a
+    gpu.module are errors.
+  }];
+  let dependentDialects = ["mlir::arith::ArithDialect", "mlir::func::FuncDialect",
+                           "mlir::vector::VectorDialect"];
+}
