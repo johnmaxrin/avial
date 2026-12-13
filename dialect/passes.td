@@ -1,5 +1,44 @@
-def ConvertDhirToMPIPass : Pass<"dhir-to-mpi">{
-  let summary = "DHIR to MPI";
+// DHIR passes. Pass arguments follow MLIR's convention (convert-<from>-to-<to>,
+// dhir-<action>) so they stay distinct from the stage flags of dhir-opt's
+// original interface (--affine-to-dhir, --dhir-to-mpi, ...), which select
+// stages of the dhir-pipeline in main.cc rather than single passes.
+
+def AttachTopologyPass : Pass<"dhir-attach-topology", "::mlir::ModuleOp"> {
+  let summary = "Attach a cluster topology from a system config to the module";
+  let description = [{
+    Reads a system config JSON (see tests/configs) and stores the nodes listed
+    in its cluster.node_ids, in that order, as the `dhir.target_devices` module
+    attribute (replacing any it had), which the DHIR conversions use to
+    partition work. `mpi-impl` sets the "MPI:Implementation" DLTI entry that
+    selects the MPI ABI during lowering; without it an existing entry is kept.
+  }];
+  let options = [
+    Option<"config", "config", "std::string", "\"\"",
+           "Path of the system config JSON file (required)">,
+    Option<"mpiImpl", "mpi-impl", "std::string", "\"\"",
+           "MPI implementation to lower for: openmpi or mpich">
+  ];
+  let dependentDialects = ["mlir::DLTIDialect"];
+}
+
+def StripMPIImplementationPass
+    : Pass<"dhir-strip-mpi-dlti", "::mlir::ModuleOp"> {
+  let summary = "Remove the MPI:Implementation DLTI entry after MPI lowering";
+  let description = [{
+    mlir-translate rejects data layout keys it does not know, so this removes
+    the entry that selects the MPI ABI, keeping the other entries. The MPI
+    lowering reads the entry, so MPI ops that are left are an error.
+  }];
+  let dependentDialects = ["mlir::DLTIDialect"];
+}
+
+def ConvertDhirToMPIPass : Pass<"convert-dhir-to-mpi", "::mlir::ModuleOp"> {
+  let summary = "Lower dhir.schedule to a function that runs its tasks on the "
+                "cluster's ranks, communicating with MPI";
+  let description = [{
+    Needs the cluster's devices (dhir-attach-topology). DHIR ops outside a
+    dhir.schedule are an error.
+  }];
 
   let options = [
     Option<"emitMpiInit", "emit-mpi-init", "bool", "true",
@@ -11,8 +50,12 @@ def ConvertDhirToMPIPass : Pass<"dhir-to-mpi">{
 
 }
 
-def ConvertStdToDhirPass : Pass<"std-to-dhir">{
-  let summary = "Standard Dialects to DHIR";
+def ConvertStdToDhirPass : Pass<"convert-std-to-dhir", "::mlir::ModuleOp"> {
+  let summary = "Convert func.func to dhir.schedule";
+  let description = [{
+    Functions must not return values: return them through memref arguments.
+    Declarations are left as they are.
+  }];
 
   let dependentDialects = ["mlir::dhir::DhirDialect", 
   "::mlir::scf::SCFDialect", "::mlir::memref::MemRefDialect", "mlir::arith::ArithDialect", "mlir::LLVM::LLVMDialect", "mlir::func::FuncDialect", "mlir::mpi::MPIDialect", "mlir::DLTIDialect"];
@@ -20,29 +63,53 @@ def ConvertStdToDhirPass : Pass<"std-to-dhir">{
 }
 
 
-def ConvertAffineToDhirPass : Pass<"affine-to-dhir">{
-  let summary = "Affine Dialects to DHIR";
+def ConvertAffineToDhirPass : Pass<"convert-affine-to-dhir", "::mlir::ModuleOp"> {
+  let summary = "Wrap affine loop nests in dhir.replicate or dhir.converge, "
+                "by their dependences";
 
   let dependentDialects = ["mlir::dhir::DhirDialect", 
   "mlir::affine::AffineDialect", "mlir::DLTIDialect"];
 
 }
 
-def ConvertLinalgToDhirPass : Pass<"linalg-to-dhir">{
-  let summary = "Linalg Dialect to DHIR";
+def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp"> {
+  let summary = "Split linalg ops on memrefs into dhir.tasks across the "
+                "cluster's devices";
 
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::linalg::LinalgDialect"];
 }
 
-def LowerReplicateOpPass : Pass<"lower-replicate-op">
+def LowerReplicateOpPass : Pass<"dhir-lower-replicate", "::mlir::ModuleOp">
 {
-  let summary = "Lower Dhir Dialects to Dhir";
+  let summary = "Lower dhir.replicate to one dhir.task per node, sized by "
+                "cost";
   let dependentDialects = ["mlir::dhir::DhirDialect"];
 }
 
 
-def LowerConvergeOpPass : Pass<"lower-converge-op">
+def LowerConvergeOpPass : Pass<"dhir-lower-converge", "::mlir::ModuleOp">
 {
-  let summary = "Lower Converge Op; Basically enable broadcast flag at the end of last set of tasks";
+  let summary = "Inline dhir.converge, marking the tasks of its last "
+                "replicate to broadcast their outputs";
   let dependentDialects = ["mlir::dhir::DhirDialect"];
+}
+
+def SelectiveGPUConversionPass
+    : Pass<"dhir-map-gpu-tasks", "::mlir::ModuleOp"> {
+  let summary = "Map the scf.parallel loops of GPU-targeted dhir.tasks to GPU "
+                "processors";
+  // The mapping attributes belong to the GPU dialect, which the input need
+  // not have loaded.
+  let dependentDialects = ["mlir::gpu::GPUDialect"];
+}
+
+def LowerMPIDialectToLLVMPass
+    : Pass<"dhir-convert-mpi-to-llvm", "::mlir::ModuleOp"> {
+  let summary = "Lower the mpi dialect, and memref ops, to LLVM with DHIR's "
+                "MPI lowering";
+  let description = [{
+    MPI handles are constants of the MPI implementation the module's
+    "MPI:Implementation" DLTI entry names (MPICH, with a warning, if there is
+    none). Applies the finalize-memref-to-llvm patterns too.
+  }];
 }

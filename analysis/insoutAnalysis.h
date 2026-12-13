@@ -1,3 +1,4 @@
+#pragma once
 // Ins/outs analysis: which memrefs an op reads (ins) and writes (outs),
 // based on load and store ops only.
 //   - getInsandOut(op): every memref loaded or stored inside op. Used by

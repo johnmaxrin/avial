@@ -1,3 +1,4 @@
+#pragma once
 #include "mlir/Pass/PassManager.h"
 #include "mlir/IR/PatternMatch.h"
 
@@ -62,9 +63,8 @@ struct ConvertToDhir : public OpConversionPattern<mlir::func::FuncOp> {
     mlir::ArrayAttr insAttr = rewriter.getArrayAttr(argsAttr);
 
     rewriter.setInsertionPoint(op);
-    auto schOp =
-        rewriter.create<dhir::ScheduleOp>(rewriter.getUnknownLoc(), insAttr,
-                                          rewriter.getStringAttr(op.getName()));
+    auto schOp = rewriter.create<dhir::ScheduleOp>(
+        op.getLoc(), insAttr, rewriter.getStringAttr(op.getName()));
 
     for (const auto &arg :
          llvm::enumerate(op.getRegion().getBlocks().front().getArguments())) {
@@ -127,7 +127,7 @@ struct ConvertStdToDhirPass
   using ConvertStdToDhirPassBase::ConvertStdToDhirPassBase;
   void runOnOperation() override {
     mlir::MLIRContext *context = &getContext();
-    auto *module = getOperation();
+    ModuleOp module = getOperation();
 
     ConversionTarget target(getContext());
     target.addIllegalOp<func::FuncOp>();

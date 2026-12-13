@@ -1,3 +1,4 @@
+#pragma once
 #include "mlir/Conversion/Passes.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/IR/PatternMatch.h"
@@ -6,6 +7,7 @@
 #include "includes/dhirDialect.h"
 #include "includes/dhirTypes.h"
 #include "includes/utils.h"
+#include "conversions/topology.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 
 #include "mlir/Dialect/Index/IR/IndexDialect.h"
@@ -142,71 +144,64 @@ mapParallelOp(mlir::scf::ParallelOp parallelOp,
   }
 }
 
+} // namespace
+
+namespace mlir {
+namespace dhir {
+#define GEN_PASS_DEF_SELECTIVEGPUCONVERSIONPASS
+#define GEN_PASS_DEF_LOWERMPIDIALECTTOLLVMPASS
+#include "dialect/Passes.h.inc"
+
+namespace {
+
 struct SelectiveGPUConversionPass
-    : public mlir::PassWrapper<SelectiveGPUConversionPass,
-                               mlir::OperationPass<mlir::ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SelectiveGPUConversionPass)
-
+    : public impl::SelectiveGPUConversionPassBase<SelectiveGPUConversionPass> {
   void runOnOperation() override {
-    mlir::ModuleOp module = getOperation();
-
-    module.walk([&](TaskOp taskOp) {
-      if (!hasGPU(taskOp)) {
+    getOperation().walk([&](TaskOp taskOp) {
+      if (!hasGPU(taskOp))
         return;
-      }
 
       // Map parallel loops in this GPU task
-      taskOp.walk([&](mlir::scf::ParallelOp parallelOp) {
+      taskOp.walk([&](scf::ParallelOp parallelOp) {
         mapParallelOp(parallelOp, MapGrid, MappingPolicy::OutermostFirst);
       });
     });
   }
 
 private:
-  bool hasGPU(TaskOp taskOp) {
-    auto attr = taskOp->getAttrOfType<mlir::TargetDeviceSpecAttr>("target");
-    if (!attr)
+  static bool hasGPU(TaskOp taskOp) {
+    auto target = taskOp->getAttrOfType<TargetDeviceSpecAttr>("target");
+    if (!target)
       return false;
-
-    if (auto dltiAttr = mlir::dyn_cast<mlir::TargetDeviceSpecAttr>(attr)) {
-      // Safely access the gpu_count entry
-      auto entries = dltiAttr.getEntries();
-      if (entries.size() > 4) {
-        if (auto gpuCntAttr =
-                mlir::dyn_cast<mlir::IntegerAttr>(entries[4].getValue())) {
-          return gpuCntAttr.getInt() > 0;
-        }
-      }
-    }
-    return false;
+    auto gpuCount =
+        dyn_cast_or_null<IntegerAttr>(getDeviceAttribute(target, "gpu_count"));
+    return gpuCount && gpuCount.getInt() > 0;
   }
 };
 
-} // namespace
-
-std::unique_ptr<mlir::Pass> createSelectiveGPUConversionPass() {
-  return std::make_unique<SelectiveGPUConversionPass>();
-}
-
 struct LowerMPIDialectToLLVMPass
-    : public PassWrapper<LowerMPIDialectToLLVMPass, OperationPass<ModuleOp>> {
-
+    : public impl::LowerMPIDialectToLLVMPassBase<LowerMPIDialectToLLVMPass> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
 
     // MPI handle constants differ between implementations; say when we fall
-    // back to MPICH.
-    bool hasMpiOps = module
-                         .walk([](Operation *o) {
-                           return isa<mpi::MPIDialect>(o->getDialect())
-                                      ? WalkResult::interrupt()
-                                      : WalkResult::advance();
-                         })
-                         .wasInterrupted();
-    if (hasMpiOps && failed(dlti::query(module, {"MPI:Implementation"}, false)))
-      module.emitWarning()
-          << "no \"MPI:Implementation\" in DLTI, defaulting to MPICH "
-             "(pass --mpi-impl to dhir-opt)";
+    // back to MPICH. At the module's location: Operation::emitWarning would
+    // print the whole module.
+    bool hasMpiOps =
+        module
+            .walk([](Operation *o) {
+              return isa_and_nonnull<mpi::MPIDialect>(o->getDialect())
+                         ? WalkResult::interrupt()
+                         : WalkResult::advance();
+            })
+            .wasInterrupted();
+    if (hasMpiOps &&
+        failed(dlti::query(module, {kMpiImplementationKey}, false)))
+      mlir::emitWarning(module.getLoc())
+          << "no \"" << kMpiImplementationKey
+          << "\" in DLTI, defaulting to MPICH (set mpi-impl on "
+             "dhir-attach-topology, or pass --mpi-impl with the original "
+             "interface)";
 
     // Step 1: Set up conversion target
     MLIRContext *context = &getContext();
@@ -222,19 +217,17 @@ struct LowerMPIDialectToLLVMPass
     // Step 3: Populate patterns
     RewritePatternSet patterns(context);
     mpi::populateMPIToLLVMConversionPatterns(typeConverter, patterns);
-    mlir::populateFinalizeMemRefToLLVMConversionPatterns(typeConverter,
-                                                         patterns);
+    populateFinalizeMemRefToLLVMConversionPatterns(typeConverter, patterns);
 
     // Step 4: Apply conversion
-    if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
+    if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();
-    }
   }
 };
 
-std::unique_ptr<Pass> createConvertMPItoLLVM() {
-  return std::make_unique<LowerMPIDialectToLLVMPass>();
-}
+} // namespace
+} // namespace dhir
+} // namespace mlir
 
 mlir::Value materializeOpFoldResult(OpFoldResult ofr,
                                     ConversionPatternRewriter &rewriter) {
@@ -263,8 +256,8 @@ materializeOpFoldResults(ConversionPatternRewriter &rewriter,
 static Value createRuntimeTopology(ModuleOp module,
                                    ConversionPatternRewriter &rewriter,
                                    Location loc) {
-  auto devicesAttr = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
-  assert(devicesAttr && "No dhir.target_devices attribute found");
+  auto devicesAttr = module->getAttrOfType<ArrayAttr>(kTargetDevicesAttrName);
+  assert(devicesAttr && "ConvertDhirToMPIPass checks for the devices");
 
   struct NodeInfo {
     std::string nodeIdGlobalName;
@@ -490,7 +483,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
     Value topology = createRuntimeTopology(module, rewriter, loc);
 
-    auto devicesAttr = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
+    auto devicesAttr = module->getAttrOfType<ArrayAttr>(kTargetDevicesAttrName);
     int numNodes = devicesAttr.size();
 
     auto mapType = MemRefType::get({numNodes}, rewriter.getI32Type());
@@ -890,7 +883,7 @@ struct ConvertDhirToMPIPass
   void runOnOperation() override {
     mlir::MLIRContext *context = &getContext();
 
-    auto *module = getOperation();
+    ModuleOp module = getOperation();
 
     ConversionTarget target(getContext());
     ConversionTarget targetReplicateOp(getContext());
@@ -945,6 +938,39 @@ struct ConvertDhirToMPIPass
 
     // llvm::errs() << "After Converting Outermost ForLoop\n";
     // module->dump();
+
+    // Only dhir.schedule is lowered, so a DHIR op outside one would be left
+    // behind.
+    auto reportOutsideSchedule = [](Operation *op) {
+      if (isa<dhir::ScheduleOp>(op))
+        return WalkResult::skip();
+      if (!isa_and_nonnull<dhir::DhirDialect>(op->getDialect()))
+        return WalkResult::advance();
+      mlir::emitError(op->getLoc())
+          << "'" << op->getName()
+          << "' is not in a dhir.schedule, which is all convert-dhir-to-mpi "
+             "lowers (run convert-std-to-dhir first)";
+      return WalkResult::interrupt();
+    };
+    WalkResult outsideSchedule =
+        module.walk<WalkOrder::PreOrder>(reportOutsideSchedule);
+    if (outsideSchedule.wasInterrupted())
+      return signalPassFailure();
+
+    // ConvertScheduleOp reads the cluster's devices from the module, which
+    // dhir-attach-topology puts there; DhirDialect's verifier has checked them.
+    WalkResult topology = module.walk([](dhir::ScheduleOp schedule) {
+      if (schedule->getParentOfType<ModuleOp>()->hasAttr(
+              kTargetDevicesAttrName))
+        return WalkResult::advance();
+      mlir::emitError(schedule.getLoc())
+          << "lowering to MPI needs the cluster's devices in "
+          << kTargetDevicesAttrName
+          << " on the module (run dhir-attach-topology first)";
+      return WalkResult::interrupt();
+    });
+    if (topology.wasInterrupted())
+      return signalPassFailure();
 
     RewritePatternSet patterns(context);
     patterns.add<ConvertScheduleOp>(context, emitMpiInit);

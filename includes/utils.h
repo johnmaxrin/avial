@@ -13,7 +13,6 @@
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/IR/IRMapping.h"
-#include <fstream>
 
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -30,14 +29,32 @@
 #include "json.hpp"
 #include "system_config.h"
 
-void attachDLTISpec(mlir::ModuleOp module, mlir::MLIRContext *context,
-                    SystemTopology);
-llvm::SmallVector<mlir::TargetDeviceSpecAttr>
-extractTargetDeviceSpecs(mlir::ModuleOp module);
+/// The module attribute that holds the cluster's devices: an array with one
+/// #dlti.target_device_spec per node, in the order of the config's
+/// cluster.node_ids. DhirDialect::verifyOperationAttribute checks its shape.
+inline constexpr llvm::StringLiteral kTargetDevicesAttrName =
+    "dhir.target_devices";
+
+/// Stores the topology's nodes as kTargetDevicesAttrName on the module,
+/// replacing any value it had.
+void attachDLTISpec(mlir::ModuleOp module, const SystemTopology &topology);
 mlir::Attribute getDeviceAttribute(mlir::TargetDeviceSpecAttr deviceSpec,
                                    llvm::StringRef key);
-SystemTopology parseSystemConfig(llvm::StringRef configFile);
 
+/// Reads and validates a system config JSON. Errors are emitted at `loc`.
+mlir::FailureOr<SystemTopology> parseSystemConfig(llvm::StringRef configFile,
+                                                  mlir::Location loc);
+
+/// Checks that `attr` is a valid kTargetDevicesAttrName value: a non-empty
+/// array of device specs, each with a unique string "node_id", a string
+/// "arch", a positive finite float "cost" and a non-negative integer
+/// "gpu_count", plus "gpu_arch" and "gpu_id" arrays of that length if present.
+mlir::LogicalResult
+verifyTargetDevices(mlir::Attribute attr,
+                    llvm::function_ref<mlir::InFlightDiagnostic()> emitError);
+
+/// The devices of the module enclosing (or being) `anchor`. Errors if the
+/// module has none: dhir-attach-topology has not run.
 mlir::FailureOr<llvm::SmallVector<mlir::TargetDeviceSpecAttr>>
 getTargetDevices(mlir::Operation *anchor);
 

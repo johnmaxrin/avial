@@ -41,3 +41,25 @@ Here's how it works in practice:
 Thanks to the `CodeDrop` approach, integrating the DHIR dialect into existing compiler pipelines is both trivial and non-intrusive. The process begins by identifying performance-critical regions such as loops, compute kernels, or math-heavy operations regardless of which dialect they're written in. These regions are then wrapped in a TaskOp. That’s it. From there, DHIR takes full control, automatically lowering tasks to the appropriate execution backends including MPI for distributed execution and ultimately to LLVM IR.
 
 This approach not only simplifies integration but also scales easily across heterogeneous and distributed environments. Whether running on a single multicore CPU or across a CPU-GPU cluster with MPI, DHIR ensures consistent handling of task distribution and coordination.
+
+## Using `dhir-opt`
+`dhir-opt` is an `mlir-opt` with DHIR's dialect and passes added: every upstream dialect and pass is available, and pipelines can mix them. One difference: MPI is lowered by DHIR's own `dhir-convert-mpi-to-llvm`, so `convert-to-llvm` leaves the `mpi` dialect alone. DHIR's pipeline needs the cluster's topology, which `dhir-attach-topology` reads from a system config (see `tests/configs`):
+
+```sh
+dhir-opt model.mlir --pass-pipeline='builtin.module(
+    one-shot-bufferize{bufferize-function-boundaries},
+    buffer-results-to-out-params{modify-public-functions=true},
+    dhir-attach-topology{config=cluster.json mpi-impl=openmpi},
+    dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi lower-to-llvm})' -o model.llvm.mlir
+mlir-translate --mlir-to-llvmir model.llvm.mlir -o model.ll
+```
+
+DHIR's conversion drops values a function returns, so `buffer-results-to-out-params` turns results into trailing memref arguments that the caller allocates.
+
+`dhir-pipeline` runs the stages it is given in a fixed order (affine-to-dhir, linalg-to-dhir, std-to-dhir, lower-replicate, lower-converge, dhir-to-mpi, lower-to-llvm); the passes behind each stage can also be run on their own (`dhir-opt --help` lists DHIR's own as `convert-*-to-dhir`, `convert-dhir-to-mpi` and `dhir-*`; the stages also use upstream passes, and `--dump-pass-pipeline` shows every pass a `dhir-pipeline{...}` runs).
+
+The original interface still works: its stage flags select the same stages, after `dhir-attach-topology`, and it takes no other passes, so its input must already be bufferized, with results as out-parameters. Unlike the pass pipeline form, it accepts ops from unregistered dialects, as the driver always did. If your program calls `MPI_Init` itself, pass `--skip-mpi-init`, which in a pass pipeline is `dhir-pipeline{... emit-mpi-init=false}`:
+
+```sh
+dhir-opt model.bufferized.mlir cluster.json --mpi-impl=openmpi --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm
+```

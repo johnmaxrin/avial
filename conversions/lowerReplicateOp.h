@@ -1,3 +1,4 @@
+#pragma once
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Conversion/Passes.h"
@@ -196,7 +197,17 @@ struct LowerReplicateOpPass
 
   void runOnOperation() override {
     mlir::MLIRContext *context = &getContext();
-    auto *module = getOperation();
+    ModuleOp module = getOperation();
+
+    // ConvertReplicateOp splits each dhir.replicate over the cluster's devices.
+    // Check for them once here, rather than have each replicate fail to
+    // legalize.
+    bool hasReplicate =
+        module.walk([](dhir::ReplicateOp) { return WalkResult::interrupt(); })
+            .wasInterrupted();
+    if (hasReplicate && failed(getTargetDevices(module)))
+      return signalPassFailure();
+
     ConversionTarget target(getContext());
 
     target.addLegalDialect<mlir::arith::ArithDialect>();

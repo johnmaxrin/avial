@@ -15,6 +15,8 @@ def DhirDialect : Dialect {
     let name = "dhir";
     let cppNamespace = "mlir::dhir";
     let useDefaultTypePrinterParser = 1;
+    // Checks the dhir.target_devices module attribute (see includes/utils.h).
+    let hasOperationAttrVerify = 1;
 }
 
 // Types 
