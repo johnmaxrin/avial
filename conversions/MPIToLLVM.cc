@@ -15,7 +15,6 @@
 #include "mlir/Conversion/MPIToLLVM/MPIToLLVM.h"
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
@@ -61,26 +60,23 @@ std::pair<Value, Value> getRawPtrAndSize(const Location loc,
       loc, rewriter.getI64Type(), memRef, 2);
   Value resPtr =
       rewriter.create<LLVM::GEPOp>(loc, ptrType, elType, dataPtr, offset);
+  // A rank-0 descriptor has no sizes array: it holds one element. The count is
+  // built in the LLVM dialect, the only one legal where this runs.
   auto descriptorType = cast<LLVM::LLVMStructType>(memRef.getType());
-  Value count;
-  if (descriptorType.getBody().size() > 3) {
-    auto sizesType = cast<LLVM::LLVMArrayType>(descriptorType.getBody()[3]);
-    const unsigned rank = sizesType.getNumElements();
-    if (rank == 0) {
-      count = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
-    } else {
-      Value total = rewriter.create<LLVM::ExtractValueOp>(
-          loc, memRef, ArrayRef<int64_t>{3, 0});
-      for (unsigned dim = 1; dim < rank; ++dim) {
-        Value extent = rewriter.create<LLVM::ExtractValueOp>(
-            loc, memRef, ArrayRef<int64_t>{3, static_cast<int64_t>(dim)});
-        total = rewriter.create<LLVM::MulOp>(loc, total, extent);
-      }
-      count = rewriter.create<LLVM::TruncOp>(loc, rewriter.getI32Type(), total);
-    }
-  } else {
-    count = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
+  if (descriptorType.getBody().size() <= 3)
+    return {resPtr,
+            rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI32Type(), 1)};
+  auto sizesType = cast<LLVM::LLVMArrayType>(descriptorType.getBody()[3]);
+  const unsigned rank = sizesType.getNumElements();
+  Value total = rewriter.create<LLVM::ExtractValueOp>(loc, memRef,
+                                                      ArrayRef<int64_t>{3, 0});
+  for (unsigned dim = 1; dim < rank; ++dim) {
+    Value extent = rewriter.create<LLVM::ExtractValueOp>(
+        loc, memRef, ArrayRef<int64_t>{3, static_cast<int64_t>(dim)});
+    total = rewriter.create<LLVM::MulOp>(loc, total, extent);
   }
+  Value count =
+      rewriter.create<LLVM::TruncOp>(loc, rewriter.getI32Type(), total);
   return {resPtr, count};
 }
 
@@ -122,6 +118,77 @@ static LogicalResult checkContiguousMemRef(Operation *op, MemRefType type) {
   return success();
 }
 
+/// Returns the type whose MPI datatype is used to transfer elements of
+/// `elemType`, or fails with a diagnostic on `op`. The result is one of f32,
+/// f64 or an 8/16/32/64-bit integer, which MPIImplTraits::getDataType maps.
+/// Other supported types move as integers of the same storage size:
+///  - i1 as uint8: LLVM gives i1 a one-byte alloc size, and the size of
+///    MPI_C_BOOL is implementation-defined;
+///  - index as a signless integer of the converter's index bitwidth;
+///  - f16 and bf16 as uint16: core MPI has no 16-bit float datatype.
+/// That is exact for data movement; checkReduction restricts reductions.
+static FailureOr<Type> getTransferType(Operation *op, Type elemType,
+                                       const LLVMTypeConverter &converter) {
+  MLIRContext *ctx = elemType.getContext();
+  if (elemType.isF32() || elemType.isF64())
+    return elemType;
+  if (elemType.isF16() || elemType.isBF16())
+    return Type(IntegerType::get(ctx, 16, IntegerType::Unsigned));
+  Type intType = elemType;
+  if (elemType.isIndex())
+    intType = IntegerType::get(ctx, converter.getIndexTypeBitwidth());
+  if (intType.isInteger(1))
+    return Type(IntegerType::get(ctx, 8, IntegerType::Unsigned));
+  if (intType.isInteger(8) || intType.isInteger(16) || intType.isInteger(32) ||
+      intType.isInteger(64))
+    return intType;
+  return op->emitError("element type ")
+         << elemType << " has no MPI datatype in MPI lowering";
+}
+
+/// Whether MPI's predefined reduction `kind` gives the right result on elements
+/// of `elemType` moved as getTransferType says. Reductions act on the MPI
+/// datatype, so:
+///  - f16 and bf16 (moved as uint16) cannot be reduced at all;
+///  - i1 (moved as uint8) supports only the logical and bitwise operations: a
+///    byte sum of 0/1 values is a count, not i1 addition;
+///  - MINLOC and MAXLOC need pair datatypes, REPLACE exists only for one-sided
+///    accumulates, and OP_NULL is not an operation.
+static bool isSupportedReduction(Type elemType, mpi::MPI_ReductionOpEnum kind) {
+  using Kind = mpi::MPI_ReductionOpEnum;
+  switch (kind) {
+  case Kind::MPI_SUM:
+  case Kind::MPI_PROD:
+  case Kind::MPI_MAX:
+  case Kind::MPI_MIN:
+    return elemType.isF32() || elemType.isF64() ||
+           (elemType.isIntOrIndex() && !elemType.isInteger(1));
+  case Kind::MPI_LAND:
+  case Kind::MPI_LOR:
+  case Kind::MPI_LXOR:
+  case Kind::MPI_BAND:
+  case Kind::MPI_BOR:
+  case Kind::MPI_BXOR:
+    return elemType.isIntOrIndex();
+  case Kind::MPI_OP_NULL:
+  case Kind::MPI_MINLOC:
+  case Kind::MPI_MAXLOC:
+  case Kind::MPI_REPLACE:
+    return false;
+  }
+  llvm_unreachable("unknown MPI reduction kind");
+}
+
+/// Fails with a diagnostic on `op` unless isSupportedReduction holds.
+static LogicalResult checkReduction(Operation *op, Type elemType,
+                                    mpi::MPI_ReductionOpEnum kind) {
+  if (isSupportedReduction(elemType, kind))
+    return success();
+  return op->emitError("reduction ")
+         << mpi::stringifyMPI_ReductionOpEnum(kind) << " on element type "
+         << elemType << " is not supported in MPI lowering";
+}
+
 /// When lowering the mpi dialect to functions calls certain details
 /// differ between various MPI implementations. This class will provide
 /// these in a generic way, depending on the MPI implementation that got
@@ -159,8 +226,8 @@ public:
   /// Get the MPI_IN_PLACE value (void *).
   virtual void *getInPlace() = 0;
 
-  /// Gets or creates an MPI datatype as a value which corresponds to the given
-  /// type.
+  /// Gets or creates the MPI datatype for `type`, which must be a type
+  /// getTransferType returns.
   virtual Value getDataType(const Location loc,
                             ConversionPatternRewriter &rewriter, Type type) = 0;
 
@@ -199,7 +266,7 @@ class MPICHImplTraits : public MPIImplTraits {
   static constexpr int MPI_MINLOC = 0x5800000b;
   static constexpr int MPI_MAXLOC = 0x5800000c;
   static constexpr int MPI_REPLACE = 0x5800000d;
-  static constexpr int MPI_NO_OP = 0x5800000e;
+  static constexpr int MPI_OP_NULL = 0x18000000;
 
 public:
   using MPIImplTraits::MPIImplTraits;
@@ -246,16 +313,17 @@ public:
     else if (type.isInteger(8))
       mtype = MPI_UINT8_T;
     else
-      assert(false && "unsupported type");
+      llvm_unreachable(
+          "getTransferType returns only types with an MPI datatype");
     return rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI32Type(), mtype);
   }
 
   Value getMPIOp(const Location loc, ConversionPatternRewriter &rewriter,
                  mpi::MPI_ReductionOpEnum opAttr) override {
-    int32_t op = MPI_NO_OP;
+    int32_t op = MPI_OP_NULL;
     switch (opAttr) {
     case mpi::MPI_ReductionOpEnum::MPI_OP_NULL:
-      op = MPI_NO_OP;
+      op = MPI_OP_NULL;
       break;
     case mpi::MPI_ReductionOpEnum::MPI_MAX:
       op = MPI_MAX;
@@ -373,7 +441,8 @@ public:
     else if (type.isInteger(8))
       mtype = "ompi_mpi_uint8_t";
     else
-      assert(false && "unsupported type");
+      llvm_unreachable(
+          "getTransferType returns only types with an MPI datatype");
 
     auto context = rewriter.getContext();
     // get external opaque struct pointer type
@@ -392,46 +461,46 @@ public:
     StringRef op;
     switch (opAttr) {
     case mpi::MPI_ReductionOpEnum::MPI_OP_NULL:
-      op = "ompi_mpi_no_op";
+      op = "ompi_mpi_op_null";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_MAX:
-      op = "ompi_mpi_max";
+      op = "ompi_mpi_op_max";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_MIN:
-      op = "ompi_mpi_min";
+      op = "ompi_mpi_op_min";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_SUM:
-      op = "ompi_mpi_sum";
+      op = "ompi_mpi_op_sum";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_PROD:
-      op = "ompi_mpi_prod";
+      op = "ompi_mpi_op_prod";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_LAND:
-      op = "ompi_mpi_land";
+      op = "ompi_mpi_op_land";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_BAND:
-      op = "ompi_mpi_band";
+      op = "ompi_mpi_op_band";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_LOR:
-      op = "ompi_mpi_lor";
+      op = "ompi_mpi_op_lor";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_BOR:
-      op = "ompi_mpi_bor";
+      op = "ompi_mpi_op_bor";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_LXOR:
-      op = "ompi_mpi_lxor";
+      op = "ompi_mpi_op_lxor";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_BXOR:
-      op = "ompi_mpi_bxor";
+      op = "ompi_mpi_op_bxor";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_MINLOC:
-      op = "ompi_mpi_minloc";
+      op = "ompi_mpi_op_minloc";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_MAXLOC:
-      op = "ompi_mpi_maxloc";
+      op = "ompi_mpi_op_maxloc";
       break;
     case mpi::MPI_ReductionOpEnum::MPI_REPLACE:
-      op = "ompi_mpi_replace";
+      op = "ompi_mpi_op_replace";
       break;
     }
     auto context = rewriter.getContext();
@@ -461,6 +530,40 @@ std::unique_ptr<MPIImplTraits> MPIImplTraits::get(ModuleOp &moduleOp) {
 }
 
 //===----------------------------------------------------------------------===//
+// Call helpers
+//===----------------------------------------------------------------------===//
+
+/// Declares `i32 name(<types of args>)` in the module if needed, calls it with
+/// `args`, and replaces `op` by the call: an op with an !mpi.retval result
+/// gets the MPI return code, an op without results is erased.
+static void replaceWithMPICall(Operation *op,
+                               ConversionPatternRewriter &rewriter,
+                               StringRef name, ValueRange args) {
+  Location loc = op->getLoc();
+  auto moduleOp = op->getParentOfType<ModuleOp>();
+  auto funcType = LLVM::LLVMFunctionType::get(rewriter.getI32Type(),
+                                              llvm::to_vector(args.getTypes()));
+  LLVM::LLVMFuncOp funcDecl =
+      getOrDefineFunction(moduleOp, loc, rewriter, name, funcType);
+  auto call = rewriter.create<LLVM::CallOp>(loc, funcDecl, args);
+  if (op->getNumResults())
+    rewriter.replaceOp(op, call.getResult());
+  else
+    rewriter.eraseOp(op);
+}
+
+/// Materializes an integer-valued MPI handle, such as MPI_IN_PLACE or
+/// MPI_STATUS_IGNORE, as an `!llvm.ptr`.
+static Value createPtrConstant(Location loc,
+                               ConversionPatternRewriter &rewriter,
+                               int64_t value) {
+  Value i =
+      rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI64Type(), value);
+  return rewriter.create<LLVM::IntToPtrOp>(
+      loc, LLVM::LLVMPointerType::get(rewriter.getContext()), i);
+}
+
+//===----------------------------------------------------------------------===//
 // InitOpLowering
 //===----------------------------------------------------------------------===//
 
@@ -470,29 +573,10 @@ struct InitOpLowering : public ConvertOpToLLVMPattern<mpi::InitOp> {
   LogicalResult
   matchAndRewrite(mpi::InitOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-
-    // ptrType `!llvm.ptr`
-    Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
-
-    // instantiate nullptr `%nullptr = llvm.mlir.zero : !llvm.ptr`
-    auto nullPtrOp = rewriter.create<LLVM::ZeroOp>(loc, ptrType);
-    Value llvmnull = nullPtrOp.getRes();
-
-    // grab a reference to the global module op:
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-
-    // LLVM Function type representing `i32 MPI_Init(ptr, ptr)`
-    auto initFuncType =
-        LLVM::LLVMFunctionType::get(rewriter.getI32Type(), {ptrType, ptrType});
-    // get or create function declaration:
-    LLVM::LLVMFuncOp initDecl =
-        getOrDefineFunction(moduleOp, loc, rewriter, "MPI_Init", initFuncType);
-
-    // replace init with function call
-    rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, initDecl,
-                                              ValueRange{llvmnull, llvmnull});
-
+    Value null = rewriter.create<LLVM::ZeroOp>(
+        op.getLoc(), LLVM::LLVMPointerType::get(rewriter.getContext()));
+    // int MPI_Init(int *argc, char ***argv)
+    replaceWithMPICall(op, rewriter, "MPI_Init", {null, null});
     return success();
   }
 };
@@ -522,7 +606,7 @@ struct CommSizeOpLowering : public ConvertOpToLLVMPattern<mpi::CommSizeOp> {
     // get communicator
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
 
-    // LLVM Function type representing `i32 MPI_Comm_size(ptr, ptr)`
+    // int MPI_Comm_size(MPI_Comm comm, int *size)
     auto rankFuncType =
         LLVM::LLVMFunctionType::get(i32, {comm.getType(), ptrType});
     // get or create function declaration:
@@ -563,21 +647,8 @@ struct FinalizeOpLowering : public ConvertOpToLLVMPattern<mpi::FinalizeOp> {
   LogicalResult
   matchAndRewrite(mpi::FinalizeOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // get loc
-    Location loc = op.getLoc();
-
-    // grab a reference to the global module op:
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-
-    // LLVM Function type representing `i32 MPI_Finalize()`
-    auto initFuncType = LLVM::LLVMFunctionType::get(rewriter.getI32Type(), {});
-    // get or create function declaration:
-    LLVM::LLVMFuncOp initDecl = getOrDefineFunction(
-        moduleOp, loc, rewriter, "MPI_Finalize", initFuncType);
-
-    // replace init with function call
-    rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, initDecl, ValueRange{});
-
+    // int MPI_Finalize(void)
+    replaceWithMPICall(op, rewriter, "MPI_Finalize", {});
     return success();
   }
 };
@@ -665,33 +736,11 @@ struct BarrierOpLowering : public ConvertOpToLLVMPattern<mpi::Barrier> {
   LogicalResult
   matchAndRewrite(mpi::Barrier op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // get some helper vars
-    Location loc = op.getLoc();
-    MLIRContext *context = rewriter.getContext();
-    Type i32 = rewriter.getI32Type();
-
-    // ptrType `!llvm.ptr`
-    Type ptrType = LLVM::LLVMPointerType::get(context);
-
-    // grab a reference to the global module op:
     auto moduleOp = op->getParentOfType<ModuleOp>();
-
     auto mpiTraits = MPIImplTraits::get(moduleOp);
-    // get communicator
-    Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
-
-    // LLVM Function type representing `i32 MPI_Comm_rank(ptr, ptr)`
-    auto rankFuncType = LLVM::LLVMFunctionType::get(i32, {comm.getType()});
-    // get or create function declaration:
-    LLVM::LLVMFuncOp initDecl = getOrDefineFunction(
-        moduleOp, loc, rewriter, "MPI_Barrier", rankFuncType);
-
-    // replace with function call
-    auto callOp =
-        rewriter.create<LLVM::CallOp>(loc, initDecl, ValueRange{comm});
-
-    rewriter.replaceOp(op, callOp.getResult());
-
+    Value comm = mpiTraits->castComm(op.getLoc(), rewriter, adaptor.getComm());
+    // int MPI_Barrier(MPI_Comm comm)
+    replaceWithMPICall(op, rewriter, "MPI_Barrier", {comm});
     return success();
   }
 };
@@ -721,7 +770,7 @@ struct CommRankOpLowering : public ConvertOpToLLVMPattern<mpi::CommRankOp> {
     // get communicator
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
 
-    // LLVM Function type representing `i32 MPI_Comm_rank(ptr, ptr)`
+    // int MPI_Comm_rank(MPI_Comm comm, int *rank)
     auto rankFuncType =
         LLVM::LLVMFunctionType::get(i32, {comm.getType(), ptrType});
     // get or create function declaration:
@@ -753,6 +802,103 @@ struct CommRankOpLowering : public ConvertOpToLLVMPattern<mpi::CommRankOp> {
 };
 
 //===----------------------------------------------------------------------===//
+// Buffer helpers shared by the communication ops
+//===----------------------------------------------------------------------===//
+
+/// Checks that a memref of type `type` can be passed to MPI: its layout is
+/// contiguous, its static element count fits MPI's int count, and its element
+/// type has an MPI datatype. Returns the transfer type (see getTransferType).
+/// Emits no IR, so a pattern can check all its buffers before rewriting.
+static FailureOr<Type> checkMPIBuffer(Operation *op, MemRefType type,
+                                      const LLVMTypeConverter &converter) {
+  if (failed(checkContiguousMemRef(op, type)))
+    return failure();
+  return getTransferType(op, type.getElementType(), converter);
+}
+
+/// A memref operand prepared for an MPI call.
+struct MPIBuffer {
+  /// Pointer to the first element, with the memref offset applied.
+  Value ptr;
+  /// Element count as an i32, MPI's `int count`.
+  Value count;
+};
+
+/// Returns the data pointer and element count of the memref `ref`, whose
+/// lowered descriptor is `adaptedRef`. Check `ref` with checkMPIBuffer first.
+static MPIBuffer getMPIBuffer(Location loc, ConversionPatternRewriter &rewriter,
+                              const LLVMTypeConverter &converter, Value ref,
+                              Value adaptedRef) {
+  // GEP needs an LLVM-compatible element type. index and signed or unsigned
+  // integers are not, so step over the converted type.
+  Type llvmElemType =
+      converter.convertType(cast<MemRefType>(ref.getType()).getElementType());
+  auto [ptr, count] = getRawPtrAndSize(loc, rewriter, adaptedRef, llvmElemType);
+  return {ptr, count};
+}
+
+/// How the element counts of a collective's send and receive buffers relate.
+enum class CountRelation {
+  /// One count for both buffers (allreduce).
+  Equal,
+  /// The receive buffer holds one send buffer per process (allgather).
+  RecvHoldsBlocks,
+  /// The send buffer holds one receive buffer per process
+  /// (reduce_scatter_block).
+  SendHoldsBlocks,
+};
+
+/// Checks the send and receive buffers of a collective and returns their common
+/// transfer type. Both must pass checkMPIBuffer and have one element type.
+/// Unless `allowSameBuffer`, they must not be the same memref, since MPI
+/// forbids aliased buffers; aliasing through distinct views is not detected.
+/// With static shapes, their element counts must relate as `relation` says. The
+/// number of processes is known only at run time, so for the block relations
+/// this checks that one count divides the other, not the exact ratio.
+static FailureOr<Type>
+checkCollectiveBuffers(Operation *op, Value sendbuf, Value recvbuf,
+                       CountRelation relation, bool allowSameBuffer,
+                       const LLVMTypeConverter &converter) {
+  auto sendType = cast<MemRefType>(sendbuf.getType());
+  auto recvType = cast<MemRefType>(recvbuf.getType());
+  if (sendType.getElementType() != recvType.getElementType())
+    return op->emitError("send and receive buffers differ in element type (")
+           << sendType.getElementType() << ", " << recvType.getElementType()
+           << ") in MPI lowering";
+  FailureOr<Type> transferType = checkMPIBuffer(op, sendType, converter);
+  if (failed(transferType) || failed(checkMPIBuffer(op, recvType, converter)))
+    return failure();
+  if (sendbuf == recvbuf && !allowSameBuffer)
+    return op->emitError("send and receive buffers are the same memref, which "
+                         "MPI does not allow for this operation");
+  if (!sendType.hasStaticShape() || !recvType.hasStaticShape())
+    return transferType;
+
+  int64_t sendCount = sendType.getNumElements();
+  int64_t recvCount = recvType.getNumElements();
+  switch (relation) {
+  case CountRelation::Equal:
+    if (sendCount != recvCount)
+      return op->emitError("send and receive buffers differ in element count (")
+             << sendCount << ", " << recvCount << ") in MPI lowering";
+    break;
+  case CountRelation::RecvHoldsBlocks:
+    if (sendCount != 0 && recvCount % sendCount != 0)
+      return op->emitError("receive buffer (")
+             << recvCount << " elements) cannot hold one send buffer ("
+             << sendCount << " elements) per process in MPI lowering";
+    break;
+  case CountRelation::SendHoldsBlocks:
+    if (recvCount != 0 && sendCount % recvCount != 0)
+      return op->emitError("send buffer (")
+             << sendCount << " elements) cannot hold one receive buffer ("
+             << recvCount << " elements) per process in MPI lowering";
+    break;
+  }
+  return transferType;
+}
+
+//===----------------------------------------------------------------------===//
 // SendOpLowering
 //===----------------------------------------------------------------------===//
 
@@ -762,45 +908,24 @@ struct SendOpLowering : public ConvertOpToLLVMPattern<mpi::SendOp> {
   LogicalResult
   matchAndRewrite(mpi::SendOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // get some helper vars
-    Location loc = op.getLoc();
-    MLIRContext *context = rewriter.getContext();
-    Type i32 = rewriter.getI32Type();
-    Type elemType = op.getRef().getType().getElementType();
-
-    // ptrType `!llvm.ptr`
-    Type ptrType = LLVM::LLVMPointerType::get(context);
-
-    // grab a reference to the global module op:
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-
-    // get MPI_COMM_WORLD, dataType and pointer
-    if (failed(checkContiguousMemRef(op, op.getRef().getType())))
+    FailureOr<Type> transferType =
+        checkMPIBuffer(op, op.getRef().getType(), *getTypeConverter());
+    if (failed(transferType))
       return failure();
-    auto [dataPtr, size] =
-        getRawPtrAndSize(loc, rewriter, adaptor.getRef(), elemType);
+
+    Location loc = op.getLoc();
+    auto moduleOp = op->getParentOfType<ModuleOp>();
     auto mpiTraits = MPIImplTraits::get(moduleOp);
-    Value dataType = mpiTraits->getDataType(loc, rewriter, elemType);
+    MPIBuffer buf = getMPIBuffer(loc, rewriter, *getTypeConverter(),
+                                 op.getRef(), adaptor.getRef());
+    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
 
-    // LLVM Function type representing `i32 MPI_send(data, count, datatype, dst,
-    // tag, comm)`
-    auto funcType = LLVM::LLVMFunctionType::get(
-        i32, {ptrType, i32, dataType.getType(), i32, i32, comm.getType()});
-    // get or create function declaration:
-    LLVM::LLVMFuncOp funcDecl =
-        getOrDefineFunction(moduleOp, loc, rewriter, "MPI_Send", funcType);
-
-    // replace op with function call
-    auto funcCall = rewriter.create<LLVM::CallOp>(
-        loc, funcDecl,
-        ValueRange{dataPtr, size, dataType, adaptor.getDest(), adaptor.getTag(),
-                   comm});
-    if (op.getRetval())
-      rewriter.replaceOp(op, funcCall.getResult());
-    else
-      rewriter.eraseOp(op);
-
+    // int MPI_Send(const void *buf, int count, MPI_Datatype datatype, int dest,
+    //              int tag, MPI_Comm comm)
+    replaceWithMPICall(op, rewriter, "MPI_Send",
+                       {buf.ptr, buf.count, dataType, adaptor.getDest(),
+                        adaptor.getTag(), comm});
     return success();
   }
 };
@@ -815,51 +940,26 @@ struct RecvOpLowering : public ConvertOpToLLVMPattern<mpi::RecvOp> {
   LogicalResult
   matchAndRewrite(mpi::RecvOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // get some helper vars
-    Location loc = op.getLoc();
-    MLIRContext *context = rewriter.getContext();
-    Type i32 = rewriter.getI32Type();
-    Type i64 = rewriter.getI64Type();
-    Type elemType = op.getRef().getType().getElementType();
-
-    // ptrType `!llvm.ptr`
-    Type ptrType = LLVM::LLVMPointerType::get(context);
-
-    // grab a reference to the global module op:
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-
-    // get MPI_COMM_WORLD, dataType, status_ignore and pointer
-    if (failed(checkContiguousMemRef(op, op.getRef().getType())))
+    FailureOr<Type> transferType =
+        checkMPIBuffer(op, op.getRef().getType(), *getTypeConverter());
+    if (failed(transferType))
       return failure();
-    auto [dataPtr, size] =
-        getRawPtrAndSize(loc, rewriter, adaptor.getRef(), elemType);
+
+    Location loc = op.getLoc();
+    auto moduleOp = op->getParentOfType<ModuleOp>();
     auto mpiTraits = MPIImplTraits::get(moduleOp);
-    Value dataType = mpiTraits->getDataType(loc, rewriter, elemType);
+    MPIBuffer buf = getMPIBuffer(loc, rewriter, *getTypeConverter(),
+                                 op.getRef(), adaptor.getRef());
+    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
-    Value statusIgnore = rewriter.create<LLVM::ConstantOp>(
-        loc, i64, mpiTraits->getStatusIgnore());
-    statusIgnore =
-        rewriter.create<LLVM::IntToPtrOp>(loc, ptrType, statusIgnore);
+    Value statusIgnore =
+        createPtrConstant(loc, rewriter, mpiTraits->getStatusIgnore());
 
-    // LLVM Function type representing `i32 MPI_Recv(data, count, datatype, dst,
-    // tag, comm)`
-    auto funcType =
-        LLVM::LLVMFunctionType::get(i32, {ptrType, i32, dataType.getType(), i32,
-                                          i32, comm.getType(), ptrType});
-    // get or create function declaration:
-    LLVM::LLVMFuncOp funcDecl =
-        getOrDefineFunction(moduleOp, loc, rewriter, "MPI_Recv", funcType);
-
-    // replace op with function call
-    auto funcCall = rewriter.create<LLVM::CallOp>(
-        loc, funcDecl,
-        ValueRange{dataPtr, size, dataType, adaptor.getSource(),
-                   adaptor.getTag(), comm, statusIgnore});
-    if (op.getRetval())
-      rewriter.replaceOp(op, funcCall.getResult());
-    else
-      rewriter.eraseOp(op);
-
+    // int MPI_Recv(void *buf, int count, MPI_Datatype datatype, int source,
+    //              int tag, MPI_Comm comm, MPI_Status *status)
+    replaceWithMPICall(op, rewriter, "MPI_Recv",
+                       {buf.ptr, buf.count, dataType, adaptor.getSource(),
+                        adaptor.getTag(), comm, statusIgnore});
     return success();
   }
 };
@@ -874,54 +974,111 @@ struct AllReduceOpLowering : public ConvertOpToLLVMPattern<mpi::AllReduceOp> {
   LogicalResult
   matchAndRewrite(mpi::AllReduceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    MLIRContext *context = rewriter.getContext();
-    Type i32 = rewriter.getI32Type();
-    Type i64 = rewriter.getI64Type();
-    Type elemType = op.getSendbuf().getType().getElementType();
+    // The same memref as both buffers becomes an in-place reduction.
+    bool inPlace = op.getSendbuf() == op.getRecvbuf();
+    FailureOr<Type> transferType = checkCollectiveBuffers(
+        op, op.getSendbuf(), op.getRecvbuf(), CountRelation::Equal,
+        /*allowSameBuffer=*/true, *getTypeConverter());
+    if (failed(transferType) ||
+        failed(checkReduction(op, op.getSendbuf().getType().getElementType(),
+                              op.getOp())))
+      return failure();
 
-    // ptrType `!llvm.ptr`
-    Type ptrType = LLVM::LLVMPointerType::get(context);
+    Location loc = op.getLoc();
     auto moduleOp = op->getParentOfType<ModuleOp>();
     auto mpiTraits = MPIImplTraits::get(moduleOp);
-    if (failed(checkContiguousMemRef(op, op.getSendbuf().getType())) ||
-        failed(checkContiguousMemRef(op, op.getRecvbuf().getType())))
-      return failure();
-    auto [sendPtr, sendSize] =
-        getRawPtrAndSize(loc, rewriter, adaptor.getSendbuf(), elemType);
-    auto [recvPtr, recvSize] =
-        getRawPtrAndSize(loc, rewriter, adaptor.getRecvbuf(), elemType);
-
-    // If input and output are the same, request in-place operation.
-    if (adaptor.getSendbuf() == adaptor.getRecvbuf()) {
-      sendPtr = rewriter.create<LLVM::ConstantOp>(
-          loc, i64, reinterpret_cast<int64_t>(mpiTraits->getInPlace()));
-      sendPtr = rewriter.create<LLVM::IntToPtrOp>(loc, ptrType, sendPtr);
-    }
-
-    Value dataType = mpiTraits->getDataType(loc, rewriter, elemType);
+    MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(),
+                                  op.getSendbuf(), adaptor.getSendbuf());
+    MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(),
+                                  op.getRecvbuf(), adaptor.getRecvbuf());
+    Value sendPtr = send.ptr;
+    if (inPlace)
+      sendPtr = createPtrConstant(
+          loc, rewriter, reinterpret_cast<intptr_t>(mpiTraits->getInPlace()));
+    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value mpiOp = mpiTraits->getMPIOp(loc, rewriter, op.getOp());
-    Value commWorld = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
 
-    // 'int MPI_Allreduce(const void *sendbuf, void *recvbuf, int count,
-    //                    MPI_Datatype datatype, MPI_Op op, MPI_Comm comm)'
-    auto funcType = LLVM::LLVMFunctionType::get(
-        i32, {ptrType, ptrType, i32, dataType.getType(), mpiOp.getType(),
-              commWorld.getType()});
-    // get or create function declaration:
-    LLVM::LLVMFuncOp funcDecl =
-        getOrDefineFunction(moduleOp, loc, rewriter, "MPI_Allreduce", funcType);
+    // int MPI_Allreduce(const void *sendbuf, void *recvbuf, int count,
+    //                   MPI_Datatype datatype, MPI_Op op, MPI_Comm comm)
+    replaceWithMPICall(op, rewriter, "MPI_Allreduce",
+                       {sendPtr, recv.ptr, send.count, dataType, mpiOp, comm});
+    return success();
+  }
+};
 
-    // replace op with function call
-    auto funcCall = rewriter.create<LLVM::CallOp>(
-        loc, funcDecl,
-        ValueRange{sendPtr, recvPtr, sendSize, dataType, mpiOp, commWorld});
+//===----------------------------------------------------------------------===//
+// AllGatherOpLowering
+//===----------------------------------------------------------------------===//
 
-    if (op.getRetval())
-      rewriter.replaceOp(op, funcCall.getResult());
-    else
-      rewriter.eraseOp(op);
+struct AllGatherOpLowering : public ConvertOpToLLVMPattern<mpi::AllGatherOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
+  LogicalResult
+  matchAndRewrite(mpi::AllGatherOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    FailureOr<Type> transferType = checkCollectiveBuffers(
+        op, op.getSendbuf(), op.getRecvbuf(), CountRelation::RecvHoldsBlocks,
+        /*allowSameBuffer=*/false, *getTypeConverter());
+    if (failed(transferType))
+      return failure();
+
+    Location loc = op.getLoc();
+    auto moduleOp = op->getParentOfType<ModuleOp>();
+    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(),
+                                  op.getSendbuf(), adaptor.getSendbuf());
+    MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(),
+                                  op.getRecvbuf(), adaptor.getRecvbuf());
+    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
+    Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+
+    // int MPI_Allgather(const void *sendbuf, int sendcount,
+    //                   MPI_Datatype sendtype, void *recvbuf, int recvcount,
+    //                   MPI_Datatype recvtype, MPI_Comm comm)
+    // recvcount is the count received from each process: the send count.
+    replaceWithMPICall(
+        op, rewriter, "MPI_Allgather",
+        {send.ptr, send.count, dataType, recv.ptr, send.count, dataType, comm});
+    return success();
+  }
+};
+
+//===----------------------------------------------------------------------===//
+// ReduceScatterBlockOpLowering
+//===----------------------------------------------------------------------===//
+
+struct ReduceScatterBlockOpLowering
+    : public ConvertOpToLLVMPattern<mpi::ReduceScatterBlockOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(mpi::ReduceScatterBlockOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    FailureOr<Type> transferType = checkCollectiveBuffers(
+        op, op.getSendbuf(), op.getRecvbuf(), CountRelation::SendHoldsBlocks,
+        /*allowSameBuffer=*/false, *getTypeConverter());
+    if (failed(transferType) ||
+        failed(checkReduction(op, op.getSendbuf().getType().getElementType(),
+                              op.getOp())))
+      return failure();
+
+    Location loc = op.getLoc();
+    auto moduleOp = op->getParentOfType<ModuleOp>();
+    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(),
+                                  op.getSendbuf(), adaptor.getSendbuf());
+    MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(),
+                                  op.getRecvbuf(), adaptor.getRecvbuf());
+    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
+    Value mpiOp = mpiTraits->getMPIOp(loc, rewriter, op.getOp());
+    Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+
+    // int MPI_Reduce_scatter_block(const void *sendbuf, void *recvbuf,
+    //                              int recvcount, MPI_Datatype datatype,
+    //                              MPI_Op op, MPI_Comm comm)
+    replaceWithMPICall(op, rewriter, "MPI_Reduce_scatter_block",
+                       {send.ptr, recv.ptr, recv.count, dataType, mpiOp, comm});
     return success();
   }
 };
@@ -951,7 +1108,7 @@ struct FuncToLLVMDialectInterface : public ConvertToLLVMPatternInterface {
 void mpi::populateMPIToLLVMConversionPatterns(LLVMTypeConverter &converter,
                                               RewritePatternSet &patterns) {
   // Using i64 as a portable, intermediate type for !mpi.comm.
-  // It would be nicer to somehow get the right type directly, but TLDI is not
+  // It would be nicer to somehow get the right type directly, but DLTI is not
   // available here.
   converter.addConversion([](mpi::CommType type) {
     return IntegerType::get(type.getContext(), 64);
@@ -959,7 +1116,8 @@ void mpi::populateMPIToLLVMConversionPatterns(LLVMTypeConverter &converter,
   patterns
       .add<CommRankOpLowering, CommSplitOpLowering, CommWorldOpLowering,
            FinalizeOpLowering, InitOpLowering, SendOpLowering, RecvOpLowering,
-           AllReduceOpLowering, CommSizeOpLowering, BarrierOpLowering>(
+           AllReduceOpLowering, AllGatherOpLowering,
+           ReduceScatterBlockOpLowering, CommSizeOpLowering, BarrierOpLowering>(
           converter);
 }
 
