@@ -1,3 +1,4 @@
+#pragma once
 #include "mlir/Pass/PassManager.h"
 #include "mlir/IR/PatternMatch.h"
 
@@ -24,6 +25,8 @@
 
 #include "mlir/Conversion/Passes.h"
 
+#include "analysis/arrayPartitionAnalysis.h"
+#include "analysis/insoutAnalysis.h"
 #include "analysis/polyhedralAnalysis.h"
 
 #include <string>
@@ -172,7 +175,7 @@ struct ConvertAffineToDhirPass
 
   void runOnOperation() override {
     mlir::MLIRContext *context = &getContext();
-    auto *module = getOperation();
+    ModuleOp module = getOperation();
     mlir::OpBuilder builder(context);
 
     llvm::SmallVector<mlir::Operation *, 4> toReplicateVector;

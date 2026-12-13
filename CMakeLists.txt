@@ -39,7 +39,6 @@ include_directories(${MLIR_INCLUDE_DIRS})
 link_directories(${LLVM_BUILD_LIBRARY_DIR})
 add_definitions(${LLVM_DEFINITIONS})
 
-get_property(dialect_libs GLOBAL PROPERTY MLIR_DIALECT_LIBS)
 get_property(extension_libs GLOBAL PROPERTY MLIR_EXTENSION_LIBS)
 
 # add_compile_options(-fsanitize=address)
@@ -92,22 +91,23 @@ target_include_directories(MPIToLLVMConversion
 
 
 # Add executable and link it with the parser library
-add_llvm_executable(dhir-opt main.cc libs/dhirDialect.cc libs/dhirOps.cc libs/utils.cc DEPENDS MLIRDhirDialectIncGen)
-target_link_libraries(dhir-opt 
-
-PRIVATE
-        ${dialect_libs}
-        #MLIRMPIToLLVM
-        MPIToLLVMConversion
-        MLIRSCFToOpenMP
-        MLIRAnalysis
-        MLIRIR
-        MLIRParser
-        MLIRSupport
-        MLIRMPIDialect
-        MLIROpenMPToLLVM
-        MLIRSCFToGPU
-        MLIRGPUToLLVMIRTranslation
-        MLIRBuiltinToLLVMIRTranslation 
-        MLIRLLVMToLLVMIRTranslation
-    )
+add_llvm_executable(dhir-opt main.cc conversions/topology.cc libs/dhirDialect.cc libs/dhirOps.cc libs/registration.cc libs/utils.cc DEPENDS MLIRDhirDialectIncGen)
+# DHIR's MPIToLLVMConversion defines mpi::populateMPIToLLVMConversionPatterns
+# and mpi::registerConvertMPIToLLVMInterface, as upstream's MLIRMPIToLLVM (which
+# MLIRRegisterAllPasses pulls in) does. With static archives, listing it first
+# makes the linker take these from DHIR's library; if anything ever needs
+# another symbol of upstream's object file, the link fails with duplicate
+# symbols rather than silently picking one.
+# MLIRRegisterAllDialects and MLIRRegisterAllPasses bring in every dialect and
+# conversion library, and MLIROptLib the parser and pass manager.
+target_link_libraries(dhir-opt
+  PRIVATE
+    MPIToLLVMConversion
+    ${extension_libs}
+    MLIRRegisterAllDialects
+    MLIRRegisterAllPasses
+    MLIROptLib
+    MLIRGPUToLLVMIRTranslation
+    MLIRBuiltinToLLVMIRTranslation
+    MLIRLLVMToLLVMIRTranslation
+)

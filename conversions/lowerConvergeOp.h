@@ -1,3 +1,4 @@
+#pragma once
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Conversion/Passes.h"
@@ -120,7 +121,7 @@ struct LowerConvergeOpPass
 
   void runOnOperation() override {
     mlir::MLIRContext *context = &getContext();
-    auto *module = getOperation();
+    ModuleOp module = getOperation();
 
     ConversionTarget targetReplicateOp(getContext());
     targetReplicateOp.addLegalDialect<mlir::arith::ArithDialect>();

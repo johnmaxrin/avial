@@ -143,10 +143,8 @@ struct ConvertLinalgToDhirPass
     Operation *module = getOperation();
 
     auto devicesOr = getTargetDevices(module);
-    if (failed(devicesOr) || devicesOr->empty()) {
-      module->emitError("linalg-to-dhir: no target devices found");
+    if (failed(devicesOr))
       return signalPassFailure();
-    }
 
     SmallVector<linalg::LinalgOp> ops;
     module->walk([&](linalg::LinalgOp op) { ops.push_back(op); });

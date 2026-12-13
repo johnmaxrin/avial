@@ -1,6 +1,7 @@
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
 #include "includes/dhirTypes.h"
+#include "includes/utils.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Builders.h"
@@ -33,6 +34,19 @@ void DhirDialect::initialize() {
 #define GET_OP_LIST
 #include "dialect/Ops.cpp.inc"
       >();
+}
+
+LogicalResult DhirDialect::verifyOperationAttribute(Operation *op,
+                                                    NamedAttribute attr) {
+  if (attr.getName() != kTargetDevicesAttrName)
+    return success();
+  // Reported at the op's location: Operation::emitError would print the whole
+  // module.
+  if (!isa<ModuleOp>(op))
+    return emitError(op->getLoc())
+           << "'" << kTargetDevicesAttrName << "' belongs on a builtin.module";
+  return verifyTargetDevices(attr.getValue(),
+                             [&] { return emitError(op->getLoc()); });
 }
 
 } // namespace dhir
