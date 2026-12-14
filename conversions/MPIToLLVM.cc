@@ -854,7 +854,8 @@ enum class CountRelation {
 /// forbids aliased buffers; aliasing through distinct views is not detected.
 /// With static shapes, their element counts must relate as `relation` says. The
 /// number of processes is known only at run time, so for the block relations
-/// this checks that one count divides the other, not the exact ratio.
+/// this checks that the whole buffer is a multiple of the block, and
+/// emitCountCheck checks the exact count when the program runs.
 static FailureOr<Type>
 checkCollectiveBuffers(Operation *op, Value sendbuf, Value recvbuf,
                        CountRelation relation, bool allowSameBuffer,
@@ -876,6 +877,9 @@ checkCollectiveBuffers(Operation *op, Value sendbuf, Value recvbuf,
 
   int64_t sendCount = sendType.getNumElements();
   int64_t recvCount = recvType.getNumElements();
+  auto isMultiple = [](int64_t whole, int64_t block) {
+    return block == 0 ? whole == 0 : whole % block == 0;
+  };
   switch (relation) {
   case CountRelation::Equal:
     if (sendCount != recvCount)
@@ -883,19 +887,134 @@ checkCollectiveBuffers(Operation *op, Value sendbuf, Value recvbuf,
              << sendCount << ", " << recvCount << ") in MPI lowering";
     break;
   case CountRelation::RecvHoldsBlocks:
-    if (sendCount != 0 && recvCount % sendCount != 0)
+    if (!isMultiple(recvCount, sendCount))
       return op->emitError("receive buffer (")
-             << recvCount << " elements) cannot hold one send buffer ("
-             << sendCount << " elements) per process in MPI lowering";
+             << recvCount << " elements) is not a multiple of the send buffer ("
+             << sendCount << " elements) in MPI lowering";
     break;
   case CountRelation::SendHoldsBlocks:
-    if (recvCount != 0 && sendCount % recvCount != 0)
+    if (!isMultiple(sendCount, recvCount))
       return op->emitError("send buffer (")
-             << sendCount << " elements) cannot hold one receive buffer ("
-             << recvCount << " elements) per process in MPI lowering";
+             << sendCount
+             << " elements) is not a multiple of the receive buffer ("
+             << recvCount << " elements) in MPI lowering";
     break;
   }
   return transferType;
+}
+
+//===----------------------------------------------------------------------===//
+// Run-time count checks
+//===----------------------------------------------------------------------===//
+
+/// Returns the address of the NUL-terminated string constant `value`, defined
+/// once in the module as the internal global `name`.
+static Value getStringConstant(Location loc,
+                               ConversionPatternRewriter &rewriter,
+                               ModuleOp moduleOp, StringRef name,
+                               StringRef value) {
+  std::string data = (value + Twine('\0')).str();
+  auto type = LLVM::LLVMArrayType::get(rewriter.getI8Type(), data.size());
+  getOrDefineGlobal<LLVM::GlobalOp>(moduleOp, loc, rewriter, name, type,
+                                    /*isConstant=*/true,
+                                    LLVM::Linkage::Internal, name,
+                                    rewriter.getStringAttr(data));
+  MLIRContext *ctx = rewriter.getContext();
+  return rewriter.create<LLVM::AddressOfOp>(
+      loc, LLVM::LLVMPointerType::get(ctx), SymbolRefAttr::get(ctx, name));
+}
+
+static constexpr StringLiteral kCountCheckName = "__dhir_mpi_check_count";
+
+/// Returns the module's internal function
+///   void __dhir_mpi_check_count(MPI_Comm comm, const char *what,
+///                               int64_t actual, int64_t base, bool perProcess)
+/// defining it on first use. Unless `actual` equals `base` (times the size of
+/// `comm` if `perProcess`), it prints `what` and both counts to stderr and
+/// calls MPI_Abort. Keeping the branch in a function leaves the caller
+/// straight-line wherever the MPI op sits, and keeps the MPI_Comm_size
+/// out-parameter in a frame of its own, not in a loop body that calls it.
+static LLVM::LLVMFuncOp
+getOrDefineCountCheck(ModuleOp moduleOp, Location loc,
+                      ConversionPatternRewriter &rewriter, Type commType) {
+  if (auto func = moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(kCountCheckName))
+    return func;
+  MLIRContext *ctx = rewriter.getContext();
+  Type i1 = rewriter.getI1Type();
+  Type i32 = rewriter.getI32Type();
+  Type i64 = rewriter.getI64Type();
+  Type ptrType = LLVM::LLVMPointerType::get(ctx);
+  LLVM::LLVMFuncOp commSizeDecl = getOrDefineFunction(
+      moduleOp, loc, rewriter, "MPI_Comm_size",
+      LLVM::LLVMFunctionType::get(i32, {commType, ptrType}));
+  LLVM::LLVMFuncOp abortDecl =
+      getOrDefineFunction(moduleOp, loc, rewriter, "MPI_Abort",
+                          LLVM::LLVMFunctionType::get(i32, {commType, i32}));
+  LLVM::LLVMFuncOp dprintfDecl = getOrDefineFunction(
+      moduleOp, loc, rewriter, "dprintf",
+      LLVM::LLVMFunctionType::get(i32, {i32, ptrType}, /*isVarArg=*/true));
+
+  ConversionPatternRewriter::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointToStart(moduleOp.getBody());
+  SmallVector<Type> argTypes = {commType, ptrType, i64, i64, i1};
+  auto func = rewriter.create<LLVM::LLVMFuncOp>(
+      loc, kCountCheckName,
+      LLVM::LLVMFunctionType::get(LLVM::LLVMVoidType::get(ctx), argTypes),
+      LLVM::Linkage::Internal);
+  Region &body = func.getBody();
+  Block *entry = rewriter.createBlock(&body, body.end(), argTypes,
+                                      SmallVector<Location>(5, loc));
+  Block *mismatch = rewriter.createBlock(&body, body.end());
+  Block *match = rewriter.createBlock(&body, body.end());
+  Value comm = entry->getArgument(0), what = entry->getArgument(1),
+        actual = entry->getArgument(2), base = entry->getArgument(3),
+        perProcess = entry->getArgument(4);
+
+  rewriter.setInsertionPointToEnd(entry);
+  Value one = rewriter.create<LLVM::ConstantOp>(loc, i32, 1);
+  Value sizePtr = rewriter.create<LLVM::AllocaOp>(loc, ptrType, i32, one);
+  rewriter.create<LLVM::CallOp>(loc, commSizeDecl, ValueRange{comm, sizePtr});
+  Value size = rewriter.create<LLVM::SExtOp>(
+      loc, i64, rewriter.create<LLVM::LoadOp>(loc, i32, sizePtr));
+  Value factor = rewriter.create<LLVM::SelectOp>(
+      loc, perProcess, size, rewriter.create<LLVM::ConstantOp>(loc, i64, 1));
+  Value expected = rewriter.create<LLVM::MulOp>(loc, base, factor);
+  Value matches = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::eq,
+                                                actual, expected);
+  rewriter.create<LLVM::CondBrOp>(loc, matches, match, mismatch);
+
+  rewriter.setInsertionPointToEnd(match);
+  rewriter.create<LLVM::ReturnOp>(loc, ValueRange{});
+
+  rewriter.setInsertionPointToEnd(mismatch);
+  Value stderrFd = rewriter.create<LLVM::ConstantOp>(loc, i32, 2);
+  Value format =
+      getStringConstant(loc, rewriter, moduleOp, "__dhir_mpi_count_format",
+                        "error: %s: %lld elements, expected %lld\n");
+  rewriter.create<LLVM::CallOp>(
+      loc, dprintfDecl, ValueRange{stderrFd, format, what, actual, expected});
+  rewriter.create<LLVM::CallOp>(loc, abortDecl, ValueRange{comm, one});
+  rewriter.create<LLVM::UnreachableOp>(loc);
+  return func;
+}
+
+/// Emits a call that aborts the job unless the i32 count `actual` equals the
+/// i32 count `base`, times the size of `comm` if `perProcess`. `what`, stored
+/// as the global `whatName`, states the rule in the error message.
+static void emitCountCheck(Location loc, ConversionPatternRewriter &rewriter,
+                           ModuleOp moduleOp, Value comm, StringRef whatName,
+                           StringRef what, Value actual, Value base,
+                           bool perProcess) {
+  LLVM::LLVMFuncOp check =
+      getOrDefineCountCheck(moduleOp, loc, rewriter, comm.getType());
+  Type i64 = rewriter.getI64Type();
+  Value whatPtr = getStringConstant(loc, rewriter, moduleOp, whatName, what);
+  Value actual64 = rewriter.create<LLVM::SExtOp>(loc, i64, actual);
+  Value base64 = rewriter.create<LLVM::SExtOp>(loc, i64, base);
+  Value perProcessFlag =
+      rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI1Type(), perProcess);
+  rewriter.create<LLVM::CallOp>(
+      loc, check, ValueRange{comm, whatPtr, actual64, base64, perProcessFlag});
 }
 
 //===----------------------------------------------------------------------===//
@@ -998,6 +1117,13 @@ struct AllReduceOpLowering : public ConvertOpToLLVMPattern<mpi::AllReduceOp> {
     Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value mpiOp = mpiTraits->getMPIOp(loc, rewriter, op.getOp());
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    // MPI writes the send count into recvbuf; static shapes were checked above.
+    if (!inPlace && !(op.getSendbuf().getType().hasStaticShape() &&
+                      op.getRecvbuf().getType().hasStaticShape()))
+      emitCountCheck(loc, rewriter, moduleOp, comm, "__dhir_mpi_allreduce_what",
+                     "mpi.allreduce receive buffer must have as many elements "
+                     "as the send buffer",
+                     recv.count, send.count, /*perProcess=*/false);
 
     // int MPI_Allreduce(const void *sendbuf, void *recvbuf, int count,
     //                   MPI_Datatype datatype, MPI_Op op, MPI_Comm comm)
@@ -1032,6 +1158,10 @@ struct AllGatherOpLowering : public ConvertOpToLLVMPattern<mpi::AllGatherOp> {
                                   op.getRecvbuf(), adaptor.getRecvbuf());
     Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    emitCountCheck(loc, rewriter, moduleOp, comm, "__dhir_mpi_allgather_what",
+                   "mpi.allgather receive buffer must hold one send buffer per "
+                   "process",
+                   recv.count, send.count, /*perProcess=*/true);
 
     // int MPI_Allgather(const void *sendbuf, int sendcount,
     //                   MPI_Datatype sendtype, void *recvbuf, int recvcount,
@@ -1073,6 +1203,11 @@ struct ReduceScatterBlockOpLowering
     Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value mpiOp = mpiTraits->getMPIOp(loc, rewriter, op.getOp());
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    emitCountCheck(loc, rewriter, moduleOp, comm,
+                   "__dhir_mpi_reduce_scatter_block_what",
+                   "mpi.reduce_scatter_block send buffer must hold one receive "
+                   "buffer per process",
+                   send.count, recv.count, /*perProcess=*/true);
 
     // int MPI_Reduce_scatter_block(const void *sendbuf, void *recvbuf,
     //                              int recvcount, MPI_Datatype datatype,

@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Usage: build_and_run_mpi.sh kernel.mlir --driver driver.c [--np N] [--config path.json] [-- driver-args...]
+# Usage: build_and_run_mpi.sh kernel.mlir --driver driver.c [--np N] [--config path.json] [--expect-fail]
+#                             [-- driver-args...]
+# --expect-fail: the program must build, then fail when run (e.g. a run-time check aborts). The script succeeds
+# only if it does; output is passed through for FileCheck.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/env.sh"
 
 mlir=$(realpath "$1"); shift
-driver=""; np=4; cfg=""
+driver=""; np=4; cfg=""; expect_fail=0
 while [[ $# -gt 0 ]]; do
   case $1 in
     --driver) driver=$(realpath "$2"); shift 2;;
     --np) np=$2; shift 2;;
     --config) cfg=$(realpath "$2"); shift 2;;
+    --expect-fail) expect_fail=1; shift;;
     --) shift; break;;
     *) die "unknown arg $1";;
   esac
@@ -28,4 +32,10 @@ bash "$here/lower_linalg_to_llvmir.sh" "$mlir" "$DHIR_WORK/kernel.ll"
 "$MPICXX" -g "$DHIR_WORK/driver.o" "$DHIR_WORK/kernel.ll" "${ld_flags[@]}" -o "$DHIR_WORK/prog"
 
 cd "$DHIR_WORK"
+if [[ $expect_fail == 1 ]]; then
+  if "$MPIRUN" "${mpirun_flags[@]}" -np "$np" "$DHIR_WORK/prog" "$@"; then
+    die "expected the program to fail, but it succeeded"
+  fi
+  exit 0
+fi
 "$MPIRUN" "${mpirun_flags[@]}" -np "$np" "$DHIR_WORK/prog" "$@"
