@@ -18,6 +18,7 @@
 // RUN: sed 's|//MIXEDAR//||' %s | not %dhir_opt /dev/stdin %config_4_cpu --mpi-impl=openmpi --lower-to-llvm 2>&1 | FileCheck %s --check-prefix=MIXEDAR
 // RUN: sed 's|//ARCOUNT//||' %s | not %dhir_opt /dev/stdin %config_4_cpu --mpi-impl=openmpi --lower-to-llvm 2>&1 | FileCheck %s --check-prefix=ARCOUNT
 // RUN: sed 's|//AGCOUNT//||' %s | not %dhir_opt /dev/stdin %config_4_cpu --mpi-impl=openmpi --lower-to-llvm 2>&1 | FileCheck %s --check-prefix=AGCOUNT
+// RUN: sed 's|//AGZERO//||' %s | not %dhir_opt /dev/stdin %config_4_cpu --mpi-impl=openmpi --lower-to-llvm 2>&1 | FileCheck %s --check-prefix=AGZERO
 // RUN: sed 's|//RSBCOUNT//||' %s | not %dhir_opt /dev/stdin %config_4_cpu --mpi-impl=openmpi --lower-to-llvm 2>&1 | FileCheck %s --check-prefix=RSBCOUNT
 // RUN: sed 's|//AGALIAS//||' %s | not %dhir_opt /dev/stdin %config_4_cpu --mpi-impl=openmpi --lower-to-llvm 2>&1 | FileCheck %s --check-prefix=AGALIAS
 // RUN: sed 's|//RSBALIAS//||' %s | not %dhir_opt /dev/stdin %config_4_cpu --mpi-impl=openmpi --lower-to-llvm 2>&1 | FileCheck %s --check-prefix=RSBALIAS
@@ -131,14 +132,22 @@ func.func @short_reduce(%send: memref<8xf32>, %recv: memref<4xf32>) {
   return
 }
 
-// AGCOUNT: error: receive buffer (3 elements) cannot hold one send buffer (2 elements) per process in MPI lowering
+// Static lengths must be multiples; the exact ratio, the process count, is checked when the program runs.
+// AGCOUNT: error: receive buffer (3 elements) is not a multiple of the send buffer (2 elements) in MPI lowering
 func.func @ragged_gather(%send: memref<2xf32>, %recv: memref<3xf32>) {
   %comm = mpi.comm_world : !mpi.comm
   //AGCOUNT// mpi.allgather(%send, %recv, %comm) : memref<2xf32>, memref<3xf32>
   return
 }
 
-// RSBCOUNT: error: send buffer (3 elements) cannot hold one receive buffer (2 elements) per process in MPI lowering
+// AGZERO: error: receive buffer (4 elements) is not a multiple of the send buffer (0 elements) in MPI lowering
+func.func @empty_gather(%send: memref<0xf32>, %recv: memref<4xf32>) {
+  %comm = mpi.comm_world : !mpi.comm
+  //AGZERO// mpi.allgather(%send, %recv, %comm) : memref<0xf32>, memref<4xf32>
+  return
+}
+
+// RSBCOUNT: error: send buffer (3 elements) is not a multiple of the receive buffer (2 elements) in MPI lowering
 func.func @ragged_reduce_scatter(%send: memref<3xf32>, %recv: memref<2xf32>) {
   %comm = mpi.comm_world : !mpi.comm
   //RSBCOUNT// mpi.reduce_scatter_block(%send, %recv, MPI_SUM, %comm) : memref<3xf32>, memref<2xf32>

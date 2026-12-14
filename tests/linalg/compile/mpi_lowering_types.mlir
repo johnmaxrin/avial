@@ -4,6 +4,7 @@
 // and every legal reduction, use each implementation's real handles and symbols.
 // RUN: %dhir_opt %s %config_4_cpu --mpi-impl=openmpi --lower-to-llvm | FileCheck %s --check-prefix=OMPI
 // RUN: %dhir_opt %s %config_4_cpu --mpi-impl=mpich --lower-to-llvm | FileCheck %s --check-prefix=MPICH
+// RUN: %dhir_opt %s %config_4_cpu --mpi-impl=openmpi --lower-to-llvm | FileCheck %s --check-prefix=HELPER
 
 // Open MPI exports its predefined handles as globals: datatypes ompi_mpi_<type>, ops ompi_mpi_op_<op>.
 // OMPI-DAG: llvm.mlir.global external @ompi_mpi_uint8_t()
@@ -176,5 +177,53 @@ func.func @reduction_ops(%a: memref<4xi32>, %b: memref<4xi32>, %d: memref<4xf64>
   mpi.allreduce(%a, %b, MPI_LXOR, %comm) : memref<4xi32>, memref<4xi32>
   mpi.allreduce(%a, %b, MPI_BXOR, %comm) : memref<4xi32>, memref<4xi32>
   mpi.allreduce(%d, %d, MPI_MIN, %comm) : memref<4xf64>, memref<4xf64>
+  return
+}
+
+// Collectives check buffer lengths against the communicator size when the program runs, through one helper
+// per module: allgather and reduce_scatter_block always, allreduce only with a dynamic shape. The helper
+// takes (comm, message, actual count, base count, per process) and aborts unless actual = base (x size).
+// HELPER: llvm.mlir.global internal constant @__dhir_mpi_count_format("error: %s: %lld elements, expected %lld\0A\00")
+// HELPER: llvm.func internal @__dhir_mpi_check_count(%[[COMM:.*]]: !llvm.ptr, %[[WHAT:.*]]: !llvm.ptr, %[[ACT:.*]]: i64, %[[BASE:.*]]: i64, %[[PER:.*]]: i1)
+// HELPER: llvm.call @MPI_Comm_size(%[[COMM]], %{{.*}})
+// HELPER: %[[SIZE:.*]] = llvm.sext %{{.*}} : i32 to i64
+// HELPER: %[[FACTOR:.*]] = llvm.select %[[PER]], %[[SIZE]], %{{.*}} : i1, i64
+// HELPER: %[[EXP:.*]] = llvm.mul %[[BASE]], %[[FACTOR]]
+// HELPER: %[[OK:.*]] = llvm.icmp "eq" %[[ACT]], %[[EXP]]
+// HELPER: llvm.cond_br %[[OK]], ^[[MATCH:bb[0-9]+]], ^[[MISMATCH:bb[0-9]+]]
+// HELPER: ^[[MISMATCH]]:
+// HELPER: llvm.call @dprintf(%{{.*}}, %{{.*}}, %[[WHAT]], %[[ACT]], %[[EXP]]) vararg
+// HELPER: llvm.call @MPI_Abort(%[[COMM]], %{{.*}})
+// HELPER-NEXT: llvm.unreachable
+// HELPER: ^[[MATCH]]:
+// HELPER-NEXT: llvm.return
+
+// OMPI-LABEL: llvm.func @count_checks
+// A static allreduce was checked when compiling.
+// OMPI-NOT: @__dhir_mpi_check_count
+// OMPI: llvm.call @MPI_Allreduce
+// A dynamic one compares the receive count with the send count.
+// OMPI: %[[W1:.*]] = llvm.mlir.addressof @__dhir_mpi_allreduce_what
+// OMPI: %[[NOT_PER:.*]] = llvm.mlir.constant(false) : i1
+// OMPI: llvm.call @__dhir_mpi_check_count(%{{.*}}, %[[W1]], %{{.*}}, %{{.*}}, %[[NOT_PER]])
+// OMPI-NEXT: llvm.call @MPI_Allreduce
+// OMPI: %[[W2:.*]] = llvm.mlir.addressof @__dhir_mpi_allgather_what
+// OMPI: %[[PER:.*]] = llvm.mlir.constant(true) : i1
+// OMPI: llvm.call @__dhir_mpi_check_count(%{{.*}}, %[[W2]], %{{.*}}, %{{.*}}, %[[PER]])
+// OMPI-NEXT: llvm.call @MPI_Allgather
+// OMPI: %[[W3:.*]] = llvm.mlir.addressof @__dhir_mpi_reduce_scatter_block_what
+// OMPI: llvm.call @__dhir_mpi_check_count(%{{.*}}, %[[W3]], %{{.*}}, %{{.*}}, %{{.*}})
+// OMPI-NEXT: llvm.call @MPI_Reduce_scatter_block
+// MPICH passes the communicator as an i32 handle.
+// MPICH-LABEL: llvm.func @count_checks
+// MPICH: llvm.call @__dhir_mpi_check_count(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (i32, !llvm.ptr, i64, i64, i1) -> ()
+// MPICH-NEXT: llvm.call @MPI_Allreduce
+func.func @count_checks(%a: memref<4xf32>, %b: memref<4xf32>, %da: memref<?xf32>, %db: memref<?xf32>,
+                        %part: memref<2xf32>, %all: memref<8xf32>) {
+  %comm = mpi.comm_world : !mpi.comm
+  mpi.allreduce(%a, %b, MPI_SUM, %comm) : memref<4xf32>, memref<4xf32>
+  mpi.allreduce(%da, %db, MPI_SUM, %comm) : memref<?xf32>, memref<?xf32>
+  mpi.allgather(%part, %all, %comm) : memref<2xf32>, memref<8xf32>
+  mpi.reduce_scatter_block(%all, %part, MPI_SUM, %comm) : memref<8xf32>, memref<2xf32>
   return
 }
