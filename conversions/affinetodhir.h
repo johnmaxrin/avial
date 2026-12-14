@@ -182,9 +182,10 @@ struct ConvertAffineToDhirPass
     llvm::SmallVector<mlir::Operation *, 4> toConvergeVector;
     llvm::SmallVector<mlir::Operation *, 4> toTaskVector;
 
+    bool analysisFailed = false;
     module->walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation *op) {
-      if (mlir::isa<func::FuncOp>(op)) {
-        auto funcOp = mlir::dyn_cast<func::FuncOp>(op);
+      auto funcOp = mlir::dyn_cast<func::FuncOp>(op);
+      if (funcOp && !funcOp.isDeclaration()) {
         Block &blck = funcOp.getBody().front();
 
         for (auto &op : blck.getOperations()) {
@@ -234,13 +235,16 @@ struct ConvertAffineToDhirPass
             {
               // [TODO] Consider it as an Individual task and wrap everything
               // with task Op.
-              llvm::errs() << "Dependence Analysis Failed!\n";
-              exit(0);
+              forOp.emitError("affine-to-dhir: the dependence analysis of "
+                              "this loop nest failed");
+              analysisFailed = true;
             }
           }
         }
       }
     });
+    if (analysisFailed)
+      return signalPassFailure();
 
     // Generate Individual Tasks
     for (auto task : toTaskVector) {
