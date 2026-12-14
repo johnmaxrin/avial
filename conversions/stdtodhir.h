@@ -129,8 +129,26 @@ struct ConvertStdToDhirPass
     mlir::MLIRContext *context = &getContext();
     ModuleOp module = getOperation();
 
+    // dhir.schedule has no results, so the values a function returns would be
+    // silently lost. Declarations are left as they are.
+    WalkResult returnsValues = module.walk([](func::FuncOp func) {
+      if (func.isDeclaration() || func.getNumResults() == 0)
+        return WalkResult::advance();
+      mlir::emitError(func.getLoc())
+          << "std-to-dhir cannot convert '" << func.getName()
+          << "', which returns values; return them through memref arguments "
+             "instead (for tensors, buffer-results-to-out-params after "
+             "one-shot-bufferize)";
+      return WalkResult::interrupt();
+    });
+    if (returnsValues.wasInterrupted())
+      return signalPassFailure();
+
     ConversionTarget target(getContext());
-    target.addIllegalOp<func::FuncOp>();
+    // A declaration (an external function the schedules call) has no body to
+    // schedule.
+    target.addDynamicallyLegalOp<func::FuncOp>(
+        [](func::FuncOp func) { return func.isDeclaration(); });
 
     target.addLegalDialect<dhir::DhirDialect>();
     target.markUnknownOpDynamicallyLegal([](Operation *op) { return true; });
