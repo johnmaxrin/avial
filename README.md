@@ -54,7 +54,7 @@ dhir-opt model.mlir --pass-pipeline='builtin.module(
 mlir-translate --mlir-to-llvmir model.llvm.mlir -o model.ll
 ```
 
-DHIR's conversion drops values a function returns, so `buffer-results-to-out-params` turns results into trailing memref arguments that the caller allocates.
+DHIR's conversion does not support functions that return values, so `buffer-results-to-out-params` turns results into trailing memref arguments that the caller allocates. Function declarations are left as they are.
 
 `dhir-pipeline` runs the stages it is given in a fixed order (affine-to-dhir, linalg-to-dhir, std-to-dhir, lower-replicate, lower-converge, dhir-to-mpi, lower-to-llvm); the passes behind each stage can also be run on their own (`dhir-opt --help` lists DHIR's own as `convert-*-to-dhir`, `convert-dhir-to-mpi` and `dhir-*`; the stages also use upstream passes, and `--dump-pass-pipeline` shows every pass a `dhir-pipeline{...}` runs).
 
