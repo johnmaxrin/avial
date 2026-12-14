@@ -3,7 +3,7 @@
 #   lit -sv tests -Dtiers=0,1,2,3    # what CI runs per PR
 # Tiers 2-3 export from PyTorch; pip deps are in tests/linalg/requirements.txt.
 # Tests may carry a `DHIR-CATEGORY: <tag>` comment; it is informational only (nothing reads it).
-import os, shutil, sys
+import os, shutil, subprocess, sys
 import lit.formats
 
 config.name = "DHIR"
@@ -25,14 +25,30 @@ if not tiers or any(t not in ("0", "1", "2", "3") for t in tiers):
     lit_config.fatal(f"bad tiers={tiers_param!r}: expected a comma-separated subset of 0,1,2,3")
 for t in tiers:
     config.available_features.add("tier" + t)
-if shutil.which(os.environ.get("MPIRUN", "mpirun")):
-    config.available_features.add("mpi")
+tools = os.path.join(config.test_source_root, "tools")
+
+# Runtime tests need mpirun and must lower for its ABI. DHIR_MPI_IMPL overrides the detection; tests get the
+# result as feature `openmpi` or `mpich`, as %mpi_impl, and (through env.sh) in the default DHIR_PIPELINE.
+mpirun = os.environ.get("MPIRUN", "mpirun")
+mpi_impl = os.environ.get("DHIR_MPI_IMPL", "")
+if not mpi_impl and shutil.which(mpirun):
+    mpi_impl = subprocess.run(["bash", os.path.join(tools, "mpi_impl.sh")], capture_output=True, text=True,
+                              env={**os.environ, "MPIRUN": mpirun}).stdout.strip()
+    if not mpi_impl:
+        lit_config.warning(f"cannot tell which MPI {mpirun} belongs to; set DHIR_MPI_IMPL=openmpi or mpich")
+if mpi_impl and mpi_impl not in ("openmpi", "mpich"):
+    lit_config.fatal(f"bad DHIR_MPI_IMPL={mpi_impl!r}: expected openmpi or mpich")
+if mpi_impl and shutil.which(mpirun):
+    config.available_features.update(["mpi", mpi_impl])
 elif tiers != ["0"]:
-    lit_config.warning("mpirun not found: runtime tests (tiers 1-3) will be UNSUPPORTED")
+    lit_config.warning("no usable mpirun: runtime tests (tiers 1-3) will be UNSUPPORTED")
 
 if os.environ.get("CI"):
-    if not shutil.which(os.environ.get("MPIRUN", "mpirun")):
-        lit_config.fatal("mpirun not found in CI")
+    if "mpi" not in config.available_features:
+        lit_config.fatal("no usable mpirun in CI")
+    expected = os.environ.get("DHIR_EXPECT_MPI_IMPL")
+    if expected and expected != mpi_impl:
+        lit_config.fatal(f"CI expects MPI {expected!r} but found {mpi_impl!r}")
     if not shutil.which("FileCheck"):
         lit_config.fatal("FileCheck not found in CI")
 
@@ -42,8 +58,8 @@ for k, v in os.environ.items():
              "MPIRUN", "MPICC", "MPICXX") or \
        k.startswith(("DHIR_", "MLIR_", "OMPI_", "OMP_", "PMIX_", "PRTE_", "MPICH_", "HYDRA_", "I_MPI_", "UCX_")):
         config.environment[k] = v
+config.environment["DHIR_MPI_IMPL"] = mpi_impl or "openmpi"
 
-tools = os.path.join(config.test_source_root, "tools")
 cache = os.environ.get("DHIR_MODEL_CACHE", os.path.expanduser("~/.cache/dhir-models"))
 build_dir = os.environ.get("DHIR_BUILD_DIR", os.path.join(repo, "build"))
 dhir_opt = os.environ.get("DHIR_OPT", os.path.join(build_dir, "bin", "dhir-opt"))
@@ -61,4 +77,5 @@ config.substitutions += [
     ("%config_4_cpu", config_4_cpu),
     ("%config_4_costs", config_4_costs),
     ("%python", python_exe),
+    ("%mpi_impl", mpi_impl or "openmpi"),
 ]

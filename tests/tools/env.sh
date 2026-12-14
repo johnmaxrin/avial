@@ -10,8 +10,14 @@ MLIR_TRANSLATE=${MLIR_TRANSLATE:-mlir-translate}
 MPICC=${MPICC:-mpicc}
 MPICXX=${MPICXX:-mpicxx}
 MPIRUN=${MPIRUN:-mpirun}
-export OMPI_CC=${OMPI_CC:-$(command -v clang || command -v clang-23 || echo clang)}
-export OMPI_CXX=${OMPI_CXX:-$(command -v clang++ || command -v clang++-23 || echo clang++)}
+# The MPI ABI dhir-opt lowers for (--mpi-impl), detected from mpirun. Without a recognised mpirun (compile-only
+# runs) it defaults to openmpi.
+DHIR_MPI_IMPL=${DHIR_MPI_IMPL:-$(MPIRUN=$MPIRUN bash "$TESTS_DIR/tools/mpi_impl.sh" || echo openmpi)}
+# The compiler wrappers must use clang: the lowered kernel is linked in as LLVM IR.
+DHIR_CLANG=$(command -v clang || command -v clang-23 || echo clang)
+DHIR_CLANGXX=$(command -v clang++ || command -v clang++-23 || echo clang++)
+export OMPI_CC=${OMPI_CC:-$DHIR_CLANG} OMPI_CXX=${OMPI_CXX:-$DHIR_CLANGXX}
+export MPICH_CC=${MPICH_CC:-$DHIR_CLANG} MPICH_CXX=${MPICH_CXX:-$DHIR_CLANGXX}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
 
 LLVM_CONFIG=${LLVM_CONFIG:-$(command -v llvm-config || command -v llvm-config-23 || true)}
@@ -25,13 +31,19 @@ DHIR_BUFFERIZE_FLAGS=${DHIR_BUFFERIZE_FLAGS:-"--one-shot-bufferize=bufferize-fun
 
 # Step 2: dhir-opt flags (dhir-opt fixes the pass order; flag order doesn't matter).
 # --skip-mpi-init omits MPI_Init so C drivers manage the MPI lifecycle.
-DHIR_PIPELINE=${DHIR_PIPELINE:-"--mpi-impl=openmpi --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm"}
+DHIR_PIPELINE=${DHIR_PIPELINE:-"--mpi-impl=$DHIR_MPI_IMPL --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm"}
 DHIR_CONFIG=${DHIR_CONFIG:-$TESTS_DIR/configs/system_config_4_cpu.json}
 
 # Link flags for driver + runtime + MLIR memrefCopy runtime support.
 DHIR_LDFLAGS=${DHIR_LDFLAGS:-"-fopenmp -L$BUILD_DIR ${LLVM_LIB_DIR:+-L$LLVM_LIB_DIR} -ldhir_runtime -lmlir_c_runner_utils -lhwloc -lm"}
-# Running as root (e.g. in a container) also needs OMPI_ALLOW_RUN_AS_ROOT=1 and OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1.
-DHIR_MPIRUN_FLAGS=${DHIR_MPIRUN_FLAGS:---oversubscribe}
+# Open MPI refuses more ranks than cores without --oversubscribe; MPICH's Hydra allows it and rejects the flag.
+# Running Open MPI as root (e.g. in a container) also needs OMPI_ALLOW_RUN_AS_ROOT=1 and
+# OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1.
+if [[ $DHIR_MPI_IMPL == openmpi ]]; then
+  DHIR_MPIRUN_FLAGS=${DHIR_MPIRUN_FLAGS---oversubscribe}
+else
+  DHIR_MPIRUN_FLAGS=${DHIR_MPIRUN_FLAGS-}
+fi
 
 die() { echo "error: $*" >&2; exit 2; }
 

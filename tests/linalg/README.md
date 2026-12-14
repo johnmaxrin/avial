@@ -1,7 +1,7 @@
 # linalg → DHIR test suite
 
 Runtime tests bufferize with `mlir-opt`, then run `dhir-opt $DHIR_PIPELINE` (default
-`--mpi-impl=openmpi --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm`), link the
+`--mpi-impl=<detected> --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm`), link the
 result with a C driver that owns `MPI_Init`/`MPI_Finalize`, and run it under `mpirun -np 4`. Compile-only tests
 run just the dhir-opt passes they check.
 
@@ -24,8 +24,10 @@ lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 
 Tiers 2 and 3 need torch, torchvision and torch-mlir from `requirements.txt`; tiers 0 and 1 only need `lit`.
 
-The tests need `FileCheck`; the runtime tests also need `mpirun`, `mpicc`/`mpicxx` (OpenMPI, since the pipeline
-passes `--mpi-impl=openmpi`), clang, hwloc, `mlir-opt`, `mlir-translate` and `libmlir_c_runner_utils`.
+The tests need `FileCheck`; the runtime tests also need `mpirun`, `mpicc`/`mpicxx`, clang, hwloc, `mlir-opt`,
+`mlir-translate` and `libmlir_c_runner_utils`. Open MPI and MPICH (or an MPICH-ABI derivative) both work: lit
+detects which one `mpirun` belongs to (`tools/mpi_impl.sh`) and lowers for it. Build `dhir_runtime` against the
+same MPI. CI runs the suite once with each.
 
 Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` for all of them):
 - `DHIR_BUILD_DIR`: build tree holding `bin/dhir-opt` and `libdhir_runtime.a` (default `build/`).
@@ -33,6 +35,7 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_KEEP_WORK=1`: keep every work dir (bufferized/lowered MLIR, `.ll`, binary).
 - `DHIR_MODEL_CACHE`: tier-3 export cache (default `~/.cache/dhir-models`). It is regenerated when `resnet18.py` changes.
 - `DHIR_PYTHON`: Python for tiers 2-3 (default `.venv-linalg-tests` if present, else lit's Python).
+- `DHIR_MPI_IMPL`: `openmpi` or `mpich`, to override the detection. Tests can require it as a lit feature.
 - `DHIR_PIPELINE`: override the dhir-opt flags. Runtime tests pick their cluster config per test (`--config`,
   default `configs/system_config_<np>_cpu.json`); `DHIR_CONFIG` only applies to `tools/lower_linalg_to_llvmir.sh`.
 
