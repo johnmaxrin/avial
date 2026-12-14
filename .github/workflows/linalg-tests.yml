@@ -18,13 +18,26 @@ concurrency:
 
 jobs:
   linalg-test-suite:
-    name: linalg-test-suite
+    # The suite runs once per MPI ABI the lowering supports. The Open MPI job keeps the original check name.
+    name: ${{ matrix.job_name }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mpi: openmpi
+            mpi_packages: openmpi-bin libopenmpi-dev
+            job_name: linalg-test-suite
+          - mpi: mpich
+            mpi_packages: mpich libmpich-dev
+            job_name: linalg-test-suite-mpich
     env:
       LLVM_VER: "23"
       LIT_TIERS: ${{ inputs.tiers || '0,1,2,3' }}
       OMP_NUM_THREADS: "2"
+      # lit.cfg.py fails if mpirun belongs to a different MPI.
+      DHIR_EXPECT_MPI_IMPL: ${{ matrix.mpi }}
     defaults:
       run:
         shell: bash  # bash -eo pipefail
@@ -48,7 +61,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-${LLVM_VER}.list
           sudo apt-get update
           sudo apt-get install -y \
-            cmake ninja-build pkg-config openmpi-bin libopenmpi-dev libhwloc-dev \
+            cmake ninja-build pkg-config ${{ matrix.mpi_packages }} libhwloc-dev \
             llvm-${LLVM_VER}-dev llvm-${LLVM_VER}-tools \
             libmlir-${LLVM_VER}-dev mlir-${LLVM_VER}-tools clang-${LLVM_VER} libomp-${LLVM_VER}-dev
           echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
@@ -94,6 +107,6 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: lit-output
+          name: lit-output-${{ matrix.mpi }}
           path: ${{ runner.temp }}/lit-output
           if-no-files-found: ignore

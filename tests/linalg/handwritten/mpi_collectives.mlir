@@ -1,10 +1,11 @@
 // REQUIRES: tier1, mpi
 // DHIR-CATEGORY: mpi-lowering
 // Runs the communication ops (send/recv, allreduce with every legal reduction,
-// allgather, reduce_scatter_block, barrier) against a real Open MPI library, with
-// element types the lowering moves as same-size integers (i1, f16, index). Open MPI
-// handle symbols (ompi_mpi_op_<op>, ompi_mpi_<type>) are only checked at link time.
-// RUN: env "DHIR_PIPELINE=--mpi-impl=openmpi --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_collectives_driver.c --np 4
+// allgather, reduce_scatter_block, barrier) against the installed MPI library, with
+// element types the lowering moves as same-size integers (i1, f16, index). The
+// handles the lowering emits (Open MPI symbols, MPICH constants) are only checked
+// for real when linked and run.
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_collectives_driver.c --np 4
 
 func.func @mpi_collectives(%fin: memref<8xf32>, %fout: memref<8xf32>, %imax: memref<8xi32>,
                            %flags: memref<8xi1>, %part: memref<2xf32>, %all: memref<8xf32>,
