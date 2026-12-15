@@ -88,7 +88,9 @@ def write(out, name, mlir, inputs, outputs, key, **meta):
         x.tofile(out / f"{name}.in{i}.bin")
     for j, y in enumerate(outputs):
         y.tofile(out / f"{name}.expected{j}.bin")
-    describe = lambda a: {"shape": list(a.shape), "dtype": str(a.dtype)}
+    def describe(a):
+        return {"shape": list(a.shape), "dtype": str(a.dtype)}
+
     meta.update(function=name, inputs=[describe(x) for x in inputs],
                 outputs=[describe(y) for y in outputs])
     (out / f"{name}.json").write_text(json.dumps(meta, indent=2) + "\n")

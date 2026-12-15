@@ -10,6 +10,7 @@ count unless --config is given) and run it under mpirun. Prints one table row pe
 run and exits non-zero unless every run passes.
 """
 import argparse
+import json
 import os
 import pathlib
 import re
@@ -81,8 +82,9 @@ def main():
             record(model, "-", status, seconds=secs, reason=first_reason(log))
             continue
         driver = out / f"{model}_driver.c"
+        function = json.loads((out / f"{model}.json").read_text())["function"]
         rc, log, _ = run([sys.executable, str(HERE / "emit_driver.py"), str(out / f"{model}.mlir"),
-                          "-o", str(driver)], args.timeout)
+                          "--function", function, "-o", str(driver)], args.timeout)
         if rc != 0:
             record(model, "-", "DRIVER FAILED", reason=first_reason(log))
             continue

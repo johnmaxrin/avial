@@ -17,6 +17,7 @@ each result's largest absolute difference and exits non-zero on a mismatch.
 Only static shapes are supported.
 """
 import argparse
+import math
 import pathlib
 import re
 import sys
@@ -39,10 +40,16 @@ ELEMENT_TYPES = {
 
 
 class TensorType:
+    # dims, each followed by 'x', then the element type: "4x?x3xf32" -> "4x?x3x", "f32"
+    SHAPE = re.compile(r"((?:(?:\d+|\?)x)*)(.+)")
+
     def __init__(self, text):
         self.text = text
-        *dims, self.elem = text.split("x") if "x" in text else [text]
-        if any(d == "?" for d in dims):
+        if "," in text:
+            raise ValueError(f"tensor<{text}> has an encoding; only plain tensors are supported")
+        dims, self.elem = self.SHAPE.fullmatch(text).groups()
+        dims = dims.split("x")[:-1]
+        if "?" in dims:
             raise ValueError(f"tensor<{text}> has a dynamic dimension; "
                              "only static shapes are supported")
         if self.elem not in ELEMENT_TYPES:
@@ -89,6 +96,47 @@ def split_top_level(text, open_ch="(", close_ch=")"):
     raise ValueError("unbalanced function signature")
 
 
+def split_list(text):
+    """Splits text at its top-level commas and returns the stripped, non-empty parts."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(text):
+        if ch in "(<[{":
+            depth += 1
+        elif ch in ")>]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def first_type(text):
+    """The type at the start of text, up to its first top-level space (before any
+    attribute dictionary or location)."""
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch in "(<[{":
+            depth += 1
+        elif ch in ")>]}":
+            depth -= 1
+        elif ch.isspace() and depth == 0:
+            return text[:i]
+    return text
+
+
+def tensor_types(items):
+    """TensorTypes of a list of arguments ("%x: tensor<...> {attrs}") or results."""
+    types = []
+    for item in split_list(items):
+        t = first_type(re.sub(r"^%[\w$.-]+\s*:\s*", "", item))
+        if not (t.startswith("tensor<") and t.endswith(">")):
+            raise ValueError(f"{t} is not a tensor; the entry function must take and return "
+                             "only tensors")
+        types.append(TensorType(t[len("tensor<"):-1]))
+    return types
+
+
 def parse_signature(line, start):
     """Returns (input types, result types) of the signature at line[start:]."""
     args, rest = split_top_level(line[start:])
@@ -96,33 +144,35 @@ def parse_signature(line, start):
     rest = rest.lstrip()
     if rest.startswith("->"):
         rest = rest[2:].lstrip()
-        results = split_top_level(rest)[0] if rest.startswith("(") \
-            else rest.split(" {")[0].split(" attributes")[0]
+        results = split_top_level(rest)[0] if rest.startswith("(") else first_type(rest)
     if "memref<" in args or "memref<" in results:
         raise ValueError("the entry function takes memrefs: emit_driver.py needs the "
                          "tensor-level module, before bufferization")
-    types = lambda s: [TensorType(t) for t in re.findall(r"tensor<([^<>]*)>", s)]
-    return types(args), types(results)
+    return tensor_types(args), tensor_types(results)
 
 
 def read_signature(path, function):
     """Returns (name, input types, result types) of the entry function."""
-    pattern = re.compile(r"func\.func\s+(?:public\s+)?@([\w$.]+)\(")
+    pattern = re.compile(r'func\.func\s+(?:public\s+)?@("(?:[^"\\]|\\.)*"|[\w$.]+)\(')
     public = {}  # name -> (line, offset of its argument list)
     with open(path) as f:
         for line in f:
-            if "func.func" not in line or "private" in line.split("@")[0]:
+            if "func.func" not in line or line.lstrip().startswith("//") or \
+                    "private" in line.split("@")[0]:
                 continue
             m = pattern.search(line)
             if m:
-                public[m.group(1)] = (line, m.end() - 1)
+                public[m.group(1).strip('"')] = (line, m.end() - 1)
     if function is None:
         if len(public) > 1:
             raise ValueError("several functions in the module; pass --function")
         function = next(iter(public), None)
     if function not in public:
-        want = f"@{function}" if function else "a public func.func"
+        want = f"@{function}" if function else "public func.func"
         raise ValueError(f"{path}: no {want} found")
+    if not re.fullmatch(r"[A-Za-z_]\w*", function):
+        raise ValueError(f'@"{function}" is not a C identifier, so the driver cannot call it; '
+                         "rename the function")
     return (function, *parse_signature(*public[function]))
 
 
@@ -152,7 +202,8 @@ def emit(name, inputs, results, compare_on, rtol, atol):
             f"  {t.ctype} *want{j} = ({t.ctype} *)dh_read_raw(argv[1], \".expected{j}.bin\", "
             f"sizeof({t.ctype}), {t.numel});",
             f"  {t.ctype} *out{j} = ({t.ctype} *)malloc(sizeof({t.ctype}) * {t.numel});",
-            f"  // sentinel: an element nothing writes is a mismatch",
+            "  // sentinel: an element nothing writes reads as NaN (float), -1 (integer) or",
+            "  // 0xff (bool), a mismatch except where an integer result is -1",
             f"  memset(out{j}, 0xff, sizeof({t.ctype}) * {t.numel});",
         ]
     call_args = [a for i, t in enumerate(inputs) for a in t.args(f"in{i}")] + \
@@ -163,7 +214,8 @@ def emit(name, inputs, results, compare_on, rtol, atol):
     for j, t in enumerate(results):
         if t.kind == "float":
             fn = "dh_compare" if t.ctype == "float" else "dh_compare_f64"
-            lines.append(f"    bad += {fn}(out{j}, want{j}, {t.numel}, {rtol}, {atol});")
+            tols = f"{c_literal(rtol, t.ctype)}, {c_literal(atol, t.ctype)}"
+            lines.append(f"    bad += {fn}(out{j}, want{j}, {t.numel}, {tols});")
             lines.append(f"    dh_report_max_diff({j}, out{j}, want{j}, {t.numel}, "
                          f"sizeof({t.ctype}));")
         else:
@@ -178,12 +230,10 @@ def emit(name, inputs, results, compare_on, rtol, atol):
     return "\n".join(lines)
 
 
-def c_float(x):
-    """C float literal for x. repr always has a '.' or an exponent ("0.0", "1e-05"),
-    which C needs before the f suffix: "0f" and "1f" do not compile."""
-    if x != x or x in (float("inf"), float("-inf")):
-        raise ValueError(f"tolerance {x} is not finite")
-    return f"{x!r}f"
+def c_literal(x, ctype):
+    """C literal of type ctype (float or double) for x. repr always has a '.' or an
+    exponent ("0.0", "1e-05"), which C needs before the f suffix: "0f" does not compile."""
+    return f"{x!r}f" if ctype == "float" else repr(x)
 
 
 def main():
@@ -197,13 +247,16 @@ def main():
     ap.add_argument("--rtol", type=float, default=RTOL)
     ap.add_argument("--atol", type=float, default=ATOL)
     args = ap.parse_args()
+    for flag, x in (("--rtol", args.rtol), ("--atol", args.atol)):
+        if not math.isfinite(x) or x < 0:
+            sys.exit(f"emit_driver.py: error: {flag} {x} is not a finite, non-negative number")
     try:
         name, inputs, results = read_signature(args.mlir, args.function)
     except (OSError, ValueError) as e:
         sys.exit(f"emit_driver.py: error: {e}")
     if not results:
         sys.exit(f"emit_driver.py: error: @{name} returns nothing to check")
-    src = emit(name, inputs, results, args.compare_on, c_float(args.rtol), c_float(args.atol))
+    src = emit(name, inputs, results, args.compare_on, args.rtol, args.atol)
     if args.output == "-":
         sys.stdout.write(src)
     else:
