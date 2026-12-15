@@ -1,0 +1,7 @@
+# REQUIRES: tier3, mpi
+# DHIR-CATEGORY: model (pre-LN transformer block: embedding, 4-head self-attention, GELU MLP; batch 2, 16 tokens).
+# Covers torch-mlir's cf.assert bounds checks of the embedding lookup, i1 attention masks sent over MPI, and
+# GELU's math.erf lowered to libm. The export is cached in %model_cache like resnet18's.
+# RUN: %python %frontends/torch/export.py --model transformer_block --out %model_cache/transformer_block
+# RUN: %python %frontends/common/emit_driver.py %model_cache/transformer_block/transformer_block.mlir --function transformer_block -o %t.driver.c
+# RUN: %run_mpi %model_cache/transformer_block/transformer_block.mlir --driver %t.driver.c --np 4 -- %model_cache/transformer_block/transformer_block

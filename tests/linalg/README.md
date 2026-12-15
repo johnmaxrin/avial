@@ -10,7 +10,7 @@ run just the dhir-opt passes they check.
 | 0 | `compile/` | FileCheck on dhir-opt output: partitioning, broadcast flags, depgraph and MPI lowering, plus negative checks; and on the C drivers `frontends/common/emit_driver.py` generates, which `emit_driver_compiles.test` also compiles with `mpicc`. No MPI run. |
 | 1 | `handwritten/` | One lowering feature per kernel (odd sizes, idle ranks, cost weights, broadcast, views, padding, …), checked numerically against a C reference. |
 | 2 | `generated/blocks/`, `handwritten/matmul_relu` | Small composed blocks. `mlp` is exported from PyTorch into the lit output dir on every run; `conformance.test` runs it again through `frontends/common/conformance.py`, at 8 ranks. |
-| 3 | `models/` | Whole models: PyTorch → torch-mlir → DHIR → executable (ResNet-18, batch 5). |
+| 3 | `models/` | Whole models: PyTorch → torch-mlir → DHIR → executable (ResNet-18, batch 5; a transformer block, batch 2 x 16 tokens). |
 
 Tiers are lit features (`// REQUIRES: tierN`), so a test's directory is about where it came from, not its tier.
 
