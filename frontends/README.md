@@ -58,4 +58,4 @@ takes `linalg-on-tensors`.
 |-------|--------|
 | `mlp` | passes; tier 2 (`mlp.test` at 4 ranks, `conformance.test` at 8) |
 | `resnet18` | passes; tier 3 (`resnet18.test`, 4 ranks) |
-| `transformer_block` | exports, but fails in DHIR: `dhir-opt` does not take the `cf.assert` torch-mlir emits for the embedding lookup. Not tested; run it with `conformance.py` to see where it stands. |
+| `transformer_block` | passes; tier 3 (`transformer_block.test`, 4 ranks) |
