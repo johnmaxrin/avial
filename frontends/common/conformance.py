@@ -10,8 +10,10 @@ count unless --config is given) and run it under mpirun. Prints one table row pe
 run and exits non-zero unless every run passes.
 """
 import argparse
+import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -31,12 +33,18 @@ def first_reason(text):
 
 
 def run(cmd, timeout):
+    """Returns (exit code or None on timeout, output, seconds). On a timeout the
+    whole process group is killed, so mpirun and its ranks do not outlive the step."""
     start = time.monotonic()
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         start_new_session=True)
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, p.stdout + p.stderr, time.monotonic() - start
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, out, time.monotonic() - start
     except subprocess.TimeoutExpired:
-        return None, f"timed out after {timeout}s", time.monotonic() - start
+        os.killpg(p.pid, signal.SIGKILL)
+        out, _ = p.communicate()
+        return None, f"timed out after {timeout}s\n{out}", time.monotonic() - start
 
 
 def main():
@@ -53,11 +61,13 @@ def main():
     args = ap.parse_args()
 
     exporter = REPO / "frontends" / args.frontend / "export.py"
-    rows = []
+    rows, statuses = [], []
 
     def record(model, np, status, diff="", seconds=0.0, reason=""):
+        reason = reason.replace("|", "\\|")
         row = f"| {model} | {args.frontend} | {np} | {status} | {diff} | {seconds:.1f} | {reason} |"
         rows.append(row)
+        statuses.append(status)
         print(row, flush=True)
 
     print("| model | frontend | np | status | max abs diff | seconds | reason |")
@@ -67,7 +77,8 @@ def main():
         rc, log, secs = run([sys.executable, str(exporter), "--model", model, "--out", str(out)],
                             args.timeout)
         if rc != 0:
-            record(model, "-", "EXPORT FAILED", seconds=secs, reason=first_reason(log))
+            status = "EXPORT TIMEOUT" if rc is None else "EXPORT FAILED"
+            record(model, "-", status, seconds=secs, reason=first_reason(log))
             continue
         driver = out / f"{model}_driver.c"
         rc, log, _ = run([sys.executable, str(HERE / "emit_driver.py"), str(out / f"{model}.mlir"),
@@ -89,7 +100,7 @@ def main():
     if args.report:
         args.report.write_text("| model | frontend | np | status | max abs diff | seconds | reason |\n"
                                "|---|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
-    sys.exit(0 if all("| PASS |" in r for r in rows) else 1)
+    sys.exit(0 if statuses and all(s == "PASS" for s in statuses) else 1)
 
 
 if __name__ == "__main__":
