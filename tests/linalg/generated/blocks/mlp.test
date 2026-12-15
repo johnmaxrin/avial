@@ -2,5 +2,5 @@
 # DHIR-CATEGORY: composed (matmul + bias + relu + matmul)
 # Exported from PyTorch into %t on every run; the driver is generated from the signature.
 # RUN: rm -rf %t && %python %frontends/torch/export.py --model mlp --out %t
-# RUN: %python %frontends/common/emit_driver.py %t/mlp.mlir -o %t/mlp_driver.c
+# RUN: %python %frontends/common/emit_driver.py %t/mlp.mlir --function mlp -o %t/mlp_driver.c
 # RUN: %run_mpi %t/mlp.mlir --driver %t/mlp_driver.c --np 4 -- %t/mlp

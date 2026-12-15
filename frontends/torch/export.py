@@ -38,7 +38,6 @@ def main():
     args = ap.parse_args()
 
     name, out = args.model, args.out
-    out.mkdir(parents=True, exist_ok=True)
     scripts = (HERE / "export.py", HERE / "models.py", HERE.parent / "common" / "artifacts.py")
     key = artifacts.cache_key(scripts, name, args.output_type, args.seed, packages=PACKAGES)
     if artifacts.is_current(out, name, key):
@@ -49,11 +48,11 @@ def main():
     from torch_mlir import fx
     import models
 
-    try:
-        model, inputs, outputs = models.run(name, args.seed)
-    except KeyError as e:
-        sys.exit(f"export.py: error: {e.args[0]}")
+    if name not in models.MODELS:
+        sys.exit(f"export.py: error: unknown model {name!r}; known: {', '.join(models.MODELS)}")
+    model, inputs, outputs = models.run(name, args.seed)
     module = fx.export_and_import(model, *inputs, output_type=args.output_type, func_name=name)
+    out.mkdir(parents=True, exist_ok=True)
     try:
         artifacts.write(out, name, module.operation.get_asm(), [x.numpy() for x in inputs],
                         [y.numpy() for y in outputs], key, frontend="torch",

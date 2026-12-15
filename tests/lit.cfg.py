@@ -74,6 +74,8 @@ config.substitutions += [
     ("%run_mpi", "bash " + os.path.join(tools, "build_and_run_mpi.sh")),
     ("%model_cache", cache),
     ("%frontends", os.path.join(repo, "frontends")),
+    ("%driver_utils_dir", tools),
+    ("%mpicc", os.environ.get("MPICC", "mpicc")),
     ("%dhir_opt", dhir_opt),
     ("%config_4_cpu", config_4_cpu),
     ("%config_4_costs", config_4_costs),

@@ -9,6 +9,13 @@
 // RUN: not %python %frontends/common/emit_driver.py %s --function dyn 2>&1 | FileCheck %s --check-prefix=DYN
 // RUN: not %python %frontends/common/emit_driver.py %s --function bf16 2>&1 | FileCheck %s --check-prefix=ELEM
 // RUN: not %python %frontends/common/emit_driver.py %s --function missing 2>&1 | FileCheck %s --check-prefix=MISSING
+// RUN: %python %frontends/common/emit_driver.py %s --function wide | FileCheck %s --check-prefix=WIDE
+// RUN: not %python %frontends/common/emit_driver.py %s --function index 2>&1 | FileCheck %s --check-prefix=INDEX
+// RUN: not %python %frontends/common/emit_driver.py %s --function encoded 2>&1 | FileCheck %s --check-prefix=ENC
+// RUN: not %python %frontends/common/emit_driver.py %s --function scalar 2>&1 | FileCheck %s --check-prefix=SCALAR
+// RUN: not %python %frontends/common/emit_driver.py %s --function my-model 2>&1 | FileCheck %s --check-prefix=NAME
+// RUN: not %python %frontends/common/emit_driver.py %s --function commented 2>&1 | FileCheck %s --check-prefix=COMMENTED
+// RUN: not %python %frontends/common/emit_driver.py %s --function two_io --atol nan 2>&1 | FileCheck %s --check-prefix=TOL
 
 // CHECK: void two_io(float *, float *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t *, int64_t *, int64_t, int64_t, int64_t, float *, float *, int64_t, uint8_t *, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);
 // CHECK-DAG: float *in0 = (float *)dh_read_raw(argv[1], ".in0.bin", sizeof(float), 12);
@@ -29,6 +36,22 @@
 // DYN: error: tensor<?x4xf32> has a dynamic dimension; only static shapes are supported
 // ELEM: error: tensor<4xbf16>: element type bf16 is not supported
 // MISSING: error: {{.*}}: no @missing found
+// INDEX: error: tensor<4xindex>: element type index is not supported
+// ENC: error: tensor<4xf32, "enc"> has an encoding; only plain tensors are supported
+// SCALAR: error: i64 is not a tensor; the entry function must take and return only tensors
+// NAME: error: @"my-model" is not a C identifier
+// COMMENTED: error: {{.*}}: no @commented found
+// TOL: error: --atol nan is not a finite, non-negative number
+
+// A result with an attribute, a 0-d result, f64 and narrow integers.
+// WIDE: void wide(double *, double *, int64_t, int64_t, int64_t, int32_t *, int32_t *, int64_t, int64_t, int64_t, int64_t, int64_t, double *, double *, int64_t, int64_t, int64_t, int8_t *, int8_t *, int64_t, int16_t *, int16_t *, int64_t, int64_t, int64_t, int64_t, int64_t);
+// WIDE: bad += dh_compare_f64(out0, want0, 2, 0.0001, 0.0001);
+// WIDE-NEXT: dh_report_max_diff(0, out0, want0, 2, sizeof(double));
+// WIDE-NEXT: bad += dh_compare_exact(out1, want1, sizeof(int8_t), 1);
+// WIDE-NEXT: bad += dh_compare_exact(out2, want2, sizeof(int16_t), 4);
+
+// Not an entry function: commented out.
+// func.func @commented(%x: tensor<4xf32>) -> tensor<4xf32>
 
 func.func @two_io(%x: tensor<4x3xf32>, %ids: tensor<5xi64>) -> (tensor<f32>, tensor<2x3xi1>) {
   %c = arith.constant dense<0.0> : tensor<f32>
@@ -42,4 +65,26 @@ func.func @dyn(%x: tensor<?x4xf32>) -> tensor<?x4xf32> {
 
 func.func @bf16(%x: tensor<4xbf16>) -> tensor<4xbf16> {
   return %x : tensor<4xbf16>
+}
+
+func.func @wide(%x: tensor<2xf64>, %n: tensor<2x3xi32>) -> (tensor<2xf64> {test.attr}, tensor<i8>, tensor<2x2xi16>) {
+  %b = arith.constant dense<0> : tensor<i8>
+  %w = arith.constant dense<0> : tensor<2x2xi16>
+  return %x, %b, %w : tensor<2xf64>, tensor<i8>, tensor<2x2xi16>
+}
+
+func.func @index(%x: tensor<4xindex>) -> tensor<4xindex> {
+  return %x : tensor<4xindex>
+}
+
+func.func @encoded(%x: tensor<4xf32, "enc">) -> tensor<4xf32, "enc"> {
+  return %x : tensor<4xf32, "enc">
+}
+
+func.func @scalar(%x: tensor<4xf32>, %n: i64) -> tensor<4xf32> {
+  return %x : tensor<4xf32>
+}
+
+func.func @"my-model"(%x: tensor<4xf32>) -> tensor<4xf32> {
+  return %x : tensor<4xf32>
 }

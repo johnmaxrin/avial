@@ -2,5 +2,5 @@
 # DHIR-CATEGORY: model (ResNet-18, batch 5).
 # The export is cached in %model_cache while the frontend scripts and package versions are unchanged.
 # RUN: %python %frontends/torch/export.py --model resnet18 --out %model_cache/resnet18
-# RUN: %python %frontends/common/emit_driver.py %model_cache/resnet18/resnet18.mlir -o %t.driver.c
+# RUN: %python %frontends/common/emit_driver.py %model_cache/resnet18/resnet18.mlir --function resnet18 -o %t.driver.c
 # RUN: %run_mpi %model_cache/resnet18/resnet18.mlir --driver %t.driver.c --np 4 -- %model_cache/resnet18/resnet18
