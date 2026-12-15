@@ -3,7 +3,8 @@
 
   conformance.py --models mlp,resnet18 --np 2,4 --work DIR [--report results.md]
 
-For each model: export it (frontends/<frontend>/export.py, cached in DIR), generate
+For each model: export it (frontends/<frontend>/export.py, cached in DIR/<frontend>/<model>,
+so the frontends can share a work dir without overwriting each other's exports), generate
 its driver (emit_driver.py), then for each rank count compile it with DHIR's test
 pipeline (tests/tools/build_and_run_mpi.sh, which uses the cluster config for that
 count unless --config is given) and run it under mpirun. Prints one table row per
@@ -74,7 +75,7 @@ def main():
     print("| model | frontend | np | status | max abs diff | seconds | reason |")
     print("|---|---|---|---|---|---|---|")
     for model in args.models.split(","):
-        out = args.work / model
+        out = args.work / args.frontend / model
         rc, log, secs = run([sys.executable, str(exporter), "--model", model, "--out", str(out)],
                             args.timeout)
         if rc != 0:
