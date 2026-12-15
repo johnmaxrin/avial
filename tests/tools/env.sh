@@ -11,8 +11,9 @@ MPICC=${MPICC:-mpicc}
 MPICXX=${MPICXX:-mpicxx}
 MPIRUN=${MPIRUN:-mpirun}
 # The MPI ABI dhir-opt lowers for (--mpi-impl), detected from mpirun. Without a recognised mpirun (compile-only
-# runs) it defaults to openmpi.
-DHIR_MPI_IMPL=${DHIR_MPI_IMPL:-$(MPIRUN=$MPIRUN bash "$TESTS_DIR/tools/mpi_impl.sh" || echo openmpi)}
+# runs) it defaults to openmpi. Exported so the scripts this one's callers start reuse it instead of detecting again
+# (detection may launch an MPI process).
+export DHIR_MPI_IMPL=${DHIR_MPI_IMPL:-$(MPIRUN=$MPIRUN bash "$TESTS_DIR/tools/mpi_impl.sh" || echo openmpi)}
 # The compiler wrappers must use clang: the lowered kernel is linked in as LLVM IR.
 DHIR_CLANG=$(command -v clang || command -v clang-23 || echo clang)
 DHIR_CLANGXX=$(command -v clang++ || command -v clang++-23 || echo clang++)
