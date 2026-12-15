@@ -21,6 +21,11 @@ import pathlib
 import re
 import sys
 
+# Default tolerances of the float comparison: |got - want| <= ATOL + RTOL * |want|.
+# The exporters check their golden outputs against these too (artifacts.check_golden).
+RTOL = 1e-4
+ATOL = 1e-4
+
 # MLIR element type -> (C type, kind). i1 is stored one byte per element.
 ELEMENT_TYPES = {
     "f32": ("float", "float"),
@@ -189,8 +194,8 @@ def main():
     ap.add_argument("-o", "--output", default="-", help="driver source (default: stdout)")
     ap.add_argument("--compare-on", choices=("root", "all"), default="root",
                     help="ranks that check the results (default: root)")
-    ap.add_argument("--rtol", type=float, default=1e-4)
-    ap.add_argument("--atol", type=float, default=1e-4)
+    ap.add_argument("--rtol", type=float, default=RTOL)
+    ap.add_argument("--atol", type=float, default=ATOL)
     args = ap.parse_args()
     try:
         name, inputs, results = read_signature(args.mlir, args.function)

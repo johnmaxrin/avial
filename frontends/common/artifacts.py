@@ -7,6 +7,8 @@ import hashlib
 import json
 import pathlib
 
+import emit_driver  # same directory; standard library only
+
 
 def cache_key(scripts, *args, packages=()):
     """Digest of the scripts that make an export, their arguments and package versions."""
@@ -14,6 +16,8 @@ def cache_key(scripts, *args, packages=()):
     for script in scripts:
         h.update(pathlib.Path(script).read_bytes())
     h.update(repr(args).encode())
+    # check_golden measures the golden outputs against the driver's tolerances
+    h.update(f"rtol={emit_driver.RTOL} atol={emit_driver.ATOL}\n".encode())
     from importlib.metadata import PackageNotFoundError, version
 
     for pkg in packages:
@@ -39,18 +43,40 @@ def is_current(out, name, key):
     return all((out / f).exists() for f in files)
 
 
-def check_golden(name, j, y):
-    """Raises when output j (a numpy array) cannot tell a right result from a wrong one."""
+def check_golden(name, j, y, rtol=emit_driver.RTOL, atol=emit_driver.ATOL):
+    """Raises when output j (a numpy array) cannot tell a right result from a wrong one.
+
+    Float outputs are compared with a tolerance (emit_driver.py's defaults), so an
+    output whose values all lie within a few tolerances of each other would also
+    accept a constant result, such as all zeros, and one whose batch rows are that
+    close would accept row 0 copied to every row. Float outputs must therefore
+    spread over more than 100 tolerances, and each batch row must differ from row 0
+    by more than 10 somewhere. Integer and bool outputs, compared exactly, must
+    only not be constant and have distinct rows."""
     import numpy as np
 
-    if not np.isfinite(y).all():
-        raise ValueError(f"{name}: expected output {j} is not finite")
-    if y.size > 1 and (y == y.flat[0]).all():
-        raise ValueError(f"{name}: expected output {j} is constant")
+    if y.dtype.kind == "f":
+        if not np.isfinite(y).all():
+            raise ValueError(f"{name}: expected output {j} is not finite")
+        y = y.astype(np.float64)
+        tol = atol + rtol * (float(np.abs(y).max()) if y.size else 0.0)
+        min_spread, min_row_diff = 100 * tol, 10 * tol
+    else:
+        y = y.astype(np.int64)
+        min_spread = min_row_diff = 0
+    if y.size > 1 and not np.ptp(y) > min_spread:
+        raise ValueError(f"{name}: expected output {j} is constant" if not min_spread else
+                         f"{name}: expected output {j} is nearly constant: it spans "
+                         f"{np.ptp(y):g}, needs more than {min_spread:g}")
     if y.ndim >= 2 and y.shape[0] > 1:
         rows = y.reshape(y.shape[0], -1)
-        if (rows == rows[0]).all():
-            raise ValueError(f"{name}: expected output {j} has identical batch rows")
+        for r in range(1, len(rows)):
+            diff = np.abs(rows[r] - rows[0]).max()
+            if not diff > min_row_diff:
+                raise ValueError(
+                    f"{name}: expected output {j}: batch row {r} equals row 0" if not min_row_diff
+                    else f"{name}: expected output {j}: batch row {r} is within {diff:g} of "
+                    f"row 0, needs more than {min_row_diff:g}")
 
 
 def write(out, name, mlir, inputs, outputs, key, **meta):
