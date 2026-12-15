@@ -23,7 +23,7 @@
 // CHECK: return dh_finish(rank, bad);
 
 // ALL: if (1) {
-// ALL-NEXT: bad += dh_compare(out0, want0, 1, 0f, 0f);
+// ALL-NEXT: bad += dh_compare(out0, want0, 1, 0.0f, 0.0f);
 
 // SEVERAL: error: several functions in the module; pass --function
 // DYN: error: tensor<?x4xf32> has a dynamic dimension; only static shapes are supported

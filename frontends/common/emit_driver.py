@@ -173,6 +173,14 @@ def emit(name, inputs, results, compare_on, rtol, atol):
     return "\n".join(lines)
 
 
+def c_float(x):
+    """C float literal for x. repr always has a '.' or an exponent ("0.0", "1e-05"),
+    which C needs before the f suffix: "0f" and "1f" do not compile."""
+    if x != x or x in (float("inf"), float("-inf")):
+        raise ValueError(f"tolerance {x} is not finite")
+    return f"{x!r}f"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -190,7 +198,7 @@ def main():
         sys.exit(f"emit_driver.py: error: {e}")
     if not results:
         sys.exit(f"emit_driver.py: error: @{name} returns nothing to check")
-    src = emit(name, inputs, results, args.compare_on, f"{args.rtol:g}f", f"{args.atol:g}f")
+    src = emit(name, inputs, results, args.compare_on, c_float(args.rtol), c_float(args.atol))
     if args.output == "-":
         sys.stdout.write(src)
     else:
