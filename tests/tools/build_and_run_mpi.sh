@@ -33,9 +33,16 @@ bash "$here/lower_linalg_to_llvmir.sh" "$mlir" "$DHIR_WORK/kernel.ll"
 
 cd "$DHIR_WORK"
 if [[ $expect_fail == 1 ]]; then
-  if "$MPIRUN" "${mpirun_flags[@]}" -np "$np" "$DHIR_WORK/prog" "$@"; then
-    die "expected the program to fail, but it succeeded"
-  fi
+  # When a rank aborts, the launcher may tear the job down before it forwards what the ranks wrote: MPICH 4.3's
+  # Hydra drops all of it in about half the runs. So each rank appends its stderr to a file itself, and the
+  # file is printed once mpirun returns.
+  errlog="$DHIR_WORK/ranks.stderr"
+  : > "$errlog"
+  status=0
+  "$MPIRUN" "${mpirun_flags[@]}" -np "$np" "$(command -v bash)" -c 'exec "$@" 2>> "$0"' "$errlog" \
+    "$DHIR_WORK/prog" "$@" || status=$?
+  cat "$errlog" >&2
+  [[ $status -ne 0 ]] || die "expected the program to fail, but it succeeded"
   exit 0
 fi
 "$MPIRUN" "${mpirun_flags[@]}" -np "$np" "$DHIR_WORK/prog" "$@"
