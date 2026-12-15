@@ -44,6 +44,7 @@
 #include "conversions/mathToLibm.h"
 #include "conversions/stdtodhir.h"
 #include "conversions/topology.h"
+#include "conversions/wrapAsserts.h"
 
 using namespace mlir;
 
@@ -84,6 +85,9 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
 /// Passes that lower the remaining MPI, OpenMP, GPU and standard dialects to
 /// the LLVM dialect.
 void buildDhirLowerToLLVMPipeline(OpPassManager &pm) {
+  // gpu-to-llvm lowers cf.assert, which needs a region that may have several
+  // blocks.
+  pm.addPass(dhir::createWrapAssertsPass());
   pm.addNestedPass<func::FuncOp>(createGpuAsyncRegionPass());
   pm.addPass(createGpuDecomposeMemrefsPass());
   pm.addPass(createGpuToLLVMConversionPass());
