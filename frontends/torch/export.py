@@ -11,8 +11,9 @@ writes into DIR, for a model NAME:
 
 An export is skipped when DIR already holds one made by the same scripts,
 arguments and package versions, without importing torch. The golden outputs
-are checked to be informative: finite, not constant, and with batch rows that
-differ, so that a test comparing against them can fail.
+are checked to be informative, so that a test comparing against them can fail:
+finite, and spread out and with batch rows that differ by much more than the
+driver's tolerance (artifacts.check_golden).
 """
 import argparse
 import pathlib
