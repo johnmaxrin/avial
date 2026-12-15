@@ -69,11 +69,18 @@ venv_python = os.path.join(repo, ".venv-linalg-tests", "bin", "python3")
 python_exe = os.environ.get("DHIR_PYTHON") or (
     venv_python if os.access(venv_python, os.X_OK) else sys.executable
 )
-# The ONNX frontend needs onnx and onnxscript (tests/linalg/requirements.txt).
-if subprocess.run([python_exe, "-c", "import onnx, onnxscript"], capture_output=True).returncode == 0:
-    config.available_features.add("onnx")
-elif os.environ.get("CI") and ("2" in tiers or "3" in tiers):
-    lit_config.fatal(f"onnx/onnxscript not importable by {python_exe} in CI")
+# The ONNX frontend (tiers 2-3) needs onnx and onnxscript (tests/linalg/requirements.txt). Only probe
+# when those tiers run: the import takes a while, and a bad DHIR_PYTHON must not stop tier 0.
+if "2" in tiers or "3" in tiers:
+    try:
+        have_onnx = subprocess.run([python_exe, "-c", "import onnx, onnxscript"],
+                                   capture_output=True, timeout=120).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        have_onnx = False
+    if have_onnx:
+        config.available_features.add("onnx")
+    elif os.environ.get("CI"):
+        lit_config.fatal(f"onnx/onnxscript not importable by {python_exe} in CI")
 
 config.substitutions += [
     ("%lower_to_llvmir", "bash " + os.path.join(tools, "lower_linalg_to_llvmir.sh")),
