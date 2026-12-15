@@ -14,19 +14,29 @@ def cache_key(scripts, *args, packages=()):
     for script in scripts:
         h.update(pathlib.Path(script).read_bytes())
     h.update(repr(args).encode())
-    try:
-        from importlib.metadata import version
+    from importlib.metadata import PackageNotFoundError, version
 
-        for pkg in packages:
-            h.update(f"{pkg}={version(pkg)}".encode())
-    except Exception:  # metadata missing: the export is then never reused
-        h.update(b"unknown-versions")
+    for pkg in packages:
+        try:
+            v = version(pkg)
+        except PackageNotFoundError:
+            v = "not installed"
+        h.update(f"{pkg}={v}\n".encode())
     return h.hexdigest()
 
 
 def is_current(out, name, key):
+    """True when out holds a complete export made with this key."""
     stamp = out / f"{name}.cache_key"
-    return stamp.exists() and stamp.read_text().strip() == key
+    if not stamp.exists() or stamp.read_text().strip() != key:
+        return False
+    try:
+        meta = json.loads((out / f"{name}.json").read_text())
+    except (OSError, ValueError):
+        return False
+    files = [f"{name}.mlir"] + [f"{name}.in{i}.bin" for i in range(len(meta["inputs"]))] + \
+        [f"{name}.expected{j}.bin" for j in range(len(meta["outputs"]))]
+    return all((out / f).exists() for f in files)
 
 
 def check_golden(name, j, y):
