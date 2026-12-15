@@ -123,7 +123,11 @@ static void dh_report_max_diff(int index, const void *got, const void *want,
     double w = elem_size == sizeof(double) ? ((const double *)want)[i]
                                            : ((const float *)want)[i];
     double d = fabs(g - w);
-    if (!(d <= max_diff)) // NaN propagates
+    if (isnan(d)) { // a NaN anywhere is the result
+      max_diff = d;
+      break;
+    }
+    if (d > max_diff)
       max_diff = d;
   }
   printf("output %d: max abs diff %g\n", index, max_diff);
