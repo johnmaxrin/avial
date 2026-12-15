@@ -3,3 +3,16 @@
 # RUN: rm -rf %t && %python %frontends/onnx/export.py --model mlp --out %t
 # RUN: %python %frontends/common/emit_driver.py %t/mlp.mlir --function mlp -o %t/mlp_driver.c
 # RUN: %run_mpi %t/mlp.mlir --driver %t/mlp_driver.c --np 4 -- %t/mlp
+
+# An --opset below the exporter's default (20) must reach torch.onnx.export and NAME.json. The standalone
+# import_onnx.py then upgrades that file to its default, opset 20 (onnx.version_converter), and the
+# result must still match PyTorch.
+# RUN: rm -rf %t.o18 && %python %frontends/onnx/export.py --model mlp --out %t.o18 --opset 18
+# RUN: %python -c "import onnx, sys; print('opset', [o.version for o in onnx.load(sys.argv[1]).opset_import if o.domain == ''])" %t.o18/mlp.onnx | FileCheck %s --check-prefix=OPSET
+# RUN: FileCheck %s --check-prefix=JSON --input-file=%t.o18/mlp.json
+# RUN: %python %frontends/onnx/import_onnx.py %t.o18/mlp.onnx --name mlp -o %t.o18/mlp_cli.mlir
+# RUN: %python %frontends/common/emit_driver.py %t.o18/mlp_cli.mlir --function mlp -o %t.o18/cli_driver.c
+# RUN: %run_mpi %t.o18/mlp_cli.mlir --driver %t.o18/cli_driver.c --np 4 -- %t.o18/mlp
+
+# OPSET: opset [18]
+# JSON: "opset": 18,

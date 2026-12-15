@@ -3,8 +3,9 @@
 
   import_onnx.py model.onnx --name NAME -o NAME.mlir [--opset N]
 
-The model is upgraded to --opset (default 20, a version torch-mlir's ONNX
-conversions cover), imported into the torch dialect, converted from ONNX to
+A model below --opset (default 20, a version torch-mlir's ONNX conversions
+cover) is upgraded to it; one above it is imported as it is, with a warning. It is
+then imported into the torch dialect, converted from ONNX to
 torch ops, and lowered through torch-mlir's Linalg backend pipeline. The entry
 function is renamed @NAME, the name the rest of the frontends/ tooling expects.
 Inputs need static shapes.
@@ -33,6 +34,9 @@ def import_onnx(model_proto, name, opset=DEFAULT_OPSET):
                    None)
     if current is not None and current < opset:
         model_proto = onnx.version_converter.convert_version(model_proto, opset)
+    elif current is not None and current > opset:
+        print(f"import_onnx.py: warning: the model uses opset {current}, above {opset}; "
+              f"importing it at {current}", file=sys.stderr)
     model_proto = onnx.shape_inference.infer_shapes(model_proto, data_prop=True)
 
     with Context() as context:
@@ -63,8 +67,8 @@ def main():
 
     try:
         text = import_onnx(onnx.load(args.onnx), args.name, args.opset)
-    except Exception as e:  # torch-mlir has already printed a repro report
-        sys.exit(f"import_onnx.py: error: {e}")
+    except Exception as e:  # a failed torch-mlir pipeline puts its repro report in the message
+        sys.exit(f"import_onnx.py: error: {type(e).__name__}: {e}")
     args.output.write_text(text)
 
 
