@@ -56,11 +56,14 @@ takes `linalg-on-tensors`.
 
 ## ONNX
 
-`onnx/export.py --model NAME --out DIR` writes the same files as the torch exporter, with the inputs
-and golden outputs PyTorch computes, so `conformance.py --frontend onnx` compares the ONNX path with
-the FX one. For an ONNX file that does not come from the zoo, `onnx/import_onnx.py model.onnx --name
-NAME -o NAME.mlir` writes the module; its inputs and golden outputs come from whatever ran the model.
-The import upgrades the model to opset 20 (`--opset`) and needs static input shapes.
+`onnx/export.py --model NAME --out DIR` writes the same files as the torch exporter (and keeps
+`NAME.onnx` beside them), with the inputs and golden outputs PyTorch computes. Both frontends are
+checked against the same PyTorch outputs, so `conformance.py --frontend onnx` and `--frontend torch`
+give tables that can be compared row by row; their exports go to separate `WORK/<frontend>/` dirs.
+
+For an ONNX file that does not come from `torch/models.py`, `onnx/import_onnx.py model.onnx --name
+NAME -o NAME.mlir` writes the module only; the `.bin` inputs and golden outputs come from whatever
+ran the model. The import upgrades a model below opset 20 (`--opset`) and needs static input shapes.
 
 ## Model status
 
