@@ -135,3 +135,22 @@ def LowerRemainingMathToLibmPass
   let dependentDialects = ["mlir::arith::ArithDialect", "mlir::func::FuncDialect",
                            "mlir::vector::VectorDialect"];
 }
+
+def WrapAssertsPass : Pass<"dhir-wrap-asserts", "::mlir::ModuleOp"> {
+  let summary = "Move each cf.assert in a single-block region into an "
+                "scf.execute_region, so that it can be lowered to LLVM";
+  let description = [{
+    Lowering cf.assert splits its block: it becomes a conditional branch to a
+    block that aborts. gpu-to-llvm applies every loaded dialect's to-LLVM
+    patterns, cf's included, while scf.for bodies (from linalg-to-loops) and
+    memref.alloca_scope regions (from scf-to-openmp), which hold a single
+    block, are still there; torch-mlir's index bounds checks are asserts in
+    such loops. Running scf-to-cf earlier is no fix, as an alloca_scope has to
+    be lowered before the loops inside it are.
+
+    This pass moves each cf.assert whose region holds a single block into an
+    scf.execute_region, whose region may have any number of blocks and which
+    scf-to-cf inlines later. Modules without such asserts are left unchanged.
+  }];
+  let dependentDialects = ["mlir::scf::SCFDialect"];
+}
