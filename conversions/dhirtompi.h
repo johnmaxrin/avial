@@ -855,8 +855,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         }
 
         // Broadcast
-        BoolAttr needBroadcast =
-            mlir::dyn_cast<mlir::BoolAttr>(taskOp->getAttr("needBroadcast"));
+        auto needBroadcast = taskOp->getAttrOfType<BoolAttr>("needBroadcast");
         if (needBroadcast && needBroadcast.getValue())
           toBroadcast.append(subBuffers.begin(), subBuffers.end());
       }
