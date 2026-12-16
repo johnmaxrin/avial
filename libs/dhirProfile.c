@@ -48,6 +48,9 @@ static const char *const kNames[P_COUNT] = {
 typedef struct {
   double calls, ms, sent, recv;
 } Counter;
+// dhir_prof_report copies the counters into a double array and reads them back
+// as Counters.
+_Static_assert(sizeof(Counter) == 4 * sizeof(double), "Counter has padding");
 
 static Counter counters[P_COUNT];
 static double startTime; // PMPI_Wtime at MPI_Init or the last reset
@@ -83,6 +86,15 @@ static int commRank(MPI_Comm comm) {
 
 int MPI_Init(int *argc, char ***argv) {
   int rc = PMPI_Init(argc, argv);
+  startTime = PMPI_Wtime();
+  counters[P_INIT].calls += 1;
+  return rc;
+}
+
+// Counted as MPI_Init. Wrapped so that a driver that asks for thread support
+// still starts the wall clock.
+int MPI_Init_thread(int *argc, char ***argv, int required, int *provided) {
+  int rc = PMPI_Init_thread(argc, argv, required, provided);
   startTime = PMPI_Wtime();
   counters[P_INIT].calls += 1;
   return rc;
