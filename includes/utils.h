@@ -40,6 +40,9 @@ inline constexpr llvm::StringLiteral kTargetDevicesAttrName =
 void attachDLTISpec(mlir::ModuleOp module, const SystemTopology &topology);
 mlir::Attribute getDeviceAttribute(mlir::TargetDeviceSpecAttr deviceSpec,
                                    llvm::StringRef key);
+/// True if `deviceSpec` has a positive integer "gpu_count". Looked up by key:
+/// a hand-written spec may list its entries in any order.
+bool deviceHasGpus(mlir::TargetDeviceSpecAttr deviceSpec);
 
 /// Reads and validates a system config JSON. Errors are emitted at `loc`.
 mlir::FailureOr<SystemTopology> parseSystemConfig(llvm::StringRef configFile,
