@@ -133,6 +133,74 @@ static void dh_report_max_diff(int index, const void *got, const void *want,
   printf("output %d: max abs diff %g\n", index, max_diff);
 }
 
+// Benchmarking, for emit_driver.py --bench and hand-written drivers. The PMPI
+// profiler (libs/dhirProfile.h, linked by build_and_run_mpi.sh --profile) is
+// optional: these weak declarations are null when it is not linked.
+void dhir_prof_reset(void) __attribute__((weak));
+void dhir_prof_report(void) __attribute__((weak));
+
+typedef struct {
+  double first_ms, sum_ms, min_ms, max_ms;
+  int iters;
+} dh_bench_t;
+
+// Starts the timed calls: every rank meets at a barrier, then the profiler's
+// counters are reset, so they hold exactly the timed calls. first_ms is the
+// first call's time, reported separately (it includes one-time setup).
+static void dh_bench_begin(dh_bench_t *b, double first_ms) {
+  b->first_ms = first_ms;
+  b->sum_ms = 0.0;
+  b->min_ms = INFINITY;
+  b->max_ms = 0.0;
+  b->iters = 0;
+  MPI_Barrier(MPI_COMM_WORLD);
+  if (dhir_prof_reset)
+    dhir_prof_reset();
+}
+
+// Adds one timed call.
+static void dh_bench_add(dh_bench_t *b, double ms) {
+  b->sum_ms += ms;
+  b->min_ms = ms < b->min_ms ? ms : b->min_ms;
+  b->max_ms = ms > b->max_ms ? ms : b->max_ms;
+  b->iters++;
+}
+
+// Collective. Prints the profile if the profiler is linked, then gathers every
+// rank's timings to rank 0, which prints one DHIR_BENCH line per rank and
+// DHIR_BENCH_MAX, the largest of each value over the ranks (the per-call time
+// of the job is the slowest rank's).
+static void dh_bench_end(int rank, const dh_bench_t *b) {
+  if (dhir_prof_report)
+    dhir_prof_report();
+  int size;
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  double mine[4] = {b->first_ms, b->iters ? b->sum_ms / b->iters : 0.0,
+                    b->iters ? b->min_ms : 0.0, b->max_ms};
+  double *all = rank == 0 ? (double *)malloc(sizeof mine * size) : NULL;
+  if (rank == 0 && !all) {
+    fprintf(stderr, "dh_bench_end: out of memory\n");
+    MPI_Abort(MPI_COMM_WORLD, 2);
+  }
+  MPI_Gather(mine, 4, MPI_DOUBLE, all, 4, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+  if (rank != 0)
+    return;
+  double top[4] = {0.0, 0.0, 0.0, 0.0};
+  for (int r = 0; r < size; r++) {
+    const double *v = all + 4 * r;
+    printf("DHIR_BENCH,rank=%d,iters=%d,first_ms=%.4f,mean_ms=%.4f,"
+           "min_ms=%.4f,max_ms=%.4f\n",
+           r, b->iters, v[0], v[1], v[2], v[3]);
+    for (int i = 0; i < 4; i++)
+      top[i] = v[i] > top[i] ? v[i] : top[i];
+  }
+  printf("DHIR_BENCH_MAX,iters=%d,first_ms=%.4f,mean_ms=%.4f,min_ms=%.4f,"
+         "max_ms=%.4f\n",
+         b->iters, top[0], top[1], top[2], top[3]);
+  fflush(stdout);
+  free(all);
+}
+
 // Every rank contributes its error count; fail if any rank found a mismatch.
 static int dh_finish(int rank, int bad) {
   int any_bad = 0;

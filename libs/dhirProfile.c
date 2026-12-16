@@ -1,0 +1,295 @@
+// PMPI profiler for DHIR programs: see dhirProfile.h.
+//
+// Each wrapper calls the PMPI_ entry point, adds the call's time to its
+// function's counter and the bytes it moves on this rank:
+// - point to point: count x type size (MPI_Recv: the count requested, since the
+//   generated code passes MPI_STATUS_IGNORE);
+// - collectives: the bytes of this rank's send buffer (none for MPI_IN_PLACE)
+//   and of its receive buffer (MPI_Gather: at the root only; MPI_Bcast: sent at
+//   the root, received elsewhere).
+// MPI calls are made outside OpenMP regions, so the counters are not shared
+// between threads.
+#include "dhirProfile.h"
+
+#include <mpi.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Order of the per-function fields in the DHIR_PROF line.
+enum {
+  P_SEND,
+  P_RECV,
+  P_BARRIER,
+  P_ALLREDUCE,
+  P_ALLGATHER,
+  P_REDUCE_SCATTER_BLOCK,
+  P_GATHER,
+  P_BCAST,
+  P_COMM_RANK,
+  P_COMM_SIZE,
+  P_COMM_SPLIT,
+  P_INIT,
+  P_FINALIZE,
+  P_ABORT,
+  P_COUNT
+};
+
+static const char *const kNames[P_COUNT] = {
+    "MPI_Send",      "MPI_Recv",       "MPI_Barrier",
+    "MPI_Allreduce", "MPI_Allgather",  "MPI_Reduce_scatter_block",
+    "MPI_Gather",    "MPI_Bcast",      "MPI_Comm_rank",
+    "MPI_Comm_size", "MPI_Comm_split", "MPI_Init",
+    "MPI_Finalize",  "MPI_Abort"};
+
+// Doubles throughout, so one MPI_DOUBLE gather carries a rank's counters
+// (exact up to 2^53 calls or bytes).
+typedef struct {
+  double calls, ms, sent, recv;
+} Counter;
+
+static Counter counters[P_COUNT];
+static double startTime; // PMPI_Wtime at MPI_Init or the last reset
+
+static void record(int fn, double start, double sent, double recv) {
+  counters[fn].calls += 1;
+  counters[fn].ms += (PMPI_Wtime() - start) * 1e3;
+  counters[fn].sent += sent;
+  counters[fn].recv += recv;
+}
+
+static double bytes(int count, MPI_Datatype type) {
+  int size = 0;
+  PMPI_Type_size(type, &size);
+  return (double)count * size;
+}
+
+static int commSize(MPI_Comm comm) {
+  int n = 0;
+  PMPI_Comm_size(comm, &n);
+  return n;
+}
+
+static int commRank(MPI_Comm comm) {
+  int r = 0;
+  PMPI_Comm_rank(comm, &r);
+  return r;
+}
+
+//===----------------------------------------------------------------------===//
+// Wrappers
+//===----------------------------------------------------------------------===//
+
+int MPI_Init(int *argc, char ***argv) {
+  int rc = PMPI_Init(argc, argv);
+  startTime = PMPI_Wtime();
+  counters[P_INIT].calls += 1;
+  return rc;
+}
+
+int MPI_Finalize(void) {
+  counters[P_FINALIZE].calls += 1;
+  return PMPI_Finalize();
+}
+
+int MPI_Abort(MPI_Comm comm, int errorcode) {
+  counters[P_ABORT].calls += 1;
+  return PMPI_Abort(comm, errorcode);
+}
+
+int MPI_Comm_rank(MPI_Comm comm, int *rank) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Comm_rank(comm, rank);
+  record(P_COMM_RANK, t, 0, 0);
+  return rc;
+}
+
+int MPI_Comm_size(MPI_Comm comm, int *size) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Comm_size(comm, size);
+  record(P_COMM_SIZE, t, 0, 0);
+  return rc;
+}
+
+int MPI_Comm_split(MPI_Comm comm, int color, int key, MPI_Comm *newcomm) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Comm_split(comm, color, key, newcomm);
+  record(P_COMM_SPLIT, t, 0, 0);
+  return rc;
+}
+
+int MPI_Barrier(MPI_Comm comm) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Barrier(comm);
+  record(P_BARRIER, t, 0, 0);
+  return rc;
+}
+
+int MPI_Send(const void *buf, int count, MPI_Datatype datatype, int dest,
+             int tag, MPI_Comm comm) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Send(buf, count, datatype, dest, tag, comm);
+  record(P_SEND, t, bytes(count, datatype), 0);
+  return rc;
+}
+
+int MPI_Recv(void *buf, int count, MPI_Datatype datatype, int source, int tag,
+             MPI_Comm comm, MPI_Status *status) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Recv(buf, count, datatype, source, tag, comm, status);
+  record(P_RECV, t, 0, bytes(count, datatype));
+  return rc;
+}
+
+int MPI_Allreduce(const void *sendbuf, void *recvbuf, int count,
+                  MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Allreduce(sendbuf, recvbuf, count, datatype, op, comm);
+  double n = bytes(count, datatype);
+  record(P_ALLREDUCE, t, sendbuf == MPI_IN_PLACE ? 0 : n, n);
+  return rc;
+}
+
+int MPI_Allgather(const void *sendbuf, int sendcount, MPI_Datatype sendtype,
+                  void *recvbuf, int recvcount, MPI_Datatype recvtype,
+                  MPI_Comm comm) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Allgather(sendbuf, sendcount, sendtype, recvbuf, recvcount,
+                          recvtype, comm);
+  double sent = sendbuf == MPI_IN_PLACE ? 0 : bytes(sendcount, sendtype);
+  record(P_ALLGATHER, t, sent, bytes(recvcount, recvtype) * commSize(comm));
+  return rc;
+}
+
+int MPI_Reduce_scatter_block(const void *sendbuf, void *recvbuf, int recvcount,
+                             MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Reduce_scatter_block(sendbuf, recvbuf, recvcount, datatype, op,
+                                     comm);
+  double n = bytes(recvcount, datatype);
+  record(P_REDUCE_SCATTER_BLOCK, t,
+         sendbuf == MPI_IN_PLACE ? 0 : n * commSize(comm), n);
+  return rc;
+}
+
+int MPI_Gather(const void *sendbuf, int sendcount, MPI_Datatype sendtype,
+               void *recvbuf, int recvcount, MPI_Datatype recvtype, int root,
+               MPI_Comm comm) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Gather(sendbuf, sendcount, sendtype, recvbuf, recvcount,
+                       recvtype, root, comm);
+  int atRoot = commRank(comm) == root;
+  double sent = sendbuf == MPI_IN_PLACE ? 0 : bytes(sendcount, sendtype);
+  double recv = atRoot ? bytes(recvcount, recvtype) * commSize(comm) : 0;
+  record(P_GATHER, t, sent, recv);
+  return rc;
+}
+
+int MPI_Bcast(void *buffer, int count, MPI_Datatype datatype, int root,
+              MPI_Comm comm) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Bcast(buffer, count, datatype, root, comm);
+  double n = bytes(count, datatype);
+  int atRoot = commRank(comm) == root;
+  record(P_BCAST, t, atRoot ? n : 0, atRoot ? 0 : n);
+  return rc;
+}
+
+//===----------------------------------------------------------------------===//
+// Reset and report
+//===----------------------------------------------------------------------===//
+
+void dhir_prof_reset(void) {
+  memset(counters, 0, sizeof counters);
+  startTime = PMPI_Wtime();
+}
+
+// What one rank sends to rank 0: its counters, then its wall time.
+enum { kPerRank = P_COUNT * 4 + 1 };
+
+// One rank's totals, in the paper's grouping: Send, Recv and Barrier have
+// their own columns; every other wrapped function is "Other MPI".
+typedef struct {
+  double otherCalls, otherMs, totalMs, sent, recv;
+} Totals;
+
+static Totals totals(const Counter *c) {
+  Totals t = {0, 0, 0, 0, 0};
+  for (int f = 0; f < P_COUNT; f++) {
+    t.totalMs += c[f].ms;
+    t.sent += c[f].sent;
+    t.recv += c[f].recv;
+    if (f != P_SEND && f != P_RECV && f != P_BARRIER) {
+      t.otherCalls += c[f].calls;
+      t.otherMs += c[f].ms;
+    }
+  }
+  return t;
+}
+
+static void printRow(int rank, const double *v) {
+  const Counter *c = (const Counter *)v;
+  Totals t = totals(c);
+  // Node and type come from the runtime's rank map; not available yet.
+  printf("| %d | ? | ? | %.0f, %.3f | %.0f, %.3f | %.0f, %.3f | %.0f, %.3f | "
+         "%.3f | %.0f / %.0f | n/a | n/a | %.3f |\n",
+         rank, c[P_SEND].calls, c[P_SEND].ms, c[P_RECV].calls, c[P_RECV].ms,
+         c[P_BARRIER].calls, c[P_BARRIER].ms, t.otherCalls, t.otherMs,
+         t.totalMs, t.sent, t.recv, v[P_COUNT * 4]);
+}
+
+static void printMachineLine(int rank, const double *v) {
+  const Counter *c = (const Counter *)v;
+  Totals t = totals(c);
+  printf("DHIR_PROF,rank=%d,node=?,type=?,send_n=%.0f,send_ms=%.3f,"
+         "recv_n=%.0f,recv_ms=%.3f,barrier_n=%.0f,barrier_ms=%.3f,"
+         "other_n=%.0f,other_ms=%.3f,mpi_ms=%.3f,bytes_sent=%.0f,"
+         "bytes_recv=%.0f,gpu_memcpy_n=n/a,gpu_memcpy_ms=n/a,gpu_sync_ms=n/a,"
+         "wall_ms=%.3f",
+         rank, c[P_SEND].calls, c[P_SEND].ms, c[P_RECV].calls, c[P_RECV].ms,
+         c[P_BARRIER].calls, c[P_BARRIER].ms, t.otherCalls, t.otherMs,
+         t.totalMs, t.sent, t.recv, v[P_COUNT * 4]);
+  // Per function: calls/ms/bytes sent/bytes received.
+  for (int f = 0; f < P_COUNT; f++)
+    printf(",%s=%.0f/%.3f/%.0f/%.0f", kNames[f], c[f].calls, c[f].ms, c[f].sent,
+           c[f].recv);
+  printf("\n");
+}
+
+void dhir_prof_report(void) {
+  double mine[kPerRank];
+  memcpy(mine, counters, sizeof counters);
+  mine[P_COUNT * 4] = (PMPI_Wtime() - startTime) * 1e3;
+
+  int rank = 0, size = 0;
+  PMPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  PMPI_Comm_size(MPI_COMM_WORLD, &size);
+  double *all = NULL;
+  if (rank == 0) {
+    all = (double *)malloc(sizeof(double) * kPerRank * size);
+    if (!all) {
+      fprintf(stderr, "dhir_prof_report: out of memory\n");
+      PMPI_Abort(MPI_COMM_WORLD, 2);
+    }
+  }
+  PMPI_Gather(mine, kPerRank, MPI_DOUBLE, all, kPerRank, MPI_DOUBLE, 0,
+              MPI_COMM_WORLD);
+  if (rank != 0)
+    return;
+
+  printf("DHIR profile: %d ranks, MPI calls since the last reset; times in ms; "
+         "GPU columns not measured yet\n",
+         size);
+  printf("| Rank | Node | Type | MPI Send (freq, ms) | MPI Recv (freq, ms) | "
+         "MPI Barrier (freq, ms) | Other MPI (freq, ms) | MPI Total (ms) | "
+         "Bytes sent/recv | GPU memcpy (freq, ms) | GPU sync (ms) | "
+         "Wall (ms) |\n");
+  printf("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+  for (int r = 0; r < size; r++)
+    printRow(r, all + (size_t)r * kPerRank);
+  for (int r = 0; r < size; r++)
+    printMachineLine(r, all + (size_t)r * kPerRank);
+  fflush(stdout);
+  free(all);
+}

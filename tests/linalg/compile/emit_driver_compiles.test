@@ -1,8 +1,10 @@
 # REQUIRES: tier0, mpi
 # DHIR-CATEGORY: harness
 # The drivers emit_driver.py generates compile against driver_utils.h: every
-# element type, several and 0-d results, and whole-number tolerances.
+# element type, several and 0-d results, whole-number tolerances, and --bench.
 # RUN: %python %frontends/common/emit_driver.py %S/emit_driver.mlir --function two_io --rtol 0 --atol 1 -o %t.two_io.c
 # RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Werror -I%driver_utils_dir %t.two_io.c
 # RUN: %python %frontends/common/emit_driver.py %S/emit_driver.mlir --function wide --compare-on all -o %t.wide.c
 # RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Werror -I%driver_utils_dir %t.wide.c
+# RUN: %python %frontends/common/emit_driver.py %S/emit_driver.mlir --function wide --bench 3 --warmup 1 -o %t.bench.c
+# RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Werror -I%driver_utils_dir %t.bench.c

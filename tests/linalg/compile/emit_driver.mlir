@@ -16,7 +16,11 @@
 // RUN: not %python %frontends/common/emit_driver.py %s --function my-model 2>&1 | FileCheck %s --check-prefix=NAME
 // RUN: not %python %frontends/common/emit_driver.py %s --function commented 2>&1 | FileCheck %s --check-prefix=COMMENTED
 // RUN: not %python %frontends/common/emit_driver.py %s --function two_io --atol nan 2>&1 | FileCheck %s --check-prefix=TOL
+// RUN: %python %frontends/common/emit_driver.py %s --function two_io --bench 5 --warmup 2 | FileCheck %s --check-prefix=BENCH
+// RUN: not %python %frontends/common/emit_driver.py %s --function two_io --bench 0 2>&1 | FileCheck %s --check-prefix=BENCH0
+// RUN: not %python %frontends/common/emit_driver.py %s --function two_io --warmup 2 2>&1 | FileCheck %s --check-prefix=WARMUP
 
+// CHECK-NOT: MPI_Wtime
 // CHECK: void two_io(float *, float *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t *, int64_t *, int64_t, int64_t, int64_t, float *, float *, int64_t, uint8_t *, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);
 // CHECK-DAG: float *in0 = (float *)dh_read_raw(argv[1], ".in0.bin", sizeof(float), 12);
 // CHECK-DAG: int64_t *in1 = (int64_t *)dh_read_raw(argv[1], ".in1.bin", sizeof(int64_t), 5);
@@ -27,10 +31,33 @@
 // CHECK-NEXT: bad += dh_compare(out0, want0, 1, 0.0001f, 0.0001f);
 // CHECK-NEXT: dh_report_max_diff(0, out0, want0, 1, sizeof(float));
 // CHECK-NEXT: bad += dh_compare_exact(out1, want1, sizeof(uint8_t), 6);
+// CHECK-NOT: dh_bench
 // CHECK: return dh_finish(rank, bad);
 
 // ALL: if (1) {
 // ALL-NEXT: bad += dh_compare(out0, want0, 1, 0.0f, 0.0f);
+
+// --bench: the first call is timed and checked, then 2 warm-up calls, then the
+// profiler (if linked) is reset and 5 calls are timed.
+// BENCH: MPI_Barrier(MPI_COMM_WORLD);
+// BENCH-NEXT: double first_start = MPI_Wtime();
+// BENCH-NEXT: two_io(in0, in0, 0, 4, 3, 3, 1, in1, in1, 0, 5, 1, out0, out0, 0, out1, out1, 0, 2, 3, 3, 1);
+// BENCH-NEXT: double first_ms = (MPI_Wtime() - first_start) * 1e3;
+// BENCH: bad += dh_compare_exact(out1, want1, sizeof(uint8_t), 6);
+// BENCH-NEXT: }
+// BENCH-NEXT: for (int w = 0; w < 2; w++)
+// BENCH-NEXT: two_io(in0, in0, 0, 4, 3, 3, 1, in1, in1, 0, 5, 1, out0, out0, 0, out1, out1, 0, 2, 3, 3, 1);
+// BENCH-NEXT: dh_bench_t bench;
+// BENCH-NEXT: dh_bench_begin(&bench, first_ms);
+// BENCH-NEXT: for (int it = 0; it < 5; it++) {
+// BENCH-NEXT: double start = MPI_Wtime();
+// BENCH-NEXT: two_io(in0, in0, 0, 4, 3, 3, 1, in1, in1, 0, 5, 1, out0, out0, 0, out1, out1, 0, 2, 3, 3, 1);
+// BENCH-NEXT: dh_bench_add(&bench, (MPI_Wtime() - start) * 1e3);
+// BENCH-NEXT: }
+// BENCH-NEXT: dh_bench_end(rank, &bench);
+// BENCH: return dh_finish(rank, bad);
+// BENCH0: error: --bench 0 is not a positive number of calls
+// WARMUP: error: --warmup needs --bench
 
 // SEVERAL: error: several functions in the module; pass --function
 // DYN: error: tensor<?x4xf32> has a dynamic dimension; only static shapes are supported

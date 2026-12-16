@@ -1,0 +1,29 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: harness (profiler)
+# The PMPI profiler (libs/dhirProfile.c, linked with --profile) counts what the
+# generated code calls. matmul_odd at 4 ranks: one dependence level, 7 rows split
+# 2,2,2,1. Per call, rank 0 receives each non-root rank's rows (2x6, 2x6, 1x6
+# floats = 48, 48, 24 B), each non-root rank sends once, and every rank passes 2
+# barriers (the level's and the final one). The driver resets the counters
+# before 3 calls. Times are never checked.
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 4 --profile | FileCheck %s
+# Without the profiler the same driver links (weak symbols) and prints only its timings.
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 4 | FileCheck %s --check-prefix=NOPROF
+
+# CHECK: | Rank | Node | Type | MPI Send (freq, ms) | MPI Recv (freq, ms) | MPI Barrier (freq, ms) | Other MPI (freq, ms) | MPI Total (ms) | Bytes sent/recv | GPU memcpy (freq, ms) | GPU sync (ms) | Wall (ms) |
+# CHECK: | 0 | {{[^|]+}} | {{[^|]+}} | 0, {{[0-9.]+}} | 9, {{[0-9.]+}} | 6, {{[0-9.]+}} |
+# CHECK: | 3 | {{[^|]+}} | {{[^|]+}} | 3, {{[0-9.]+}} | 0, {{[0-9.]+}} | 6, {{[0-9.]+}} |
+# CHECK: DHIR_PROF,rank=0,{{.*}},send_n=0,{{.*}},recv_n=9,{{.*}},barrier_n=6,{{.*}},gpu_memcpy_n=n/a,gpu_memcpy_ms=n/a,gpu_sync_ms=n/a,{{.*}},MPI_Send=0/{{[0-9.]+}}/0/0,MPI_Recv=9/{{[0-9.]+}}/0/360,MPI_Barrier=6/
+# CHECK-NEXT: DHIR_PROF,rank=1,{{.*}},send_n=3,{{.*}},recv_n=0,{{.*}},barrier_n=6,{{.*}},MPI_Send=3/{{[0-9.]+}}/144/0,MPI_Recv=0/{{[0-9.]+}}/0/0,MPI_Barrier=6/
+# CHECK-NEXT: DHIR_PROF,rank=2,{{.*}},send_n=3,{{.*}},recv_n=0,{{.*}},barrier_n=6,{{.*}},MPI_Send=3/{{[0-9.]+}}/144/0,MPI_Recv=0/{{[0-9.]+}}/0/0,MPI_Barrier=6/
+# CHECK-NEXT: DHIR_PROF,rank=3,{{.*}},send_n=3,{{.*}},recv_n=0,{{.*}},barrier_n=6,{{.*}},MPI_Send=3/{{[0-9.]+}}/72/0,MPI_Recv=0/{{[0-9.]+}}/0/0,MPI_Barrier=6/
+# CHECK-NOT: DHIR_PROF,
+# CHECK: DHIR_BENCH,rank=0,iters=3,first_ms={{[0-9.]+}},mean_ms={{[0-9.]+}},min_ms={{[0-9.]+}},max_ms={{[0-9.]+}}
+# CHECK: DHIR_BENCH,rank=3,iters=3,
+# CHECK: DHIR_BENCH_MAX,iters=3,first_ms={{[0-9.]+}},mean_ms={{[0-9.]+}}
+# CHECK: PASS
+
+# NOPROF-NOT: DHIR_PROF
+# NOPROF: DHIR_BENCH,rank=0,iters=3,
+# NOPROF: DHIR_BENCH_MAX,iters=3,
+# NOPROF: PASS

@@ -97,7 +97,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DLLVM_DIR="/usr/lib/llvm-${LLVM_VER}/lib/cmake/llvm" \
             -DMLIR_DIR="/usr/lib/llvm-${LLVM_VER}/lib/cmake/mlir"
-          ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime
+          ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime dhir_profile
 
       - name: Run linalg test suite
         run: lit -sv tests -Dtiers="$LIT_TIERS" --timeout=300
