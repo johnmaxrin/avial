@@ -13,7 +13,8 @@
 //   dhir-opt <input> <config.json> [--affine-to-dhir] [--linalg-to-dhir]
 //            [--std-to-dhir] [--lower-replicate] [--lower-converge]
 //            [--dhir-to-mpi] [--lower-to-llvm] [--emit-mpi-init]
-//            [--allow-gpu-nodes] [--mpi-impl=openmpi|mpich]
+//            [--allow-gpu-nodes] [--task-parallel-loops[=false]]
+//            [--mpi-impl=openmpi|mpich]
 //
 // Its stage flags select stages of dhir-pipeline, which always run in the order
 // above, whatever the order of the flags.
@@ -83,8 +84,7 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
   Option<bool> allowGpuNodes{
       *this, "allow-gpu-nodes",
       llvm::cl::desc("Experimental, for IR tests only: let linalg-to-dhir "
-                     "accept GPU nodes, which produces host loops over device "
-                     "memory")};
+                     "accept GPU nodes, whose tasks are untested")};
   Option<bool> emitMpiInit{
       *this, "emit-mpi-init",
       llvm::cl::desc("Emit MPI_Init inside lowered schedule functions (by "
@@ -346,8 +346,7 @@ llvm::cl::opt<bool> skipMpiInit(
 llvm::cl::opt<bool> allowGpuNodes(
     "allow-gpu-nodes",
     llvm::cl::desc("Experimental, for IR tests only: let --linalg-to-dhir "
-                   "accept GPU nodes, which produces host loops over device "
-                   "memory"),
+                   "accept GPU nodes, whose tasks are untested"),
     llvm::cl::cat(legacyCategory));
 llvm::cl::opt<bool> taskParallelLoops(
     "task-parallel-loops",
