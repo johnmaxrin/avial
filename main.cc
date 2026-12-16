@@ -45,6 +45,7 @@
 #include "conversions/lowerConvergeOp.h"
 #include "conversions/lowerReplicateOp.h"
 #include "conversions/mathToLibm.h"
+#include "conversions/parallelizeTasks.h"
 #include "conversions/stdtodhir.h"
 #include "conversions/topology.h"
 #include "conversions/wrapAsserts.h"
@@ -89,6 +90,12 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
       llvm::cl::desc("Emit MPI_Init inside lowered schedule functions (by "
                      "default the caller initializes MPI)"),
       llvm::cl::init(false)};
+  Option<bool> taskParallelLoops{
+      *this, "task-parallel-loops",
+      llvm::cl::desc("With linalg-to-dhir, lower the linalg ops inside tasks "
+                     "to parallel loops, which run on several OpenMP threads "
+                     "(false: sequential loops)"),
+      llvm::cl::init(true)};
 };
 
 /// Passes that lower the remaining MPI, OpenMP, GPU and standard dialects to
@@ -214,6 +221,8 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
     dhir::ConvertLinalgToDhirPassOptions linalgOptions;
     linalgOptions.allowGpuNodes = options.allowGpuNodes;
     pm.addPass(dhir::createConvertLinalgToDhirPass(linalgOptions));
+    if (options.taskParallelLoops)
+      pm.addPass(dhir::createParallelizeTasksPass());
     pm.addPass(createConvertLinalgToLoopsPass());
   }
 
@@ -340,6 +349,12 @@ llvm::cl::opt<bool> allowGpuNodes(
                    "accept GPU nodes, which produces host loops over device "
                    "memory"),
     llvm::cl::cat(legacyCategory));
+llvm::cl::opt<bool> taskParallelLoops(
+    "task-parallel-loops",
+    llvm::cl::desc("With --linalg-to-dhir, lower the linalg ops inside tasks "
+                   "to parallel loops, which run on several OpenMP threads "
+                   "(default; =false: sequential loops)"),
+    llvm::cl::init(true), llvm::cl::cat(legacyCategory));
 llvm::cl::opt<std::string>
     mpiImpl("mpi-impl",
             llvm::cl::desc("MPI implementation for lowering: openmpi or mpich "
@@ -354,7 +369,8 @@ llvm::cl::opt<bool> debugDepGraph(
 bool anyLegacyStageFlag() {
   return affineToDhir || linalgToDhir || stdToDhir || lowerReplicate ||
          lowerConverge || dhirToMpi || lowerToLlvm || emitMpiInit ||
-         skipMpiInit || allowGpuNodes || !mpiImpl.empty();
+         skipMpiInit || allowGpuNodes || !mpiImpl.empty() ||
+         taskParallelLoops.getNumOccurrences();
 }
 
 /// The pipeline for the original interface: attach the topology, then the
@@ -375,6 +391,7 @@ void buildLegacyPipeline(OpPassManager &pm, StringRef config) {
   options.lowerToLlvm = lowerToLlvm;
   options.allowGpuNodes = allowGpuNodes;
   options.emitMpiInit = emitMpiInit;
+  options.taskParallelLoops = taskParallelLoops;
   buildDhirPipeline(pm, options);
 }
 
