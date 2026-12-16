@@ -18,7 +18,7 @@ Tiers are lit features (`// REQUIRES: tierN`), so a test's directory is about wh
 ## Running
 
 ```sh
-cmake -G Ninja -B build -DMLIR_DIR=... -DLLVM_DIR=... && ninja -C build dhir-opt dhir_runtime dhir_profile dhir_mock_gpu
+cmake -G Ninja -B build -DMLIR_DIR=... -DLLVM_DIR=... && ninja -C build dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu
 python3 -m venv .venv-linalg-tests && .venv-linalg-tests/bin/pip install -r tests/linalg/requirements.txt
 lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 ```

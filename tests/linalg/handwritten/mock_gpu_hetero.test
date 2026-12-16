@@ -1,0 +1,20 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: GPU tasks under the mock GPU runtime
+# A GPU node next to two CPU nodes (rank 0 sees the GPU, ranks 1-2 run with
+# CUDA_VISIBLE_DEVICES=): only rank 0 makes GPU calls. A program's GPU modules
+# are loaded on first use (libdhir_gpu), not by a global constructor on every
+# rank: a rank without a GPU must not call into CUDA at all.
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 3 --config %config_3_hetero --mock-gpu --gpu-ranks 1 | FileCheck %s
+# CHECK:      MOCK-GPU-DONE
+# Rows 0-2 of 7 on the GPU node (equal costs: 3, 2, 2 rows).
+# CHECK:      mock-gpu rank 0: alloc d1 bytes=72
+# CHECK:      mock-gpu rank 0: module_load_jit
+# CHECK-NEXT: mock-gpu rank 0: get_function matmul_odd_kernel
+# CHECK-NEXT: mock-gpu rank 0: launch matmul_odd_kernel
+# CHECK:      mock-gpu rank 0: summary allocs=3 frees=3 live=0 {{.*}} launches=1 {{.*}} modules_loaded=1
+# CHECK-NOT:  rank 0: module_load
+# CHECK-NOT:  rank 1: {{module|alloc|memcpy|launch}}
+# CHECK:      mock-gpu rank 1: summary allocs=0 frees=0 live=0 {{.*}} launches=0 {{.*}} modules_loaded=0
+# CHECK-NOT:  rank 2: {{module|alloc|memcpy|launch}}
+# CHECK:      mock-gpu rank 2: summary allocs=0 frees=0 live=0 {{.*}} launches=0 {{.*}} modules_loaded=0
+# CHECK-NOT:  module

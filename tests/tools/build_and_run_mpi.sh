@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Usage: build_and_run_mpi.sh kernel.mlir --driver driver.c [--np N] [--config path.json] [--expect-fail]
-#                             [--profile] [--build-only PROG] [--gpu | --mock-gpu] [-- driver-args...]
+#                             [--profile] [--build-only PROG] [--gpu | --mock-gpu] [--gpu-ranks N]
+#                             [-- driver-args...]
 # --profile (or DHIR_PROFILE=1): link the PMPI profiler libdhir_profile (libs/dhirProfile.h) ahead of the MPI
 # libraries, so the driver's dh_bench_end / dhir_prof_report print per-rank MPI counts and times.
 # --build-only PROG: build the program for --np/--config, copy it to PROG, and do not run it.
@@ -8,6 +9,8 @@
 # --mock-gpu: the same, but link the mock GPU runtime (tests/tools/mock_gpu) instead, and set DHIR_FAKE_GPU_COUNT
 # (default 1) so that ranks match GPU nodes on a host without GPUs. Kernels do not run, so drivers skip their result
 # check; after the run, each rank's log of GPU calls is printed, prefixed with "mock-gpu rank R: ".
+# --gpu-ranks N: only ranks 0..N-1 see GPUs; the others run with CUDA_VISIBLE_DEVICES= (empty), so they match CPU
+# nodes, as `mpirun -np N -x CUDA_VISIBLE_DEVICES=0 prog : -np M -x CUDA_VISIBLE_DEVICES= prog` would arrange.
 # --expect-fail: the program must build, then fail when run (e.g. a run-time check aborts). The script succeeds
 # only if it does; output is passed through for FileCheck.
 set -euo pipefail
@@ -15,7 +18,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/env.sh"
 
 mlir=$(realpath "$1"); shift
-driver=""; np=4; cfg=""; expect_fail=0; profile=${DHIR_PROFILE:-0}; build_only=""; gpu=""
+driver=""; np=4; cfg=""; expect_fail=0; profile=${DHIR_PROFILE:-0}; build_only=""; gpu=""; gpu_ranks=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --driver) driver=$(realpath "$2"); shift 2;;
@@ -26,11 +29,13 @@ while [[ $# -gt 0 ]]; do
     --build-only) build_only=$(realpath -m "$2"); shift 2;;
     --gpu) gpu=cuda; shift;;
     --mock-gpu) gpu=mock; shift;;
+    --gpu-ranks) gpu_ranks=$2; shift 2;;
     --) shift; break;;
     *) die "unknown arg $1";;
   esac
 done
 [[ -n $driver ]] || die "--driver required"
+[[ -z $gpu_ranks || $gpu_ranks =~ ^[0-9]+$ ]] || die "--gpu-ranks takes a number of ranks, not $gpu_ranks"
 export DHIR_CONFIG="${cfg:-$TESTS_DIR/configs/system_config_${np}_cpu.json}"
 [[ -f $DHIR_CONFIG ]] || die "no $DHIR_CONFIG for np=$np"
 
@@ -41,6 +46,11 @@ if [[ $profile == 1 ]]; then
   # Whole archive: the driver refers to the profiler only weakly, which would not pull it out of the archive.
   # The MPI compiler wrapper adds the MPI libraries after these flags, so the wrappers take precedence.
   ld_flags=(-Wl,--whole-archive "$BUILD_DIR/libdhir_profile.a" -Wl,--no-whole-archive "${ld_flags[@]}")
+fi
+if [[ -n $gpu ]]; then
+  [[ -f $BUILD_DIR/libdhir_gpu.a ]] || die "no $BUILD_DIR/libdhir_gpu.a: build target dhir_gpu"
+  read -ra wrap_flags <<< "$DHIR_GPU_WRAP_FLAGS"
+  ld_flags+=("${wrap_flags[@]}")
 fi
 if [[ $gpu == cuda ]]; then
   read -ra gpu_flags <<< "$DHIR_GPU_LDFLAGS"
@@ -56,6 +66,13 @@ if [[ -n $gpu ]]; then
   export DHIR_PIPELINE="$DHIR_PIPELINE --allow-gpu-nodes"
 fi
 read -ra mpirun_flags <<< "$DHIR_MPIRUN_FLAGS"
+# What each rank runs: the program, or a wrapper that hides the GPUs from ranks >= --gpu-ranks.
+launch=("$DHIR_WORK/prog")
+if [[ -n $gpu_ranks ]]; then
+  launch=("$(command -v bash)" -c \
+    'r=${OMPI_COMM_WORLD_RANK:-${PMI_RANK:-0}}; if (( r >= $0 )); then export CUDA_VISIBLE_DEVICES=; fi; exec "$@"' \
+    "$gpu_ranks" "$DHIR_WORK/prog")
+fi
 
 bash "$here/lower_linalg_to_llvmir.sh" "$mlir" "$DHIR_WORK/kernel.ll"
 "$MPICC" -g -I"$here" -c "$driver" -o "$DHIR_WORK/driver.o"
@@ -84,11 +101,11 @@ if [[ $expect_fail == 1 ]]; then
   : > "$errlog"
   status=0
   "$MPIRUN" "${mpirun_flags[@]}" -np "$np" "$(command -v bash)" -c 'exec "$@" 2>> "$0"' "$errlog" \
-    "$DHIR_WORK/prog" "$@" || status=$?
+    "${launch[@]}" "$@" || status=$?
   cat "$errlog" >&2
   print_mock_logs
   [[ $status -ne 0 ]] || die "expected the program to fail, but it succeeded"
   exit 0
 fi
-"$MPIRUN" "${mpirun_flags[@]}" -np "$np" "$DHIR_WORK/prog" "$@"
+"$MPIRUN" "${mpirun_flags[@]}" -np "$np" "${launch[@]}" "$@"
 print_mock_logs
