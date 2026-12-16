@@ -427,7 +427,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     if (failed(dependencyGraph.build(op)))
       return failure();
     dependencyGraph.printDiGraph();
-    dependencyGraph.schedule();
+    if (failed(dependencyGraph.schedule(op)))
+      return failure();
 
     // Now that we have the level vector. Let's generate code for it!
 
