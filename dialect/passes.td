@@ -169,6 +169,19 @@ def CheckDeviceAccessPass
   }];
 }
 
+def CheckLibdevicePass : Pass<"dhir-check-libdevice", "::mlir::ModuleOp"> {
+  let summary = "Check that libdevice is there for GPU kernels that call its "
+                "math functions";
+  let description = [{
+    The NVVM lowering turns math ops in GPU kernels into calls to libdevice
+    (__nv_expf, ...), which gpu-module-to-binary links from the CUDA toolkit
+    that NVVM::getCUDAToolkitPath names (CUDA_ROOT, CUDA_HOME, CUDA_PATH or
+    the build's default). Without it, the calls stay undefined in the PTX and
+    the program fails only when the CUDA driver loads it, so this pass makes
+    that an error at compile time. Run it before gpu-module-to-binary.
+  }];
+}
+
 def LowerMPIDialectToLLVMPass
     : Pass<"dhir-convert-mpi-to-llvm", "::mlir::ModuleOp"> {
   let summary = "Lower the mpi dialect, and memref ops, to LLVM with DHIR's "
