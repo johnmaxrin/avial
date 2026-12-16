@@ -61,6 +61,18 @@ target_link_libraries(dhir_runtime
     PkgConfig::HWLOC
 )
 
+# PMPI profiler (libs/dhirProfile.h). Nothing links it by default: link it ahead
+# of the MPI libraries to count a program's MPI calls
+# (tests/tools/build_and_run_mpi.sh --profile).
+add_library(dhir_profile STATIC
+  libs/dhirProfile.c
+)
+
+target_link_libraries(dhir_profile
+  PUBLIC
+    MPI::MPI_C
+)
+
 add_subdirectory(dialect)
 
 set(NO_RTTI "-fno-rtti")

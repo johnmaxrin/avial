@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Usage: build_and_run_mpi.sh kernel.mlir --driver driver.c [--np N] [--config path.json] [--expect-fail]
-#                             [-- driver-args...]
+#                             [--profile] [-- driver-args...]
+# --profile (or DHIR_PROFILE=1): link the PMPI profiler libdhir_profile (libs/dhirProfile.h) ahead of the MPI
+# libraries, so the driver's dh_bench_end / dhir_prof_report print per-rank MPI counts and times.
 # --expect-fail: the program must build, then fail when run (e.g. a run-time check aborts). The script succeeds
 # only if it does; output is passed through for FileCheck.
 set -euo pipefail
@@ -8,13 +10,14 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/env.sh"
 
 mlir=$(realpath "$1"); shift
-driver=""; np=4; cfg=""; expect_fail=0
+driver=""; np=4; cfg=""; expect_fail=0; profile=${DHIR_PROFILE:-0}
 while [[ $# -gt 0 ]]; do
   case $1 in
     --driver) driver=$(realpath "$2"); shift 2;;
     --np) np=$2; shift 2;;
     --config) cfg=$(realpath "$2"); shift 2;;
     --expect-fail) expect_fail=1; shift;;
+    --profile) profile=1; shift;;
     --) shift; break;;
     *) die "unknown arg $1";;
   esac
@@ -25,6 +28,12 @@ export DHIR_CONFIG="${cfg:-$TESTS_DIR/configs/system_config_${np}_cpu.json}"
 
 dh_init_work mpi "$(basename "$mlir" .mlir)"
 read -ra ld_flags <<< "$DHIR_LDFLAGS"
+if [[ $profile == 1 ]]; then
+  [[ -f $BUILD_DIR/libdhir_profile.a ]] || die "no $BUILD_DIR/libdhir_profile.a: build target dhir_profile"
+  # Whole archive: the driver refers to the profiler only weakly, which would not pull it out of the archive.
+  # The MPI compiler wrapper adds the MPI libraries after these flags, so the wrappers take precedence.
+  ld_flags=(-Wl,--whole-archive "$BUILD_DIR/libdhir_profile.a" -Wl,--no-whole-archive "${ld_flags[@]}")
+fi
 read -ra mpirun_flags <<< "$DHIR_MPIRUN_FLAGS"
 
 bash "$here/lower_linalg_to_llvmir.sh" "$mlir" "$DHIR_WORK/kernel.ll"
