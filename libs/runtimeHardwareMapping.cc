@@ -5,8 +5,10 @@
 #include <hwloc.h>
 #include <sys/utsname.h>
 
+#include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 struct DiscoveredNode {
@@ -55,8 +57,46 @@ static bool matchNode(const RuntimeNode &cfg, const DiscoveredNode &local) {
   return true;
 }
 
-extern "C" void buildRankNodeMaps(const RuntimeTopology *topology,
-                                  int *rankToNodeMap, int *nodeToRankMap) {
+// The contents of a RuntimeTopology, which identify it.
+struct TopologyKey {
+  struct Node {
+    std::string nodeId, cpuArch;
+    int gpuCount;
+    uint32_t costBits; // compared bitwise, so that even a NaN cost matches
+    bool operator==(const Node &o) const {
+      return nodeId == o.nodeId && cpuArch == o.cpuArch &&
+             gpuCount == o.gpuCount && costBits == o.costBits;
+    }
+  };
+  std::vector<Node> nodes;
+  bool operator==(const TopologyKey &o) const { return nodes == o.nodes; }
+};
+
+static TopologyKey keyOf(const RuntimeTopology *topology) {
+  TopologyKey key;
+  for (int n = 0; n < topology->numNodes; n++) {
+    const RuntimeNode &node = topology->nodes[n];
+    uint32_t bits;
+    static_assert(sizeof bits == sizeof node.cost, "float is 32 bits");
+    memcpy(&bits, &node.cost, sizeof bits);
+    key.nodes.push_back({node.nodeId, node.cpuArch, node.gpuCount, bits});
+  }
+  return key;
+}
+
+struct RankMaps {
+  TopologyKey key;
+  std::vector<int> rankToNode, nodeToRank;
+};
+
+// Maps computed so far in this process, one per distinct topology, and the
+// one served last (for dhir_runtime_rank_node).
+static std::vector<RankMaps> cachedMaps;
+static int lastMaps = -1;
+
+static void computeRankNodeMaps(const RuntimeTopology *topology,
+                                std::vector<int> &rankToNodeOut,
+                                std::vector<int> &nodeToRankOut) {
   int worldRank, worldSize;
   MPI_Comm_rank(MPI_COMM_WORLD, &worldRank);
   MPI_Comm_size(MPI_COMM_WORLD, &worldSize);
@@ -101,8 +141,52 @@ extern "C" void buildRankNodeMaps(const RuntimeTopology *topology,
   MPI_Bcast(rankToNode.data(), worldSize, MPI_INT, 0, MPI_COMM_WORLD);
   MPI_Bcast(nodeToRank.data(), topology->numNodes, MPI_INT, 0, MPI_COMM_WORLD);
 
-  for (int i = 0; i < worldSize; i++)
-    rankToNodeMap[i] = rankToNode[i];
-  for (int i = 0; i < topology->numNodes; i++)
-    nodeToRankMap[i] = nodeToRank[i];
+  rankToNodeOut = std::move(rankToNode);
+  nodeToRankOut = std::move(nodeToRank);
+}
+
+// Called at the start of every generated function. The first call for a
+// topology discovers the hardware and runs collectives over MPI_COMM_WORLD;
+// later calls for a topology with the same contents return the cached maps
+// without any MPI call. Whether to compute is collective, so it depends only on
+// the topology's contents and the calls before it, which every rank of an SPMD
+// program sees alike, never on addresses or timing.
+extern "C" void buildRankNodeMaps(const RuntimeTopology *topology,
+                                  int *rankToNodeMap, int *nodeToRankMap) {
+  TopologyKey key = keyOf(topology);
+  int found = -1;
+  for (size_t i = 0; i < cachedMaps.size() && found < 0; i++)
+    if (cachedMaps[i].key == key)
+      found = (int)i;
+  if (found < 0) {
+    RankMaps m;
+    computeRankNodeMaps(topology, m.rankToNode, m.nodeToRank);
+    m.key = std::move(key);
+    cachedMaps.push_back(std::move(m));
+    found = (int)cachedMaps.size() - 1;
+  }
+  lastMaps = found;
+
+  const RankMaps &maps = cachedMaps[found];
+  for (size_t i = 0; i < maps.rankToNode.size(); i++)
+    rankToNodeMap[i] = maps.rankToNode[i];
+  for (size_t i = 0; i < maps.nodeToRank.size(); i++)
+    nodeToRankMap[i] = maps.nodeToRank[i];
+}
+
+// For the profiler (libs/dhirProfile.c): the node `rank` runs on in the maps
+// served last, as an index into the topology's nodes, with its id and GPU
+// count; -1 if no maps were built yet or `rank` is out of range.
+extern "C" int dhir_runtime_rank_node(int rank, const char **nodeId,
+                                      int *gpuCount) {
+  if (lastMaps < 0)
+    return -1;
+  const RankMaps &maps = cachedMaps[lastMaps];
+  if (rank < 0 || (size_t)rank >= maps.rankToNode.size())
+    return -1;
+  int node = maps.rankToNode[rank];
+  const TopologyKey::Node &info = maps.key.nodes[node];
+  *nodeId = info.nodeId.c_str();
+  *gpuCount = info.gpuCount;
+  return node;
 }

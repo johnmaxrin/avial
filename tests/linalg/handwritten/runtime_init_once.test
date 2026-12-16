@@ -1,0 +1,23 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: runtime (rank/node maps built once per topology)
+# Every generated call starts with buildRankNodeMaps. The first call for a
+# topology discovers the hardware (hwloc) and runs one MPI_Gather and two
+# MPI_Bcast; later calls with the same topology contents reuse the maps without
+# MPI calls. The profiler counts since MPI_Init (the driver never resets it).
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/runtime_init_once_driver.c --np 4 --profile | FileCheck %s
+
+# After 3 calls of the kernel: one set of collectives; Node and Type come from
+# the cached maps.
+# CHECK: | 0 | node0 | CPU |
+# CHECK: | 3 | node3 | CPU |
+# CHECK: DHIR_PROF,rank=0,node=node0,type=CPU,{{.*}},MPI_Gather=1/{{[^,]+}},MPI_Bcast=2/
+# CHECK-NEXT: DHIR_PROF,rank=1,node=node1,type=CPU,{{.*}},MPI_Gather=1/{{[^,]+}},MPI_Bcast=2/
+# CHECK-NEXT: DHIR_PROF,rank=2,node=node2,type=CPU,{{.*}},MPI_Gather=1/{{[^,]+}},MPI_Bcast=2/
+# CHECK-NEXT: DHIR_PROF,rank=3,node=node3,type=CPU,{{.*}},MPI_Gather=1/{{[^,]+}},MPI_Bcast=2/
+# Then two more topologies (one also at a second address), each computed once,
+# and the kernel again.
+# CHECK: DHIR_PROF,rank=0,{{.*}},MPI_Gather=3/{{[^,]+}},MPI_Bcast=6/
+# CHECK-NEXT: DHIR_PROF,rank=1,{{.*}},MPI_Gather=3/{{[^,]+}},MPI_Bcast=6/
+# CHECK-NEXT: DHIR_PROF,rank=2,{{.*}},MPI_Gather=3/{{[^,]+}},MPI_Bcast=6/
+# CHECK-NEXT: DHIR_PROF,rank=3,{{.*}},MPI_Gather=3/{{[^,]+}},MPI_Bcast=6/
+# CHECK: PASS
