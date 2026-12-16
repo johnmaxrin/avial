@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Time models compiled by DHIR and write per-rank MPI tables.
+
+  bench.py --models mlp,resnet18 --np 1,2,4 --threads 1,2 --iters 10 --warmup 2 \\
+           --work DIR --out RESULTS
+
+For each model: export it once (frontends/<frontend>/export.py into the model
+cache, as the tests do), generate a benchmark driver (emit_driver.py --bench),
+then for each rank count compile it once with the PMPI profiler
+(tests/tools/build_and_run_mpi.sh --profile --build-only, with that count's
+tests/configs/system_config_<N>_cpu.json), and run it under mpirun once per
+thread count (OMP_NUM_THREADS). Every run checks the first call's results.
+
+RESULTS gets, per run, <model>_<frontend>_np<N>_t<T>.{md,csv,log}: the per-rank
+table in the paper's column order (MPI counts and times are totals over the
+timed calls) and the raw output; and summary.{md,csv}: per model, ranks x
+threads -> per-call time (the slowest rank's mean), first call, speedup over
+1 rank x 1 thread, MPI's share of the time, plus the environment.
+
+Ranks are bound when ranks x threads fit the physical cores (else the
+hardware threads); otherwise the run is oversubscribed and unbound, and the
+summary says so. All ranks run on this host.
+"""
+import argparse
+import csv
+import datetime
+import io
+import json
+import os
+import pathlib
+import platform
+import re
+import subprocess
+import sys
+
+from conformance import REPO, RUN_MPI, first_reason, run
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+# Per-rank columns, in the paper's order, and the matching CSV fields.
+TABLE_HEADER = ("| Rank | Node | Type | MPI Send (freq, ms) | MPI Recv (freq, ms) | "
+                "MPI Barrier (freq, ms) | Other MPI (freq, ms) | MPI Total (ms) | "
+                "Bytes sent/recv | GPU memcpy (freq, ms) | GPU sync (ms) | Wall (ms) | "
+                "Per call (ms) |")
+RANK_FIELDS = ["rank", "node", "type", "send_n", "send_ms", "recv_n", "recv_ms", "barrier_n",
+               "barrier_ms", "other_n", "other_ms", "mpi_ms", "bytes_sent", "bytes_recv",
+               "gpu_memcpy_n", "gpu_memcpy_ms", "gpu_sync_ms", "wall_ms", "first_ms", "mean_ms",
+               "min_ms", "max_ms"]
+SUMMARY_FIELDS = ["model", "frontend", "ranks", "threads", "status", "per_call_ms",
+                  "first_call_ms", "speedup", "mpi_share", "binding", "batch", "notes"]
+OMP_ENV = ("OMP_WAIT_POLICY", "OMP_PROC_BIND", "OMP_PLACES", "KMP_BLOCKTIME", "KMP_AFFINITY")
+
+
+def csv_list(text, what):
+    try:
+        values = [int(x) for x in text.split(",") if x.strip()]
+    except ValueError:
+        values = []
+    if not values or any(v <= 0 for v in values):
+        sys.exit(f"bench.py: error: --{what} {text!r} is not a list of positive integers")
+    return values
+
+
+def key_values(line):
+    """{'rank': '0', ...} from 'DHIR_PROF,rank=0,...'."""
+    return dict(f.split("=", 1) for f in line.strip().split(",")[1:] if "=" in f)
+
+
+def parse_output(text):
+    prof, bench, top = {}, {}, {}
+    for line in text.splitlines():
+        if line.startswith("DHIR_PROF,"):
+            kv = key_values(line)
+            prof[int(kv["rank"])] = kv
+        elif line.startswith("DHIR_BENCH,"):
+            kv = key_values(line)
+            bench[int(kv["rank"])] = kv
+        elif line.startswith("DHIR_BENCH_MAX,"):
+            top = key_values(line)
+    return prof, bench, top
+
+
+# --- environment -------------------------------------------------------------
+
+def command_output(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def cpu_info():
+    """(model name, physical cores, hardware threads)."""
+    model, cores = "unknown", set()
+    try:
+        phys = core = None
+        for line in open("/proc/cpuinfo"):
+            k, _, v = line.partition(":")
+            k, v = k.strip(), v.strip()
+            if k == "model name":
+                model = v
+            elif k == "physical id":
+                phys = v
+            elif k == "core id":
+                core = v
+            elif not k and core is not None:  # blank line ends a processor
+                cores.add((phys, core))
+                phys = core = None
+        if core is not None:
+            cores.add((phys, core))
+    except OSError:
+        pass
+    threads = os.cpu_count() or 1
+    return model, len(cores) or threads, threads
+
+
+def mpi_info():
+    impl = os.environ.get("DHIR_MPI_IMPL") or command_output(
+        ["bash", str(REPO / "tests" / "tools" / "mpi_impl.sh")]) or "openmpi"
+    mpirun = os.environ.get("MPIRUN", "mpirun")
+    lines = [l for l in command_output([mpirun, "--version"]).splitlines() if l.strip()]
+    return impl, mpirun, lines[0] if lines else "unknown"
+
+
+def git_sha():
+    sha = command_output(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"]) or "unknown"
+    dirty = subprocess.run(["git", "-C", str(REPO), "diff", "--quiet", "HEAD"]).returncode
+    return sha + ("-dirty" if dirty else "")
+
+
+def binding(impl, ranks, threads, cores, hwthreads, mode):
+    """(mpirun flags, description, oversubscribed?)."""
+    if mode == "auto" and ranks * threads <= cores:
+        if impl == "openmpi":
+            return ["--map-by", f"slot:PE={threads}", "--bind-to", "core"], \
+                f"{threads} core(s)/rank", False
+        return ["-bind-to", f"core:{threads}"], f"{threads} core(s)/rank", False
+    if mode == "auto" and ranks * threads <= hwthreads:
+        if impl == "openmpi":
+            return ["--use-hwthread-cpus", "--map-by", f"slot:PE={threads}", "--bind-to",
+                    "hwthread"], f"{threads} hw thread(s)/rank (SMT)", False
+        return ["-bind-to", f"hwthread:{threads}"], f"{threads} hw thread(s)/rank (SMT)", False
+    over = ranks * threads > hwthreads
+    flags = ["--oversubscribe", "--bind-to", "none"] if impl == "openmpi" else ["-bind-to", "none"]
+    return flags, "unbound" + (", oversubscribed" if over else ""), over
+
+
+# --- tables ------------------------------------------------------------------
+
+def fnum(x, digits=3):
+    try:
+        return f"{float(x):.{digits}f}"
+    except (TypeError, ValueError):
+        return str(x)
+
+
+def rank_rows(prof, bench):
+    rows = []
+    for r in sorted(prof):
+        p, b = prof[r], bench.get(r, {})
+        rows.append({**{k: p.get(k, "") for k in RANK_FIELDS[:18]},
+                     **{k: b.get(k, "") for k in RANK_FIELDS[18:]}, "rank": r})
+    return rows
+
+
+def gpu_memcpy(row):
+    n, ms = row["gpu_memcpy_n"], row["gpu_memcpy_ms"]
+    return "n/a" if n == "n/a" else f"{n}, {ms}"
+
+
+def write_run_tables(path, title, note, rows):
+    md = [f"# {title}", "", note, "", TABLE_HEADER, "|" + "---|" * 13]
+    for r in rows:
+        md.append(f"| {r['rank']} | {r['node']} | {r['type']} | {r['send_n']}, {r['send_ms']} | "
+                  f"{r['recv_n']}, {r['recv_ms']} | {r['barrier_n']}, {r['barrier_ms']} | "
+                  f"{r['other_n']}, {r['other_ms']} | {r['mpi_ms']} | "
+                  f"{r['bytes_sent']} / {r['bytes_recv']} | {gpu_memcpy(r)} | "
+                  f"{r['gpu_sync_ms']} | {r['wall_ms']} | {fnum(r['mean_ms'])} |")
+    path.with_suffix(".md").write_text("\n".join(md) + "\n")
+    with open(path.with_suffix(".csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, RANK_FIELDS)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def mpi_share(prof):
+    shares = [float(p["mpi_ms"]) / float(p["wall_ms"]) for p in prof.values()
+              if float(p.get("wall_ms", 0) or 0) > 0]
+    return sum(shares) / len(shares) if shares else None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--models", required=True, help="comma-separated model names")
+    ap.add_argument("--frontend", default="torch", choices=("torch", "onnx"))
+    ap.add_argument("--np", default="1,2,4", help="comma-separated rank counts (default 1,2,4)")
+    ap.add_argument("--threads", default="1", help="comma-separated OpenMP threads per rank")
+    ap.add_argument("--iters", type=int, default=10, help="timed calls per run (default 10)")
+    ap.add_argument("--warmup", type=int, default=2, help="untimed calls first (default 2)")
+    ap.add_argument("--work", required=True, type=pathlib.Path, help="drivers and programs")
+    ap.add_argument("--out", required=True, type=pathlib.Path, help="result tables")
+    ap.add_argument("--cache", type=pathlib.Path,
+                    default=pathlib.Path(os.environ.get(
+                        "DHIR_MODEL_CACHE", os.path.expanduser("~/.cache/dhir-models"))),
+                    help="exported models (default: $DHIR_MODEL_CACHE or ~/.cache/dhir-models)")
+    ap.add_argument("--bind", choices=("auto", "none"), default="auto",
+                    help="auto: bind ranks when they fit the cores (default); none: never")
+    ap.add_argument("--timeout", type=int, default=1800, help="seconds per step")
+    args = ap.parse_args()
+    nps, threads = csv_list(args.np, "np"), csv_list(args.threads, "threads")
+    if args.iters <= 0 or args.warmup < 0:
+        sys.exit("bench.py: error: --iters must be positive and --warmup non-negative")
+    for np in nps:
+        if not (REPO / "tests" / "configs" / f"system_config_{np}_cpu.json").is_file():
+            sys.exit(f"bench.py: error: no tests/configs/system_config_{np}_cpu.json for --np {np}")
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    cpu_model, cores, hwthreads = cpu_info()
+    impl, mpirun, mpi_version = mpi_info()
+    exporter = REPO / "frontends" / args.frontend / "export.py"
+    summary, failed = [], False
+
+    print("| model | frontend | ranks | threads | status | per call (ms) | binding |")
+    print("|---|---|---|---|---|---|---|", flush=True)
+
+    def record(model, np, t, status, batch="", per_call="", first="", share=None, bind="",
+               notes=""):
+        nonlocal failed
+        failed |= status != "PASS"
+        summary.append(dict(model=model, frontend=args.frontend, ranks=np, threads=t,
+                            status=status, per_call_ms=per_call, first_call_ms=first,
+                            speedup="", mpi_share="" if share is None else f"{share:.3f}",
+                            binding=bind, batch=batch, notes=notes))
+        print(f"| {model} | {args.frontend} | {np} | {t} | {status} | {per_call} | {bind} |",
+              flush=True)
+
+    for model in args.models.split(","):
+        export_dir = args.cache / (model if args.frontend == "torch" else f"{model}_onnx")
+        print(f"bench.py: exporting {model} to {export_dir}", file=sys.stderr, flush=True)
+        rc, log, _ = run([sys.executable, str(exporter), "--model", model,
+                          "--out", str(export_dir)], args.timeout)
+        if rc != 0:
+            for np in nps:
+                for t in threads:
+                    record(model, np, t, "EXPORT FAILED", notes=first_reason(log))
+            continue
+        meta = json.loads((export_dir / f"{model}.json").read_text())
+        batch = meta["inputs"][0]["shape"][0] if meta["inputs"][0]["shape"] else 1
+        work = args.work / args.frontend / model
+        work.mkdir(parents=True, exist_ok=True)
+        driver = work / f"{model}_bench.c"
+        rc, log, _ = run([sys.executable, str(HERE / "emit_driver.py"),
+                          str(export_dir / f"{model}.mlir"), "--function", meta["function"],
+                          "--bench", str(args.iters), "--warmup", str(args.warmup),
+                          "-o", str(driver)], args.timeout)
+        if rc != 0:
+            for np in nps:
+                for t in threads:
+                    record(model, np, t, "DRIVER FAILED", batch, notes=first_reason(log))
+            continue
+
+        for np in nps:
+            prog = work / f"np{np}" / "prog"
+            prog.parent.mkdir(parents=True, exist_ok=True)
+            print(f"bench.py: compiling {model} for {np} ranks", file=sys.stderr, flush=True)
+            rc, log, _ = run(["bash", str(RUN_MPI), str(export_dir / f"{model}.mlir"),
+                              "--driver", str(driver), "--np", str(np), "--profile",
+                              "--build-only", str(prog)], args.timeout)
+            if rc != 0:
+                for t in threads:
+                    record(model, np, t, "COMPILE FAILED", batch, notes=first_reason(log))
+                continue
+            for t in threads:
+                flags, bind, over = binding(impl, np, t, cores, hwthreads, args.bind)
+                env_flags = ["-x", "OMP_NUM_THREADS"] if impl == "openmpi" else \
+                    ["-genv", "OMP_NUM_THREADS", str(t)]
+                os.environ["OMP_NUM_THREADS"] = str(t)
+                rc, log, _ = run([mpirun, *flags, *env_flags, "-np", str(np), str(prog),
+                                  str(export_dir / model)], args.timeout)
+                name = args.out / f"{model}_{args.frontend}_np{np}_t{t}"
+                name.with_suffix(".log").write_text(log)
+                prof, bench, top = parse_output(log)
+                notes = []
+                if batch < np:
+                    notes.append(f"batch {batch} < {np} ranks: some ranks idle")
+                if over:
+                    notes.append("oversubscribed")
+                if rc != 0 or "PASS" not in log or len(prof) != np or not top:
+                    status = "TIMEOUT" if rc is None else "FAIL"
+                    record(model, np, t, status, batch, bind=bind,
+                           notes="; ".join(notes + [first_reason(log)]))
+                    continue
+                rows = rank_rows(prof, bench)
+                write_run_tables(
+                    name, f"{model} ({args.frontend}): {np} rank(s) x {t} thread(s)",
+                    f"{args.iters} timed calls after {args.warmup} warm-up calls. MPI "
+                    "columns are totals over the timed calls; Wall is the time from the "
+                    "profiler's reset to its report; Per call is the rank's mean. Binding: "
+                    f"{bind}. One host.", rows)
+                record(model, np, t, "PASS", batch, fnum(top["mean_ms"]),
+                       fnum(top["first_ms"]), mpi_share(prof), bind, "; ".join(notes))
+
+    # Speedup over 1 rank x 1 thread of the same model, when that run is here.
+    for row in summary:
+        base = [r for r in summary if r["model"] == row["model"] and r["ranks"] == 1 and
+                r["threads"] == 1 and r["status"] == "PASS"]
+        if base and row["status"] == "PASS":
+            row["speedup"] = f"{float(base[0]['per_call_ms']) / float(row['per_call_ms']):.2f}"
+
+    env = [
+        "## Environment", "",
+        f"- date: {datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}",
+        f"- git: {git_sha()}",
+        f"- host: {platform.node()} ({platform.system()} {platform.release()}); all ranks "
+        "on this host",
+        f"- CPU: {cpu_model}; {cores} physical cores, {hwthreads} hardware threads",
+        f"- MPI: {impl}, {mpi_version} ({mpirun})",
+        f"- OpenMP threads per rank: {args.threads} (OMP_NUM_THREADS per run); " +
+        ", ".join(f"{k}={os.environ.get(k, 'unset')}" for k in OMP_ENV),
+        f"- binding: {args.bind} (auto: ranks x threads <= physical cores -> cores, else <= "
+        "hardware threads -> hardware threads, else unbound; per run below)",
+        f"- calls: first call timed alone, then {args.warmup} warm-up, then {args.iters} "
+        "timed; per call = the slowest rank's mean; MPI share = mean over ranks of MPI "
+        "time / wall time",
+        "",
+    ]
+    md = ["# DHIR benchmark", ""] + env
+    for model in dict.fromkeys(r["model"] for r in summary):
+        md += [f"## {model} ({args.frontend})", "",
+               "| ranks | threads | per call (ms, max over ranks) | first call (ms) | "
+               "speedup vs 1x1 | MPI share | binding | notes |", "|---" * 8 + "|"]
+        for r in summary:
+            if r["model"] == model:
+                per_call = r["per_call_ms"] if r["status"] == "PASS" else r["status"]
+                md.append(f"| {r['ranks']} | {r['threads']} | {per_call} | "
+                          f"{r['first_call_ms']} | {r['speedup'] or '-'} | "
+                          f"{r['mpi_share'] or '-'} | {r['binding']} | {r['notes']} |")
+        md.append("")
+    (args.out / "summary.md").write_text("\n".join(md))
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, SUMMARY_FIELDS, lineterminator="\n")
+    w.writeheader()
+    w.writerows(summary)
+    (args.out / "summary.csv").write_text(buf.getvalue())
+    sys.exit(1 if failed or not summary else 0)
+
+
+if __name__ == "__main__":
+    main()

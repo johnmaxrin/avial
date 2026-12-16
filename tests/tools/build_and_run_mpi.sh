@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Usage: build_and_run_mpi.sh kernel.mlir --driver driver.c [--np N] [--config path.json] [--expect-fail]
-#                             [--profile] [-- driver-args...]
+#                             [--profile] [--build-only PROG] [-- driver-args...]
 # --profile (or DHIR_PROFILE=1): link the PMPI profiler libdhir_profile (libs/dhirProfile.h) ahead of the MPI
 # libraries, so the driver's dh_bench_end / dhir_prof_report print per-rank MPI counts and times.
+# --build-only PROG: build the program for --np/--config, copy it to PROG, and do not run it.
 # --expect-fail: the program must build, then fail when run (e.g. a run-time check aborts). The script succeeds
 # only if it does; output is passed through for FileCheck.
 set -euo pipefail
@@ -10,7 +11,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/env.sh"
 
 mlir=$(realpath "$1"); shift
-driver=""; np=4; cfg=""; expect_fail=0; profile=${DHIR_PROFILE:-0}
+driver=""; np=4; cfg=""; expect_fail=0; profile=${DHIR_PROFILE:-0}; build_only=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --driver) driver=$(realpath "$2"); shift 2;;
@@ -18,6 +19,7 @@ while [[ $# -gt 0 ]]; do
     --config) cfg=$(realpath "$2"); shift 2;;
     --expect-fail) expect_fail=1; shift;;
     --profile) profile=1; shift;;
+    --build-only) build_only=$(realpath -m "$2"); shift 2;;
     --) shift; break;;
     *) die "unknown arg $1";;
   esac
@@ -39,6 +41,10 @@ read -ra mpirun_flags <<< "$DHIR_MPIRUN_FLAGS"
 bash "$here/lower_linalg_to_llvmir.sh" "$mlir" "$DHIR_WORK/kernel.ll"
 "$MPICC" -g -I"$here" -c "$driver" -o "$DHIR_WORK/driver.o"
 "$MPICXX" -g "$DHIR_WORK/driver.o" "$DHIR_WORK/kernel.ll" "${ld_flags[@]}" -o "$DHIR_WORK/prog"
+if [[ -n $build_only ]]; then
+  cp "$DHIR_WORK/prog" "$build_only"
+  exit 0
+fi
 
 cd "$DHIR_WORK"
 if [[ $expect_fail == 1 ]]; then

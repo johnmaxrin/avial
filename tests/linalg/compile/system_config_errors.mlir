@@ -83,7 +83,11 @@
 // The checked-in configs are valid.
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config.json -o /dev/null
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_configold.json -o /dev/null
+// RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_1_cpu.json -o /dev/null
+// RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_2_cpu.json -o /dev/null
+// RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_3_cpu.json -o /dev/null
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_4_cpu.json -o /dev/null
+// RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_6_cpu.json -o /dev/null
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_4_cpu_with_costs.json -o /dev/null
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_8_cpu.json -o /dev/null
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_16_cpu.json -o /dev/null
