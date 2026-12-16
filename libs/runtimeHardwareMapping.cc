@@ -5,9 +5,11 @@
 #include <hwloc.h>
 #include <sys/utsname.h>
 
+#include <cerrno>
 #include <cstdint>
-#include <cstring>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -15,6 +17,48 @@ struct DiscoveredNode {
   char cpuArch[32];
   int gpuCount;
 };
+
+// The GPUs this process may use, out of the `hostGpus` hwloc found.
+//
+// DHIR_FAKE_GPU_COUNT, a testing override, replaces hwloc's count, so that a
+// configuration with GPU nodes can run on a host without NVIDIA hardware (under
+// the mock GPU runtime of tests/tools/mock_gpu). CUDA_VISIBLE_DEVICES, when
+// set, limits the count to its number of comma-separated entries (empty means
+// none), as the CUDA runtime does, so that `CUDA_VISIBLE_DEVICES=` makes a rank
+// on a GPU host match a CPU node. Entries are counted, not checked against the
+// devices, except that counting stops at a negative index: the CUDA runtime
+// ignores an invalid entry and every one after it, and
+// `CUDA_VISIBLE_DEVICES=-1` is the usual way to hide all GPUs.
+static int visibleGpuCount(int hostGpus) {
+  int count = hostGpus;
+  if (const char *fake = getenv("DHIR_FAKE_GPU_COUNT")) {
+    char *end = nullptr;
+    errno = 0;
+    long n = strtol(fake, &end, 10);
+    if (*fake == '\0' || *end != '\0' || errno != 0 || n < 0 || n > 1024) {
+      fprintf(stderr,
+              "DHIR_FAKE_GPU_COUNT must be a non-negative integer, not "
+              "\"%s\"\n",
+              fake);
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    count = (int)n;
+  }
+  if (const char *visible = getenv("CUDA_VISIBLE_DEVICES")) {
+    int entries = 0;
+    for (const char *p = visible; *p;) {
+      const char *comma = strchr(p, ',');
+      size_t len = comma ? (size_t)(comma - p) : strlen(p);
+      if (*p == '-')
+        break;
+      entries += len > 0;
+      p += len + (comma ? 1 : 0);
+    }
+    if (entries < count)
+      count = entries;
+  }
+  return count;
+}
 
 static void discoverNode(DiscoveredNode *node) {
   struct utsname sysinfo;
@@ -44,9 +88,8 @@ static void discoverNode(DiscoveredNode *node) {
     }
   }
 
-  node->gpuCount = gpuCount;
-
   hwloc_topology_destroy(topology);
+  node->gpuCount = visibleGpuCount(gpuCount);
 }
 
 static bool matchNode(const RuntimeNode &cfg, const DiscoveredNode &local) {
@@ -149,7 +192,12 @@ static void computeRankNodeMaps(const RuntimeTopology *topology,
       }
 
       if (rankToNode[r] == -1) {
-        printf("No node match for rank %d\n", r);
+        fprintf(stderr,
+                "no node of the cluster config matches rank %d (%s, %d "
+                "GPUs), or every node that does is taken by a lower rank; "
+                "the GPU count honours CUDA_VISIBLE_DEVICES and "
+                "DHIR_FAKE_GPU_COUNT\n",
+                r, info.cpuArch, info.gpuCount);
         MPI_Abort(MPI_COMM_WORLD, -1);
       }
     }
