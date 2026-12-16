@@ -18,7 +18,10 @@ DHIR_CLANG=$(command -v clang || command -v clang-23 || echo clang)
 DHIR_CLANGXX=$(command -v clang++ || command -v clang++-23 || echo clang++)
 export OMPI_CC=${OMPI_CC:-$DHIR_CLANG} OMPI_CXX=${OMPI_CXX:-$DHIR_CLANGXX}
 export MPICH_CC=${MPICH_CC:-$DHIR_CLANG} MPICH_CXX=${MPICH_CXX:-$DHIR_CLANGXX}
+# Tests run several ranks, each with these threads, on a few cores: threads that
+# spin while they wait for work would take the cores other ranks need.
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
+export OMP_WAIT_POLICY=${OMP_WAIT_POLICY:-passive}
 
 LLVM_CONFIG=${LLVM_CONFIG:-$(command -v llvm-config || command -v llvm-config-23 || true)}
 LLVM_LIB_DIR=""
