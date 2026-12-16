@@ -20,19 +20,21 @@ struct WrapAssertsPass : impl::WrapAssertsPassBase<WrapAssertsPass> {
       if (op->getParentOp()->hasTrait<OpTrait::SingleBlock>())
         asserts.push_back(op);
     });
-    for (cf::AssertOp op : asserts) {
-      OpBuilder builder(op);
-      auto region =
-          scf::ExecuteRegionOp::create(builder, op.getLoc(), TypeRange{});
-      Block *body = builder.createBlock(&region.getRegion());
-      op->moveBefore(body, body->end());
-      builder.setInsertionPointToEnd(body);
-      scf::YieldOp::create(builder, op.getLoc());
-    }
+    for (cf::AssertOp op : asserts)
+      wrapAssertInExecuteRegion(op);
   }
 };
 
 } // namespace
+
+void wrapAssertInExecuteRegion(cf::AssertOp op) {
+  OpBuilder builder(op);
+  auto region = scf::ExecuteRegionOp::create(builder, op.getLoc(), TypeRange{});
+  Block *body = builder.createBlock(&region.getRegion());
+  op->moveBefore(body, body->end());
+  builder.setInsertionPointToEnd(body);
+  scf::YieldOp::create(builder, op.getLoc());
+}
 
 } // namespace dhir
 } // namespace mlir

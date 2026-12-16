@@ -8,6 +8,7 @@
 #include "includes/dhirTypes.h"
 #include "includes/utils.h"
 #include "conversions/topology.h"
+#include "conversions/wrapAsserts.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 
 #include "mlir/Dialect/Index/IR/IndexDialect.h"
@@ -160,6 +161,19 @@ struct SelectiveGPUConversionPass
     getOperation().walk([&](TaskOp taskOp) {
       if (!hasGPU(taskOp))
         return;
+
+      // convert-parallel-loops-to-gpu refuses to move an op that writes
+      // memory it cannot name, such as cf.assert (torch-mlir's index bounds
+      // checks), into a kernel; an scf.execute_region around it has no
+      // effects of its own. The device lowering inlines it again.
+      SmallVector<cf::AssertOp> asserts;
+      taskOp.walk([&](cf::AssertOp assertOp) {
+        if (assertOp->getParentOfType<scf::ParallelOp>() &&
+            assertOp->getParentOp()->hasTrait<OpTrait::SingleBlock>())
+          asserts.push_back(assertOp);
+      });
+      for (cf::AssertOp assertOp : asserts)
+        wrapAssertInExecuteRegion(assertOp);
 
       // Map parallel loops in this GPU task
       taskOp.walk([&](scf::ParallelOp parallelOp) {
