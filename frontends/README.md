@@ -14,6 +14,7 @@ frontends/
   common/emit_driver.py   C driver for a model's entry function, from its signature
   common/conformance.py   models x rank counts: export, compile, run, compare
   common/bench.py         models x rank counts x threads: per-rank MPI tables and timings
+  common/bench_variance.py  repeated bench.py runs: mean, min, max and CV of each timing
 ```
 
 ## Contract between a frontend and the rest
@@ -91,6 +92,14 @@ $py frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --threa
 The profiler alone: `build_and_run_mpi.sh --profile` links `libdhir_profile.a`; a driver calls
 `dh_bench_begin`/`dh_bench_end` (`tests/tools/driver_utils.h`) or `dhir_prof_reset`/`dhir_prof_report`
 (`libs/dhirProfile.h`), and `emit_driver.py --bench ITERS --warmup W` generates such a driver.
+
+`common/bench_variance.py --title TITLE [--csv OUT] RUN_DIR...` summarises several `bench.py --out`
+directories: per model x ranks x threads, the runs that passed, the mean, min and max per-call time, its
+coefficient of variation, and the runs that failed. The CI workflow `.github/workflows/linalg-bench.yml`,
+started by hand (`workflow_dispatch`; its inputs change the grid and repeats), runs the grid above on three
+runners, twice on each, plus 1 thread per rank with `--task-parallel-loops=false`, and puts the variance
+tables in the run's summary page; every run's own tables are in its `bench-runner-*` artifact. It checks results but not timings: CI runners
+are shared and vary, and the job is there to measure by how much.
 
 ## ONNX
 
