@@ -109,10 +109,13 @@ TargetType getTargetTypeFromAttr(mlir::Attribute attr) {
   if (!attr)
     return TargetType::CPU;
 
+  // By key: a hand-written spec may list its entries in any order. A spec
+  // without "gpu_count" is a CPU.
   if (auto dltiAttr = mlir::dyn_cast<mlir::TargetDeviceSpecAttr>(attr)) {
-    auto gpucntAttr =
-        mlir::dyn_cast<mlir::IntegerAttr>(dltiAttr.getEntries()[4].getValue());
-    return (gpucntAttr.getInt() > 0 ? TargetType::GPU : TargetType::CPU);
+    auto gpucntAttr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
+        getDeviceAttribute(dltiAttr, "gpu_count"));
+    return (gpucntAttr && gpucntAttr.getInt() > 0 ? TargetType::GPU
+                                                  : TargetType::CPU);
   }
 
   return TargetType::CPU;
