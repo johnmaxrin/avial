@@ -41,6 +41,7 @@
 #include "includes/registration.h"
 
 #include "conversions/affinetodhir.h"
+#include "conversions/checkDeviceAccess.h"
 #include "conversions/dhirtompi.h"
 #include "conversions/gpuTarget.h"
 #include "conversions/linalgtodhir.h"
@@ -282,6 +283,7 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
     // GPU tasks.
     pm.addPass(createConvertParallelLoopToGpuPass());
     pm.addPass(createGpuKernelOutliningPass());
+    pm.addPass(dhir::createCheckDeviceAccessPass());
     pm.addPass(dhir::createAttachGpuTargetPass());
     OpPassManager &gpuPm = pm.nest<gpu::GPUModuleOp>();
     gpuPm.addPass(createLowerAffinePass());

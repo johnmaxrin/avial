@@ -149,6 +149,21 @@ def AttachGpuTargetPass : Pass<"dhir-attach-gpu-target", "::mlir::ModuleOp"> {
   let dependentDialects = ["mlir::NVVM::NVVMDialect"];
 }
 
+def CheckDeviceAccessPass
+    : Pass<"dhir-check-device-access", "::mlir::ModuleOp"> {
+  let summary = "Check that host code uses device buffers only through GPU "
+                "copies, frees and kernel launches";
+  let description = [{
+    Follows every buffer from gpu.alloc, through views of it (ops with
+    ViewLikeOpInterface), outside device code (gpu.launch bodies and
+    gpu.modules). Its uses there must be gpu.memcpy, gpu.memset, gpu.dealloc,
+    gpu.launch_func operands or memref.dim; any other op (a load, a store, a
+    copy, a linalg op, a call or return the buffer escapes through) would
+    make the host access device memory, and is an error. Run it after
+    gpu-kernel-outlining.
+  }];
+}
+
 def LowerMPIDialectToLLVMPass
     : Pass<"dhir-convert-mpi-to-llvm", "::mlir::ModuleOp"> {
   let summary = "Lower the mpi dialect, and memref ops, to LLVM with DHIR's "
