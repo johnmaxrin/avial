@@ -1,8 +1,14 @@
 // REQUIRES: tier1, mpi
 // DHIR-CATEGORY: control-flow (cf.assert in a partitioned generic, as torch-mlir emits for an embedding lookup).
 // The bounds checks lower to a branch to an abort, inside the loops the generic becomes.
+// The abort is expected with --expect-fail, not `not`: the script keeps its work dir whenever it fails.
 // RUN: %run_mpi %s --driver %S/gather_assert_driver.c --np 4
-// RUN: not %run_mpi %s --driver %S/gather_assert_driver.c --np 4 -- out-of-range
+// RUN: rm -rf %t.out
+// RUN: env DHIR_TEST_OUTPUT=%t.out %run_mpi %s --driver %S/gather_assert_driver.c --np 4 --expect-fail -- out-of-range 2>&1 | FileCheck %s
+// RUN: ls -A %t.out/work | FileCheck %s --allow-empty --check-prefix=NOWORK
+// NOWORK-NOT: {{.}}
+
+// CHECK: index must be smaller than dim size
 
 #ids = affine_map<(i, j) -> (i)>
 #id = affine_map<(i, j) -> (i, j)>
