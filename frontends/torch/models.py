@@ -16,6 +16,26 @@ class MLP(nn.Module):
         return self.fc2(torch.relu(self.fc1(x)))
 
 
+class ArgmaxHead(nn.Module):
+    """The MLP, then the index of each row's largest logit."""
+
+    def __init__(self):
+        super().__init__()
+        self.mlp = MLP()
+
+    def forward(self, x):
+        logits = self.mlp(x)
+        return logits, torch.argmax(logits, dim=1)
+
+
+class MaxDim(nn.Module):
+    """Each row's largest value and its index."""
+
+    def forward(self, x):
+        values, indices = torch.max(x, dim=1)
+        return values, indices
+
+
 class TransformerBlock(nn.Module):
     """Pre-LN block: embedding, 4-head self-attention, GELU MLP."""
 
@@ -40,6 +60,18 @@ def mlp():
     return MLP(), (torch.randn(6, 8),)
 
 
+def argmax_head():
+    # Two outputs, the second int64; batch 6 like mlp. The input is drawn before
+    # the weights: with mlp's draw order every row's largest logit is class 4,
+    # and a constant output could not tell right indices from stale ones.
+    x = torch.randn(6, 8)
+    return ArgmaxHead(), (x,)
+
+
+def max_dim():
+    return MaxDim(), (torch.randn(6, 8),)
+
+
 def resnet18():
     import torchvision
 
@@ -52,6 +84,8 @@ def transformer_block():
 
 MODELS = {
     "mlp": mlp,
+    "argmax_head": argmax_head,
+    "max_dim": max_dim,
     "resnet18": resnet18,
     "transformer_block": transformer_block,
 }

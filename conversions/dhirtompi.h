@@ -786,26 +786,32 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
         llvm::ArrayRef outRanges = taskOp.getOutRanges();
 
-        // Get the base buffer from mapping (now subviews are in mapping!)
-        Value buffer = mapping.lookupOrNull(task->writes[0]);
-
-        if (!buffer)
-          return taskOp.emitError("task output buffer not found in mapping");
-
         auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
         bool isPartitioned = !partAttr || partAttr.getValue();
 
-        Value subBuffer;
-        if (isPartitioned) {
-          auto region = getTaskOutputRegion(rewriter, loc, buffer, outRanges);
-          if (failed(region))
+        // The region the task wrote of each of its outputs, in output order.
+        // Every one is communicated, in this order on both sides.
+        SmallVector<Value> subBuffers;
+        for (Value write : task->writes) {
+          // Get the base buffer from mapping (now subviews are in mapping!)
+          Value buffer = mapping.lookupOrNull(write);
+
+          if (!buffer)
+            return taskOp.emitError("task output buffer not found in mapping");
+
+          Value subBuffer;
+          if (isPartitioned) {
+            auto region = getTaskOutputRegion(rewriter, loc, buffer, outRanges);
+            if (failed(region))
+              return failure();
+            subBuffer = *region;
+          } else {
+            subBuffer = buffer;
+          }
+          if (failed(checkContiguousForMPI(rewriter, loc, subBuffer)))
             return failure();
-          subBuffer = *region;
-        } else {
-          subBuffer = buffer;
+          subBuffers.push_back(subBuffer);
         }
-        if (failed(checkContiguousForMPI(rewriter, loc, subBuffer)))
-          return failure();
 
         // gather non-root results onto node 0
         if (targetNodeIdx != 0) {
@@ -832,24 +838,26 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           OpBuilder elseBuilder =
               ifOp.getElseBodyBuilder(rewriter.getListener());
 
-          thenBuilder.create<mlir::mpi::RecvOp>(loc, retVal, subBuffer,
-                                                tag.getResult(), ownerRank,
-                                                comm->getResult(0));
+          for (Value subBuffer : subBuffers)
+            thenBuilder.create<mlir::mpi::RecvOp>(loc, retVal, subBuffer,
+                                                  tag.getResult(), ownerRank,
+                                                  comm->getResult(0));
 
           auto sendIf = elseBuilder.create<mlir::scf::IfOp>(
               loc, mlir::TypeRange{}, isOwner, false);
           auto sendBuilder =
               sendIf.getThenBodyBuilder(elseBuilder.getListener());
-          sendBuilder.create<mlir::mpi::SendOp>(loc, retVal, subBuffer,
-                                                tag.getResult(), rootRank,
-                                                comm->getResult(0));
+          for (Value subBuffer : subBuffers)
+            sendBuilder.create<mlir::mpi::SendOp>(loc, retVal, subBuffer,
+                                                  tag.getResult(), rootRank,
+                                                  comm->getResult(0));
         }
 
         // Broadcast
         BoolAttr needBroadcast =
             mlir::dyn_cast<mlir::BoolAttr>(taskOp->getAttr("needBroadcast"));
         if (needBroadcast && needBroadcast.getValue())
-          toBroadcast.push_back(subBuffer);
+          toBroadcast.append(subBuffers.begin(), subBuffers.end());
       }
 
       Value broadcastRootNodeIndex =
