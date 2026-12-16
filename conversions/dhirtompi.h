@@ -171,11 +171,7 @@ struct SelectiveGPUConversionPass
 private:
   static bool hasGPU(TaskOp taskOp) {
     auto target = taskOp->getAttrOfType<TargetDeviceSpecAttr>("target");
-    if (!target)
-      return false;
-    auto gpuCount =
-        dyn_cast_or_null<IntegerAttr>(getDeviceAttribute(target, "gpu_count"));
-    return gpuCount && gpuCount.getInt() > 0;
+    return target && deviceHasGpus(target);
   }
 };
 

@@ -104,21 +104,10 @@ inline bool collectMemoryEffects(mlir::Operation *op,
   return !reads.empty() || !writes.empty() || touchesUnknown;
 }
 
-TargetType getTargetTypeFromAttr(mlir::Attribute attr) {
-
-  if (!attr)
-    return TargetType::CPU;
-
-  // By key: a hand-written spec may list its entries in any order. A spec
-  // without "gpu_count" is a CPU.
-  if (auto dltiAttr = mlir::dyn_cast<mlir::TargetDeviceSpecAttr>(attr)) {
-    auto gpucntAttr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
-        getDeviceAttribute(dltiAttr, "gpu_count"));
-    return (gpucntAttr && gpucntAttr.getInt() > 0 ? TargetType::GPU
-                                                  : TargetType::CPU);
-  }
-
-  return TargetType::CPU;
+// A task without a device spec, or whose spec has no GPUs, runs on the CPU.
+inline TargetType getTargetTypeFromAttr(mlir::Attribute attr) {
+  auto spec = mlir::dyn_cast_or_null<mlir::TargetDeviceSpecAttr>(attr);
+  return spec && deviceHasGpus(spec) ? TargetType::GPU : TargetType::CPU;
 }
 
 bool rangesOverlap(const std::vector<int64_t> &offset1,

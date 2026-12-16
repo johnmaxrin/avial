@@ -166,12 +166,7 @@ struct ConvertLinalgToDhirPass
     // is still the host loops of convert-linalg-to-loops. Refuse any GPU node,
     // not only those that would get a task, so that a mixed cluster does not
     // quietly run on its CPUs.
-    if (!allowGpuNodes &&
-        llvm::any_of(*devicesOr, [](TargetDeviceSpecAttr device) {
-          auto gpuCount = dyn_cast_or_null<IntegerAttr>(
-              getDeviceAttribute(device, "gpu_count"));
-          return gpuCount && gpuCount.getInt() > 0;
-        })) {
+    if (!allowGpuNodes && llvm::any_of(*devicesOr, deviceHasGpus)) {
       auto first = llvm::find_if(
           ops, [](linalg::LinalgOp op) { return !isPureInitLinalgOp(op); });
       if (first != ops.end()) {

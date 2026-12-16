@@ -140,6 +140,12 @@ Attribute getDeviceAttribute(TargetDeviceSpecAttr deviceSpec, StringRef key) {
   return nullptr;
 }
 
+bool deviceHasGpus(TargetDeviceSpecAttr deviceSpec) {
+  auto gpuCount = dyn_cast_or_null<IntegerAttr>(
+      getDeviceAttribute(deviceSpec, "gpu_count"));
+  return gpuCount && gpuCount.getInt() > 0;
+}
+
 //===----------------------------------------------------------------------===//
 // System config
 //===----------------------------------------------------------------------===//
