@@ -160,6 +160,7 @@ void buildDhirLowerToLLVMPipeline(OpPassManager &pm,
   // dhir-lower-math-to-libm leaves func.call and func.func behind and, for
   // vector ops, the vector.extract and vector.insert of the unrolling.
   pm.addPass(createConvertToLLVMPass());
+  pm.addPass(dhir::createCheckLibdevicePass());
   GpuModuleToBinaryPassOptions binaryOptions;
   binaryOptions.compilationTarget = getGpuBinaryFormatName(gpuBinaryFormat);
   pm.addPass(createGpuModuleToBinaryPass(binaryOptions));

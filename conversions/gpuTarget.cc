@@ -3,13 +3,18 @@
 #include "includes/utils.h"
 
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Target/LLVM/NVVM/Utils.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 
 namespace mlir {
 namespace dhir {
 
 #define GEN_PASS_DEF_ATTACHGPUTARGETPASS
+#define GEN_PASS_DEF_CHECKLIBDEVICEPASS
 #include "dialect/Passes.h.inc"
 
 namespace {
@@ -76,6 +81,38 @@ struct AttachGpuTargetPass
                                             "nvptx64-nvidia-cuda", chip);
     for (gpu::GPUModuleOp gpuModule : untargeted)
       gpuModule.setTargetsAttr(ArrayAttr::get(&getContext(), {target}));
+  }
+};
+
+struct CheckLibdevicePass : impl::CheckLibdevicePassBase<CheckLibdevicePass> {
+  void runOnOperation() override {
+    std::string libdevice;
+    bool found = false, looked = false;
+    getOperation().walk([&](gpu::GPUModuleOp gpuModule) {
+      SmallVector<StringRef> calls;
+      for (auto func : gpuModule.getOps<LLVM::LLVMFuncOp>())
+        if (func.isExternal() && func.getName().starts_with("__nv_"))
+          calls.push_back(func.getName());
+      if (calls.empty())
+        return;
+      if (!looked) {
+        SmallString<256> path(NVVM::getCUDAToolkitPath());
+        llvm::sys::path::append(path, "nvvm", "libdevice", "libdevice.10.bc");
+        libdevice = path.str().str();
+        found = llvm::sys::fs::is_regular_file(libdevice);
+        looked = true;
+      }
+      if (found)
+        return;
+      llvm::sort(calls);
+      InFlightDiagnostic diag = gpuModule.emitError();
+      diag << "the GPU kernels in '" << gpuModule.getName()
+           << "' call libdevice math functions (";
+      llvm::interleaveComma(calls, diag);
+      diag << "), but there is no " << libdevice
+           << ": set CUDA_HOME to a CUDA toolkit";
+      signalPassFailure();
+    });
   }
 };
 
