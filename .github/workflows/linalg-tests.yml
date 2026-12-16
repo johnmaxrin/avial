@@ -82,7 +82,6 @@ jobs:
 
       - name: Verify toolchain
         run: |
-          mlir-opt --version
           mlir-translate --version
           FileCheck --version
           clang --version

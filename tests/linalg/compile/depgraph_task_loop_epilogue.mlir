@@ -1,0 +1,78 @@
+// REQUIRES: tier0
+// DHIR-CATEGORY: depgraph-regression
+// In a looped schedule, ops with memory effects after the last task of the
+// loop body run at the end of each iteration, after the last level's
+// communication, and those after the task loop run after it: a fill after the
+// task, and the deallocs dhir-bufferize adds for a buffer allocated in or
+// before the loop.
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s --check-prefix=FILL
+// RUN: %dhir_opt %s --dhir-bufferize | %dhir_opt - %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
+
+// The fill runs in the loop, after the communication: its two loops close,
+// then the task loop, then the function ends.
+// FILL-LABEL: func.func @fill_after_task(
+// FILL:         scf.for
+// FILL:           mpi.barrier
+// FILL:           mpi.recv
+// FILL:           memref.store %cst, %arg2
+// FILL-NEXT:    }
+// FILL-NEXT:    }
+// FILL-NEXT:    }
+// FILL-NEXT:    mpi.barrier
+// FILL-NEXT:    return
+
+// The dealloc is the last op of the loop body, or comes after the loop, right
+// before the final barrier.
+// CHECK-LABEL: func.func @alloc_in_loop(
+// CHECK:         scf.for
+// CHECK-NEXT:      %[[T:.*]] = memref.alloc()
+// CHECK:           mpi.barrier
+// CHECK:           mpi.barrier
+// CHECK:           memref.dealloc %[[T]]
+// CHECK-NEXT:    }
+// CHECK-NEXT:    mpi.barrier
+// CHECK-NEXT:    return
+
+// CHECK-LABEL: func.func @alloc_before_loop(
+// CHECK:         %[[T2:.*]] = memref.alloc()
+// CHECK-NEXT:    scf.for
+// CHECK-NOT:     memref.dealloc
+// CHECK:         memref.dealloc %[[T2]]
+// CHECK-NEXT:    mpi.barrier
+// CHECK-NEXT:    return
+
+func.func @fill_after_task(%a: memref<8x8xf32>, %b: memref<8x8xf32>, %c: memref<8x8xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  %z = arith.constant 0.0 : f32
+  scf.for %i = %c0 to %c3 step %c1 {
+    linalg.matmul ins(%a, %b : memref<8x8xf32>, memref<8x8xf32>) outs(%c : memref<8x8xf32>)
+    linalg.fill ins(%z : f32) outs(%c : memref<8x8xf32>)
+  }
+  return
+}
+
+func.func @alloc_in_loop(%a: memref<16x16xf32>, %b: memref<16x16xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  scf.for %i = %c0 to %c3 step %c1 {
+    %t = memref.alloc() : memref<16x16xf32>
+    linalg.mul ins(%a, %b : memref<16x16xf32>, memref<16x16xf32>) outs(%t : memref<16x16xf32>)
+    linalg.add ins(%t, %b : memref<16x16xf32>, memref<16x16xf32>) outs(%a : memref<16x16xf32>)
+  }
+  return
+}
+
+func.func @alloc_before_loop(%a: memref<16x16xf32>, %b: memref<16x16xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  %t = memref.alloc() : memref<16x16xf32>
+  scf.for %i = %c0 to %c3 step %c1 {
+    linalg.mul ins(%a, %b : memref<16x16xf32>, memref<16x16xf32>) outs(%t : memref<16x16xf32>)
+    linalg.add ins(%t, %b : memref<16x16xf32>, memref<16x16xf32>) outs(%a : memref<16x16xf32>)
+  }
+  return
+}

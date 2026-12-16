@@ -5,10 +5,9 @@
 
 MODEL.mlir is the tensor-level module a frontend writes. Its entry function's
 signature gives the calling convention after bufferization as the tests do it
-(`--one-shot-bufferize=bufferize-function-boundaries
---buffer-results-to-out-params=modify-public-functions=true`): every input and
-then every result is passed as a memref descriptor (allocated and aligned
-pointers, offset, sizes, strides), results as trailing out-params.
+(`dhir-opt --dhir-bufferize`): every input and then every result is passed as
+a memref descriptor (allocated and aligned pointers, offset, sizes, strides),
+results as trailing out-params.
 
 The driver takes a data prefix P (`prog P`), reads input i from P.in<i>.bin,
 calls the function, and compares result j with P.expected<j>.bin, on rank 0

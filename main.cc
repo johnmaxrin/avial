@@ -3,11 +3,12 @@
 // Every upstream MLIR dialect and pass is registered next to DHIR's, so
 // pipelines can mix them freely:
 //
-//   dhir-opt in.bufferized.mlir --pass-pipeline='builtin.module(
+//   dhir-opt in.mlir --pass-pipeline='builtin.module(dhir-bufferize,
 //       dhir-attach-topology{config=cluster.json mpi-impl=openmpi},
 //       dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi lower-to-llvm})'
 //
-// The original interface still works and builds the same pipeline:
+// The original interface still works and builds the same pipeline, minus
+// dhir-bufferize (its input must already be bufferized):
 //
 //   dhir-opt <input> <config.json> [--affine-to-dhir] [--linalg-to-dhir]
 //            [--std-to-dhir] [--lower-replicate] [--lower-converge]
@@ -18,6 +19,8 @@
 // above, whatever the order of the flags.
 
 #include "mlir/Conversion/Passes.h"
+#include "mlir/Dialect/Bufferization/Pipelines/Passes.h"
+#include "mlir/Dialect/Bufferization/Transforms/Passes.h"
 #include "mlir/Dialect/GPU/Transforms/Passes.h"
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
@@ -117,6 +120,84 @@ void buildDhirLowerToLLVMPipeline(OpPassManager &pm) {
   pm.addPass(dhir::createStripMPIImplementationPass());
 }
 
+/// dhir-bufferize's last step: runs buffer-deallocation-pipeline, which frees
+/// every buffer the module allocates after its last use, once it has checked
+/// that the module's buffers can all be given an owner.
+struct DeallocateBuffersPass
+    : public PassWrapper<DeallocateBuffersPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(DeallocateBuffersPass)
+
+  DeallocateBuffersPass() : deallocPipeline(ModuleOp::getOperationName()) {
+    bufferization::buildBufferDeallocationPipeline(deallocPipeline);
+  }
+  DeallocateBuffersPass(const DeallocateBuffersPass &other)
+      : PassWrapper(other), deallocPipeline(other.deallocPipeline) {}
+
+  StringRef getArgument() const override { return "dhir-deallocate-buffers"; }
+  StringRef getDescription() const override {
+    return "Free every buffer the module allocates (buffer-deallocation-"
+           "pipeline), rejecting buffers whose owner is unknown";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    deallocPipeline.getDependentDialects(registry);
+  }
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+
+    // buffer-deallocation-pipeline assumes the caller owns a buffer a call
+    // returns, but a declared function's may be a view of an argument or
+    // memory it keeps: freeing it would be an invalid free.
+    WalkResult external = module.walk([](func::CallOp call) {
+      auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
+          call, call.getCalleeAttr());
+      if (!callee || !callee.isDeclaration() ||
+          llvm::none_of(call.getResultTypes(), llvm::IsaPred<BaseMemRefType>))
+        return WalkResult::advance();
+      call.emitOpError()
+          << "takes a buffer from the declared function '" << callee.getName()
+          << "', which dhir-bufferize cannot free without knowing whether the "
+             "caller owns it; pass it through a memref argument instead";
+      return WalkResult::interrupt();
+    });
+    if (external.wasInterrupted())
+      return signalPassFailure();
+
+    // buffer-deallocation-pipeline rejects memref.dealloc, so input that
+    // already frees its buffers is left to do so.
+    memref::DeallocOp existing;
+    module.walk([&](memref::DeallocOp dealloc) {
+      existing = dealloc;
+      return WalkResult::interrupt();
+    });
+    if (existing) {
+      existing.emitWarning(
+          "the input frees its own buffers; dhir-bufferize leaves "
+          "deallocation to it");
+      return;
+    }
+
+    if (failed(runPipeline(deallocPipeline, module)))
+      signalPassFailure();
+  }
+
+  OpPassManager deallocPipeline;
+};
+
+/// Bufferizes a tensor-level module for DHIR: function results become
+/// trailing out-params (the calling convention of the generated C drivers),
+/// and every buffer the module allocates is freed after its last use.
+void buildDhirBufferizePipeline(OpPassManager &pm) {
+  bufferization::OneShotBufferizePassOptions bufferizeOptions;
+  bufferizeOptions.bufferizeFunctionBoundaries = true;
+  pm.addPass(bufferization::createOneShotBufferizePass(bufferizeOptions));
+  bufferization::BufferResultsToOutParamsPassOptions outParamsOptions;
+  outParamsOptions.modifyPublicFunctions = true;
+  pm.addPass(
+      bufferization::createBufferResultsToOutParamsPass(outParamsOptions));
+  pm.addPass(std::make_unique<DeallocateBuffersPass>());
+}
+
 void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
   if (options.affineToDhir) {
     pm.addPass(dhir::createConvertAffineToDhirPass());
@@ -173,6 +254,12 @@ void registerDhirPassesAndPipelines() {
       "order affine-to-dhir, linalg-to-dhir, std-to-dhir, lower-replicate, "
       "lower-converge, dhir-to-mpi, lower-to-llvm",
       buildDhirPipeline);
+  PassRegistration<DeallocateBuffersPass>();
+  PassPipelineRegistration<>(
+      "dhir-bufferize",
+      "Bufferize tensor-level input for DHIR: results become out-params and "
+      "every buffer the module allocates is freed after its last use",
+      buildDhirBufferizePipeline);
   PassPipelineRegistration<>(
       "dhir-lower-to-llvm",
       "Lower MPI, OpenMP, GPU and standard dialects to the LLVM dialect",

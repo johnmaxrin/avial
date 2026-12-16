@@ -33,10 +33,9 @@ A frontend is a directory `frontends/<frontend>/` with an `export.py` that takes
 The entry function takes and returns only tensors of `f32`, `f64`, `i64`, `i32`, `i16`, `i8` or
 `i1` (stored one byte per element), without encodings, and its name is a C identifier.
 `emit_driver.py` needs only `NAME.mlir`: after bufferization as the tests do it
-(`--one-shot-bufferize=bufferize-function-boundaries --buffer-results-to-out-params=modify-public-functions=true`),
-the entry function takes every input and then every result as a memref descriptor, which the
-generated driver passes. A new frontend (ONNX, JAX, ...) that writes these files gets the driver
-and the conformance runs for free.
+(`dhir-opt --dhir-bufferize`), the entry function takes every input and then every result as a
+memref descriptor, which the generated driver passes. A new frontend (ONNX, JAX, ...) that writes
+these files gets the driver and the conformance runs for free.
 
 ## Usage
 

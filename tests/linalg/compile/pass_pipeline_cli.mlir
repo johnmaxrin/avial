@@ -4,7 +4,8 @@
 // gives the same output as the original <input> <config.json> [stage flags]
 // interface, and upstream passes run in the same invocation.
 
-// dhir-opt bufferizes with upstream passes, as mlir-opt does in tests/tools.
+// dhir-opt runs upstream passes too: here the bufferization passes
+// dhir-bufferize wraps, without its deallocation step.
 // RUN: %dhir_opt %s --one-shot-bufferize=bufferize-function-boundaries --buffer-results-to-out-params=modify-public-functions=true -o %t.buf.mlir
 // RUN: %dhir_opt %t.buf.mlir %config_4_cpu --mpi-impl=openmpi --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm -o %t.legacy.mlir
 // RUN: %dhir_opt %t.buf.mlir --pass-pipeline="builtin.module(dhir-attach-topology{config=%config_4_cpu mpi-impl=openmpi}, dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi emit-mpi-init=false lower-to-llvm})" -o %t.pipeline.mlir
@@ -23,7 +24,14 @@
 // RUN: FileCheck %s --check-prefix=INIT --input-file=%t.legacy2.mlir
 // INIT: llvm.call @MPI_Init(
 
-// Bufferization and DHIR's conversion in one invocation.
+// Bufferization and DHIR's conversion in one invocation, also with
+// dhir-bufferize inside --pass-pipeline as README.md and main.cc show it.
+// RUN: %dhir_opt %s --dhir-bufferize --dhir-attach-topology="config=%config_4_cpu mpi-impl=openmpi" --dhir-pipeline="linalg-to-dhir std-to-dhir dhir-to-mpi lower-to-llvm" -o %t.flags.mlir
+// RUN: %dhir_opt %s --pass-pipeline="builtin.module(dhir-bufferize, dhir-attach-topology{config=%config_4_cpu mpi-impl=openmpi}, dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi lower-to-llvm})" -o %t.textual.mlir
+// RUN: diff %t.flags.mlir %t.textual.mlir
+// RUN: FileCheck %s --check-prefix=FREED --input-file=%t.textual.mlir
+// FREED: llvm.func @mm(
+// FREED: llvm.call @free
 // RUN: %dhir_opt %s --one-shot-bufferize=bufferize-function-boundaries --buffer-results-to-out-params=modify-public-functions=true --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline="linalg-to-dhir std-to-dhir" | FileCheck %s --check-prefix=TENSOR
 
 // The original interface needs its config, and replaces the pass pipeline.

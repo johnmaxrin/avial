@@ -46,15 +46,13 @@ This approach not only simplifies integration but also scales easily across hete
 `dhir-opt` is an `mlir-opt` with DHIR's dialect and passes added: every upstream dialect and pass is available, and pipelines can mix them. One difference: MPI is lowered by DHIR's own `dhir-convert-mpi-to-llvm`, so `convert-to-llvm` leaves the `mpi` dialect alone. DHIR's pipeline needs the cluster's topology, which `dhir-attach-topology` reads from a system config (see `tests/configs`):
 
 ```sh
-dhir-opt model.mlir --pass-pipeline='builtin.module(
-    one-shot-bufferize{bufferize-function-boundaries},
-    buffer-results-to-out-params{modify-public-functions=true},
+dhir-opt model.mlir --pass-pipeline='builtin.module(dhir-bufferize,
     dhir-attach-topology{config=cluster.json mpi-impl=openmpi},
     dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi lower-to-llvm})' -o model.llvm.mlir
 mlir-translate --mlir-to-llvmir model.llvm.mlir -o model.ll
 ```
 
-DHIR's conversion does not support functions that return values, so `buffer-results-to-out-params` turns results into trailing memref arguments that the caller allocates. Function declarations are left as they are.
+`dhir-bufferize` turns tensors into buffers: function results become trailing memref arguments that the caller allocates, and every buffer the model allocates is freed after its last use. DHIR's conversion does not support functions that return values, hence the out-parameters. Declared (external) functions keep their results, as memrefs, but a call that takes a buffer from one is an error: dhir-bufferize cannot know whether the caller owns it. Input that already frees its own buffers is left to do so, with a warning.
 
 `dhir-pipeline` runs the stages it is given in a fixed order (affine-to-dhir, linalg-to-dhir, std-to-dhir, lower-replicate, lower-converge, dhir-to-mpi, lower-to-llvm); the passes behind each stage can also be run on their own (`dhir-opt --help` lists DHIR's own as `convert-*-to-dhir`, `convert-dhir-to-mpi` and `dhir-*`; the stages also use upstream passes, and `--dump-pass-pipeline` shows every pass a `dhir-pipeline{...}` runs).
 
