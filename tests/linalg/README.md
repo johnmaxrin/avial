@@ -1,9 +1,9 @@
 # linalg → DHIR test suite
 
-Runtime tests bufferize with `mlir-opt`, then run `dhir-opt $DHIR_PIPELINE` (default
-`--mpi-impl=<detected> --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm`), link the
-result with a C driver that owns `MPI_Init`/`MPI_Finalize`, and run it under `mpirun -np 4`. Compile-only tests
-run just the dhir-opt passes they check.
+Runtime tests bufferize with `dhir-opt --dhir-bufferize` (which also frees every buffer it allocates), then run
+`dhir-opt $DHIR_PIPELINE` (default `--mpi-impl=<detected> --linalg-to-dhir --std-to-dhir --dhir-to-mpi
+--skip-mpi-init --lower-to-llvm`), link the result with a C driver that owns `MPI_Init`/`MPI_Finalize`, and run it
+under `mpirun -np 4`. Compile-only tests run just the dhir-opt passes they check.
 
 | Tier | Where | What it covers |
 |------|-------|----------------|
@@ -24,7 +24,7 @@ lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 
 Tiers 2 and 3 need torch, torchvision and torch-mlir from `requirements.txt`; tiers 0 and 1 only need `lit`.
 
-The tests need `FileCheck`; the runtime tests also need `mpirun`, `mpicc`/`mpicxx`, clang, hwloc, `mlir-opt`,
+The tests need `FileCheck`; the runtime tests also need `mpirun`, `mpicc`/`mpicxx`, clang, hwloc,
 `mlir-translate` and `libmlir_c_runner_utils`. Open MPI and MPICH (or an MPICH-ABI derivative) both work: lit
 detects which one `mpirun` belongs to (`tools/mpi_impl.sh`) and lowers for it. Build `dhir_runtime` against the
 same MPI. CI runs the suite once with each.

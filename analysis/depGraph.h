@@ -6,6 +6,8 @@
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
 #include "includes/utils.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -137,76 +139,120 @@ bool rangesOverlap(const std::vector<int64_t> &offset1,
   return true;
 }
 
-// Helper function to get base memref and range from a value
+// The buffers a memref value may point into. Views are traced to their
+// source, and arith.select, scf.if results and the base buffer of
+// memref.extract_strided_metadata to every value they may forward. Returns
+// false if a source cannot be traced (e.g. a call or loop result): the value
+// may then alias any buffer.
+inline bool
+collectUnderlyingMemRefs(mlir::Value val,
+                         llvm::SmallVectorImpl<mlir::Value> &bases) {
+  llvm::SmallVector<mlir::Value> worklist{val};
+  llvm::DenseSet<mlir::Value> visited;
+  while (!worklist.empty()) {
+    mlir::Value v = worklist.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    mlir::Operation *defOp = v.getDefiningOp();
+    if (!defOp) {
+      // A schedule or function argument; region arguments (loop iter_args)
+      // may carry any buffer.
+      if (mlir::isa<mlir::dhir::ScheduleOp, mlir::func::FuncOp>(
+              v.getParentRegion()->getParentOp()))
+        bases.push_back(v);
+      else
+        return false;
+      continue;
+    }
+    if (auto view = mlir::dyn_cast<mlir::ViewLikeOpInterface>(defOp)) {
+      worklist.push_back(view.getViewSource());
+      continue;
+    }
+    if (auto meta =
+            mlir::dyn_cast<mlir::memref::ExtractStridedMetadataOp>(defOp)) {
+      worklist.push_back(meta.getSource());
+      continue;
+    }
+    if (auto select = mlir::dyn_cast<mlir::arith::SelectOp>(defOp)) {
+      worklist.push_back(select.getTrueValue());
+      worklist.push_back(select.getFalseValue());
+      continue;
+    }
+    if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(defOp)) {
+      unsigned idx = mlir::cast<mlir::OpResult>(v).getResultNumber();
+      if (ifOp.getElseRegion().empty())
+        return false;
+      worklist.push_back(ifOp.thenYield().getOperand(idx));
+      worklist.push_back(ifOp.elseYield().getOperand(idx));
+      continue;
+    }
+    // A fresh buffer (alloc, alloca) or a global is its own base.
+    auto effects = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(defOp);
+    if (mlir::isa<mlir::memref::GetGlobalOp>(defOp) ||
+        (effects &&
+         effects.getEffectOnValue<mlir::MemoryEffects::Allocate>(v))) {
+      bases.push_back(v);
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+// The buffers a memref access may touch and, for a static unit-stride subview
+// of a single buffer, the range it covers.
 struct MemRefAccess {
-  mlir::Value baseMemRef;
+  llvm::SmallVector<mlir::Value> bases;
+  bool unknownBase = false; // May alias any buffer
   std::vector<int64_t> offsets;
   std::vector<int64_t> sizes;
-  bool isSubview;
+  bool isSubview = false;
 };
 
-MemRefAccess getMemRefAccess(mlir::Value val) {
+inline MemRefAccess getMemRefAccess(mlir::Value val) {
   MemRefAccess access;
-  access.isSubview = false;
+  access.unknownBase = !collectUnderlyingMemRefs(val, access.bases);
 
-  if (auto defOp = val.getDefiningOp()) {
-    if (auto subviewOp = mlir::dyn_cast<mlir::memref::SubViewOp>(defOp)) {
-      mlir::Value source = subviewOp.getSource();
-      access.baseMemRef = getUnderlyingMemRef(source);
+  auto subviewOp = val.getDefiningOp<mlir::memref::SubViewOp>();
+  if (!subviewOp || access.unknownBase || access.bases.size() != 1)
+    return access;
 
-      // Nested, dynamic or strided subviews: treat as whole-buffer accesses.
-      bool sourceIsView = mlir::isa_and_nonnull<mlir::ViewLikeOpInterface>(
-          source.getDefiningOp());
-      bool hasDynamicOrStrided =
-          llvm::any_of(subviewOp.getStaticOffsets(),
-                       mlir::ShapedType::isDynamic) ||
-          llvm::any_of(subviewOp.getStaticSizes(),
-                       mlir::ShapedType::isDynamic) ||
-          !llvm::all_of(subviewOp.getStaticStrides(),
-                        [](int64_t s) { return s == 1; });
-
-      if (!sourceIsView && !hasDynamicOrStrided) {
-        access.isSubview = true;
-        for (auto offset : subviewOp.getStaticOffsets())
-          access.offsets.push_back(offset);
-        for (auto size : subviewOp.getStaticSizes())
-          access.sizes.push_back(size);
-      }
-    } else if (mlir::isa<mlir::ViewLikeOpInterface>(defOp)) {
-      access.baseMemRef = getUnderlyingMemRef(val);
-    } else {
-      // Not a view, just a regular memref
-      access.baseMemRef = val;
-    }
-  } else {
-    // Block argument or other source
-    access.baseMemRef = val;
+  // Nested, dynamic or strided subviews: treat as whole-buffer accesses.
+  mlir::Value source = subviewOp.getSource();
+  bool sourceIsBase = source == access.bases.front();
+  bool hasDynamicOrStrided =
+      llvm::any_of(subviewOp.getStaticOffsets(), mlir::ShapedType::isDynamic) ||
+      llvm::any_of(subviewOp.getStaticSizes(), mlir::ShapedType::isDynamic) ||
+      !llvm::all_of(subviewOp.getStaticStrides(),
+                    [](int64_t s) { return s == 1; });
+  if (sourceIsBase && !hasDynamicOrStrided) {
+    access.isSubview = true;
+    for (auto offset : subviewOp.getStaticOffsets())
+      access.offsets.push_back(offset);
+    for (auto size : subviewOp.getStaticSizes())
+      access.sizes.push_back(size);
   }
-
   return access;
 }
 
-// Helper function to check if two memory accesses conflict
-bool memoryAccessesConflict(mlir::Value val1, mlir::Value val2) {
+// Whether two memory accesses may touch the same memory.
+inline bool memoryAccessesConflict(mlir::Value val1, mlir::Value val2) {
   MemRefAccess access1 = getMemRefAccess(val1);
   MemRefAccess access2 = getMemRefAccess(val2);
+  if (access1.unknownBase || access2.unknownBase)
+    return true;
 
-  // Check if they refer to the same base array
-  if (access1.baseMemRef != access2.baseMemRef)
+  bool sharesBase = llvm::any_of(access1.bases, [&](mlir::Value base) {
+    return llvm::is_contained(access2.bases, base);
+  });
+  if (!sharesBase)
     return false;
 
-  // Same base array - now check ranges
-  if (!access1.isSubview && !access2.isSubview) {
-    // Both access the entire array
+  // Only two subviews of the same single buffer can be told apart.
+  if (!access1.isSubview || !access2.isSubview)
     return true;
-  } else if (!access1.isSubview || !access2.isSubview) {
-    // One is subview, one is full array - they conflict
-    return true;
-  } else {
-    // Both are subviews - check if ranges overlap
-    return rangesOverlap(access1.offsets, access1.sizes, access2.offsets,
-                         access2.sizes);
-  }
+  return rangesOverlap(access1.offsets, access1.sizes, access2.offsets,
+                       access2.sizes);
 }
 
 namespace mlir {
@@ -246,6 +292,20 @@ struct DependencyGraph {
 
   bool hasLoop; // Whether tasks are inside a loop
 
+  // Looped schedules: the first op of the task loop body that runs after the
+  // tasks, and the first op of the schedule that runs after the task loop
+  // (each from the first op with memory effects onward, e.g. the deallocs of
+  // dhir-bufferize); null if none. dhir-to-mpi emits them after the levels
+  // and after the loop, in program order.
+  mlir::Operation *loopEpilogueStart = nullptr;
+  mlir::Operation *scheduleEpilogueStart = nullptr;
+
+  // True if `op` is at or after `start` in its block.
+  static bool inEpilogue(mlir::Operation *op, mlir::Operation *start) {
+    return start && op->getBlock() == start->getBlock() &&
+           !op->isBeforeInBlock(start);
+  }
+
   static TaskOpInfo makeTaskInfo(dhir::TaskOp task, bool insideLoop) {
     TaskOpInfo info;
     info.target = getTargetTypeFromAttr(task->getAttr("target"));
@@ -258,6 +318,24 @@ struct DependencyGraph {
     for (auto out : task.getOutputs())
       info.writes.push_back(out);
     return info;
+  }
+
+  // True if `op` or an op nested in it uses a result of a scheduled op.
+  static bool
+  usesScheduledResult(mlir::Operation &op,
+                      const llvm::DenseSet<mlir::Operation *> &scheduledOps) {
+    mlir::Block *block = op.getBlock();
+    auto walkResult = op.walk([&](mlir::Operation *nested) {
+      for (mlir::Value operand : nested->getOperands()) {
+        mlir::Operation *def = operand.getDefiningOp();
+        while (def && def->getBlock() != block)
+          def = def->getParentOp();
+        if (def && scheduledOps.count(def))
+          return mlir::WalkResult::interrupt();
+      }
+      return mlir::WalkResult::advance();
+    });
+    return walkResult.wasInterrupted();
   }
 
   static bool containsTaskOp(mlir::Operation &op) {
@@ -307,18 +385,28 @@ struct DependencyGraph {
         if (mlir::isa<mlir::scf::ForOp>(&o))
           return o.emitOpError(
               "non-task loop inside a looped schedule is not supported");
-        if (seenTaskLoop) {
+        // Ops after the task loop, from the first one with memory effects
+        // on, run after the loop; the pure ones before it stay in the
+        // prologue.
+        if (seenTaskLoop && !scheduleEpilogueStart) {
           llvm::SmallVector<mlir::Value> r, w;
           bool unk = false;
           if (collectMemoryEffects(&o, r, w, unk))
-            return o.emitOpError()
-                   << (unk ? "has unknown memory effects"
-                           : "has memory effects")
-                   << " after task loop; hoisting would reorder it";
+            scheduleEpilogueStart = &o;
         }
       }
+      for (mlir::Value res : taskLoop.getResults())
+        if (!res.use_empty())
+          return taskLoop.emitOpError(
+              "results of the task loop are not supported");
 
-      // Inside the loop, non-task ops are cloned ahead of all tasks.
+      // Inside the loop, non-task ops are cloned ahead of all tasks, except
+      // those after the last task from the first one with memory effects on,
+      // which run after the tasks.
+      mlir::Operation *lastTask = nullptr;
+      for (mlir::Operation &o : taskLoop.getBody()->getOperations())
+        if (mlir::isa<TaskOp>(&o))
+          lastTask = &o;
       bool seenTask = false;
       for (mlir::Operation &o : taskLoop.getBody()->getOperations()) {
         if (auto task = mlir::dyn_cast<TaskOp>(&o)) {
@@ -331,15 +419,20 @@ struct DependencyGraph {
         if (o.getNumRegions() > 0 && containsTaskOp(o))
           return o.emitOpError(
               "nested dhir.task inside the task loop body is not supported");
-        if (seenTask) {
-          llvm::SmallVector<mlir::Value> r, w;
-          bool unk = false;
-          if (collectMemoryEffects(&o, r, w, unk))
-            return o.emitOpError() << (unk ? "has unknown memory effects"
-                                           : "has memory effects")
-                                   << " after a dhir.task in the task loop; "
-                                      "hoisting would reorder it";
+        if (!seenTask || loopEpilogueStart)
+          continue;
+        llvm::SmallVector<mlir::Value> r, w;
+        bool unk = false;
+        if (!collectMemoryEffects(&o, r, w, unk))
+          continue;
+        if (lastTask->isBeforeInBlock(&o)) {
+          loopEpilogueStart = &o;
+          continue;
         }
+        return o.emitOpError()
+               << (unk ? "has unknown memory effects" : "has memory effects")
+               << " between dhir.tasks in the task loop; hoisting would "
+                  "reorder it";
       }
     } else {
       // Walk straight-line schedule body in program order, interleaving tasks
@@ -361,8 +454,12 @@ struct DependencyGraph {
               "nested dhir.task inside non-loop op is not supported");
 
         TaskOpInfo info;
-        if (!collectMemoryEffects(&o, info.reads, info.writes,
-                                  info.touchesUnknownMemory))
+        bool hasEffects = collectMemoryEffects(&o, info.reads, info.writes,
+                                               info.touchesUnknownMemory);
+        // A pure op is hoisted into the prologue, unless it uses the result
+        // of a scheduled op (e.g. the metadata of a buffer an scf.if picks):
+        // then it is scheduled too, after its producer.
+        if (!hasEffects && !usesScheduledResult(o, scheduledOps))
           continue;
 
         info.op = &o;

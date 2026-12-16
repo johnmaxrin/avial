@@ -129,16 +129,34 @@ struct ConvertStdToDhirPass
     mlir::MLIRContext *context = &getContext();
     ModuleOp module = getOperation();
 
+    // A function the module calls that holds no DHIR work (no task, no dhir
+    // op), such as the dealloc_helper buffer-deallocation-pipeline emits,
+    // stays a plain function that each rank calls.
+    llvm::DenseSet<StringAttr> callees;
+    module.walk([&](func::CallOp call) {
+      callees.insert(call.getCalleeAttr().getAttr());
+    });
+    auto isHelper = [&](func::FuncOp func) {
+      if (!callees.contains(func.getSymNameAttr()))
+        return false;
+      return !func.walk([](Operation *op) {
+                    return op->hasAttr("task") ||
+                                   isa<dhir::DhirDialect>(op->getDialect())
+                               ? WalkResult::interrupt()
+                               : WalkResult::advance();
+                  })
+                  .wasInterrupted();
+    };
+
     // dhir.schedule has no results, so the values a function returns would be
     // silently lost. Declarations are left as they are.
-    WalkResult returnsValues = module.walk([](func::FuncOp func) {
-      if (func.isDeclaration() || func.getNumResults() == 0)
+    WalkResult returnsValues = module.walk([&](func::FuncOp func) {
+      if (func.isDeclaration() || func.getNumResults() == 0 || isHelper(func))
         return WalkResult::advance();
       mlir::emitError(func.getLoc())
           << "std-to-dhir cannot convert '" << func.getName()
           << "', which returns values; return them through memref arguments "
-             "instead (for tensors, buffer-results-to-out-params after "
-             "one-shot-bufferize)";
+             "instead (for tensors, bufferize with dhir-bufferize)";
       return WalkResult::interrupt();
     });
     if (returnsValues.wasInterrupted())
@@ -146,9 +164,10 @@ struct ConvertStdToDhirPass
 
     ConversionTarget target(getContext());
     // A declaration (an external function the schedules call) has no body to
-    // schedule.
-    target.addDynamicallyLegalOp<func::FuncOp>(
-        [](func::FuncOp func) { return func.isDeclaration(); });
+    // schedule, and a helper is left as it is.
+    target.addDynamicallyLegalOp<func::FuncOp>([&](func::FuncOp func) {
+      return func.isDeclaration() || isHelper(func);
+    });
 
     target.addLegalDialect<dhir::DhirDialect>();
     target.markUnknownOpDynamicallyLegal([](Operation *op) { return true; });

@@ -5,7 +5,6 @@ REPO_DIR=$(cd "$TESTS_DIR/.." && pwd)
 BUILD_DIR=${DHIR_BUILD_DIR:-$REPO_DIR/build}
 
 DHIR_OPT=${DHIR_OPT:-$BUILD_DIR/bin/dhir-opt}
-MLIR_OPT=${MLIR_OPT:-mlir-opt}
 MLIR_TRANSLATE=${MLIR_TRANSLATE:-mlir-translate}
 MPICC=${MPICC:-mpicc}
 MPICXX=${MPICXX:-mpicxx}
@@ -27,8 +26,12 @@ if [[ -n $LLVM_CONFIG ]]; then
   LLVM_LIB_DIR=$("$LLVM_CONFIG" --libdir)
 fi
 
-# Step 1: mlir-opt bufferization with trailing memref out-params for C drivers.
-DHIR_BUFFERIZE_FLAGS=${DHIR_BUFFERIZE_FLAGS:-"--one-shot-bufferize=bufferize-function-boundaries --buffer-results-to-out-params=modify-public-functions=true"}
+# Step 1: dhir-opt bufferization: trailing memref out-params for C drivers, buffers freed.
+DHIR_BUFFERIZE_FLAGS=${DHIR_BUFFERIZE_FLAGS:-"--dhir-bufferize"}
+# An override written for the old mlir-opt step still bufferizes, but frees nothing.
+if [[ $DHIR_BUFFERIZE_FLAGS != *dhir-bufferize* && $DHIR_BUFFERIZE_FLAGS != *buffer-deallocation* ]]; then
+  echo "warning: DHIR_BUFFERIZE_FLAGS ($DHIR_BUFFERIZE_FLAGS) does not run dhir-bufferize; buffers will not be freed" >&2
+fi
 
 # Step 2: dhir-opt flags (dhir-opt fixes the pass order; flag order doesn't matter).
 # --skip-mpi-init omits MPI_Init so C drivers manage the MPI lifecycle.

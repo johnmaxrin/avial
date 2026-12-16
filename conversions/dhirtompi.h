@@ -488,9 +488,10 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
     auto mapType = MemRefType::get({numNodes}, rewriter.getI32Type());
 
-    // allocate rank-node mapping tables for runtime initialization
-    Value rankToNodeMap = rewriter.create<memref::AllocOp>(loc, mapType);
-    Value nodeToRankMap = rewriter.create<memref::AllocOp>(loc, mapType);
+    // rank-node mapping tables, filled in by the runtime; on the stack, so
+    // that they are freed when the schedule returns
+    Value rankToNodeMap = rewriter.create<memref::AllocaOp>(loc, mapType);
+    Value nodeToRankMap = rewriter.create<memref::AllocaOp>(loc, mapType);
 
     auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext());
 
@@ -564,14 +565,16 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       if (info.isMemoryOp)
         memoryOps.insert(info.op);
 
-    // Prologue: everything except tasks, the task loop and scheduled memory ops
-    // (emitted per level below).
+    // Prologue: everything except tasks, the task loop, scheduled memory ops
+    // (emitted per level below) and the epilogue after the task loop.
     auto &scheduleOps = op.getBodyRegion().front().getOperations();
     for (auto it = scheduleOps.begin(); it != scheduleOps.end(); ++it) {
       if (mlir::isa<mlir::dhir::TaskOp>(*it) ||
           mlir::isa<mlir::dhir::YieldOp>(*it) ||
           (outerLoop && &*it == outerLoop.getOperation()) ||
-          memoryOps.count(&*it))
+          memoryOps.count(&*it) ||
+          DependencyGraph::inEpilogue(&*it,
+                                      dependencyGraph.scheduleEpilogueStart))
         continue;
 
       rewriter.clone(*it, mapping);
@@ -595,13 +598,15 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       mapping.map(outerLoop.getInductionVar(), newForOp.getInductionVar());
 
       // Clone operations inside the loop (subviews, constants, etc.) EXCEPT
-      // tasks
+      // tasks and the ops that run after them
       Block *loopBody = newForOp.getBody();
       rewriter.setInsertionPointToStart(loopBody);
 
       for (auto &loopOp : outerLoop.getBody()->getOperations()) {
         if (mlir::isa<mlir::scf::YieldOp>(loopOp) ||
-            mlir::isa<mlir::dhir::TaskOp>(loopOp))
+            mlir::isa<mlir::dhir::TaskOp>(loopOp) ||
+            DependencyGraph::inEpilogue(&loopOp,
+                                        dependencyGraph.loopEpilogueStart))
           continue;
 
         Operation *clonedOp = rewriter.clone(loopOp, mapping);
@@ -851,9 +856,21 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       toBroadcast.clear();
     }
 
-    // Final barrier and return go after the task loop (if any), at the end of
-    // the function.
+    // The task loop body's ops after its tasks run at the end of each
+    // iteration, after the last level.
+    auto cloneEpilogue = [&](Operation *start) {
+      if (!start)
+        return;
+      for (Operation *o = start; o; o = o->getNextNode())
+        if (!o->hasTrait<OpTrait::IsTerminator>())
+          rewriter.clone(*o, mapping);
+    };
+    cloneEpilogue(dependencyGraph.loopEpilogueStart);
+
+    // The schedule's ops after the task loop, then the final barrier and
+    // return, go at the end of the function.
     rewriter.setInsertionPointToEnd(block);
+    cloneEpilogue(dependencyGraph.scheduleEpilogueStart);
     rewriter.create<mpi::Barrier>(loc, retVal, comm->getResult(0));
     rewriter.create<func::ReturnOp>(loc);
     rewriter.eraseOp(op);
