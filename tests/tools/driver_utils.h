@@ -201,10 +201,21 @@ static void dh_bench_end(int rank, const dh_bench_t *b) {
   free(all);
 }
 
+// Defined by the mock GPU runtime (tests/tools/mock_gpu), whose kernels do not
+// run: results are then not checked.
+int dhir_mock_gpu_active(void) __attribute__((weak));
+
 // Every rank contributes its error count; fail if any rank found a mismatch.
 static int dh_finish(int rank, int bad) {
   int any_bad = 0;
   MPI_Allreduce(&bad, &any_bad, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  if (dhir_mock_gpu_active && dhir_mock_gpu_active()) {
+    if (rank == 0)
+      puts("MOCK-GPU-DONE (results not checked: kernels do not run under the "
+           "mock GPU runtime)");
+    MPI_Finalize();
+    return 0;
+  }
   if (rank == 0)
     puts(any_bad ? "FAIL" : "PASS");
   MPI_Finalize();

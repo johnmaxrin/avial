@@ -73,6 +73,12 @@ target_link_libraries(dhir_profile
     MPI::MPI_C
 )
 
+# Mock of MLIR's CUDA runtime wrappers for host-side tests of GPU programs
+# (tests/tools/build_and_run_mpi.sh --mock-gpu).
+add_library(dhir_mock_gpu STATIC
+  tests/tools/mock_gpu/mock_gpu.c
+)
+
 add_subdirectory(dialect)
 
 set(NO_RTTI "-fno-rtti")

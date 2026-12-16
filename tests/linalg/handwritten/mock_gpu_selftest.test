@@ -1,0 +1,38 @@
+# REQUIRES: tier1
+# DHIR-CATEGORY: mock GPU runtime
+# The mock GPU runtime logs each call, names device buffers d1, d2, ..., and
+# stops with status 3 when the host touches device memory or misuses the API.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %mpicc %S/mock_gpu_selftest.c %dhir_build/libdhir_mock_gpu.a -o %t/selftest
+# RUN: %t/selftest 2>&1 | FileCheck %s
+# CHECK:      alloc d1 bytes=64
+# CHECK-NEXT: alloc d2 bytes=4
+# CHECK-NEXT: memcpy h2d d1+0 bytes=64
+# CHECK-NEXT: memcpy d2h d1+16 bytes=32
+# CHECK-NEXT: memcpy d2d d2+0 <- d1+0 bytes=4
+# CHECK-NEXT: module_load_jit bytes=3 O=2
+# CHECK-NEXT: get_function k
+# CHECK-NEXT: launch k grid=2,3,1 block=32,4,1 smem=0 params=0
+# CHECK-NEXT: free d1
+# CHECK-NEXT: free d2
+# CHECK-NEXT: summary allocs=2 frees=2 live=0 live_bytes=0 h2d=1 d2h=1 d2d=1 h2h=0 launches=1 syncs=0 streams=0/0 modules_loaded=1
+
+# RUN: env OMPI_COMM_WORLD_RANK=7 DHIR_MOCK_GPU_LOG=%t/log %t/selftest
+# RUN: FileCheck %s --check-prefix=FILE --input-file=%t/log.7
+# FILE: summary allocs=2
+
+# RUN: not %t/selftest store 2>&1 | FileCheck %s --check-prefix=STORE
+# STORE: mock GPU: error: the host accessed device memory: d1+20 (a 64-byte device buffer)
+# RUN: not %t/selftest load 2>&1 | FileCheck %s --check-prefix=LOAD
+# LOAD: mock GPU: error: the host accessed device memory: d2+0 (a 4-byte device buffer)
+# RUN: not %t/selftest overrun 2>&1 | FileCheck %s --check-prefix=PASTEND
+# PASTEND: mock GPU: error: memcpy from d1+32, 36 bytes, overruns the 64-byte buffer
+# RUN: not %t/selftest badfree 2>&1 | FileCheck %s --check-prefix=BADFREE
+# BADFREE: mock GPU: error: free of 0x{{[0-9a-f]+}}, which is not a live device buffer
+# RUN: not %t/selftest grid 2>&1 | FileCheck %s --check-prefix=GRID
+# GRID: mock GPU: error: launch of k: grid 1,65536,1 exceeds 2^31-1,65535,65535
+# RUN: not %t/selftest block 2>&1 | FileCheck %s --check-prefix=BLOCK
+# BLOCK: mock GPU: error: launch of k: block 32,64,1 exceeds 1024 threads
+# RUN: %t/selftest leak 2>&1 | FileCheck %s --check-prefix=LEAK
+# LEAK: leak d2 bytes=4
+# LEAK-NEXT: summary allocs=2 frees=1 live=1 live_bytes=4

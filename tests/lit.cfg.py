@@ -108,6 +108,7 @@ config.substitutions += [
     ("%driver_utils_dir", tools),
     ("%mpicc", os.environ.get("MPICC", "mpicc")),
     ("%dhir_opt", dhir_opt),
+    ("%dhir_build", build_dir),
     ("%config_4_cpu", config_4_cpu),
     ("%config_4_costs", config_4_costs),
     ("%config_2_gpu", config_2_gpu),
