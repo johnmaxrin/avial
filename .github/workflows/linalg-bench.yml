@@ -188,7 +188,8 @@ jobs:
             summarise() {  # TITLE CSV DIR...: a missing variant is reported, not fatal
               local title=$1 csv=$2; shift 2
               if (( $# )); then
-                python frontends/common/bench_variance.py --title "$title" ${csv:+--csv "$csv"} "$@"
+                python frontends/common/bench_variance.py --title "$title" ${csv:+--csv "$csv"} "$@" ||
+                  { echo "## $title"; echo; echo "No results."; echo; }
               else
                 echo "## $title"; echo; echo "No results."; echo
               fi
