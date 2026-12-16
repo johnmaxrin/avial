@@ -80,6 +80,25 @@ func.func @escapes() -> memref<8xf32> {
 
 // -----
 
+// A kernel operand must be device memory too: here a host buffer.
+module attributes {gpu.container_module} {
+  gpu.module @k {
+    gpu.func @k(%m: memref<8xf32>) kernel {
+      gpu.return
+    }
+  }
+  func.func @host_operand(%host: memref<8xf32>) {
+    %c1 = arith.constant 1 : index
+    %table = memref.get_global @table : memref<8xf32>
+    // expected-error @below {{kernel operand #0 is not device memory (from gpu.alloc): the kernel would read host memory}}
+    gpu.launch_func @k::@k blocks in (%c1, %c1, %c1) threads in (%c1, %c1, %c1) args(%table : memref<8xf32>)
+    return
+  }
+  memref.global "private" constant @table : memref<8xf32> = dense<1.0>
+}
+
+// -----
+
 // An op that uses the buffer twice gets one error.
 func.func @twice() {
   // expected-note @below {{device buffer allocated here}}

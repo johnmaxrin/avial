@@ -14,6 +14,9 @@
 #include "mlir/Dialect/Index/IR/IndexDialect.h"
 
 #include "mlir/Transforms/DialectConversion.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
@@ -261,6 +264,29 @@ materializeOpFoldResults(ConversionPatternRewriter &rewriter,
   for (OpFoldResult ofr : ofrs)
     values.push_back(materializeOpFoldResult(ofr, rewriter));
   return values;
+}
+
+// True if an op in `region` writes `buffer`, directly or through a view of it.
+static bool writesBuffer(Region &region, Value buffer) {
+  WalkResult result = region.walk([&](Operation *op) {
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    if (!effects)
+      return WalkResult::advance();
+    SmallVector<MemoryEffects::EffectInstance> instances;
+    effects.getEffects(instances);
+    for (MemoryEffects::EffectInstance &effect : instances) {
+      if (!isa<MemoryEffects::Write>(effect.getEffect()))
+        continue;
+      for (Value value = effect.getValue(); value;) {
+        if (value == buffer)
+          return WalkResult::interrupt();
+        auto view = value.getDefiningOp<ViewLikeOpInterface>();
+        value = view ? view.getViewSource() : Value();
+      }
+    }
+    return WalkResult::advance();
+  });
+  return result.wasInterrupted();
 }
 
 static Value createRuntimeTopology(ModuleOp module,
@@ -665,13 +691,19 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
               IRMapping rankMapping = mapping;
               // GPU staging buffers (device, host), freed after the task.
               SmallVector<std::pair<Value, Value>> staging;
+              // Buffers the body writes without taking them as outputs.
+              SmallVector<Value> capturedWrites;
 
               if (task->isGPU()) {
-                // Process all writes
-                for (auto writeOp : task->writes) {
-                  Value buffer = rankMapping.lookupOrNull(writeOp);
-                  if (!buffer)
-                    continue;
+                // Gives `original` (a buffer the task reads or writes) a
+                // device copy: a fresh host buffer with an identity layout,
+                // then gpu.alloc memory filled from it. The task body uses the
+                // device buffer; both are freed after the task.
+                auto stage = [&](Value original) {
+                  Value buffer = rankMapping.lookupOrNull(original);
+                  // An operand both read and written is staged once.
+                  if (!buffer || gpuBufferMap.count(buffer))
+                    return;
 
                   auto subviewType = cast<MemRefType>(buffer.getType());
                   SmallVector<Value> dynamicSizes;
@@ -702,45 +734,27 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
                   gpuBufferMap[gpuBuffer] = newBuffer;
                   staging.emplace_back(gpuBuffer, newBuffer);
-                  rankMapping.map(writeOp, gpuBuffer);
-                }
+                  rankMapping.map(original, gpuBuffer);
+                };
 
-                // Process all reads
-                for (auto readOp : task->reads) {
-                  Value buffer = rankMapping.lookupOrNull(readOp);
-                  if (!buffer)
+                for (Value write : task->writes)
+                  stage(write);
+                for (Value read : task->reads)
+                  stage(read);
+                // Buffers the body uses without taking them as operands, such
+                // as a constant table that torch-mlir's embedding lookup
+                // loads from: the kernel cannot read them on the host.
+                SetVector<Value> captured;
+                getUsedValuesDefinedAbove(task->op->getRegion(0), captured);
+                for (Value value : captured) {
+                  if (!isa<MemRefType>(value.getType()))
                     continue;
-
-                  auto subviewType = cast<MemRefType>(buffer.getType());
-                  SmallVector<Value> dynamicSizes;
-
-                  for (int64_t i = 0; i < subviewType.getRank(); ++i) {
-                    if (subviewType.isDynamicDim(i)) {
-                      Value dimSize =
-                          ifbuilder.create<memref::DimOp>(loc, buffer, i);
-                      dynamicSizes.push_back(dimSize);
-                    }
-                  }
-
-                  auto cleanType = MemRefType::get(
-                      subviewType.getShape(), subviewType.getElementType(),
-                      MemRefLayoutAttrInterface{},
-                      subviewType.getMemorySpace());
-
-                  Value newBuffer = ifbuilder.create<memref::AllocOp>(
-                      loc, cleanType, dynamicSizes);
-                  ifbuilder.create<memref::CopyOp>(loc, buffer, newBuffer);
-
-                  auto gpuAlloc = ifbuilder.create<gpu::AllocOp>(
-                      loc, TypeRange(newBuffer), ValueRange{}, dynamicSizes,
-                      ValueRange{});
-                  Value gpuBuffer = gpuAlloc.getMemref();
-                  ifbuilder.create<gpu::MemcpyOp>(
-                      loc, TypeRange{}, ValueRange{}, gpuBuffer, newBuffer);
-
-                  gpuBufferMap[gpuBuffer] = newBuffer;
-                  staging.emplace_back(gpuBuffer, newBuffer);
-                  rankMapping.map(readOp, gpuBuffer);
+                  stage(value);
+                  // One that the body writes is copied back below, like an
+                  // output, or the write would stay on the device.
+                  if (!llvm::is_contained(task->writes, value) &&
+                      writesBuffer(task->op->getRegion(0), value))
+                    capturedWrites.push_back(value);
                 }
               }
 
@@ -753,7 +767,10 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
               if (task->isGPU()) {
                 // Process all writes - copy back from GPU to host
-                for (auto writeOp : task->writes) {
+                SmallVector<Value> copyBack(task->writes.begin(),
+                                            task->writes.end());
+                copyBack.append(capturedWrites);
+                for (auto writeOp : copyBack) {
                   Value gpuBuffer = rankMapping.lookupOrNull(writeOp);
                   if (!gpuBuffer)
                     continue;
