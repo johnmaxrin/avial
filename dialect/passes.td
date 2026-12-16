@@ -75,6 +75,17 @@ def ConvertAffineToDhirPass : Pass<"convert-affine-to-dhir", "::mlir::ModuleOp">
 def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp"> {
   let summary = "Split linalg ops on memrefs into dhir.tasks across the "
                 "cluster's devices";
+  let description = [{
+    Task bodies are lowered to host loops, so a cluster with a GPU node is
+    refused when there is a linalg op to split, unless `allow-gpu-nodes` is
+    set.
+  }];
+
+  let options = [
+    Option<"allowGpuNodes", "allow-gpu-nodes", "bool", "false",
+           "Experimental, for IR tests only: accept GPU nodes, which produces "
+           "host loops over device memory">
+  ];
 
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::linalg::LinalgDialect"];
 }
