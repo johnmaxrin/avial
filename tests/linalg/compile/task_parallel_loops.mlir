@@ -46,6 +46,15 @@
 // PASS-NOT: scf.parallel
 // PASS: "dhir.yield"
 
+// A reduction outside the parallel iterator: the scf.parallel is inside the
+// scf.for, so each iteration of the reduction starts its own OpenMP team.
+// PASS-LABEL: func.func @reduce_outer
+// PASS: "dhir.task"
+// PASS-NOT: scf.parallel
+// PASS: scf.for
+// PASS: scf.parallel
+// PASS: "dhir.yield"
+
 // MPI-LABEL: func.func @mm
 // MPI-NOT: linalg.
 // The fill: sequential loops outside the guards, on every rank.
@@ -69,6 +78,14 @@
 // MPI-NOT: omp.parallel
 // MPI: omp.terminator
 
+// MPI-LABEL: func.func @reduce_outer
+// MPI: scf.if
+// MPI-NOT: }
+// MPI: scf.for
+// MPI-NOT: }
+// MPI: omp.parallel
+// MPI-NEXT: omp.wsloop
+
 // OFF-NOT: omp.
 // OFF-LABEL: func.func @mm
 // OFF: scf.if
@@ -87,6 +104,18 @@ func.func @reduce_middle(%in: memref<8x3x5xf32>, %out: memref<8x5xf32>) {
   linalg.generic {indexing_maps = [affine_map<(i, j, k) -> (i, j, k)>, affine_map<(i, j, k) -> (i, k)>],
                   iterator_types = ["parallel", "reduction", "parallel"]}
       ins(%in : memref<8x3x5xf32>) outs(%out : memref<8x5xf32>) {
+  ^bb0(%x: f32, %acc: f32):
+    %s = arith.addf %x, %acc : f32
+    linalg.yield %s : f32
+  }
+  return
+}
+
+// out[j] = sum_i in[i, j]
+func.func @reduce_outer(%in: memref<8x5xf32>, %out: memref<5xf32>) {
+  linalg.generic {indexing_maps = [affine_map<(i, j) -> (i, j)>, affine_map<(i, j) -> (j)>],
+                  iterator_types = ["reduction", "parallel"]}
+      ins(%in : memref<8x5xf32>) outs(%out : memref<5xf32>) {
   ^bb0(%x: f32, %acc: f32):
     %s = arith.addf %x, %acc : f32
     linalg.yield %s : f32
