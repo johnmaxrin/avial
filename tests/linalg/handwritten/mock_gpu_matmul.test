@@ -3,8 +3,9 @@
 # matmul_odd's GPU tasks, run under the mock GPU runtime (tests/tools/mock_gpu):
 # kernels do not run, so only the GPU calls are checked, never the values.
 # Each GPU task copies its operands to fresh device buffers, launches one
-# kernel, copies its rows of C back and frees every device buffer; the host
-# never touches device memory (the mock would stop the program).
+# kernel (8x8 or 8x4 threads: tiles of the 7x6 or 4x6 / 3x6 rows of C),
+# copies its rows of C back and frees every device buffer; the host never
+# touches device memory (the mock would stop the program).
 
 # One GPU node: all 7 rows (C 7x6, A 7x5, B 5x6, f32).
 # RUN: %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 1 --config %config_1_gpu --mock-gpu | FileCheck %s --check-prefix=ONE
@@ -17,7 +18,7 @@
 # ONE-NEXT: mock-gpu rank 0: memcpy h2d d3+0 bytes=120
 # ONE-NEXT: mock-gpu rank 0: module_load_jit bytes={{[0-9]+}} O=2
 # ONE-NEXT: mock-gpu rank 0: get_function matmul_odd_kernel
-# ONE-NEXT: mock-gpu rank 0: launch matmul_odd_kernel grid=
+# ONE-NEXT: mock-gpu rank 0: launch matmul_odd_kernel grid=1,1,1 block=8,8,1
 # ONE-NEXT: mock-gpu rank 0: memcpy d2h d1+0 bytes=168
 # ONE-NEXT: mock-gpu rank 0: free d1
 # ONE-NEXT: mock-gpu rank 0: free d2
@@ -32,7 +33,8 @@
 # TWO-NEXT: mock-gpu rank 0: memcpy h2d d2+0 bytes=80
 # TWO-NEXT: mock-gpu rank 0: alloc d3 bytes=120
 # TWO-NEXT: mock-gpu rank 0: memcpy h2d d3+0 bytes=120
-# TWO:      mock-gpu rank 0: memcpy d2h d1+0 bytes=96
+# TWO:      mock-gpu rank 0: launch matmul_odd_kernel grid=1,1,1 block=8,4,1
+# TWO-NEXT: mock-gpu rank 0: memcpy d2h d1+0 bytes=96
 # TWO:      mock-gpu rank 0: summary allocs=3 frees=3 live=0 live_bytes=0 h2d=3 d2h=1 d2d=0 h2h=0 launches=1
 # TWO:      mock-gpu rank 1: alloc d1 bytes=72
 # TWO-NEXT: mock-gpu rank 1: memcpy h2d d1+0 bytes=72
@@ -40,5 +42,6 @@
 # TWO-NEXT: mock-gpu rank 1: memcpy h2d d2+0 bytes=60
 # TWO-NEXT: mock-gpu rank 1: alloc d3 bytes=120
 # TWO-NEXT: mock-gpu rank 1: memcpy h2d d3+0 bytes=120
-# TWO:      mock-gpu rank 1: memcpy d2h d1+0 bytes=72
+# TWO:      mock-gpu rank 1: launch matmul_odd_kernel grid=1,1,1 block=8,4,1
+# TWO-NEXT: mock-gpu rank 1: memcpy d2h d1+0 bytes=72
 # TWO:      mock-gpu rank 1: summary allocs=3 frees=3 live=0 live_bytes=0 h2d=3 d2h=1 d2d=0 h2h=0 launches=1
