@@ -13,6 +13,7 @@ frontends/
   common/artifacts.py     the files an exporter writes, golden-output checks, export cache
   common/emit_driver.py   C driver for a model's entry function, from its signature
   common/conformance.py   models x rank counts: export, compile, run, compare
+  common/bench.py         models x rank counts x threads: per-rank MPI tables and timings
 ```
 
 ## Contract between a frontend and the rest
@@ -52,6 +53,44 @@ $py frontends/common/conformance.py --models mlp,resnet18,transformer_block --np
 
 `export.py --output-type tosa|stablehlo` writes the other torch-mlir backends; the DHIR pipeline
 takes `linalg-on-tensors`.
+
+## Benchmarking
+
+`common/bench.py` times models and writes the per-rank tables of the paper (MPI Send/Recv/Barrier
+counts and times, other MPI calls, bytes, wall time; GPU columns are `n/a` until GPU tasks are
+profiled). It needs the profiler library: `ninja -C build dhir-opt dhir_runtime dhir_profile`.
+
+```sh
+py=.venv-linalg-tests/bin/python
+$py frontends/common/bench.py --models mlp,resnet18,transformer_block --np 1,2,3,4 --threads 1,2 \
+    --iters 10 --warmup 2 --work /tmp/bench-work --out /tmp/bench
+$py frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --threads 1 --work /tmp/bench-work --out /tmp/bench-onnx
+```
+
+- Each model is exported once into the model cache (`--cache`, default `$DHIR_MODEL_CACHE` or
+  `~/.cache/dhir-models`, as the tier-3 tests do), compiled once per rank count with the PMPI profiler
+  (`tests/tools/build_and_run_mpi.sh --profile --build-only`) and the config
+  `tests/configs/system_config_<N>_cpu.json` (1, 2, 3, 4, 6, 8, 16, 32 and 64 ranks), and run once per
+  thread count with `OMP_NUM_THREADS`.
+- Every run checks the first call against the framework's output, times it alone (it includes
+  one-time setup), makes `--warmup` more calls, resets the profiler's counters and times `--iters`
+  calls. The per-call time of a run is the slowest rank's mean.
+- `--out` gets `summary.md`/`summary.csv` (per model: ranks x threads -> per-call ms, first call, speedup
+  over 1 rank x 1 thread, MPI's share of the time; and the environment: git SHA, host, CPU, cores, MPI,
+  OpenMP settings, binding) and per run `<model>_<frontend>_np<N>_t<T>.md/.csv` (per-rank table) and
+  `.log` (raw output, with one `DHIR_PROF,` line per rank).
+- Ranks are bound when ranks x threads fit the physical cores (Open MPI `--map-by slot:PE=<threads>
+  --bind-to core`, MPICH `-bind-to core:<threads>`), else the hardware threads; otherwise the run is
+  unbound and marked oversubscribed. On an oversubscribed host set `OMP_WAIT_POLICY=passive`:
+  spinning OpenMP threads take the cores other ranks need. Runs where the batch is smaller than the
+  rank count (ResNet-18: batch 5; transformer block: batch 2) are marked, since some ranks then sit
+  idle.
+- To time one thread per rank against the compiler's own threading, compile with
+  `DHIR_PIPELINE="... --task-parallel-loops=false"` (see `tests/tools/env.sh`).
+
+The profiler alone: `build_and_run_mpi.sh --profile` links `libdhir_profile.a`; a driver calls
+`dh_bench_begin`/`dh_bench_end` (`tests/tools/driver_utils.h`) or `dhir_prof_reset`/`dhir_prof_report`
+(`libs/dhirProfile.h`), and `emit_driver.py --bench ITERS --warmup W` generates such a driver.
 
 ## ONNX
 

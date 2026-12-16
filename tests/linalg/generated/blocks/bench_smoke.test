@@ -1,0 +1,43 @@
+# REQUIRES: tier2, mpi
+# DHIR-CATEGORY: harness (benchmark script)
+# bench.py exports, compiles once per rank count, runs with the profiler and
+# writes the per-run and summary tables. Only the structure is checked, never
+# numbers.
+# RUN: rm -rf %t && %python %frontends/common/bench.py --models mlp --np 2 --threads 1 --iters 2 --warmup 1 --cache %t/cache --work %t/work --out %t/out | FileCheck %s --check-prefix=STDOUT
+# RUN: FileCheck %s --check-prefix=SUMMARY --input-file=%t/out/summary.md
+# RUN: FileCheck %s --check-prefix=CSV --input-file=%t/out/summary.csv
+# RUN: FileCheck %s --check-prefix=TABLE --input-file=%t/out/mlp_torch_np2_t1.md
+# RUN: FileCheck %s --check-prefix=TABLECSV --input-file=%t/out/mlp_torch_np2_t1.csv
+# RUN: FileCheck %s --check-prefix=LOG --input-file=%t/out/mlp_torch_np2_t1.log
+
+# STDOUT: | model | frontend | ranks | threads | status |
+# STDOUT: | mlp | torch | 2 | 1 | PASS |
+
+# SUMMARY: ## Environment
+# SUMMARY-DAG: git:
+# SUMMARY-DAG: CPU:
+# SUMMARY-DAG: MPI:
+# SUMMARY-DAG: binding:
+# SUMMARY: ## mlp (torch)
+# SUMMARY: | ranks | threads | per call (ms, max over ranks) | first call (ms) | speedup vs 1x1 | MPI share | binding | notes |
+# SUMMARY-NEXT: |---
+# SUMMARY-NEXT: | 2 | 1 |
+
+# CSV: model,frontend,ranks,threads,status,per_call_ms,first_call_ms,speedup,mpi_share,binding,batch,notes
+# CSV-NEXT: mlp,torch,2,1,PASS,
+
+# TABLE: | Rank | Node | Type | MPI Send (freq, ms) | MPI Recv (freq, ms) | MPI Barrier (freq, ms) | Other MPI (freq, ms) | MPI Total (ms) | Bytes sent/recv | GPU memcpy (freq, ms) | GPU sync (ms) | Wall (ms) | Per call (ms) |
+# TABLE-NEXT: |---
+# TABLE-NEXT: | 0 | node0 | CPU |
+# TABLE-NEXT: | 1 | node1 | CPU |
+# TABLE-NOT: | 2 |
+
+# TABLECSV: rank,node,type,send_n,send_ms,recv_n,recv_ms,barrier_n,barrier_ms,other_n,other_ms,mpi_ms,bytes_sent,bytes_recv,gpu_memcpy_n,gpu_memcpy_ms,gpu_sync_ms,wall_ms,first_ms,mean_ms,min_ms,max_ms
+# TABLECSV-NEXT: 0,node0,CPU,
+# TABLECSV-NEXT: 1,node1,CPU,
+
+# LOG: DHIR_PROF,rank=0,
+# LOG-NEXT: DHIR_PROF,rank=1,
+# LOG-NOT: DHIR_PROF,
+# LOG: DHIR_BENCH_MAX,iters=2,
+# LOG: PASS

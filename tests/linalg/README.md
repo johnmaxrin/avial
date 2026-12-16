@@ -18,7 +18,7 @@ Tiers are lit features (`// REQUIRES: tierN`), so a test's directory is about wh
 ## Running
 
 ```sh
-cmake -G Ninja -B build -DMLIR_DIR=... -DLLVM_DIR=... && ninja -C build dhir-opt dhir_runtime
+cmake -G Ninja -B build -DMLIR_DIR=... -DLLVM_DIR=... && ninja -C build dhir-opt dhir_runtime dhir_profile
 python3 -m venv .venv-linalg-tests && .venv-linalg-tests/bin/pip install -r tests/linalg/requirements.txt
 lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 ```
@@ -40,6 +40,9 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_MPI_IMPL`: `openmpi` or `mpich`, to override the detection. Tests can require it as a lit feature.
 - `DHIR_PIPELINE`: override the dhir-opt flags. Runtime tests pick their cluster config per test (`--config`,
   default `configs/system_config_<np>_cpu.json`); `DHIR_CONFIG` only applies to `tools/lower_linalg_to_llvmir.sh`.
+
+For timings and per-rank MPI tables (not part of the suite), see "Benchmarking" in `frontends/README.md`
+(`frontends/common/bench.py`; `bench_smoke.test` checks its output format).
 
 ## Regenerating
 
