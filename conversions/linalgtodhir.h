@@ -62,6 +62,16 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
   for (Value out : op.getDpsInits())
     if (doesOutputNeedBroadcast(raw, out))
       needBroadcast = true;
+  // Outputs nothing reads afterwards (e.g. the indices of a max whose values
+  // alone are used): dhir-to-mpi does not communicate them.
+  SmallVector<int64_t> deadOutputs;
+  for (auto [i, out] : llvm::enumerate(op.getDpsInits()))
+    if (linalgOutputIsDead(op, out))
+      deadOutputs.push_back(i);
+  auto markDeadOutputs = [&](TaskOp task) {
+    if (!deadOutputs.empty())
+      task->setAttr("deadOutputs", rw.getDenseI64ArrayAttr(deadOutputs));
+  };
 
   IntegerAttr repIdAttr = rw.getI64IntegerAttr(repId);
   SmallVector<Value> bases(op.getDpsInits().begin(), op.getDpsInits().end());
@@ -83,6 +93,7 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     spec.partitioned = false;
 
     auto task = createTaskShell(rw, loc, spec);
+    markDeadOutputs(task);
     rw.moveOpBefore(raw, task.getRegion().front().getTerminator());
     return success();
   }
@@ -116,6 +127,7 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     spec.partitioned = true;
 
     auto task = createTaskShell(rw, loc, spec);
+    markDeadOutputs(task);
     rw.setInsertionPoint(task.getRegion().front().getTerminator());
 
     // Rewire by operand position: one buffer may appear twice with different
