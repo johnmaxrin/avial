@@ -13,7 +13,7 @@
 //   dhir-opt <input> <config.json> [--affine-to-dhir] [--linalg-to-dhir]
 //            [--std-to-dhir] [--lower-replicate] [--lower-converge]
 //            [--dhir-to-mpi] [--lower-to-llvm] [--skip-mpi-init]
-//            [--mpi-impl=openmpi|mpich]
+//            [--allow-gpu-nodes] [--mpi-impl=openmpi|mpich]
 //
 // Its stage flags select stages of dhir-pipeline, which always run in the order
 // above, whatever the order of the flags.
@@ -79,6 +79,11 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
   Option<bool> lowerToLlvm{
       *this, "lower-to-llvm",
       llvm::cl::desc("Lower everything to the LLVM dialect")};
+  Option<bool> allowGpuNodes{
+      *this, "allow-gpu-nodes",
+      llvm::cl::desc("Experimental, for IR tests only: let linalg-to-dhir "
+                     "accept GPU nodes, which produces host loops over device "
+                     "memory")};
   Option<bool> emitMpiInit{
       *this, "emit-mpi-init",
       llvm::cl::desc("Emit MPI_Init inside lowered schedule functions"),
@@ -205,7 +210,9 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
   }
 
   if (options.linalgToDhir) {
-    pm.addPass(dhir::createConvertLinalgToDhirPass());
+    dhir::ConvertLinalgToDhirPassOptions linalgOptions;
+    linalgOptions.allowGpuNodes = options.allowGpuNodes;
+    pm.addPass(dhir::createConvertLinalgToDhirPass(linalgOptions));
     pm.addPass(createConvertLinalgToLoopsPass());
   }
 
@@ -320,6 +327,12 @@ llvm::cl::opt<bool> skipMpiInit(
     "skip-mpi-init",
     llvm::cl::desc("Skip emitting MPI_Init inside lowered schedule functions"),
     llvm::cl::cat(legacyCategory));
+llvm::cl::opt<bool> allowGpuNodes(
+    "allow-gpu-nodes",
+    llvm::cl::desc("Experimental, for IR tests only: let --linalg-to-dhir "
+                   "accept GPU nodes, which produces host loops over device "
+                   "memory"),
+    llvm::cl::cat(legacyCategory));
 llvm::cl::opt<std::string>
     mpiImpl("mpi-impl",
             llvm::cl::desc("MPI implementation for lowering: openmpi or mpich "
@@ -334,7 +347,7 @@ llvm::cl::opt<bool> debugDepGraph(
 bool anyLegacyStageFlag() {
   return affineToDhir || linalgToDhir || stdToDhir || lowerReplicate ||
          lowerConverge || dhirToMpi || lowerToLlvm || skipMpiInit ||
-         !mpiImpl.empty();
+         allowGpuNodes || !mpiImpl.empty();
 }
 
 /// The pipeline for the original interface: attach the topology, then the
@@ -353,6 +366,7 @@ void buildLegacyPipeline(OpPassManager &pm, StringRef config) {
   options.lowerConverge = lowerConverge;
   options.dhirToMpi = dhirToMpi;
   options.lowerToLlvm = lowerToLlvm;
+  options.allowGpuNodes = allowGpuNodes;
   options.emitMpiInit = !skipMpiInit;
   buildDhirPipeline(pm, options);
 }

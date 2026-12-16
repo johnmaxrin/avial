@@ -3,7 +3,7 @@
 // dhir-to-mpi stages each operand of a GPU task through a host buffer and a
 // device buffer; both are freed after the result is copied back, on the rank
 // that runs the task.
-// RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
+// RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir --allow-gpu-nodes --std-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
 
 // CHECK-LABEL: func.func @add(
 // CHECK:         scf.if

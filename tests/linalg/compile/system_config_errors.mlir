@@ -89,6 +89,7 @@
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_16_cpu.json -o /dev/null
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_32_cpu.json -o /dev/null
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_64_cpu.json -o /dev/null
+// RUN: %dhir_opt %s --dhir-attach-topology=config=%S/../../configs/system_config_2_mixed.json -o /dev/null
 
 // OPEN: error: could not open system config '{{.*}}': {{.+}}
 // NO_CLUSTER: error: system config '{{.*}}array.json': 'cluster' must be an object

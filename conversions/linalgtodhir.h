@@ -20,6 +20,7 @@ using namespace dhir;
 namespace mlir {
 namespace dhir {
 
+#define GEN_PASS_DECL_CONVERTLINALGTODHIRPASS
 #define GEN_PASS_DEF_CONVERTLINALGTODHIRPASS
 #include "dialect/Passes.h.inc"
 
@@ -148,6 +149,26 @@ struct ConvertLinalgToDhirPass
 
     SmallVector<linalg::LinalgOp> ops;
     module->walk([&](linalg::LinalgOp op) { ops.push_back(op); });
+
+    // dhir-to-mpi stages a GPU task's operands in device memory, but its body
+    // is still the host loops of convert-linalg-to-loops. Refuse any GPU node,
+    // not only those that would get a task, so that a mixed cluster does not
+    // quietly run on its CPUs.
+    if (!allowGpuNodes &&
+        llvm::any_of(*devicesOr, [](TargetDeviceSpecAttr device) {
+          auto gpuCount = dyn_cast_or_null<IntegerAttr>(
+              getDeviceAttribute(device, "gpu_count"));
+          return gpuCount && gpuCount.getInt() > 0;
+        })) {
+      auto first = llvm::find_if(
+          ops, [](linalg::LinalgOp op) { return !isPureInitLinalgOp(op); });
+      if (first != ops.end()) {
+        first->emitError("GPU nodes are not supported on the linalg path yet: "
+                         "task bodies are lowered to host loops; use a "
+                         "CPU-only cluster config");
+        return signalPassFailure();
+      }
+    }
 
     IRRewriter rewriter(&getContext());
     int64_t repId = nextRepId(module);

@@ -66,6 +66,7 @@ dhir_opt = os.environ.get("DHIR_OPT", os.path.join(build_dir, "bin", "dhir-opt")
 config_4_cpu = os.path.join(config.test_source_root, "configs", "system_config_4_cpu.json")
 config_4_costs = os.path.join(config.test_source_root, "configs", "system_config_4_cpu_with_costs.json")
 config_2_gpu = os.path.join(config.test_source_root, "configs", "system_config_2_gpu.json")
+config_2_mixed = os.path.join(config.test_source_root, "configs", "system_config_2_mixed.json")
 venv_python = os.path.join(repo, ".venv-linalg-tests", "bin", "python3")
 python_exe = os.environ.get("DHIR_PYTHON") or (
     venv_python if os.access(venv_python, os.X_OK) else sys.executable
@@ -94,6 +95,7 @@ config.substitutions += [
     ("%config_4_cpu", config_4_cpu),
     ("%config_4_costs", config_4_costs),
     ("%config_2_gpu", config_2_gpu),
+    ("%config_2_mixed", config_2_mixed),
     ("%python", python_exe),
     ("%mpi_impl", mpi_impl or "openmpi"),
 ]
