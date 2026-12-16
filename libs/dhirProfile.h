@@ -20,7 +20,9 @@ void dhir_prof_reset(void);
 // Collective over MPI_COMM_WORLD: gathers every rank's counters to rank 0 with
 // PMPI calls (so the report is not counted), and rank 0 prints a table in the
 // paper's column order and one `DHIR_PROF,key=value,...` line per rank. The
-// counters cover the calls since the last reset (or since MPI_Init).
+// counters cover the calls since the last reset (or since MPI_Init). Node and
+// Type come from the runtime's cached rank map (dhir_runtime_rank_node), "?"
+// before a generated function has run.
 void dhir_prof_report(void);
 
 #ifdef __cplusplus

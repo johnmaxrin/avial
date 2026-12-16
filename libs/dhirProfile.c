@@ -196,6 +196,23 @@ int MPI_Bcast(void *buffer, int count, MPI_Datatype datatype, int root,
   return rc;
 }
 
+// The node a rank runs on, from the runtime's rank map
+// (libs/runtimeHardwareMapping.cc); weak, so the profiler also links into
+// programs without the runtime.
+int dhir_runtime_rank_node(int rank, const char **nodeId, int *gpuCount)
+    __attribute__((weak));
+
+// Node id and type (CPU, or GPU if its node has GPUs) of `rank`, or "?".
+static void rankNode(int rank, const char **node, const char **type) {
+  const char *id;
+  int gpus;
+  *node = *type = "?";
+  if (dhir_runtime_rank_node && dhir_runtime_rank_node(rank, &id, &gpus) >= 0) {
+    *node = id;
+    *type = gpus > 0 ? "GPU" : "CPU";
+  }
+}
+
 //===----------------------------------------------------------------------===//
 // Reset and report
 //===----------------------------------------------------------------------===//
@@ -231,25 +248,28 @@ static Totals totals(const Counter *c) {
 static void printRow(int rank, const double *v) {
   const Counter *c = (const Counter *)v;
   Totals t = totals(c);
-  // Node and type come from the runtime's rank map; not available yet.
-  printf("| %d | ? | ? | %.0f, %.3f | %.0f, %.3f | %.0f, %.3f | %.0f, %.3f | "
+  const char *node, *type;
+  rankNode(rank, &node, &type);
+  printf("| %d | %s | %s | %.0f, %.3f | %.0f, %.3f | %.0f, %.3f | %.0f, %.3f | "
          "%.3f | %.0f / %.0f | n/a | n/a | %.3f |\n",
-         rank, c[P_SEND].calls, c[P_SEND].ms, c[P_RECV].calls, c[P_RECV].ms,
-         c[P_BARRIER].calls, c[P_BARRIER].ms, t.otherCalls, t.otherMs,
-         t.totalMs, t.sent, t.recv, v[P_COUNT * 4]);
+         rank, node, type, c[P_SEND].calls, c[P_SEND].ms, c[P_RECV].calls,
+         c[P_RECV].ms, c[P_BARRIER].calls, c[P_BARRIER].ms, t.otherCalls,
+         t.otherMs, t.totalMs, t.sent, t.recv, v[P_COUNT * 4]);
 }
 
 static void printMachineLine(int rank, const double *v) {
   const Counter *c = (const Counter *)v;
   Totals t = totals(c);
-  printf("DHIR_PROF,rank=%d,node=?,type=?,send_n=%.0f,send_ms=%.3f,"
+  const char *node, *type;
+  rankNode(rank, &node, &type);
+  printf("DHIR_PROF,rank=%d,node=%s,type=%s,send_n=%.0f,send_ms=%.3f,"
          "recv_n=%.0f,recv_ms=%.3f,barrier_n=%.0f,barrier_ms=%.3f,"
          "other_n=%.0f,other_ms=%.3f,mpi_ms=%.3f,bytes_sent=%.0f,"
          "bytes_recv=%.0f,gpu_memcpy_n=n/a,gpu_memcpy_ms=n/a,gpu_sync_ms=n/a,"
          "wall_ms=%.3f",
-         rank, c[P_SEND].calls, c[P_SEND].ms, c[P_RECV].calls, c[P_RECV].ms,
-         c[P_BARRIER].calls, c[P_BARRIER].ms, t.otherCalls, t.otherMs,
-         t.totalMs, t.sent, t.recv, v[P_COUNT * 4]);
+         rank, node, type, c[P_SEND].calls, c[P_SEND].ms, c[P_RECV].calls,
+         c[P_RECV].ms, c[P_BARRIER].calls, c[P_BARRIER].ms, t.otherCalls,
+         t.otherMs, t.totalMs, t.sent, t.recv, v[P_COUNT * 4]);
   // Per function: calls/ms/bytes sent/bytes received.
   for (int f = 0; f < P_COUNT; f++)
     printf(",%s=%.0f/%.3f/%.0f/%.0f", kNames[f], c[f].calls, c[f].ms, c[f].sent,
