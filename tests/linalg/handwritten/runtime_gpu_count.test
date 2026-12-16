@@ -1,0 +1,16 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: runtime (GPU count for rank/node matching)
+# The runtime counts a rank's GPUs as DHIR_FAKE_GPU_COUNT (a testing override)
+# or what hwloc finds, limited by CUDA_VISIBLE_DEVICES; matmul_odd is only
+# linked, the driver calls buildRankNodeMaps itself.
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/runtime_gpu_count_driver.c --np 2 | FileCheck %s
+# CHECK: PASS
+
+# No rank has the 1-GPU node's count: rank 0 takes the 0-GPU node, and the
+# error names rank 1 and its count.
+# RUN: env DHIR_FAKE_GPU_COUNT=1 CUDA_VISIBLE_DEVICES= %run_mpi %S/matmul_odd.mlir --driver %S/runtime_gpu_count_driver.c --np 2 --expect-fail -- env 2>&1 | FileCheck %s --check-prefix=NOMATCH
+# NOMATCH: no node of the cluster config matches rank 1 ({{.*}}, 0 GPUs)
+
+# A fake count that is not a non-negative integer is an error.
+# RUN: env DHIR_FAKE_GPU_COUNT=one %run_mpi %S/matmul_odd.mlir --driver %S/runtime_gpu_count_driver.c --np 2 --expect-fail -- env 2>&1 | FileCheck %s --check-prefix=BADFAKE
+# BADFAKE: DHIR_FAKE_GPU_COUNT must be a non-negative integer, not "one"
