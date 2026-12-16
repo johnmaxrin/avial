@@ -10,6 +10,7 @@ then for each rank count compile it once with the PMPI profiler
 (tests/tools/build_and_run_mpi.sh --profile --build-only, with that count's
 tests/configs/system_config_<N>_cpu.json), and run it under mpirun once per
 thread count (OMP_NUM_THREADS). Every run checks the first call's results.
+DHIR_MPIRUN_FLAGS, if set, is passed to mpirun ahead of the binding flags.
 
 RESULTS gets, per run, <model>_<frontend>_np<N>_t<T>.{md,csv,log}: the per-rank
 table in the paper's column order (MPI counts and times are totals over the
@@ -30,6 +31,7 @@ import os
 import pathlib
 import platform
 import re
+import shlex
 import subprocess
 import sys
 
@@ -49,6 +51,8 @@ RANK_FIELDS = ["rank", "node", "type", "send_n", "send_ms", "recv_n", "recv_ms",
 SUMMARY_FIELDS = ["model", "frontend", "ranks", "threads", "status", "per_call_ms",
                   "first_call_ms", "speedup", "mpi_share", "binding", "batch", "notes"]
 OMP_ENV = ("OMP_WAIT_POLICY", "OMP_PROC_BIND", "OMP_PLACES", "KMP_BLOCKTIME", "KMP_AFFINITY")
+# The driver prints PASS or FAIL on a line of its own once every rank has checked.
+PASS_LINE = re.compile(r"^PASS\r?$", re.MULTILINE)
 
 
 def csv_list(text, what):
@@ -218,6 +222,7 @@ def main():
 
     cpu_model, cores, hwthreads = cpu_info()
     impl, mpirun, mpi_version = mpi_info()
+    user_flags = shlex.split(os.environ.get("DHIR_MPIRUN_FLAGS", ""))
     exporter = REPO / "frontends" / args.frontend / "export.py"
     summary, failed = [], False
 
@@ -229,10 +234,12 @@ def main():
         nonlocal failed
         failed |= status != "PASS"
         summary.append(dict(model=model, frontend=args.frontend, ranks=np, threads=t,
-                            status=status, per_call_ms=per_call, first_call_ms=first,
+                            status=status, per_call_ms=fnum(per_call),
+                            first_call_ms=fnum(first), per_call_raw=per_call,
                             speedup="", mpi_share="" if share is None else f"{share:.3f}",
                             binding=bind, batch=batch, notes=notes))
-        print(f"| {model} | {args.frontend} | {np} | {t} | {status} | {per_call} | {bind} |",
+        print(f"| {model} | {args.frontend} | {np} | {t} | {status} | {fnum(per_call)} | "
+              f"{bind} |",
               flush=True)
 
     for model in args.models.split(","):
@@ -275,9 +282,9 @@ def main():
                 flags, bind, over = binding(impl, np, t, cores, hwthreads, args.bind)
                 env_flags = ["-x", "OMP_NUM_THREADS"] if impl == "openmpi" else \
                     ["-genv", "OMP_NUM_THREADS", str(t)]
-                os.environ["OMP_NUM_THREADS"] = str(t)
-                rc, log, _ = run([mpirun, *flags, *env_flags, "-np", str(np), str(prog),
-                                  str(export_dir / model)], args.timeout)
+                rc, log, _ = run([mpirun, *user_flags, *flags, *env_flags, "-np", str(np),
+                                  str(prog), str(export_dir / model)], args.timeout,
+                                 env={**os.environ, "OMP_NUM_THREADS": str(t)})
                 name = args.out / f"{model}_{args.frontend}_np{np}_t{t}"
                 name.with_suffix(".log").write_text(log)
                 prof, bench, top = parse_output(log)
@@ -286,7 +293,7 @@ def main():
                     notes.append(f"batch {batch} < {np} ranks: some ranks idle")
                 if over:
                     notes.append("oversubscribed")
-                if rc != 0 or "PASS" not in log or len(prof) != np or not top:
+                if rc != 0 or not PASS_LINE.search(log) or len(prof) != np or not top:
                     status = "TIMEOUT" if rc is None else "FAIL"
                     record(model, np, t, status, batch, bind=bind,
                            notes="; ".join(notes + [first_reason(log)]))
@@ -298,15 +305,15 @@ def main():
                     "columns are totals over the timed calls; Wall is the time from the "
                     "profiler's reset to its report; Per call is the rank's mean. Binding: "
                     f"{bind}. One host.", rows)
-                record(model, np, t, "PASS", batch, fnum(top["mean_ms"]),
-                       fnum(top["first_ms"]), mpi_share(prof), bind, "; ".join(notes))
+                record(model, np, t, "PASS", batch, float(top["mean_ms"]),
+                       float(top["first_ms"]), mpi_share(prof), bind, "; ".join(notes))
 
     # Speedup over 1 rank x 1 thread of the same model, when that run is here.
     for row in summary:
         base = [r for r in summary if r["model"] == row["model"] and r["ranks"] == 1 and
                 r["threads"] == 1 and r["status"] == "PASS"]
-        if base and row["status"] == "PASS":
-            row["speedup"] = f"{float(base[0]['per_call_ms']) / float(row['per_call_ms']):.2f}"
+        if base and row["status"] == "PASS" and row["per_call_raw"] > 0:
+            row["speedup"] = f"{base[0]['per_call_raw'] / row['per_call_raw']:.2f}"
 
     env = [
         "## Environment", "",
@@ -339,7 +346,7 @@ def main():
         md.append("")
     (args.out / "summary.md").write_text("\n".join(md))
     buf = io.StringIO()
-    w = csv.DictWriter(buf, SUMMARY_FIELDS, lineterminator="\n")
+    w = csv.DictWriter(buf, SUMMARY_FIELDS, lineterminator="\n", extrasaction="ignore")
     w.writeheader()
     w.writerows(summary)
     (args.out / "summary.csv").write_text(buf.getvalue())

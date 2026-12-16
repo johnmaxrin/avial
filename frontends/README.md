@@ -82,10 +82,10 @@ $py frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --threa
   `.log` (raw output, with one `DHIR_PROF,` line per rank).
 - Ranks are bound when ranks x threads fit the physical cores (Open MPI `--map-by slot:PE=<threads>
   --bind-to core`, MPICH `-bind-to core:<threads>`), else the hardware threads; otherwise the run is
-  unbound and marked oversubscribed. On an oversubscribed host set `OMP_WAIT_POLICY=passive`:
-  spinning OpenMP threads take the cores other ranks need. Runs where the batch is smaller than the
-  rank count (ResNet-18: batch 5; transformer block: batch 2) are marked, since some ranks then sit
-  idle.
+  unbound and marked oversubscribed. `DHIR_MPIRUN_FLAGS`, if set, goes to mpirun ahead of these
+  flags. On an oversubscribed host set `OMP_WAIT_POLICY=passive`: spinning OpenMP threads take the
+  cores other ranks need. Runs where the batch is smaller than the rank count (ResNet-18: batch 5;
+  transformer block: batch 2) are marked, since some ranks then sit idle.
 - To time one thread per rank against the compiler's own threading, compile with
   `DHIR_PIPELINE="... --task-parallel-loops=false"` (see `tests/tools/env.sh`).
 
