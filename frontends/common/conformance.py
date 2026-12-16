@@ -34,12 +34,13 @@ def first_reason(text):
     return lines[-1].strip()[:160] if lines else ""
 
 
-def run(cmd, timeout):
+def run(cmd, timeout, env=None):
     """Returns (exit code or None on timeout, output, seconds). On a timeout the
-    whole process group is killed, so mpirun and its ranks do not outlive the step."""
+    whole process group is killed, so mpirun and its ranks do not outlive the step.
+    env, if given, is the command's whole environment."""
     start = time.monotonic()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         start_new_session=True)
+                         start_new_session=True, env=env)
     try:
         out, _ = p.communicate(timeout=timeout)
         return p.returncode, out, time.monotonic() - start
