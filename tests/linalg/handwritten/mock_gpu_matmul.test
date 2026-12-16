@@ -15,6 +15,7 @@
 # ONE-NEXT: mock-gpu rank 0: memcpy h2d d2+0 bytes=140
 # ONE-NEXT: mock-gpu rank 0: alloc d3 bytes=120
 # ONE-NEXT: mock-gpu rank 0: memcpy h2d d3+0 bytes=120
+# ONE-NEXT: mock-gpu rank 0: module_load_jit bytes={{[0-9]+}} O=2
 # ONE-NEXT: mock-gpu rank 0: get_function matmul_odd_kernel
 # ONE-NEXT: mock-gpu rank 0: launch matmul_odd_kernel grid=
 # ONE-NEXT: mock-gpu rank 0: memcpy d2h d1+0 bytes=168
