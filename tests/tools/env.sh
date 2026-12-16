@@ -47,8 +47,9 @@ DHIR_LDFLAGS=${DHIR_LDFLAGS:-"-fopenmp -L$BUILD_DIR ${LLVM_LIB_DIR:+-L$LLVM_LIB_
 # they are, e.g. "-L/opt/mgpu -Wl,-rpath,/opt/mgpu -lmlir_cuda_runtime -L/usr/lib64-nvidia -lcuda").
 DHIR_GPU_LDFLAGS=${DHIR_GPU_LDFLAGS:-"-lmlir_cuda_runtime -lcuda"}
 # Added by build_and_run_mpi.sh --gpu and --mock-gpu, ahead of the GPU runtime: libdhir_gpu loads GPU modules on first
-# use, so that ranks on CPU nodes never call into CUDA (libs/dhirGpu.c).
-DHIR_GPU_WRAP_FLAGS="-ldhir_gpu -Wl,--wrap=mgpuModuleLoad,--wrap=mgpuModuleLoadJIT,--wrap=mgpuModuleGetFunction,--wrap=mgpuModuleUnload"
+# use, so that ranks on CPU nodes never call into CUDA, and reports copies and synchronizations to the profiler
+# (libs/dhirGpu.c).
+DHIR_GPU_WRAP_FLAGS="-ldhir_gpu -Wl,--wrap=mgpuModuleLoad,--wrap=mgpuModuleLoadJIT,--wrap=mgpuModuleGetFunction,--wrap=mgpuModuleUnload,--wrap=mgpuMemcpy,--wrap=mgpuStreamSynchronize"
 # Open MPI refuses more ranks than cores without --oversubscribe; MPICH's Hydra allows it and rejects the flag.
 # Running Open MPI as root (e.g. in a container) also needs OMPI_ALLOW_RUN_AS_ROOT=1 and
 # OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1.

@@ -7,7 +7,9 @@
 // received (count x PMPI_Type_size). Nothing links it by default:
 // tests/tools/build_and_run_mpi.sh does with --profile (or DHIR_PROFILE=1).
 // Drivers declare these functions weak (tests/tools/driver_utils.h), so they
-// link with or without it.
+// link with or without it. In programs with GPU tasks, libdhir_gpu reports the
+// GPU runtime's copies and synchronizations to it (the GPU columns); without
+// libdhir_gpu, those columns are n/a.
 #ifndef DHIR_PROFILE_H
 #define DHIR_PROFILE_H
 
@@ -25,6 +27,12 @@ void dhir_prof_reset(void);
 // Type come from the runtime's cached rank map (dhir_runtime_rank_node), "?"
 // before a generated function has run.
 void dhir_prof_report(void);
+
+// For libdhir_gpu (libs/dhirGpu.c), which wraps the GPU runtime: record one
+// mgpuMemcpy (timed until its stream is synchronized) or one
+// mgpuStreamSynchronize, taking `ms`. libdhir_gpu declares them weak.
+void dhir_prof_gpu_memcpy(double ms);
+void dhir_prof_gpu_sync(double ms);
 
 #ifdef __cplusplus
 }
