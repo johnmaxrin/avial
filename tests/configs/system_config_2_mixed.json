@@ -5,6 +5,6 @@
   },
   "nodes": {
     "node0": {"cpu_arch": "x86_64", "gpus": []},
-    "node1": {"cpu_arch": "x86_64", "gpus": [{"id": 0, "arch": "sm_61"}]}
+    "node1": {"cpu_arch": "x86_64", "gpus": [{"id": 0, "arch": "sm_75"}]}
   }
 }

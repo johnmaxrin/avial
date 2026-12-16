@@ -136,6 +136,19 @@ def SelectiveGPUConversionPass
   let dependentDialects = ["mlir::gpu::GPUDialect"];
 }
 
+def AttachGpuTargetPass : Pass<"dhir-attach-gpu-target", "::mlir::ModuleOp"> {
+  let summary = "Attach an NVVM target for the cluster's GPU architecture to "
+                "each gpu.module";
+  let description = [{
+    Reads the "gpu_arch" entries of the nodes in dhir.target_devices that
+    have GPUs and gives every gpu.module without a target an #nvvm.target
+    for that architecture (sm_<number>). The program embeds one GPU binary,
+    so GPUs of different architectures are an error. Without any "gpu_arch"
+    entry (hand-written specs), the chip is sm_61.
+  }];
+  let dependentDialects = ["mlir::NVVM::NVVMDialect"];
+}
+
 def LowerMPIDialectToLLVMPass
     : Pass<"dhir-convert-mpi-to-llvm", "::mlir::ModuleOp"> {
   let summary = "Lower the mpi dialect, and memref ops, to LLVM with DHIR's "

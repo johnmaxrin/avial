@@ -14,7 +14,7 @@
 //            [--std-to-dhir] [--lower-replicate] [--lower-converge]
 //            [--dhir-to-mpi] [--lower-to-llvm] [--emit-mpi-init]
 //            [--allow-gpu-nodes] [--task-parallel-loops[=false]]
-//            [--mpi-impl=openmpi|mpich]
+//            [--mpi-impl=openmpi|mpich] [--gpu-binary-format=isa|bin|fatbin]
 //
 // Its stage flags select stages of dhir-pipeline, which always run in the order
 // above, whatever the order of the flags.
@@ -42,6 +42,7 @@
 
 #include "conversions/affinetodhir.h"
 #include "conversions/dhirtompi.h"
+#include "conversions/gpuTarget.h"
 #include "conversions/linalgtodhir.h"
 #include "conversions/lowerConvergeOp.h"
 #include "conversions/lowerReplicateOp.h"
@@ -63,6 +64,39 @@ namespace mlir::dhir {
 //===----------------------------------------------------------------------===//
 
 namespace {
+
+/// How gpu-module-to-binary embeds GPU kernels.
+enum class GpuBinaryFormat { Isa, Bin, Fatbin };
+
+StringRef getGpuBinaryFormatName(GpuBinaryFormat format) {
+  switch (format) {
+  case GpuBinaryFormat::Isa:
+    return "isa";
+  case GpuBinaryFormat::Bin:
+    return "bin";
+  case GpuBinaryFormat::Fatbin:
+    return "fatbin";
+  }
+  llvm_unreachable("unknown GPU binary format");
+}
+
+#define DHIR_GPU_BINARY_FORMAT_DESC                                            \
+  llvm::cl::desc("How GPU kernels are embedded: isa (PTX, which the CUDA "     \
+                 "driver compiles when the program loads it; building needs "  \
+                 "no CUDA toolkit), bin (a cubin, assembled by ptxas) or "     \
+                 "fatbin (a fat binary, assembled by ptxas)")
+#define DHIR_GPU_BINARY_FORMAT_VALUES                                          \
+  llvm::cl::values(                                                            \
+      clEnumValN(GpuBinaryFormat::Isa, "isa", "PTX"),                          \
+      clEnumValN(GpuBinaryFormat::Bin, "bin", "cubin (ptxas)"),                \
+      clEnumValN(GpuBinaryFormat::Fatbin, "fatbin", "fat binary (ptxas)"))
+
+struct DhirLowerToLLVMOptions
+    : public PassPipelineOptions<DhirLowerToLLVMOptions> {
+  Option<GpuBinaryFormat> gpuBinaryFormat{
+      *this, "gpu-binary-format", DHIR_GPU_BINARY_FORMAT_DESC,
+      llvm::cl::init(GpuBinaryFormat::Isa), DHIR_GPU_BINARY_FORMAT_VALUES};
+};
 
 struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
   Option<bool> affineToDhir{*this, "affine-to-dhir",
@@ -96,11 +130,15 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
                      "to parallel loops, which run on several OpenMP threads "
                      "(false: sequential loops)"),
       llvm::cl::init(true)};
+  Option<GpuBinaryFormat> gpuBinaryFormat{
+      *this, "gpu-binary-format", DHIR_GPU_BINARY_FORMAT_DESC,
+      llvm::cl::init(GpuBinaryFormat::Isa), DHIR_GPU_BINARY_FORMAT_VALUES};
 };
 
 /// Passes that lower the remaining MPI, OpenMP, GPU and standard dialects to
 /// the LLVM dialect.
-void buildDhirLowerToLLVMPipeline(OpPassManager &pm) {
+void buildDhirLowerToLLVMPipeline(OpPassManager &pm,
+                                  GpuBinaryFormat gpuBinaryFormat) {
   // gpu-to-llvm lowers cf.assert, which needs a region that may have several
   // blocks.
   pm.addPass(dhir::createWrapAssertsPass());
@@ -121,7 +159,9 @@ void buildDhirLowerToLLVMPipeline(OpPassManager &pm) {
   // dhir-lower-math-to-libm leaves func.call and func.func behind and, for
   // vector ops, the vector.extract and vector.insert of the unrolling.
   pm.addPass(createConvertToLLVMPass());
-  pm.addPass(createGpuModuleToBinaryPass());
+  GpuModuleToBinaryPassOptions binaryOptions;
+  binaryOptions.compilationTarget = getGpuBinaryFormatName(gpuBinaryFormat);
+  pm.addPass(createGpuModuleToBinaryPass(binaryOptions));
   pm.addPass(createConvertOpenMPToLLVMPass());
   pm.addPass(createFinalizeMemRefToLLVMConversionPass());
   pm.addPass(createConvertFuncToLLVMPass());
@@ -242,10 +282,7 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
     // GPU tasks.
     pm.addPass(createConvertParallelLoopToGpuPass());
     pm.addPass(createGpuKernelOutliningPass());
-    GpuNVVMAttachTargetOptions gpuTargetOptions;
-    gpuTargetOptions.chip = "sm_61";
-    gpuTargetOptions.triple = "nvptx64-nvidia-cuda";
-    pm.addPass(createGpuNVVMAttachTarget(gpuTargetOptions));
+    pm.addPass(dhir::createAttachGpuTargetPass());
     OpPassManager &gpuPm = pm.nest<gpu::GPUModuleOp>();
     gpuPm.addPass(createLowerAffinePass());
     gpuPm.addPass(createSCFToControlFlowPass());
@@ -260,7 +297,7 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
   }
 
   if (options.lowerToLlvm)
-    buildDhirLowerToLLVMPipeline(pm);
+    buildDhirLowerToLLVMPipeline(pm, options.gpuBinaryFormat);
 }
 
 void registerDhirPassesAndPipelines() {
@@ -277,10 +314,12 @@ void registerDhirPassesAndPipelines() {
       "Bufferize tensor-level input for DHIR: results become out-params and "
       "every buffer the module allocates is freed after its last use",
       buildDhirBufferizePipeline);
-  PassPipelineRegistration<>(
+  PassPipelineRegistration<DhirLowerToLLVMOptions>(
       "dhir-lower-to-llvm",
       "Lower MPI, OpenMP, GPU and standard dialects to the LLVM dialect",
-      buildDhirLowerToLLVMPipeline);
+      [](OpPassManager &pm, const DhirLowerToLLVMOptions &options) {
+        buildDhirLowerToLLVMPipeline(pm, options.gpuBinaryFormat);
+      });
 }
 
 //===----------------------------------------------------------------------===//
@@ -360,6 +399,12 @@ llvm::cl::opt<std::string>
                            "(default: module DLTI value, else MPICH)"),
             llvm::cl::cat(legacyCategory));
 
+llvm::cl::opt<GpuBinaryFormat>
+    gpuBinaryFormat("gpu-binary-format", DHIR_GPU_BINARY_FORMAT_DESC,
+                    llvm::cl::init(GpuBinaryFormat::Isa),
+                    DHIR_GPU_BINARY_FORMAT_VALUES,
+                    llvm::cl::cat(legacyCategory));
+
 llvm::cl::opt<bool> debugDepGraph(
     "debug-depgraph",
     llvm::cl::desc("Print dependency-graph, scheduling and dhir-to-mpi debug "
@@ -369,7 +414,8 @@ bool anyLegacyStageFlag() {
   return affineToDhir || linalgToDhir || stdToDhir || lowerReplicate ||
          lowerConverge || dhirToMpi || lowerToLlvm || emitMpiInit ||
          skipMpiInit || allowGpuNodes || !mpiImpl.empty() ||
-         taskParallelLoops.getNumOccurrences();
+         taskParallelLoops.getNumOccurrences() ||
+         gpuBinaryFormat.getNumOccurrences();
 }
 
 /// The pipeline for the original interface: attach the topology, then the
@@ -391,6 +437,7 @@ void buildLegacyPipeline(OpPassManager &pm, StringRef config) {
   options.allowGpuNodes = allowGpuNodes;
   options.emitMpiInit = emitMpiInit;
   options.taskParallelLoops = taskParallelLoops;
+  options.gpuBinaryFormat = gpuBinaryFormat;
   buildDhirPipeline(pm, options);
 }
 

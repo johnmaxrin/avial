@@ -85,12 +85,11 @@ struct ConvertToDhir : public OpConversionPattern<mlir::func::FuncOp> {
         continue;
 
       if (innerop.hasAttr("task")) {
-        // Create the taskOp
-        auto archAttr = rewriter.getStringAttr("arch");
-        auto archVal = rewriter.getStringAttr("sm_61");
-        auto entry1 = mlir::DataLayoutEntryAttr::get(archAttr, archVal);
+        // The task is on no node yet, so its target has no entries (no GPU
+        // architecture either: dhir-attach-gpu-target takes that from the
+        // cluster config).
         auto targetDlti =
-            mlir::TargetDeviceSpecAttr::get(innerop.getContext(), {entry1});
+            mlir::TargetDeviceSpecAttr::get(innerop.getContext(), {});
         auto taskOp = rewriter.create<dhir::TaskOp>(
             innerop.getLoc(), dhir::TaskRefType::get(rewriter.getContext()),
             targetDlti, mlir::ValueRange{}, mlir::DenseI64ArrayAttr{},
