@@ -1,0 +1,43 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: GPU tasks under the mock GPU runtime
+# matmul_odd's GPU tasks, run under the mock GPU runtime (tests/tools/mock_gpu):
+# kernels do not run, so only the GPU calls are checked, never the values.
+# Each GPU task copies its operands to fresh device buffers, launches one
+# kernel, copies its rows of C back and frees every device buffer; the host
+# never touches device memory (the mock would stop the program).
+
+# One GPU node: all 7 rows (C 7x6, A 7x5, B 5x6, f32).
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 1 --config %config_1_gpu --mock-gpu | FileCheck %s --check-prefix=ONE
+# ONE:      MOCK-GPU-DONE
+# ONE:      mock-gpu rank 0: alloc d1 bytes=168
+# ONE-NEXT: mock-gpu rank 0: memcpy h2d d1+0 bytes=168
+# ONE-NEXT: mock-gpu rank 0: alloc d2 bytes=140
+# ONE-NEXT: mock-gpu rank 0: memcpy h2d d2+0 bytes=140
+# ONE-NEXT: mock-gpu rank 0: alloc d3 bytes=120
+# ONE-NEXT: mock-gpu rank 0: memcpy h2d d3+0 bytes=120
+# ONE-NEXT: mock-gpu rank 0: get_function matmul_odd_kernel
+# ONE-NEXT: mock-gpu rank 0: launch matmul_odd_kernel grid=
+# ONE-NEXT: mock-gpu rank 0: memcpy d2h d1+0 bytes=168
+# ONE-NEXT: mock-gpu rank 0: free d1
+# ONE-NEXT: mock-gpu rank 0: free d2
+# ONE-NEXT: mock-gpu rank 0: free d3
+# ONE-NEXT: mock-gpu rank 0: summary allocs=3 frees=3 live=0 live_bytes=0 h2d=3 d2h=1 d2d=0 h2h=0 launches=1
+
+# Two GPU nodes: rows 0-3 on rank 0, 4-6 on rank 1; both copy all of B.
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 2 --config %config_2_gpu --mock-gpu | FileCheck %s --check-prefix=TWO
+# TWO:      mock-gpu rank 0: alloc d1 bytes=96
+# TWO-NEXT: mock-gpu rank 0: memcpy h2d d1+0 bytes=96
+# TWO-NEXT: mock-gpu rank 0: alloc d2 bytes=80
+# TWO-NEXT: mock-gpu rank 0: memcpy h2d d2+0 bytes=80
+# TWO-NEXT: mock-gpu rank 0: alloc d3 bytes=120
+# TWO-NEXT: mock-gpu rank 0: memcpy h2d d3+0 bytes=120
+# TWO:      mock-gpu rank 0: memcpy d2h d1+0 bytes=96
+# TWO:      mock-gpu rank 0: summary allocs=3 frees=3 live=0 live_bytes=0 h2d=3 d2h=1 d2d=0 h2h=0 launches=1
+# TWO:      mock-gpu rank 1: alloc d1 bytes=72
+# TWO-NEXT: mock-gpu rank 1: memcpy h2d d1+0 bytes=72
+# TWO-NEXT: mock-gpu rank 1: alloc d2 bytes=60
+# TWO-NEXT: mock-gpu rank 1: memcpy h2d d2+0 bytes=60
+# TWO-NEXT: mock-gpu rank 1: alloc d3 bytes=120
+# TWO-NEXT: mock-gpu rank 1: memcpy h2d d3+0 bytes=120
+# TWO:      mock-gpu rank 1: memcpy d2h d1+0 bytes=72
+# TWO:      mock-gpu rank 1: summary allocs=3 frees=3 live=0 live_bytes=0 h2d=3 d2h=1 d2d=0 h2h=0 launches=1

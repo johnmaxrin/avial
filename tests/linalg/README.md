@@ -18,7 +18,7 @@ Tiers are lit features (`// REQUIRES: tierN`), so a test's directory is about wh
 ## Running
 
 ```sh
-cmake -G Ninja -B build -DMLIR_DIR=... -DLLVM_DIR=... && ninja -C build dhir-opt dhir_runtime dhir_profile
+cmake -G Ninja -B build -DMLIR_DIR=... -DLLVM_DIR=... && ninja -C build dhir-opt dhir_runtime dhir_profile dhir_mock_gpu
 python3 -m venv .venv-linalg-tests && .venv-linalg-tests/bin/pip install -r tests/linalg/requirements.txt
 lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 ```
@@ -38,6 +38,13 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
   `frontends/torch/` or the torch packages change.
 - `DHIR_PYTHON`: Python for tiers 2-3 (default `.venv-linalg-tests` if present, else lit's Python).
 - `DHIR_MPI_IMPL`: `openmpi` or `mpich`, to override the detection. Tests can require it as a lit feature.
+- `DHIR_CUDA_PATH`: a CUDA toolkit (else the one `ptxas` on `PATH` belongs to). Enables the optional tests that
+  need `ptxas` or libdevice; without it, GPU tests compile kernels to PTX only.
+
+GPU programs are tested without a GPU under a mock of MLIR's CUDA runtime wrappers (`tests/tools/mock_gpu`,
+`build_and_run_mpi.sh --mock-gpu`): device memory is inaccessible to the host, every GPU call is logged, and kernels
+do not run, so those tests check the log of GPU calls, never the results. `--gpu` links the real runtime
+(`DHIR_GPU_LDFLAGS`) instead.
 - `DHIR_PIPELINE`: override the dhir-opt flags. Runtime tests pick their cluster config per test (`--config`,
   default `configs/system_config_<np>_cpu.json`); `DHIR_CONFIG` only applies to `tools/lower_linalg_to_llvmir.sh`.
 

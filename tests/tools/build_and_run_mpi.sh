@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Usage: build_and_run_mpi.sh kernel.mlir --driver driver.c [--np N] [--config path.json] [--expect-fail]
-#                             [--profile] [--build-only PROG] [-- driver-args...]
+#                             [--profile] [--build-only PROG] [--gpu | --mock-gpu] [-- driver-args...]
 # --profile (or DHIR_PROFILE=1): link the PMPI profiler libdhir_profile (libs/dhirProfile.h) ahead of the MPI
 # libraries, so the driver's dh_bench_end / dhir_prof_report print per-rank MPI counts and times.
 # --build-only PROG: build the program for --np/--config, copy it to PROG, and do not run it.
+# --gpu: the config has GPU nodes; link MLIR's CUDA runtime wrappers ($DHIR_GPU_LDFLAGS, see env.sh).
+# --mock-gpu: the same, but link the mock GPU runtime (tests/tools/mock_gpu) instead, and set DHIR_FAKE_GPU_COUNT
+# (default 1) so that ranks match GPU nodes on a host without GPUs. Kernels do not run, so drivers skip their result
+# check; after the run, each rank's log of GPU calls is printed, prefixed with "mock-gpu rank R: ".
 # --expect-fail: the program must build, then fail when run (e.g. a run-time check aborts). The script succeeds
 # only if it does; output is passed through for FileCheck.
 set -euo pipefail
@@ -11,7 +15,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/env.sh"
 
 mlir=$(realpath "$1"); shift
-driver=""; np=4; cfg=""; expect_fail=0; profile=${DHIR_PROFILE:-0}; build_only=""
+driver=""; np=4; cfg=""; expect_fail=0; profile=${DHIR_PROFILE:-0}; build_only=""; gpu=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     --driver) driver=$(realpath "$2"); shift 2;;
@@ -20,6 +24,8 @@ while [[ $# -gt 0 ]]; do
     --expect-fail) expect_fail=1; shift;;
     --profile) profile=1; shift;;
     --build-only) build_only=$(realpath -m "$2"); shift 2;;
+    --gpu) gpu=cuda; shift;;
+    --mock-gpu) gpu=mock; shift;;
     --) shift; break;;
     *) die "unknown arg $1";;
   esac
@@ -36,6 +42,19 @@ if [[ $profile == 1 ]]; then
   # The MPI compiler wrapper adds the MPI libraries after these flags, so the wrappers take precedence.
   ld_flags=(-Wl,--whole-archive "$BUILD_DIR/libdhir_profile.a" -Wl,--no-whole-archive "${ld_flags[@]}")
 fi
+if [[ $gpu == cuda ]]; then
+  read -ra gpu_flags <<< "$DHIR_GPU_LDFLAGS"
+  ld_flags+=("${gpu_flags[@]}")
+elif [[ $gpu == mock ]]; then
+  [[ -f $BUILD_DIR/libdhir_mock_gpu.a ]] || die "no $BUILD_DIR/libdhir_mock_gpu.a: build target dhir_mock_gpu"
+  ld_flags+=("$BUILD_DIR/libdhir_mock_gpu.a")
+  export DHIR_FAKE_GPU_COUNT=${DHIR_FAKE_GPU_COUNT:-1}
+  export DHIR_MOCK_GPU_LOG="$DHIR_WORK/mock_gpu.log"
+fi
+if [[ -n $gpu ]]; then
+  # Until the GPU path is on by default, linalg-to-dhir refuses GPU nodes without this.
+  export DHIR_PIPELINE="$DHIR_PIPELINE --allow-gpu-nodes"
+fi
 read -ra mpirun_flags <<< "$DHIR_MPIRUN_FLAGS"
 
 bash "$here/lower_linalg_to_llvmir.sh" "$mlir" "$DHIR_WORK/kernel.ll"
@@ -45,6 +64,16 @@ if [[ -n $build_only ]]; then
   cp "$DHIR_WORK/prog" "$build_only"
   exit 0
 fi
+
+# The mock GPU runtime's per-rank logs, in rank order.
+print_mock_logs() {
+  [[ $gpu == mock ]] || return 0
+  local r
+  for ((r = 0; r < np; r++)); do
+    [[ -f $DHIR_MOCK_GPU_LOG.$r ]] && sed "s/^/mock-gpu rank $r: /" "$DHIR_MOCK_GPU_LOG.$r"
+  done
+  return 0
+}
 
 cd "$DHIR_WORK"
 if [[ $expect_fail == 1 ]]; then
@@ -57,7 +86,9 @@ if [[ $expect_fail == 1 ]]; then
   "$MPIRUN" "${mpirun_flags[@]}" -np "$np" "$(command -v bash)" -c 'exec "$@" 2>> "$0"' "$errlog" \
     "$DHIR_WORK/prog" "$@" || status=$?
   cat "$errlog" >&2
+  print_mock_logs
   [[ $status -ne 0 ]] || die "expected the program to fail, but it succeeded"
   exit 0
 fi
 "$MPIRUN" "${mpirun_flags[@]}" -np "$np" "$DHIR_WORK/prog" "$@"
+print_mock_logs
