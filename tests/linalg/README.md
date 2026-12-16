@@ -2,7 +2,8 @@
 
 Runtime tests bufferize with `dhir-opt --dhir-bufferize` (which also frees every buffer it allocates), then run
 `dhir-opt $DHIR_PIPELINE` (default `--mpi-impl=<detected> --linalg-to-dhir --std-to-dhir --dhir-to-mpi
---skip-mpi-init --lower-to-llvm`), link the result with a C driver that owns `MPI_Init`/`MPI_Finalize`, and run it
+--lower-to-llvm`; the generated code does not call `MPI_Init`), link the result with a C driver that owns
+`MPI_Init`/`MPI_Finalize`, and run it
 under `mpirun -np 4`. Compile-only tests run just the dhir-opt passes they check.
 
 | Tier | Where | What it covers |

@@ -34,8 +34,8 @@ if [[ $DHIR_BUFFERIZE_FLAGS != *dhir-bufferize* && $DHIR_BUFFERIZE_FLAGS != *buf
 fi
 
 # Step 2: dhir-opt flags (dhir-opt fixes the pass order; flag order doesn't matter).
-# --skip-mpi-init omits MPI_Init so C drivers manage the MPI lifecycle.
-DHIR_PIPELINE=${DHIR_PIPELINE:-"--mpi-impl=$DHIR_MPI_IMPL --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm"}
+# The generated code does not call MPI_Init (dhir-opt's default): C drivers manage the MPI lifecycle.
+DHIR_PIPELINE=${DHIR_PIPELINE:-"--mpi-impl=$DHIR_MPI_IMPL --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm"}
 DHIR_CONFIG=${DHIR_CONFIG:-$TESTS_DIR/configs/system_config_4_cpu.json}
 
 # Link flags for driver + runtime + MLIR memrefCopy runtime support.

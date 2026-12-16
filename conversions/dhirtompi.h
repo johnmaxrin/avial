@@ -415,7 +415,7 @@ static Value createRuntimeTopology(ModuleOp module,
 struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
   bool emitMpiInit;
 
-  ConvertScheduleOp(MLIRContext *ctx, bool emitMpiInit = true)
+  ConvertScheduleOp(MLIRContext *ctx, bool emitMpiInit = false)
       : OpConversionPattern(ctx), emitMpiInit(emitMpiInit) {}
 
   LogicalResult

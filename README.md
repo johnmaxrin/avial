@@ -58,7 +58,7 @@ mlir-translate --mlir-to-llvmir model.llvm.mlir -o model.ll
 
 `dhir-pipeline` runs the stages it is given in a fixed order (affine-to-dhir, linalg-to-dhir, std-to-dhir, lower-replicate, lower-converge, dhir-to-mpi, lower-to-llvm); the passes behind each stage can also be run on their own (`dhir-opt --help` lists DHIR's own as `convert-*-to-dhir`, `convert-dhir-to-mpi` and `dhir-*`; the stages also use upstream passes, and `--dump-pass-pipeline` shows every pass a `dhir-pipeline{...}` runs).
 
-The original interface still works: its stage flags select the same stages, after `dhir-attach-topology`, and it takes no other passes, so its input must already be bufferized, with results as out-parameters. Unlike the pass pipeline form, it accepts ops from unregistered dialects, as the driver always did. If your program calls `MPI_Init` itself, pass `--skip-mpi-init`, which in a pass pipeline is `dhir-pipeline{... emit-mpi-init=false}`:
+The original interface still works: its stage flags select the same stages, after `dhir-attach-topology`, and it takes no other passes, so its input must already be bufferized, with results as out-parameters. Unlike the pass pipeline form, it accepts ops from unregistered dialects, as the driver always did. The lowered functions do not call `MPI_Init`: the program that calls them initializes (and finalizes) MPI, as MPI allows `MPI_Init` only once per process. For a function that should initialize MPI itself, pass `--emit-mpi-init`, which in a pass pipeline is `dhir-pipeline{... emit-mpi-init=true}`; `--skip-mpi-init`, the old way to ask for the default, is still accepted:
 
 ```sh
 dhir-opt model.bufferized.mlir cluster.json --mpi-impl=openmpi --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm

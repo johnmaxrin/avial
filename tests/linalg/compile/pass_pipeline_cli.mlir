@@ -16,10 +16,10 @@
 // RUN: FileCheck %s --check-prefix=NO_INIT --input-file=%t.legacy.mlir
 // NO_INIT-NOT: MPI_Init
 
-// The same with the other MPI implementation, MPI_Init emitted by default, and
+// The same with the other MPI implementation, MPI_Init emitted on request, and
 // the stage flags in another order.
-// RUN: %dhir_opt %t.buf.mlir %config_4_cpu --lower-to-llvm --dhir-to-mpi --std-to-dhir --linalg-to-dhir --mpi-impl=mpich -o %t.legacy2.mlir
-// RUN: %dhir_opt %t.buf.mlir --pass-pipeline="builtin.module(dhir-attach-topology{config=%config_4_cpu mpi-impl=mpich}, dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi lower-to-llvm})" -o %t.pipeline2.mlir
+// RUN: %dhir_opt %t.buf.mlir %config_4_cpu --lower-to-llvm --dhir-to-mpi --std-to-dhir --linalg-to-dhir --mpi-impl=mpich --emit-mpi-init -o %t.legacy2.mlir
+// RUN: %dhir_opt %t.buf.mlir --pass-pipeline="builtin.module(dhir-attach-topology{config=%config_4_cpu mpi-impl=mpich}, dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi emit-mpi-init=true lower-to-llvm})" -o %t.pipeline2.mlir
 // RUN: diff %t.legacy2.mlir %t.pipeline2.mlir
 // RUN: FileCheck %s --check-prefix=INIT --input-file=%t.legacy2.mlir
 // INIT: llvm.call @MPI_Init(

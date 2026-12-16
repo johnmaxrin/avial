@@ -37,12 +37,15 @@ def ConvertDhirToMPIPass : Pass<"convert-dhir-to-mpi", "::mlir::ModuleOp"> {
                 "cluster's ranks, communicating with MPI";
   let description = [{
     Needs the cluster's devices (dhir-attach-topology). DHIR ops outside a
-    dhir.schedule are an error.
+    dhir.schedule are an error. The program that calls the lowered function
+    initializes MPI, unless `emit-mpi-init` is set: MPI_Init may be called
+    only once, so a function called twice must not call it.
   }];
 
   let options = [
-    Option<"emitMpiInit", "emit-mpi-init", "bool", "true",
-           "Emit MPI_Init inside lowered schedule functions">
+    Option<"emitMpiInit", "emit-mpi-init", "bool", "false",
+           "Emit MPI_Init inside lowered schedule functions (by default the "
+           "caller initializes MPI)">
   ];
 
   let dependentDialects = ["mlir::dhir::DhirDialect", 
