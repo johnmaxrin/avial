@@ -55,6 +55,25 @@ _Static_assert(sizeof(Counter) == 4 * sizeof(double), "Counter has padding");
 static Counter counters[P_COUNT];
 static double startTime; // PMPI_Wtime at MPI_Init or the last reset
 
+// GPU runtime calls, reported by libdhir_gpu (libs/dhirGpu.c).
+typedef struct {
+  double memcpyCalls, memcpyMs, syncCalls, syncMs;
+} GpuCounters;
+static GpuCounters gpu;
+
+void dhir_prof_gpu_memcpy(double ms) {
+  gpu.memcpyCalls += 1;
+  gpu.memcpyMs += ms;
+}
+
+void dhir_prof_gpu_sync(double ms) {
+  gpu.syncCalls += 1;
+  gpu.syncMs += ms;
+}
+
+// Defined by libdhir_gpu: whether this program reports GPU calls at all.
+int dhir_gpu_linked(void) __attribute__((weak));
+
 static void record(int fn, double start, double sent, double recv) {
   counters[fn].calls += 1;
   counters[fn].ms += (PMPI_Wtime() - start) * 1e3;
@@ -231,11 +250,33 @@ static void rankNode(int rank, const char **node, const char **type) {
 
 void dhir_prof_reset(void) {
   memset(counters, 0, sizeof counters);
+  memset(&gpu, 0, sizeof gpu);
   startTime = PMPI_Wtime();
 }
 
-// What one rank sends to rank 0: its counters, then its wall time.
-enum { kPerRank = P_COUNT * 4 + 1 };
+// What one rank sends to rank 0: its counters, its wall time, whether it
+// reports GPU calls, then its GPU counters.
+enum {
+  kWall = P_COUNT * 4,
+  kGpuLinked,
+  kGpuMemcpyCalls,
+  kGpuMemcpyMs,
+  kGpuSyncCalls,
+  kGpuSyncMs,
+  kPerRank
+};
+
+// The GPU memcpy (freq, ms) and GPU sync (ms) cells of a rank, or n/a.
+static void gpuCells(const double *v, char *memcpyCell, char *syncCell,
+                     size_t size) {
+  if (!v[kGpuLinked]) {
+    snprintf(memcpyCell, size, "n/a");
+    snprintf(syncCell, size, "n/a");
+    return;
+  }
+  snprintf(memcpyCell, size, "%.0f, %.3f", v[kGpuMemcpyCalls], v[kGpuMemcpyMs]);
+  snprintf(syncCell, size, "%.3f", v[kGpuSyncMs]);
+}
 
 // One rank's totals, in the paper's grouping: Send, Recv and Barrier have
 // their own columns; every other wrapped function is "Other MPI".
@@ -262,11 +303,13 @@ static void printRow(int rank, const double *v) {
   Totals t = totals(c);
   const char *node, *type;
   rankNode(rank, &node, &type);
+  char memcpyCell[64], syncCell[64];
+  gpuCells(v, memcpyCell, syncCell, sizeof memcpyCell);
   printf("| %d | %s | %s | %.0f, %.3f | %.0f, %.3f | %.0f, %.3f | %.0f, %.3f | "
-         "%.3f | %.0f / %.0f | n/a | n/a | %.3f |\n",
+         "%.3f | %.0f / %.0f | %s | %s | %.3f |\n",
          rank, node, type, c[P_SEND].calls, c[P_SEND].ms, c[P_RECV].calls,
          c[P_RECV].ms, c[P_BARRIER].calls, c[P_BARRIER].ms, t.otherCalls,
-         t.otherMs, t.totalMs, t.sent, t.recv, v[P_COUNT * 4]);
+         t.otherMs, t.totalMs, t.sent, t.recv, memcpyCell, syncCell, v[kWall]);
 }
 
 static void printMachineLine(int rank, const double *v) {
@@ -277,11 +320,19 @@ static void printMachineLine(int rank, const double *v) {
   printf("DHIR_PROF,rank=%d,node=%s,type=%s,send_n=%.0f,send_ms=%.3f,"
          "recv_n=%.0f,recv_ms=%.3f,barrier_n=%.0f,barrier_ms=%.3f,"
          "other_n=%.0f,other_ms=%.3f,mpi_ms=%.3f,bytes_sent=%.0f,"
-         "bytes_recv=%.0f,gpu_memcpy_n=n/a,gpu_memcpy_ms=n/a,gpu_sync_ms=n/a,"
-         "wall_ms=%.3f",
+         "bytes_recv=%.0f,",
          rank, node, type, c[P_SEND].calls, c[P_SEND].ms, c[P_RECV].calls,
          c[P_RECV].ms, c[P_BARRIER].calls, c[P_BARRIER].ms, t.otherCalls,
-         t.otherMs, t.totalMs, t.sent, t.recv, v[P_COUNT * 4]);
+         t.otherMs, t.totalMs, t.sent, t.recv);
+  if (v[kGpuLinked])
+    printf("gpu_memcpy_n=%.0f,gpu_memcpy_ms=%.3f,gpu_sync_ms=%.3f,"
+           "gpu_sync_n=%.0f,",
+           v[kGpuMemcpyCalls], v[kGpuMemcpyMs], v[kGpuSyncMs],
+           v[kGpuSyncCalls]);
+  else
+    printf("gpu_memcpy_n=n/a,gpu_memcpy_ms=n/a,gpu_sync_ms=n/a,"
+           "gpu_sync_n=n/a,");
+  printf("wall_ms=%.3f", v[kWall]);
   // Per function: calls/ms/bytes sent/bytes received.
   for (int f = 0; f < P_COUNT; f++)
     printf(",%s=%.0f/%.3f/%.0f/%.0f", kNames[f], c[f].calls, c[f].ms, c[f].sent,
@@ -292,7 +343,12 @@ static void printMachineLine(int rank, const double *v) {
 void dhir_prof_report(void) {
   double mine[kPerRank];
   memcpy(mine, counters, sizeof counters);
-  mine[P_COUNT * 4] = (PMPI_Wtime() - startTime) * 1e3;
+  mine[kWall] = (PMPI_Wtime() - startTime) * 1e3;
+  mine[kGpuLinked] = dhir_gpu_linked && dhir_gpu_linked();
+  mine[kGpuMemcpyCalls] = gpu.memcpyCalls;
+  mine[kGpuMemcpyMs] = gpu.memcpyMs;
+  mine[kGpuSyncCalls] = gpu.syncCalls;
+  mine[kGpuSyncMs] = gpu.syncMs;
 
   int rank = 0, size = 0;
   PMPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -310,9 +366,18 @@ void dhir_prof_report(void) {
   if (rank != 0)
     return;
 
-  printf("DHIR profile: %d ranks, MPI calls since the last reset; times in ms; "
-         "GPU columns not measured yet\n",
+  int anyGpu = 0;
+  for (int r = 0; r < size; r++)
+    anyGpu |= all[(size_t)r * kPerRank + kGpuLinked] != 0;
+  printf("DHIR profile: %d ranks, MPI and GPU calls since the last reset; "
+         "times in ms\n",
          size);
+  if (anyGpu)
+    printf("GPU memcpy: each copy timed until its stream is synchronized (the "
+           "profiler synchronizes after every copy); GPU sync: time waiting in "
+           "mgpuStreamSynchronize, mostly for kernels\n");
+  else
+    printf("GPU columns n/a: no GPU runtime linked\n");
   printf("| Rank | Node | Type | MPI Send (freq, ms) | MPI Recv (freq, ms) | "
          "MPI Barrier (freq, ms) | Other MPI (freq, ms) | MPI Total (ms) | "
          "Bytes sent/recv | GPU memcpy (freq, ms) | GPU sync (ms) | "

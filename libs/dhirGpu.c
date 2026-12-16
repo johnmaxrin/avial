@@ -1,6 +1,7 @@
 // Run-time support for DHIR programs with GPU tasks, linked with
 //   -ldhir_gpu -Wl,--wrap=mgpuModuleLoad,--wrap=mgpuModuleLoadJIT
 //   -Wl,--wrap=mgpuModuleGetFunction,--wrap=mgpuModuleUnload
+//   -Wl,--wrap=mgpuMemcpy,--wrap=mgpuStreamSynchronize
 // ahead of MLIR's CUDA runtime wrappers (libmlir_cuda_runtime).
 //
 // The LLVM IR that MLIR makes for a gpu.binary loads the module in a global
@@ -11,11 +12,19 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 void *__real_mgpuModuleLoad(void *data, size_t gpuBlobSize);
 void *__real_mgpuModuleLoadJIT(void *data, int optLevel, size_t assemblySize);
 void *__real_mgpuModuleGetFunction(void *module, const char *name);
 void __real_mgpuModuleUnload(void *module);
+void __real_mgpuMemcpy(void *dst, void *src, size_t sizeBytes, void *stream);
+void __real_mgpuStreamSynchronize(void *stream);
+
+// The PMPI profiler (libdhir_profile), when linked: it fills its GPU columns
+// from these.
+void dhir_prof_gpu_memcpy(double ms) __attribute__((weak));
+void dhir_prof_gpu_sync(double ms) __attribute__((weak));
 
 typedef struct {
   void *data;
@@ -59,4 +68,38 @@ void __wrap_mgpuModuleUnload(void *handle) {
   if (m->module)
     __real_mgpuModuleUnload(m->module);
   free(m);
+}
+
+// For the profiler: this program's GPU calls are reported.
+int dhir_gpu_linked(void) { return 1; }
+
+static double nowMs(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+// Copies are asynchronous on their stream. When profiling, each copy is timed
+// until its stream is synchronized, so the GPU memcpy column holds the copy's
+// time; the generated code's own synchronization right after it then waits
+// for nothing.
+void __wrap_mgpuMemcpy(void *dst, void *src, size_t sizeBytes, void *stream) {
+  if (!dhir_prof_gpu_memcpy) {
+    __real_mgpuMemcpy(dst, src, sizeBytes, stream);
+    return;
+  }
+  double start = nowMs();
+  __real_mgpuMemcpy(dst, src, sizeBytes, stream);
+  __real_mgpuStreamSynchronize(stream);
+  dhir_prof_gpu_memcpy(nowMs() - start);
+}
+
+void __wrap_mgpuStreamSynchronize(void *stream) {
+  if (!dhir_prof_gpu_sync) {
+    __real_mgpuStreamSynchronize(stream);
+    return;
+  }
+  double start = nowMs();
+  __real_mgpuStreamSynchronize(stream);
+  dhir_prof_gpu_sync(nowMs() - start);
 }

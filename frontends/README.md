@@ -58,8 +58,13 @@ takes `linalg-on-tensors`.
 ## Benchmarking
 
 `common/bench.py` times models and writes the per-rank tables of the paper (MPI Send/Recv/Barrier
-counts and times, other MPI calls, bytes, wall time; GPU columns are `n/a` until GPU tasks are
-profiled). It needs the profiler library: `ninja -C build dhir-opt dhir_runtime dhir_profile`.
+counts and times, other MPI calls, bytes, GPU memcpy count and time, GPU sync time, wall time). It
+needs the profiler library: `ninja -C build dhir-opt dhir_runtime dhir_profile`. The GPU columns come
+from `libdhir_gpu`, which programs with GPU tasks link: each copy is timed until its stream is
+synchronized (the profiler adds that synchronization), and GPU sync is the time spent waiting in
+`mgpuStreamSynchronize`, mostly for kernels. The `gpu_sync_n` field of the `DHIR_PROF` lines counts every
+such call, including the one the generated code makes after each copy, which then waits for nothing. For
+CPU-only programs they are `n/a`.
 
 ```sh
 py=.venv-linalg-tests/bin/python
