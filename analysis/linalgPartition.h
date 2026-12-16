@@ -2,8 +2,10 @@
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/AffineMap.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "includes/utils.h"
@@ -76,6 +78,39 @@ inline bool isPureInitLinalgOp(linalg::LinalgOp op) {
     return true;
   if (op.getNumDpsInputs() != 0 || !isa<linalg::MapOp, linalg::GenericOp>(op))
     return false;
+  Block *body = op.getBlock();
+  return llvm::all_of(body->getArguments().drop_front(op.getNumDpsInputs()),
+                      [](BlockArgument arg) { return arg.use_empty(); }) &&
+         llvm::all_of(body->without_terminator(),
+                      [](Operation &o) { return isMemoryEffectFree(&o); });
+}
+
+// Ops that read only constant globals (through views) are not turned into
+// tasks either, so that their result is neither gathered nor broadcast: every
+// rank computes it, as for a pure initializer. That is torch-mlir's transpose
+// of a weight. The op must be outside loops, write buffers the function
+// allocates, and its body must read none of its outputs and touch no memory.
+inline bool isConstantInputLinalgOp(linalg::LinalgOp op) {
+  if (op.getNumDpsInputs() == 0 || !op.hasPureBufferSemantics())
+    return false;
+  for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
+    if (isa<LoopLikeOpInterface>(p))
+      return false;
+  for (Value in : op.getDpsInputs()) {
+    auto get = getUnderlyingMemRef(in).getDefiningOp<memref::GetGlobalOp>();
+    if (!get)
+      return false;
+    auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
+        get, get.getNameAttr());
+    if (!global || !global.getConstant())
+      return false;
+  }
+  for (Value out : op.getDpsInits()) {
+    Value base = getUnderlyingMemRef(out);
+    if (!base.getDefiningOp<memref::AllocOp>() &&
+        !base.getDefiningOp<memref::AllocaOp>())
+      return false;
+  }
   Block *body = op.getBlock();
   return llvm::all_of(body->getArguments().drop_front(op.getNumDpsInputs()),
                       [](BlockArgument arg) { return arg.use_empty(); }) &&
