@@ -652,6 +652,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
             loc, cond, [&](OpBuilder &ifbuilder, Location loc) {
               Block &taskBlock = task->op->getRegion(0).front();
               IRMapping rankMapping = mapping;
+              // GPU staging buffers (device, host), freed after the task.
+              SmallVector<std::pair<Value, Value>> staging;
 
               if (task->isGPU()) {
                 // Process all writes
@@ -688,6 +690,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                       loc, TypeRange{}, ValueRange{}, gpuBuffer, newBuffer);
 
                   gpuBufferMap[gpuBuffer] = newBuffer;
+                  staging.emplace_back(gpuBuffer, newBuffer);
                   rankMapping.map(writeOp, gpuBuffer);
                 }
 
@@ -725,6 +728,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                       loc, TypeRange{}, ValueRange{}, gpuBuffer, newBuffer);
 
                   gpuBufferMap[gpuBuffer] = newBuffer;
+                  staging.emplace_back(gpuBuffer, newBuffer);
                   rankMapping.map(readOp, gpuBuffer);
                 }
               }
@@ -751,6 +755,12 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                       loc, gpuBufferMap[gpuBuffer],
                       mapping.lookupOrNull(writeOp));
                 }
+              }
+
+              for (auto [gpuBuffer, hostBuffer] : staging) {
+                ifbuilder.create<gpu::DeallocOp>(loc, TypeRange{}, ValueRange{},
+                                                 gpuBuffer);
+                ifbuilder.create<memref::DeallocOp>(loc, hostBuffer);
               }
 
               ifbuilder.create<mlir::scf::YieldOp>(loc);

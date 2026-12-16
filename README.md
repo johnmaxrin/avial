@@ -52,7 +52,7 @@ dhir-opt model.mlir --pass-pipeline='builtin.module(dhir-bufferize,
 mlir-translate --mlir-to-llvmir model.llvm.mlir -o model.ll
 ```
 
-`dhir-bufferize` turns tensors into buffers: function results become trailing memref arguments that the caller allocates, and every buffer the model allocates is freed after its last use. DHIR's conversion does not support functions that return values, hence the out-parameters. Declared (external) functions keep their results, as memrefs, but a call that takes a buffer from one is an error: dhir-bufferize cannot know whether the caller owns it. Input that already frees its own buffers is left to do so, with a warning.
+`dhir-bufferize` turns tensors into buffers: function results become trailing memref arguments that the caller allocates, and every buffer the model allocates is freed after its last use, also on the GPU path, where dhir-to-mpi frees the staging buffers it adds. DHIR's conversion does not support functions that return values, hence the out-parameters. Declared (external) functions keep their results, as memrefs, but a call that takes a buffer from one is an error: dhir-bufferize cannot know whether the caller owns it. Input that already frees its own buffers is left to do so, with a warning.
 
 `dhir-pipeline` runs the stages it is given in a fixed order (affine-to-dhir, linalg-to-dhir, std-to-dhir, lower-replicate, lower-converge, dhir-to-mpi, lower-to-llvm); the passes behind each stage can also be run on their own (`dhir-opt --help` lists DHIR's own as `convert-*-to-dhir`, `convert-dhir-to-mpi` and `dhir-*`; the stages also use upstream passes, and `--dump-pass-pipeline` shows every pass a `dhir-pipeline{...}` runs).
 
