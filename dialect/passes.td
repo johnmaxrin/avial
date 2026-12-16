@@ -93,6 +93,25 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::linalg::LinalgDialect"];
 }
 
+def ParallelizeTasksPass : Pass<"dhir-parallelize-tasks", "::mlir::ModuleOp"> {
+  let summary = "Lower the linalg ops inside dhir.tasks to parallel loops";
+  let description = [{
+    Lowers each linalg op inside a dhir.task to loops: its parallel iterators
+    become an scf.parallel, its reduction iterators scf.for inside it, so
+    scf-to-openmp later runs the task's iterations on several threads. Each
+    output element is still reduced in order by one thread, so results do
+    not change. In tasks on nodes without GPUs, an scf.parallel nested in
+    another (a reduction between parallel iterators) becomes scf.for, so that
+    only the outermost loop gets an OpenMP team. Linalg ops outside tasks are
+    left to linalg-to-loops: the dependence graph expects non-task loops to
+    be scf.for.
+  }];
+  let dependentDialects = ["mlir::scf::SCFDialect",
+                           "mlir::affine::AffineDialect",
+                           "mlir::arith::ArithDialect",
+                           "mlir::memref::MemRefDialect"];
+}
+
 def LowerReplicateOpPass : Pass<"dhir-lower-replicate", "::mlir::ModuleOp">
 {
   let summary = "Lower dhir.replicate to one dhir.task per node, sized by "

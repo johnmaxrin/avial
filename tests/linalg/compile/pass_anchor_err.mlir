@@ -6,6 +6,7 @@
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(convert-affine-to-dhir))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(convert-linalg-to-dhir))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(convert-std-to-dhir))" 2>&1 | FileCheck %s
+// RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-parallelize-tasks))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-lower-replicate))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-lower-converge))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(convert-dhir-to-mpi))" 2>&1 | FileCheck %s

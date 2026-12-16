@@ -103,7 +103,7 @@ target_include_directories(MPIToLLVMConversion
 
 
 # Add executable and link it with the parser library
-add_llvm_executable(dhir-opt main.cc conversions/mathToLibm.cc conversions/topology.cc conversions/wrapAsserts.cc libs/dhirDialect.cc libs/dhirOps.cc libs/registration.cc libs/utils.cc DEPENDS MLIRDhirDialectIncGen)
+add_llvm_executable(dhir-opt main.cc conversions/mathToLibm.cc conversions/parallelizeTasks.cc conversions/topology.cc conversions/wrapAsserts.cc libs/dhirDialect.cc libs/dhirOps.cc libs/registration.cc libs/utils.cc DEPENDS MLIRDhirDialectIncGen)
 # DHIR's MPIToLLVMConversion defines mpi::populateMPIToLLVMConversionPatterns
 # and mpi::registerConvertMPIToLLVMInterface, as upstream's MLIRMPIToLLVM (which
 # MLIRRegisterAllPasses pulls in) does. With static archives, listing it first

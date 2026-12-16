@@ -10,7 +10,7 @@
 // RUN: %dhir_opt %t.buf.mlir %config_4_cpu --mpi-impl=openmpi --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm -o %t.legacy.mlir
 // RUN: %dhir_opt %t.buf.mlir --pass-pipeline="builtin.module(dhir-attach-topology{config=%config_4_cpu mpi-impl=openmpi}, dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi emit-mpi-init=false lower-to-llvm})" -o %t.pipeline.mlir
 // RUN: diff %t.legacy.mlir %t.pipeline.mlir
-// RUN: %dhir_opt %t.buf.mlir --dhir-attach-topology="config=%config_4_cpu mpi-impl=openmpi" --convert-linalg-to-dhir --convert-linalg-to-loops --convert-std-to-dhir --dhir-pipeline="dhir-to-mpi emit-mpi-init=false lower-to-llvm" -o %t.passes.mlir
+// RUN: %dhir_opt %t.buf.mlir --dhir-attach-topology="config=%config_4_cpu mpi-impl=openmpi" --convert-linalg-to-dhir --dhir-parallelize-tasks --convert-linalg-to-loops --convert-std-to-dhir --dhir-pipeline="dhir-to-mpi emit-mpi-init=false lower-to-llvm" -o %t.passes.mlir
 // RUN: diff %t.legacy.mlir %t.passes.mlir
 // RUN: FileCheck %s --check-prefix=LLVM --input-file=%t.legacy.mlir
 // RUN: FileCheck %s --check-prefix=NO_INIT --input-file=%t.legacy.mlir
@@ -50,9 +50,11 @@
 // RUN: %dhir_opt %t.buf.mlir %config_4_cpu --linalg-to-dhir --dump-pass-pipeline -o /dev/null 2>&1 | FileCheck %s --check-prefix=DUMP
 
 // DUMP-NOT: Pass Manager with 0 passes
-// DUMP: Pass Manager with 3 passes
+// DUMP: Pass Manager with 4 passes
 // DUMP: dhir-attach-topology
 // DUMP: convert-linalg-to-dhir
+// DUMP: dhir-parallelize-tasks
+// DUMP: convert-linalg-to-loops
 
 // A pass option's value written as a separate argument is not a config.
 // RUN: not %dhir_opt %s --dhir-pipeline "linalg-to-dhir" 2>&1 | FileCheck %s --check-prefix=POSITIONAL

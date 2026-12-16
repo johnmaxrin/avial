@@ -5,6 +5,10 @@
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%config_4_cpu --convert-affine-to-dhir --lower-affine --convert-std-to-dhir --dhir-lower-replicate --dhir-lower-converge -o %t.passes.mlir
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline="affine-to-dhir std-to-dhir lower-replicate lower-converge" -o %t.pipeline.mlir
 // RUN: diff %t.passes.mlir %t.pipeline.mlir
+// dhir-pipeline's linalg-to-dhir stage: convert-linalg-to-dhir, dhir-parallelize-tasks, convert-linalg-to-loops.
+// RUN: %dhir_opt %S/task_parallel_loops.mlir --dhir-attach-topology=config=%config_4_cpu --convert-linalg-to-dhir --dhir-parallelize-tasks --convert-linalg-to-loops -o %t.linalg.passes.mlir
+// RUN: %dhir_opt %S/task_parallel_loops.mlir --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline=linalg-to-dhir -o %t.linalg.pipeline.mlir
+// RUN: diff %t.linalg.passes.mlir %t.linalg.pipeline.mlir
 
 // RUN: %dhir_opt %t.passes.mlir --dhir-pipeline="dhir-to-mpi emit-mpi-init=true" -o %t.mpi.mlir
 // RUN: %dhir_opt %t.mpi.mlir --dhir-convert-mpi-to-llvm 2>%t.tompi.stderr | FileCheck %s --check-prefix=TOMPI
