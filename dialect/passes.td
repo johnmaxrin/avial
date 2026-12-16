@@ -132,8 +132,11 @@ def SelectiveGPUConversionPass
   let summary = "Map the scf.parallel loops of GPU-targeted dhir.tasks to GPU "
                 "processors";
   // The mapping attributes belong to the GPU dialect, which the input need
-  // not have loaded.
-  let dependentDialects = ["mlir::gpu::GPUDialect"];
+  // not have loaded; normalizing a loop's bounds and steps before tiling
+  // creates affine.apply and arith ops.
+  let dependentDialects = ["mlir::gpu::GPUDialect",
+                           "mlir::affine::AffineDialect",
+                           "mlir::arith::ArithDialect"];
 }
 
 def AttachGpuTargetPass : Pass<"dhir-attach-gpu-target", "::mlir::ModuleOp"> {
