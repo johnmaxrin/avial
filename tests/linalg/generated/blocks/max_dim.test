@@ -1,0 +1,6 @@
+# REQUIRES: tier2, mpi
+# DHIR-CATEGORY: multi-output (torch.max(x, dim=1): values and int64 indices)
+# Exported from PyTorch into %t on every run; the driver is generated from the signature.
+# RUN: rm -rf %t && %python %frontends/torch/export.py --model max_dim --out %t
+# RUN: %python %frontends/common/emit_driver.py %t/max_dim.mlir --function max_dim -o %t/max_dim_driver.c
+# RUN: %run_mpi %t/max_dim.mlir --driver %t/max_dim_driver.c --np 4 -- %t/max_dim
