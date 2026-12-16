@@ -1,10 +1,11 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: negative-check
-// The linalg path lowers task bodies to host loops, so a cluster with any GPU
-// node is refused rather than compiled into host code that reads device
-// memory: on an all-GPU and on a mixed config (whichever node the op would go
+// The linalg path's GPU tasks are untested, so a cluster with any GPU node is
+// refused: on an all-GPU and on a mixed config (whichever node the op would go
 // to), through the pass and the original interface. Input with no linalg op
-// to convert, and the experimental allow-gpu-nodes opt-in, are not refused.
+// that becomes a task (a fill, or a transpose of a constant global, which run
+// on every rank), and the experimental allow-gpu-nodes opt-in, are not
+// refused.
 
 // RUN: %dhir_opt %s --split-input-file --dhir-attach-topology=config=%config_2_gpu --convert-linalg-to-dhir --verify-diagnostics
 // RUN: %dhir_opt %s --split-input-file --dhir-attach-topology=config=%config_2_mixed --convert-linalg-to-dhir --verify-diagnostics
@@ -24,7 +25,7 @@ func.func @add(%a: memref<16x16xf32>, %b: memref<16x16xf32>, %o: memref<16x16xf3
   // A fill is not split into tasks (every rank runs it), so the error is at
   // the first op that is.
   linalg.fill ins(%zero : f32) outs(%o : memref<16x16xf32>)
-  // expected-error @below {{GPU nodes are not supported on the linalg path yet: task bodies are lowered to host loops; use a CPU-only cluster config}}
+  // expected-error @below {{GPU nodes are not supported on the linalg path yet: its GPU tasks are untested; use a CPU-only cluster config}}
   linalg.add ins(%a, %b : memref<16x16xf32>, memref<16x16xf32>) outs(%o : memref<16x16xf32>)
   return
 }
@@ -35,5 +36,19 @@ func.func @add(%a: memref<16x16xf32>, %b: memref<16x16xf32>, %o: memref<16x16xf3
 func.func @fill_only(%o: memref<16x16xf32>) {
   %zero = arith.constant 0.0 : f32
   linalg.fill ins(%zero : f32) outs(%o : memref<16x16xf32>)
+  return
+}
+
+// -----
+
+// A transpose of a constant global into a buffer the function allocates is
+// not turned into tasks either.
+memref.global "private" constant @w : memref<2x3xf32> = dense<1.0>
+func.func @const_transpose_only(%o: memref<3x2xf32>) {
+  %w = memref.get_global @w : memref<2x3xf32>
+  %t = memref.alloc() : memref<3x2xf32>
+  linalg.transpose ins(%w : memref<2x3xf32>) outs(%t : memref<3x2xf32>) permutation = [1, 0]
+  memref.copy %t, %o : memref<3x2xf32> to memref<3x2xf32>
+  memref.dealloc %t : memref<3x2xf32>
   return
 }
