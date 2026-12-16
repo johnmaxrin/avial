@@ -659,7 +659,11 @@ struct DependencyGraph {
     llvm::errs() << "-- End Task Dependency Graph --\n\n";
   }
 
-  void schedule() {
+  // Groups the tasks into levels (levelVector). buildDependencies() only adds
+  // edges from a task to later ones, so the graph has no cycle; if that ever
+  // changes, a cycle is an error at `scheduleOp` rather than tasks silently
+  // left out of every level.
+  mlir::LogicalResult schedule(dhir::ScheduleOp scheduleOp) {
     DHIR_DEPGRAPH_LOG(llvm::errs()
                       << "-- Scheduling tasks using topological sort\n");
 
@@ -688,9 +692,15 @@ struct DependencyGraph {
         }
       }
 
-      if (currentLevel.empty() && scheduled.size() < tasks.size()) {
-        llvm::errs() << "ERROR: Cycle detected in dependency graph!\n";
-        break;
+      if (currentLevel.empty()) {
+        mlir::InFlightDiagnostic diag =
+            scheduleOp.emitError()
+            << "dependence cycle: " << tasks.size() - scheduled.size()
+            << " tasks cannot be scheduled";
+        for (TaskOpInfo &task : tasks)
+          if (!scheduled.count(&task))
+            diag.attachNote(task.op->getLoc()) << "not scheduled";
+        return diag;
       }
 
       if (depGraphDebugEnabled()) {
@@ -725,6 +735,7 @@ struct DependencyGraph {
 
     DHIR_DEPGRAPH_LOG(llvm::errs()
                       << "Scheduling complete: " << level << " levels\n");
+    return mlir::success();
   }
 };
 
