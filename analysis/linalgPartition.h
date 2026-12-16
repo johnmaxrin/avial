@@ -179,5 +179,56 @@ inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
   return need;
 }
 
+// True if nothing reads `out` after `producer` writes it, so the rows each
+// node computes need not be gathered or broadcast: it is a buffer the
+// function allocates, and its other users are views, deallocs, and ops before
+// `producer` in its block that write it and read nothing of it (its
+// initializers). Anything else (a function argument, a producer in a loop, an
+// op that lets the buffer escape, any other user) keeps it.
+inline bool linalgOutputIsDead(linalg::LinalgOp producer, Value out) {
+  Value base = getUnderlyingMemRef(out);
+  if (!base.getDefiningOp<memref::AllocOp>() &&
+      !base.getDefiningOp<memref::AllocaOp>())
+    return false;
+  Operation *prod = producer.getOperation();
+  Block *block = prod->getBlock();
+  for (Operation *p = prod->getParentOp(); p; p = p->getParentOp())
+    if (isa<LoopLikeOpInterface>(p))
+      return false;
+
+  SmallVector<Value> aliases{base};
+  while (!aliases.empty()) {
+    Value v = aliases.pop_back_val();
+    for (Operation *user : v.getUsers()) {
+      if (user == prod || isa<memref::DeallocOp>(user))
+        continue;
+      if (auto view = dyn_cast<ViewLikeOpInterface>(user);
+          view && view.getViewSource() == v) {
+        aliases.append(user->result_begin(), user->result_end());
+        continue;
+      }
+      Operation *ancestor = block->findAncestorOpInBlock(*user);
+      auto effects = dyn_cast<MemoryEffectOpInterface>(user);
+      if (!ancestor || !ancestor->isBeforeInBlock(prod) || !effects)
+        return false;
+      SmallVector<MemoryEffects::EffectInstance> instances;
+      effects.getEffects(instances);
+      bool writesIt = false;
+      for (const auto &inst : instances) {
+        if (inst.getValue() && inst.getValue() != v)
+          continue;
+        if (!isa<MemoryEffects::Write>(inst.getEffect()))
+          return false;
+        writesIt = true;
+      }
+      // An op with no effect on the buffer (e.g. one that takes its address)
+      // is not an initializer: the buffer may escape through it.
+      if (!writesIt)
+        return false;
+    }
+  }
+  return true;
+}
+
 } // namespace dhir
 } // namespace mlir

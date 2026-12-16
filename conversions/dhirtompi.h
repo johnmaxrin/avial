@@ -791,9 +791,15 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         bool isPartitioned = !partAttr || partAttr.getValue();
 
         // The region the task wrote of each of its outputs, in output order.
-        // Every one is communicated, in this order on both sides.
+        // Every one is communicated, in this order on both sides, except
+        // those linalg-to-dhir found nothing reads afterwards.
+        ArrayRef<int64_t> deadOutputs;
+        if (auto attr = taskOp->getAttrOfType<DenseI64ArrayAttr>("deadOutputs"))
+          deadOutputs = attr.asArrayRef();
         SmallVector<Value> subBuffers;
-        for (Value write : task->writes) {
+        for (auto [index, write] : llvm::enumerate(task->writes)) {
+          if (llvm::is_contained(deadOutputs, static_cast<int64_t>(index)))
+            continue;
           // Get the base buffer from mapping (now subviews are in mapping!)
           Value buffer = mapping.lookupOrNull(write);
 
@@ -815,7 +821,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         }
 
         // gather non-root results onto node 0
-        if (targetNodeIdx != 0) {
+        if (targetNodeIdx != 0 && !subBuffers.empty()) {
           Value rootNodeIndex = rewriter.create<arith::ConstantIndexOp>(loc, 0);
           Value rootRank = rewriter.create<memref::LoadOp>(
               loc, nodeToRankMap, ValueRange{rootNodeIndex});
