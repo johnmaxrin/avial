@@ -1,0 +1,209 @@
+name: linalg-to-dhir benchmarks
+
+# Times the ML models on CI runners to see how much the timings vary: between repeats on one runner, and between
+# runners. Several runners run frontends/common/bench.py over the same grid, each REPEATS times; the variance job
+# summarises them all with bench_variance.py in the run's summary page. It checks results but never judges timings.
+# It runs only when started by hand (Actions tab, or gh workflow run linalg-bench.yml): a full run is long.
+
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Models (bench.py --models)"
+        required: false
+        default: "mlp,resnet18,transformer_block"
+      np:
+        description: "Rank counts (bench.py --np)"
+        required: false
+        default: "1,2,3,4"
+      threads:
+        description: "OpenMP threads per rank (bench.py --threads)"
+        required: false
+        default: "1,2"
+      iters:
+        description: "Timed calls per run"
+        required: false
+        default: "10"
+      warmup:
+        description: "Warm-up calls per run"
+        required: false
+        default: "2"
+      repeats:
+        description: "bench.py runs per runner"
+        required: false
+        default: "2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linalg-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: bench (runner ${{ matrix.runner }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # Separate jobs land on different machines: the spread between them is part of what is measured.
+        runner: [1, 2, 3]
+    env:
+      LLVM_VER: "23"
+      BENCH_MODELS: ${{ inputs.models || 'mlp,resnet18,transformer_block' }}
+      BENCH_NP: ${{ inputs.np || '1,2,3,4' }}
+      BENCH_THREADS: ${{ inputs.threads || '1,2' }}
+      BENCH_ITERS: ${{ inputs.iters || '10' }}
+      BENCH_WARMUP: ${{ inputs.warmup || '2' }}
+      BENCH_REPEATS: ${{ inputs.repeats || '2' }}
+      # Idle OpenMP threads sleep instead of spinning, as in the laptop runs (ranks x threads may exceed the cores).
+      OMP_WAIT_POLICY: passive
+    defaults:
+      run:
+        shell: bash  # bash -eo pipefail
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set build and output dirs
+        run: |
+          echo "DHIR_BUILD_DIR=$RUNNER_TEMP/dhir-build" >> "$GITHUB_ENV"
+          echo "DHIR_TEST_OUTPUT=$RUNNER_TEMP/lit-output" >> "$GITHUB_ENV"
+          echo "DHIR_MODEL_CACHE=$RUNNER_TEMP/dhir-models" >> "$GITHUB_ENV"
+          echo "BENCH_OUT=$RUNNER_TEMP/bench" >> "$GITHUB_ENV"
+
+      # As in linalg-tests.yml, with Open MPI only.
+      - name: Install MLIR 23 (apt.llvm.org) and MPI
+        run: |
+          . /etc/os-release
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc > /dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-${LLVM_VER} main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-${LLVM_VER}.list
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config openmpi-bin libopenmpi-dev libhwloc-dev \
+            llvm-${LLVM_VER}-dev llvm-${LLVM_VER}-tools \
+            libmlir-${LLVM_VER}-dev mlir-${LLVM_VER}-tools clang-${LLVM_VER} libomp-${LLVM_VER}-dev
+          echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=/usr/lib/llvm-${LLVM_VER}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: tests/linalg/requirements.txt
+
+      # torch and torch-mlir, to export the models.
+      - name: Install Python dependencies
+        run: |
+          python -m venv .venv-linalg-tests
+          .venv-linalg-tests/bin/pip install -r tests/linalg/requirements.txt
+          echo "$PWD/.venv-linalg-tests/bin" >> "$GITHUB_PATH"
+
+      - name: Build dhir-opt, runtime and profiler
+        run: |
+          cmake -G Ninja -B "$DHIR_BUILD_DIR" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR="/usr/lib/llvm-${LLVM_VER}/lib/cmake/llvm" \
+            -DMLIR_DIR="/usr/lib/llvm-${LLVM_VER}/lib/cmake/mlir"
+          ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime dhir_profile
+
+      # Which machine this was, to explain differences between runners.
+      - name: Record the runner
+        run: |
+          mkdir -p "$BENCH_OUT"
+          { echo "runner ${{ matrix.runner }}"; lscpu; free -h; } | tee "$BENCH_OUT/runner-${{ matrix.runner }}.txt"
+
+      - name: Benchmark
+        run: |
+          status=0
+          for rep in $(seq 1 "$BENCH_REPEATS"); do
+            python frontends/common/bench.py --models "$BENCH_MODELS" --np "$BENCH_NP" --threads "$BENCH_THREADS" \
+              --iters "$BENCH_ITERS" --warmup "$BENCH_WARMUP" --work "$RUNNER_TEMP/bench-work/default" \
+              --out "$BENCH_OUT/default/runner${{ matrix.runner }}-rep$rep" || status=1
+          done
+          exit $status
+
+      # The same at 1 thread without dhir-parallelize-tasks, to see what the pass costs or gains per rank.
+      - name: Benchmark with task-parallel-loops=false
+        if: ${{ !cancelled() }}
+        env:
+          DHIR_PIPELINE: "--mpi-impl=openmpi --linalg-to-dhir --task-parallel-loops=false --std-to-dhir --dhir-to-mpi --lower-to-llvm"
+        run: |
+          status=0
+          for rep in $(seq 1 "$BENCH_REPEATS"); do
+            python frontends/common/bench.py --models "$BENCH_MODELS" --np "$BENCH_NP" --threads 1 \
+              --iters "$BENCH_ITERS" --warmup "$BENCH_WARMUP" --work "$RUNNER_TEMP/bench-work/no-task-threads" \
+              --out "$BENCH_OUT/no-task-threads/runner${{ matrix.runner }}-rep$rep" || status=1
+          done
+          exit $status
+
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-runner-${{ matrix.runner }}
+          path: ${{ env.BENCH_OUT }}
+          if-no-files-found: ignore
+
+  variance:
+    needs: bench
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bench-runner-*
+          path: bench
+          merge-multiple: true
+
+      # All runs together, then each runner's repeats alone (the spread on one machine).
+      - name: Summarise the variance
+        run: |
+          shopt -s nullglob
+          {
+            echo "# Benchmark variance across CI runs"
+            echo
+            echo "Per call = the slowest rank's mean over the timed calls; CV = standard deviation / mean over runs."
+            echo "Each bench.py run's own tables and environment are in the bench-runner-* artifacts."
+            echo
+            for f in bench/runner-*.txt; do
+              echo "- $(head -1 "$f"): $(grep -m1 'Model name' "$f" | sed 's/.*: *//'), $(grep -m1 '^CPU(s)' "$f" | sed 's/.*: *//') CPUs"
+            done
+            echo
+            summarise() {  # TITLE CSV DIR...: a missing variant is reported, not fatal
+              local title=$1 csv=$2; shift 2
+              if (( $# )); then
+                python frontends/common/bench_variance.py --title "$title" ${csv:+--csv "$csv"} "$@"
+              else
+                echo "## $title"; echo; echo "No results."; echo
+              fi
+            }
+            summarise "Default pipeline, all runners" variance-default.csv bench/default/*
+            summarise "task-parallel-loops=false, all runners" variance-no-task-threads.csv bench/no-task-threads/*
+            for r in $(ls bench/default 2>/dev/null | sed 's/-rep.*//' | sort -u); do
+              summarise "Default pipeline, $r only" "" bench/default/"$r"-rep*
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the variance tables
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-variance
+          path: variance-*.csv
+          if-no-files-found: ignore
