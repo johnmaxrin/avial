@@ -70,6 +70,16 @@ inline int64_t chooseParallelDim(linalg::LinalgOp op) {
   return d;
 }
 
+// Whether the op's body reads none of its outputs and touches no memory, so
+// that what it writes depends only on its inputs.
+inline bool bodyIgnoresOutputsAndIsPure(linalg::LinalgOp op) {
+  Block *body = op.getBlock();
+  return llvm::all_of(body->getArguments().drop_front(op.getNumDpsInputs()),
+                      [](BlockArgument arg) { return arg.use_empty(); }) &&
+         llvm::all_of(body->without_terminator(),
+                      [](Operation &o) { return isMemoryEffectFree(&o); });
+}
+
 // Pure initializers are not turned into tasks; they later run on every rank as
 // non-task ops. That is fill, or an input-less map/generic whose body ignores
 // its outs and touches no memory.
@@ -78,11 +88,7 @@ inline bool isPureInitLinalgOp(linalg::LinalgOp op) {
     return true;
   if (op.getNumDpsInputs() != 0 || !isa<linalg::MapOp, linalg::GenericOp>(op))
     return false;
-  Block *body = op.getBlock();
-  return llvm::all_of(body->getArguments().drop_front(op.getNumDpsInputs()),
-                      [](BlockArgument arg) { return arg.use_empty(); }) &&
-         llvm::all_of(body->without_terminator(),
-                      [](Operation &o) { return isMemoryEffectFree(&o); });
+  return bodyIgnoresOutputsAndIsPure(op);
 }
 
 // Ops that read only constant globals (through views) are not turned into
@@ -111,11 +117,13 @@ inline bool isConstantInputLinalgOp(linalg::LinalgOp op) {
         !base.getDefiningOp<memref::AllocaOp>())
       return false;
   }
-  Block *body = op.getBlock();
-  return llvm::all_of(body->getArguments().drop_front(op.getNumDpsInputs()),
-                      [](BlockArgument arg) { return arg.use_empty(); }) &&
-         llvm::all_of(body->without_terminator(),
-                      [](Operation &o) { return isMemoryEffectFree(&o); });
+  return bodyIgnoresOutputsAndIsPure(op);
+}
+
+// Whether convert-linalg-to-dhir turns the op into tasks; the others run on
+// every rank as non-task ops.
+inline bool becomesLinalgTasks(linalg::LinalgOp op) {
+  return !isPureInitLinalgOp(op) && !isConstantInputLinalgOp(op);
 }
 
 inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
