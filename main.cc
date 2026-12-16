@@ -12,7 +12,7 @@
 //
 //   dhir-opt <input> <config.json> [--affine-to-dhir] [--linalg-to-dhir]
 //            [--std-to-dhir] [--lower-replicate] [--lower-converge]
-//            [--dhir-to-mpi] [--lower-to-llvm] [--skip-mpi-init]
+//            [--dhir-to-mpi] [--lower-to-llvm] [--emit-mpi-init]
 //            [--allow-gpu-nodes] [--mpi-impl=openmpi|mpich]
 //
 // Its stage flags select stages of dhir-pipeline, which always run in the order
@@ -86,8 +86,9 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
                      "memory")};
   Option<bool> emitMpiInit{
       *this, "emit-mpi-init",
-      llvm::cl::desc("Emit MPI_Init inside lowered schedule functions"),
-      llvm::cl::init(true)};
+      llvm::cl::desc("Emit MPI_Init inside lowered schedule functions (by "
+                     "default the caller initializes MPI)"),
+      llvm::cl::init(false)};
 };
 
 /// Passes that lower the remaining MPI, OpenMP, GPU and standard dialects to
@@ -323,9 +324,15 @@ llvm::cl::opt<bool>
     lowerToLlvm("lower-to-llvm",
                 llvm::cl::desc("Lower everything to the LLVM dialect"),
                 llvm::cl::cat(legacyCategory));
+llvm::cl::opt<bool> emitMpiInit(
+    "emit-mpi-init",
+    llvm::cl::desc("Emit MPI_Init inside lowered schedule functions (by "
+                   "default the caller initializes MPI)"),
+    llvm::cl::cat(legacyCategory));
 llvm::cl::opt<bool> skipMpiInit(
     "skip-mpi-init",
-    llvm::cl::desc("Skip emitting MPI_Init inside lowered schedule functions"),
+    llvm::cl::desc("Do not emit MPI_Init inside lowered schedule functions "
+                   "(the default; kept for existing command lines)"),
     llvm::cl::cat(legacyCategory));
 llvm::cl::opt<bool> allowGpuNodes(
     "allow-gpu-nodes",
@@ -346,8 +353,8 @@ llvm::cl::opt<bool> debugDepGraph(
 
 bool anyLegacyStageFlag() {
   return affineToDhir || linalgToDhir || stdToDhir || lowerReplicate ||
-         lowerConverge || dhirToMpi || lowerToLlvm || skipMpiInit ||
-         allowGpuNodes || !mpiImpl.empty();
+         lowerConverge || dhirToMpi || lowerToLlvm || emitMpiInit ||
+         skipMpiInit || allowGpuNodes || !mpiImpl.empty();
 }
 
 /// The pipeline for the original interface: attach the topology, then the
@@ -367,7 +374,7 @@ void buildLegacyPipeline(OpPassManager &pm, StringRef config) {
   options.dhirToMpi = dhirToMpi;
   options.lowerToLlvm = lowerToLlvm;
   options.allowGpuNodes = allowGpuNodes;
-  options.emitMpiInit = !skipMpiInit;
+  options.emitMpiInit = emitMpiInit;
   buildDhirPipeline(pm, options);
 }
 
@@ -437,6 +444,11 @@ int main(int argc, char **argv) {
     if (!legacyMode) {
       llvm::errs() << "error: stage flags need a cluster config: dhir-opt "
                       "<input> <config.json> [stage flags]\n";
+      return EXIT_FAILURE;
+    }
+    if (emitMpiInit && skipMpiInit) {
+      llvm::errs() << "error: --emit-mpi-init and --skip-mpi-init cannot be "
+                      "combined\n";
       return EXIT_FAILURE;
     }
     if (!mpiImpl.empty() && failed(dhir::parseMpiImplementation(mpiImpl))) {

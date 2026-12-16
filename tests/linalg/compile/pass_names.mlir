@@ -6,7 +6,7 @@
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline="affine-to-dhir std-to-dhir lower-replicate lower-converge" -o %t.pipeline.mlir
 // RUN: diff %t.passes.mlir %t.pipeline.mlir
 
-// RUN: %dhir_opt %t.passes.mlir --dhir-pipeline=dhir-to-mpi -o %t.mpi.mlir
+// RUN: %dhir_opt %t.passes.mlir --dhir-pipeline="dhir-to-mpi emit-mpi-init=true" -o %t.mpi.mlir
 // RUN: %dhir_opt %t.mpi.mlir --dhir-convert-mpi-to-llvm 2>%t.tompi.stderr | FileCheck %s --check-prefix=TOMPI
 // RUN: FileCheck %s --check-prefix=WARN --input-file=%t.tompi.stderr --implicit-check-not="see current operation"
 // RUN: %dhir_opt %t.mpi.mlir --dhir-lower-to-llvm 2>%t.llvm.stderr | FileCheck %s --check-prefix=LLVM
