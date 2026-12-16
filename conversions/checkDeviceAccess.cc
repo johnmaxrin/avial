@@ -57,6 +57,23 @@ struct CheckDeviceAccessPass
         }
       }
     });
+
+    // The other direction: a kernel must only get device memory.
+    getOperation().walk([&](gpu::LaunchFuncOp launch) {
+      for (auto [i, operand] : llvm::enumerate(launch.getKernelOperands())) {
+        if (!isa<BaseMemRefType>(operand.getType()))
+          continue;
+        Value base = operand;
+        while (auto view = base.getDefiningOp<ViewLikeOpInterface>())
+          base = view.getViewSource();
+        if (base.getDefiningOp<gpu::AllocOp>())
+          continue;
+        launch.emitError() << "kernel operand #" << i
+                           << " is not device memory (from gpu.alloc): the "
+                              "kernel would read host memory";
+        sawError = true;
+      }
+    });
     if (sawError)
       signalPassFailure();
   }

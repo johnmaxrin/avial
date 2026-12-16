@@ -159,7 +159,9 @@ def CheckDeviceAccessPass
     gpu.modules). Its uses there must be gpu.memcpy, gpu.memset, gpu.dealloc,
     gpu.launch_func operands or memref.dim; any other op (a load, a store, a
     copy, a linalg op, a call or return the buffer escapes through) would
-    make the host access device memory, and is an error. Run it after
+    make the host access device memory, and is an error. Conversely, every
+    memref operand of a gpu.launch_func must be such a buffer or a view of
+    one, or the kernel would access host memory. Run it after
     gpu-kernel-outlining.
   }];
 }
