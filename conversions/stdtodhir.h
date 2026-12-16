@@ -148,18 +148,27 @@ struct ConvertStdToDhirPass
                   .wasInterrupted();
     };
 
-    // dhir.schedule has no results, so the values a function returns would be
-    // silently lost. Declarations are left as they are.
-    WalkResult returnsValues = module.walk([&](func::FuncOp func) {
-      if (func.isDeclaration() || func.getNumResults() == 0 || isHelper(func))
+    // dhir.schedule has no results and a single block, so the values a
+    // function returns, or its blocks after the first, would be silently lost.
+    // Declarations and helpers are left as they are.
+    WalkResult unsupported = module.walk([&](func::FuncOp func) {
+      if (func.isDeclaration())
         return WalkResult::advance();
-      mlir::emitError(func.getLoc())
-          << "std-to-dhir cannot convert '" << func.getName()
-          << "', which returns values; return them through memref arguments "
-             "instead (for tensors, bufferize with dhir-bufferize)";
+      bool returnsValues = func.getNumResults() != 0;
+      if ((!returnsValues && func.getBody().hasOneBlock()) || isHelper(func))
+        return WalkResult::advance();
+      InFlightDiagnostic diag = mlir::emitError(func.getLoc())
+                                << "std-to-dhir cannot convert '"
+                                << func.getName() << "', which ";
+      if (returnsValues)
+        diag << "returns values; return them through memref arguments "
+                "instead (for tensors, bufferize with dhir-bufferize)";
+      else
+        diag << "has " << func.getBody().getBlocks().size()
+             << " blocks; dhir.schedule holds a single block";
       return WalkResult::interrupt();
     });
-    if (returnsValues.wasInterrupted())
+    if (unsupported.wasInterrupted())
       return signalPassFailure();
 
     ConversionTarget target(getContext());
