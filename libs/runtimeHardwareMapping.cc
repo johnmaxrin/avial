@@ -63,25 +63,42 @@ struct TopologyKey {
     std::string nodeId, cpuArch;
     int gpuCount;
     uint32_t costBits; // compared bitwise, so that even a NaN cost matches
-    bool operator==(const Node &o) const {
-      return nodeId == o.nodeId && cpuArch == o.cpuArch &&
-             gpuCount == o.gpuCount && costBits == o.costBits;
-    }
   };
   std::vector<Node> nodes;
-  bool operator==(const TopologyKey &o) const { return nodes == o.nodes; }
 };
+
+static uint32_t costBits(const RuntimeNode &node) {
+  uint32_t bits;
+  static_assert(sizeof bits == sizeof node.cost, "float is 32 bits");
+  memcpy(&bits, &node.cost, sizeof bits);
+  return bits;
+}
 
 static TopologyKey keyOf(const RuntimeTopology *topology) {
   TopologyKey key;
+  key.nodes.reserve(topology->numNodes);
   for (int n = 0; n < topology->numNodes; n++) {
     const RuntimeNode &node = topology->nodes[n];
-    uint32_t bits;
-    static_assert(sizeof bits == sizeof node.cost, "float is 32 bits");
-    memcpy(&bits, &node.cost, sizeof bits);
-    key.nodes.push_back({node.nodeId, node.cpuArch, node.gpuCount, bits});
+    key.nodes.push_back(
+        {node.nodeId, node.cpuArch, node.gpuCount, costBits(node)});
   }
   return key;
+}
+
+// Whether `topology` has the contents `key` was made from. It is checked on
+// every generated call, so it compares in place rather than building a key.
+static bool sameContents(const TopologyKey &key,
+                         const RuntimeTopology *topology) {
+  if (key.nodes.size() != (size_t)topology->numNodes)
+    return false;
+  for (int n = 0; n < topology->numNodes; n++) {
+    const RuntimeNode &node = topology->nodes[n];
+    const TopologyKey::Node &k = key.nodes[n];
+    if (k.gpuCount != node.gpuCount || k.costBits != costBits(node) ||
+        k.nodeId != node.nodeId || k.cpuArch != node.cpuArch)
+      return false;
+  }
+  return true;
 }
 
 struct RankMaps {
@@ -153,15 +170,14 @@ static void computeRankNodeMaps(const RuntimeTopology *topology,
 // program sees alike, never on addresses or timing.
 extern "C" void buildRankNodeMaps(const RuntimeTopology *topology,
                                   int *rankToNodeMap, int *nodeToRankMap) {
-  TopologyKey key = keyOf(topology);
   int found = -1;
   for (size_t i = 0; i < cachedMaps.size() && found < 0; i++)
-    if (cachedMaps[i].key == key)
+    if (sameContents(cachedMaps[i].key, topology))
       found = (int)i;
   if (found < 0) {
     RankMaps m;
     computeRankNodeMaps(topology, m.rankToNode, m.nodeToRank);
-    m.key = std::move(key);
+    m.key = keyOf(topology);
     cachedMaps.push_back(std::move(m));
     found = (int)cachedMaps.size() - 1;
   }
@@ -176,7 +192,8 @@ extern "C" void buildRankNodeMaps(const RuntimeTopology *topology,
 
 // For the profiler (libs/dhirProfile.c): the node `rank` runs on in the maps
 // served last, as an index into the topology's nodes, with its id and GPU
-// count; -1 if no maps were built yet or `rank` is out of range.
+// count; -1 if no maps were built yet or `rank` is out of range. *nodeId points
+// into the cache: it is valid until the next buildRankNodeMaps call.
 extern "C" int dhir_runtime_rank_node(int rank, const char **nodeId,
                                       int *gpuCount) {
   if (lastMaps < 0)
