@@ -1,0 +1,58 @@
+// REQUIRES: tier0
+// DHIR-CATEGORY: cli-dlti
+// convert-dhir-to-mpi finds a task's GPUs by the "gpu_count" key, whatever the
+// order of its target's entries: only the GPU node's task stages its output in
+// GPU memory. Neither spec has "gpu_count" fifth; the fifth entry is an
+// integer, positive in the CPU node's spec and zero in the GPU node's.
+// RUN: %dhir_opt %s --convert-std-to-dhir --convert-dhir-to-mpi | FileCheck %s
+
+#cpu_node = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "cores" = 4 : i32, "gpu_count" = 0 : i32>
+#gpu_node = #dlti.target_device_spec<"gpu_count" = 1 : i32, "node_id" = "node1", "arch" = "x86_64", "cost" = 1.0 : f32, "cores" = 0 : i32, "gpu_arch" = ["sm_61"]>
+
+// CHECK-LABEL: func.func @two_nodes(
+// CHECK-DAG:     %[[S0:.*]] = memref.subview %arg0[0] [2] [1]
+// CHECK-DAG:     %[[S1:.*]] = memref.subview %arg0[2] [2] [1]
+// The CPU node's task writes its rows directly.
+// CHECK:         scf.if
+// CHECK-NOT:       gpu.alloc
+// CHECK:           memref.store {{.*}}, %[[S0]]
+// CHECK-NOT:       gpu.
+// CHECK:         }
+// The GPU node's task writes them through host and device buffers.
+// CHECK:         scf.if
+// CHECK-NEXT:      %[[HOST:.*]] = memref.alloc() : memref<2xf32>
+// CHECK-NEXT:      memref.copy %[[S1]], %[[HOST]]
+// CHECK-NEXT:      %[[DEV:.*]] = gpu.alloc () : memref<2xf32>
+// CHECK-NEXT:      gpu.memcpy %[[DEV]], %[[HOST]]
+// CHECK:           memref.store {{.*}}, %[[DEV]]
+// CHECK:           gpu.memcpy %[[HOST]], %[[DEV]]
+// CHECK-NEXT:      memref.copy %[[HOST]], %[[S1]]
+// CHECK-NEXT:      gpu.dealloc %[[DEV]]
+// CHECK-NEXT:      memref.dealloc %[[HOST]]
+// CHECK-NEXT:    }
+// CHECK-NEXT:    mpi.barrier
+module attributes {dhir.target_devices = [#cpu_node, #gpu_node]} {
+  func.func @two_nodes(%o: memref<4xf32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %one = arith.constant 1.0 : f32
+    %s0 = memref.subview %o[0] [2] [1] : memref<4xf32> to memref<2xf32, strided<[1]>>
+    %t0 = "dhir.task"(%s0, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 0, 2>, target = #cpu_node}> ({
+    ^bb0(%a: memref<2xf32, strided<[1]>>):
+      scf.for %i = %c0 to %c2 step %c1 {
+        memref.store %one, %s0[%i] : memref<2xf32, strided<[1]>>
+      }
+      "dhir.yield"() : () -> ()
+    }) {name = "0", needBroadcast = false, partitioned = true, repId = 1 : i64} : (memref<2xf32, strided<[1]>>, memref<4xf32>) -> !dhir.taskref
+    %s1 = memref.subview %o[2] [2] [1] : memref<4xf32> to memref<2xf32, strided<[1], offset: 2>>
+    %t1 = "dhir.task"(%s1, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 2, 4>, target = #gpu_node}> ({
+    ^bb0(%a: memref<2xf32, strided<[1], offset: 2>>):
+      scf.for %i = %c0 to %c2 step %c1 {
+        memref.store %one, %s1[%i] : memref<2xf32, strided<[1], offset: 2>>
+      }
+      "dhir.yield"() : () -> ()
+    }) {name = "1", needBroadcast = false, partitioned = true, repId = 1 : i64} : (memref<2xf32, strided<[1], offset: 2>>, memref<4xf32>) -> !dhir.taskref
+    return
+  }
+}
