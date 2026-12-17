@@ -1,0 +1,6 @@
+# REQUIRES: tier5, mpi
+# DHIR-CATEGORY: many ranks (ResNet-18, 32 x 3 x 224 x 224, on 16 CPU ranks with 2 rows each).
+# On CPU nodes whatever DHIR_CONFIG_KIND is.
+# RUN: %python %frontends/torch/export.py --model resnet18_224_b32 --out %model_cache/resnet18_224_b32
+# RUN: %python %frontends/common/emit_driver.py %model_cache/resnet18_224_b32/resnet18_224_b32.mlir --function resnet18_224_b32 -o %t.driver.c
+# RUN: env "DHIR_KERNEL_OPT=%tier5_kernel_opt" OMP_NUM_THREADS=1 %run_mpi %model_cache/resnet18_224_b32/resnet18_224_b32.mlir --driver %t.driver.c --np 16 --config %configs/system_config_16_cpu.json -- %model_cache/resnet18_224_b32/resnet18_224_b32

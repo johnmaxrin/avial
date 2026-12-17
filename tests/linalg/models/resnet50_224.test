@@ -1,0 +1,5 @@
+# REQUIRES: tier5, mpi, libdevice || config-kind-cpu
+# DHIR-CATEGORY: real-size model (ResNet-50, 8 x 3 x 224 x 224, 25.6 M parameters).
+# RUN: %python %frontends/torch/export.py --model resnet50_224 --out %model_cache/resnet50_224
+# RUN: %python %frontends/common/emit_driver.py %model_cache/resnet50_224/resnet50_224.mlir --function resnet50_224 -o %t.driver.c
+# RUN: env "DHIR_KERNEL_OPT=%tier5_kernel_opt" %run_mpi %model_cache/resnet50_224/resnet50_224.mlir --driver %t.driver.c --np 4 -- %model_cache/resnet50_224/resnet50_224
