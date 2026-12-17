@@ -110,6 +110,14 @@ lower-to-llvm, clang, run, compare (wrong numbers), mock GPU.
 
 | Model | Frontend | Failing stage | Op / pattern | Diagnostic | Test |
 |-------|----------|---------------|--------------|------------|------|
+| `lraspp_mbv3` | torch | compare | `linalg.generic` whose body reads a computed tensor with `tensor.extract` (bilinear upsampling) | max abs diff 1.3 (wrong numbers) | `models/lraspp_mbv3.test` |
+| `deeplabv3_mbv3` | torch | compare | the same (bilinear upsampling of a computed tensor) | max abs diff 1.8 (wrong numbers) | `models/deeplabv3_mbv3.test` |
+
+The wrong numbers have one cause. A buffer that an op reads only inside its body is not an operand of its task, so the
+task graph has no edge from the tasks that write the buffer, and the reader may be scheduled before them: in
+GroupNorm's lowered module it is. It happens with one rank too. Lowered with upstream MLIR's passes, the same exports
+agree with PyTorch. The smallest reproducer is a 1 x 1 convolution followed by
+`nn.functional.interpolate(x, scale_factor=2)`; interpolating the model's input instead is right.
 
 ## Tier-4 timings
 
@@ -125,3 +133,5 @@ export, compile and run.
 | `mobilenet_v3_small` | torchvision | 2.54 M | 21 | 6.8 | 48 | 3.5 | 8.9e-08 | 1.5 GB |
 | `efficientnet_b0` | torchvision | 5.29 M | 43 | 9.6 | 91 | 16.7 | 8.3e-07 | 2.2 GB |
 | `regnet_x_400mf` | torchvision | 5.50 M | 45 | 9.9 | 99 | 14.3 | 2.3e-05 | 2.6 GB |
+| `lraspp_mbv3` | torchvision | 3.22 M | 26 | 7.5 | 86 | 5.3 | 1.3e+00 (XFAIL) | 2.6 GB |
+| `deeplabv3_mbv3` | torchvision | 11.02 M | 89 | 11.2 | 136 | 23.9 | 1.8e+00 (XFAIL) | 3.1 GB |

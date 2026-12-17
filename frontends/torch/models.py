@@ -113,6 +113,17 @@ def settle_batchnorm(model, *shape):
     return model
 
 
+class SegmentationOut(nn.Module):
+    """A torchvision segmentation model, which returns a dict, reduced to its "out" entry."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x):
+        return self.model(x)["out"]
+
+
 def resnet18_224():
     """torchvision resnet18(weights=None) at its real input size: plain strided and padded convolutions,
     BatchNorm, max and average pooling, residual additions. tier 3's resnet18 has 64 x 64 inputs.
@@ -165,6 +176,32 @@ def regnet_x_400mf():
     return settle_batchnorm(torchvision.models.regnet_x_400mf(weights=None), *shape), (torch.randn(shape),)
 
 
+def lraspp_mbv3():
+    """torchvision lraspp_mobilenet_v3_large(weights=None, num_classes=8), a segmentation model: dilated
+    depthwise convolutions, two branches of different resolution, bilinear upsampling, an output per pixel.
+    weights_backbone=None matters: the default downloads weights.
+    Input 6 x 3 x 128 x 128, output 6 x 8 x 128 x 128; 3.22 M parameters, 0.75 G multiply-adds per batch."""
+    from torchvision.models import segmentation
+
+    shape = (6, 3, 128, 128)
+    model = segmentation.lraspp_mobilenet_v3_large(weights=None, weights_backbone=None, num_classes=8)
+    return SegmentationOut(settle_batchnorm(model, *shape)), (torch.randn(shape),)
+
+
+def deeplabv3_mbv3():
+    """torchvision deeplabv3_mobilenet_v3_large(weights=None, num_classes=8, aux_loss=False), a segmentation
+    model: atrous spatial pyramid pooling (parallel convolutions with dilations 12, 24 and 36, and a global
+    pooling branch upsampled from 1 x 1), concatenated over channels; bilinear upsampling.
+    weights_backbone=None as in lraspp_mbv3.
+    Input 6 x 3 x 128 x 128, output 6 x 8 x 128 x 128; 11.02 M parameters, 3.69 G multiply-adds per batch."""
+    from torchvision.models import segmentation
+
+    shape = (6, 3, 128, 128)
+    model = segmentation.deeplabv3_mobilenet_v3_large(weights=None, weights_backbone=None, num_classes=8,
+                                                      aux_loss=False)
+    return SegmentationOut(settle_batchnorm(model, *shape)), (torch.randn(shape),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
@@ -176,6 +213,8 @@ MODELS = {
     "mobilenet_v3_small": mobilenet_v3_small,
     "efficientnet_b0": efficientnet_b0,
     "regnet_x_400mf": regnet_x_400mf,
+    "lraspp_mbv3": lraspp_mbv3,
+    "deeplabv3_mbv3": deeplabv3_mbv3,
 }
 
 
