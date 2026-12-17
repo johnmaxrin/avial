@@ -13,7 +13,7 @@
 //   dhir-opt <input> <config.json> [--affine-to-dhir] [--linalg-to-dhir]
 //            [--std-to-dhir] [--lower-replicate] [--lower-converge]
 //            [--dhir-to-mpi] [--lower-to-llvm] [--emit-mpi-init]
-//            [--allow-gpu-nodes] [--task-parallel-loops[=false]]
+//            [--task-parallel-loops[=false]]
 //            [--mpi-impl=openmpi|mpich] [--gpu-binary-format=isa|bin|fatbin]
 //
 // Its stage flags select stages of dhir-pipeline, which always run in the order
@@ -116,10 +116,6 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
   Option<bool> lowerToLlvm{
       *this, "lower-to-llvm",
       llvm::cl::desc("Lower everything to the LLVM dialect")};
-  Option<bool> allowGpuNodes{
-      *this, "allow-gpu-nodes",
-      llvm::cl::desc("Experimental, for IR tests only: let linalg-to-dhir "
-                     "accept GPU nodes, whose tasks are untested")};
   Option<bool> emitMpiInit{
       *this, "emit-mpi-init",
       llvm::cl::desc("Emit MPI_Init inside lowered schedule functions (by "
@@ -260,9 +256,7 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
   }
 
   if (options.linalgToDhir) {
-    dhir::ConvertLinalgToDhirPassOptions linalgOptions;
-    linalgOptions.allowGpuNodes = options.allowGpuNodes;
-    pm.addPass(dhir::createConvertLinalgToDhirPass(linalgOptions));
+    pm.addPass(dhir::createConvertLinalgToDhirPass());
     if (options.taskParallelLoops)
       pm.addPass(dhir::createParallelizeTasksPass());
     pm.addPass(createConvertLinalgToLoopsPass());
@@ -385,11 +379,6 @@ llvm::cl::opt<bool> skipMpiInit(
     llvm::cl::desc("Do not emit MPI_Init inside lowered schedule functions "
                    "(the default; kept for existing command lines)"),
     llvm::cl::cat(legacyCategory));
-llvm::cl::opt<bool> allowGpuNodes(
-    "allow-gpu-nodes",
-    llvm::cl::desc("Experimental, for IR tests only: let --linalg-to-dhir "
-                   "accept GPU nodes, whose tasks are untested"),
-    llvm::cl::cat(legacyCategory));
 llvm::cl::opt<bool> taskParallelLoops(
     "task-parallel-loops",
     llvm::cl::desc("With --linalg-to-dhir, lower the linalg ops inside tasks "
@@ -416,7 +405,7 @@ llvm::cl::opt<bool> debugDepGraph(
 bool anyLegacyStageFlag() {
   return affineToDhir || linalgToDhir || stdToDhir || lowerReplicate ||
          lowerConverge || dhirToMpi || lowerToLlvm || emitMpiInit ||
-         skipMpiInit || allowGpuNodes || !mpiImpl.empty() ||
+         skipMpiInit || !mpiImpl.empty() ||
          taskParallelLoops.getNumOccurrences() ||
          gpuBinaryFormat.getNumOccurrences();
 }
@@ -437,7 +426,6 @@ void buildLegacyPipeline(OpPassManager &pm, StringRef config) {
   options.lowerConverge = lowerConverge;
   options.dhirToMpi = dhirToMpi;
   options.lowerToLlvm = lowerToLlvm;
-  options.allowGpuNodes = allowGpuNodes;
   options.emitMpiInit = emitMpiInit;
   options.taskParallelLoops = taskParallelLoops;
   options.gpuBinaryFormat = gpuBinaryFormat;

@@ -4,7 +4,7 @@
 // constant table, as torch-mlir's embedding lookup does) gets a device copy of
 // it, like its inputs: the kernel cannot read host memory.
 
-// RUN: %dhir_opt %s %config_1_gpu --linalg-to-dhir --allow-gpu-nodes --std-to-dhir --dhir-to-mpi | FileCheck %s
+// RUN: %dhir_opt %s %config_1_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s
 // CHECK-LABEL: func.func @lookup(
 // CHECK:         %[[TABLE:.*]] = memref.get_global @table : memref<3x2xf32>
 // CHECK:         scf.if

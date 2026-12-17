@@ -61,10 +61,6 @@ elif [[ $gpu == mock ]]; then
   export DHIR_FAKE_GPU_COUNT=${DHIR_FAKE_GPU_COUNT:-1}
   export DHIR_MOCK_GPU_LOG="$DHIR_WORK/mock_gpu.log"
 fi
-if [[ -n $gpu ]]; then
-  # Until the GPU path is on by default, linalg-to-dhir refuses GPU nodes without this.
-  export DHIR_PIPELINE="$DHIR_PIPELINE --allow-gpu-nodes"
-fi
 read -ra mpirun_flags <<< "$DHIR_MPIRUN_FLAGS"
 # What each rank runs: the program, or a wrapper that hides the GPUs from ranks >= --gpu-ranks.
 launch=("$DHIR_WORK/prog")

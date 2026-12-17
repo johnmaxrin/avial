@@ -10,7 +10,7 @@
 // Reductions stay sequential in each thread.
 
 // The launch sizes are constants once canonicalized.
-// RUN: %dhir_opt %s %config_1_gpu --linalg-to-dhir --allow-gpu-nodes --std-to-dhir --dhir-to-mpi | %dhir_opt --canonicalize | FileCheck %s
+// RUN: %dhir_opt %s %config_1_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | %dhir_opt --canonicalize | FileCheck %s
 
 // matmul 7x6 (k = 5 in each thread): 8 x 8 threads, one block.
 // CHECK-LABEL: func.func @matmul(
