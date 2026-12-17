@@ -103,7 +103,8 @@ fi
 
 bash "$here/lower_linalg_to_llvmir.sh" "$mlir" "$DHIR_WORK/kernel.ll"
 "$MPICC" -g -I"$here" -c "$driver" -o "$DHIR_WORK/driver.o"
-"$MPICXX" -g "$DHIR_WORK/driver.o" "$DHIR_WORK/kernel.ll" "${ld_flags[@]}" -o "$DHIR_WORK/prog"
+read -ra kernel_opt <<< "$DHIR_KERNEL_OPT"
+"$MPICXX" -g "${kernel_opt[@]}" "$DHIR_WORK/driver.o" "$DHIR_WORK/kernel.ll" "${ld_flags[@]}" -o "$DHIR_WORK/prog"
 if [[ -n $build_only ]]; then
   cp "$DHIR_WORK/prog" "$build_only"
   exit 0

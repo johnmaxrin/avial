@@ -43,6 +43,9 @@ DHIR_CONFIG=${DHIR_CONFIG:-$TESTS_DIR/configs/system_config_4_cpu.json}
 
 # Link flags for driver + runtime + MLIR memrefCopy runtime support.
 DHIR_LDFLAGS=${DHIR_LDFLAGS:-"-fopenmp -L$BUILD_DIR ${LLVM_LIB_DIR:+-L$LLVM_LIB_DIR} -ldhir_runtime -lmlir_c_runner_utils -lhwloc -lm"}
+# Optimization flags for the kernel, e.g. -O2: build_and_run_mpi.sh passes them to the mpicxx command that compiles
+# kernel.ll and links the program. Empty by default: the kernel is compiled without optimization.
+DHIR_KERNEL_OPT=${DHIR_KERNEL_OPT:-}
 # Added by build_and_run_mpi.sh --gpu: MLIR's CUDA runtime wrappers and the CUDA driver library (set it to where
 # they are, e.g. "-L/opt/mgpu -Wl,-rpath,/opt/mgpu -lmlir_cuda_runtime -L/usr/lib64-nvidia -lcuda").
 DHIR_GPU_LDFLAGS=${DHIR_GPU_LDFLAGS:-"-lmlir_cuda_runtime -lcuda"}
