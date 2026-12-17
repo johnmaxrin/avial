@@ -183,6 +183,12 @@ fi
 echo "built $(ls "$B/bin/dhir-opt") and $(cd "$B" && ls libdhir_*.a | tr '\n' ' ')"
 
 step env "$ROOT/colab_env.sh"
+# The GPU's architecture (compute capability 7.5 is sm_75): the checked-in GPU configs are for the cluster's
+# sm_61 GPUs, and the checks and lit retarget them to this one.
+cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>> "$LOGS/env.log" | head -1 | tr -d ' .' || true)
+[[ $cc =~ ^[0-9]+$ ]] || fail "nvidia-smi does not report the GPU's compute capability (got '$cc')"
+GPU_ARCH=sm_$cc
+echo "GPU architecture: $GPU_ARCH"
 cat > "$ROOT/colab_env.sh" <<ENV
 # Written by tools/colab/setup.sh; sourced by run_gpu_checks.sh.
 export DHIR_COLAB=$ROOT
@@ -191,6 +197,8 @@ export LD_LIBRARY_PATH=/usr/lib/llvm-$LLVM_VER/lib:$MGPU:$libcuda_dir\${LD_LIBRA
 export LLVM_CONFIG=$LLVM_CONFIG
 # The CUDA toolkit: libdevice for math in kernels, ptxas for --gpu-binary-format=bin/fatbin.
 export CUDA_HOME=$CUDA
+# The architecture to compile for: run_gpu_checks.sh and lit retarget the GPU configs to it.
+export DHIR_GPU_ARCH=$GPU_ARCH
 export DHIR_GPU_LDFLAGS="-L$MGPU -Wl,-rpath,$MGPU -lmlir_cuda_runtime -L$libcuda_dir -Wl,-rpath,$libcuda_dir -lcuda"
 # Colab runs as root, in a container; Open MPI 4's shared-memory single copy (CMA) needs ptrace rights there.
 export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
@@ -208,13 +216,15 @@ lstopo-no-graphics -v --whole-io >> "$LOGS/smoke.log" 2>&1 || true
 gpus=$(grep -cE 'id=10de:[0-9a-f]+ class=03' "$LOGS/smoke.log" || true)
 echo "hwloc: $gpus NVIDIA display device(s)"
 [[ $gpus -ge 1 ]] || fail "hwloc finds no NVIDIA display device, so no rank would match a GPU node"
+sed "s/\"sm_[0-9]*\"/\"$DHIR_GPU_ARCH\"/" "$ROOT/avial/tests/configs/system_config_1_gpu.json" \
+  > "$LOGS/smoke_config.json"
 logged "$B/bin/dhir-opt" "$ROOT/avial/tests/linalg/compile/gpu_math_libdevice.mlir" \
-  "$ROOT/avial/tests/configs/system_config_1_gpu.json" --linalg-to-dhir --std-to-dhir \
+  "$LOGS/smoke_config.json" --linalg-to-dhir --std-to-dhir \
   --dhir-to-mpi --lower-to-llvm -o "$LOGS/smoke_kernel.mlir"
 python3 "$ROOT/avial/tests/linalg/compile/Inputs/extract_ptx.py" "$LOGS/smoke_kernel.mlir" act_kernel \
   > "$LOGS/smoke_kernel.ptx"
 if grep -q '__nv_' "$LOGS/smoke_kernel.ptx"; then fail "libdevice was not linked into the PTX"; fi
-logged ptxas -arch=sm_75 "$LOGS/smoke_kernel.ptx" -o /dev/null
-echo "PTX for sm_75 with libdevice linked; ptxas accepts it"
+logged ptxas -arch="$DHIR_GPU_ARCH" "$LOGS/smoke_kernel.ptx" -o /dev/null
+echo "PTX for $DHIR_GPU_ARCH with libdevice linked; ptxas accepts it"
 echo "SETUP OK: now run  bash $ROOT/avial/tools/colab/run_gpu_checks.sh"
 rm -f "$DHIR_SETUP_COPY"

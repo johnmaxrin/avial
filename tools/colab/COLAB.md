@@ -88,6 +88,11 @@ Ubuntu 26.04's Open MPI cannot, these fail and say so); (d) mlp, resnet18 and tr
 configs and on CPU-only configs of 1 and 3 ranks; (e) compute-sanitizer memcheck on `matmul_odd`;
 (f) the profiler tables of the (d) runs, in the paper's column order.
 
+The GPU configs in `tests/configs` are for the cluster's sm_61 GPUs. `setup.sh` reads the Colab GPU's compute
+capability (7.5 on a T4) and sets `DHIR_GPU_ARCH=sm_75` in `colab_env.sh`, so the checks (and lit, run from there)
+compile for the T4; the report header then says "GPU configs retargeted to sm_75". `run_gpu_checks.sh --gpu-arch
+sm_NN` overrides it.
+
 The weights are copied to the GPU on every call: device-resident weights are out of scope. The profiler's GPU
 memcpy column measures what that costs.
 

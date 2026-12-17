@@ -13,8 +13,7 @@
       "gpus": [
         {
           "id": 0,
-          "arch": "sm_75",
-          "model": "Tesla T4"
+          "arch": "sm_61"
         }
       ]
     },

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The GPU checks of the Colab kit; run_gpu_checks.sh sets up the environment and runs this.
 
-  gpu_checks.py --root DIR [--only REGEX] [--iters N] [--mock]
+  gpu_checks.py --root DIR [--only REGEX] [--iters N] [--mock] [--gpu-arch sm_NN]
 
 DIR is setup.sh's directory: DIR/avial (source and build), DIR/models (the exported models). Each program is built
 once (tests/tools/build_and_run_mpi.sh --build-only) and run with mpirun directly, so that the heterogeneous checks
@@ -29,6 +29,7 @@ a GPU call is wrong, or a device buffer is never freed.
 """
 import argparse
 import datetime
+import json
 import os
 import pathlib
 import re
@@ -133,6 +134,22 @@ class Runner:
         self.progs.mkdir(parents=True)
         # Kept work dirs of failed builds land here, so they go into the zip.
         os.environ["DHIR_TEST_OUTPUT"] = str(self.results)
+        self.config_paths = {name: self.configs / file for name, (file, _, _) in CONFIGS.items()}
+        self.retargeted = False
+        if args.gpu_arch:
+            # The GPU configs with every GPU's architecture replaced, where it differs.
+            arch_dir = self.results / f"configs_{args.gpu_arch}"
+            for name, (file, _, _) in CONFIGS.items():
+                cfg = json.loads((self.configs / file).read_text())
+                gpus = [gpu for node in cfg["nodes"].values() for gpu in node.get("gpus", [])]
+                if all(gpu["arch"] == args.gpu_arch for gpu in gpus):
+                    continue
+                for gpu in gpus:
+                    gpu["arch"] = args.gpu_arch
+                arch_dir.mkdir(exist_ok=True)
+                self.config_paths[name] = arch_dir / file
+                self.config_paths[name].write_text(json.dumps(cfg, indent=2))
+                self.retargeted = True
 
     def selected(self, name):
         return not self.args.only or re.search(self.args.only, name)
@@ -146,10 +163,10 @@ class Runner:
 
     def build(self, check, mlir, driver, cfg, profile=False, pipeline_extra=""):
         """Builds a program for config cfg; returns its path, or None (check updated) on failure."""
-        file, ranks, kind = CONFIGS[cfg]
+        _, ranks, kind = CONFIGS[cfg]
         prog = self.progs / check.name.replace("/", "_")
         cmd = ["bash", str(self.build_script), str(mlir), "--driver", str(driver), "--np", str(ranks),
-               "--config", str(self.configs / file), "--build-only", str(prog)]
+               "--config", str(self.config_paths[cfg]), "--build-only", str(prog)]
         if kind != "cpu":
             cmd.append("--mock-gpu" if self.args.mock else "--gpu")
         if profile:
@@ -362,7 +379,8 @@ class Runner:
             mpi_line += " (CANNOT LAUNCH MPMD)"
         return [
             f"DHIR GPU report {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC"
-            + ("  (MOCK GPU RUNTIME: kernels did not run)" if self.args.mock else ""),
+            + ("  (MOCK GPU RUNTIME: kernels did not run)" if self.args.mock else "")
+            + (f"  (GPU configs retargeted to {self.args.gpu_arch})" if self.retargeted else ""),
             f"bundle: {info.get('commit', '?')} on {info.get('branch', '?')} ({info.get('subject', '')})",
             f"GPU: {gpu}; CUDA toolkit {cuda.group(1) if cuda else '?'}",
             f"LLVM {llvm}; {mpi_line}; {os.cpu_count()} CPUs",
@@ -421,10 +439,15 @@ def main():
     ap.add_argument("--only", help="run only the checks whose name matches this regex (e.g. '^a/' or 'mlp')")
     ap.add_argument("--iters", type=int, default=5, help="timed calls per model run (default 5)")
     ap.add_argument("--mock", action="store_true", help="link the mock GPU runtime (testing the kit)")
+    ap.add_argument("--gpu-arch", default=os.environ.get("DHIR_GPU_ARCH"),
+                    help="compile for this architecture (e.g. sm_75 for a T4) instead of the GPU configs' own (sm_61, "
+                         "the cluster's); default $DHIR_GPU_ARCH, which setup.sh sets to the Colab GPU's")
     ap.add_argument("--build-timeout", type=int, default=1800)
     ap.add_argument("--run-timeout", type=int, default=900)
     ap.add_argument("--sanitizer-timeout", type=int, default=900)
     args = ap.parse_args()
+    if args.gpu_arch and not re.fullmatch(r"sm_\d+", args.gpu_arch):
+        ap.error(f"--gpu-arch must be an NVIDIA architecture such as sm_61, not {args.gpu_arch!r}")
     runner = Runner(args)
     try:
         runner.run_all()
