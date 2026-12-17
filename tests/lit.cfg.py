@@ -1,7 +1,9 @@
 # lit config for the DHIR test suite.
 #   lit -sv tests                    # tiers 0,1,2 (default)
 #   lit -sv tests -Dtiers=0,1,2,3    # what CI runs per PR
-# Tiers 2-3 export from PyTorch; pip deps are in tests/linalg/requirements.txt.
+#   lit -sv tests -Dtiers=4          # many kinds of model at moderate size (linalg-heavy-tests.yml)
+#   lit -sv tests -Dtiers=5          # real-size models and real-GPU runs, started by hand
+# Tiers 2-5 export from PyTorch; pip deps are in tests/linalg/requirements.txt (tiers 4-5: requirements-heavy.txt).
 # Tests may carry a `DHIR-CATEGORY: <tag>` comment; it is informational only (nothing reads it).
 import json, os, re, shutil, subprocess, sys
 import lit.formats
@@ -21,10 +23,34 @@ config.excludes = ["polybench", "dhir", "mixed", "manual", "configs", "tools", "
 # A bad value would mark every test UNSUPPORTED and still pass, so reject it.
 tiers_param = lit_config.params.get("tiers", "0,1,2")
 tiers = [t.strip() for t in tiers_param.split(",") if t.strip()]
-if not tiers or any(t not in ("0", "1", "2", "3") for t in tiers):
-    lit_config.fatal(f"bad tiers={tiers_param!r}: expected a comma-separated subset of 0,1,2,3")
+if not tiers or any(t not in ("0", "1", "2", "3", "4", "5") for t in tiers):
+    lit_config.fatal(f"bad tiers={tiers_param!r}: expected a comma-separated subset of 0,1,2,3,4,5")
 for t in tiers:
     config.available_features.add("tier" + t)
+
+
+def tests_to_leave_out():
+    """File names of the tests that belong only to tiers this run leaves out, rather than reports as UNSUPPORTED:
+    tiers 4 and 5 unless selected, so that a run of tiers 0-3 finds the same tests as before they existed
+    (gpu-mock-tests.yml accepts no unsupported test), and tiers 0-3 when only heavier ones are selected."""
+    left_out = {"4", "5"} - set(tiers)
+    if not set(tiers) & {"0", "1", "2", "3"}:
+        left_out |= {"0", "1", "2", "3"}
+    out, kept = set(), set()
+    for root, dirs, files in os.walk(config.test_source_root):
+        dirs[:] = [d for d in dirs if d not in config.excludes]
+        for name in files:
+            if not name.endswith(tuple(config.suffixes)):
+                continue
+            with open(os.path.join(root, name), errors="replace") as f:
+                test_tiers = set(re.findall(r"\btier(\d)\b", "".join(l for l in f if "REQUIRES:" in l)))
+            (out if test_tiers and test_tiers <= left_out else kept).add(name)
+    if out & kept:  # lit excludes by file name, whatever the directory
+        lit_config.fatal(f"tests of different tiers share a file name: {', '.join(sorted(out & kept))}")
+    return sorted(out)
+
+
+config.excludes += tests_to_leave_out()
 tools = os.path.join(config.test_source_root, "tools")
 
 # Runtime tests need mpirun and must lower for its ABI. DHIR_MPI_IMPL overrides the detection; tests get the
@@ -41,7 +67,7 @@ if mpi_impl and mpi_impl not in ("openmpi", "mpich"):
 if mpi_impl and shutil.which(mpirun):
     config.available_features.update(["mpi", mpi_impl])
 elif tiers != ["0"]:
-    lit_config.warning("no usable mpirun: runtime tests (tiers 1-3) will be UNSUPPORTED")
+    lit_config.warning("no usable mpirun: runtime tests (tiers 1-5) will be UNSUPPORTED")
 
 if os.environ.get("CI"):
     if "mpi" not in config.available_features:
@@ -161,9 +187,9 @@ venv_python = os.path.join(repo, ".venv-linalg-tests", "bin", "python3")
 python_exe = os.environ.get("DHIR_PYTHON") or (
     venv_python if os.access(venv_python, os.X_OK) else sys.executable
 )
-# The ONNX frontend (tiers 2-3) needs onnx and onnxscript (tests/linalg/requirements.txt). Only probe
+# The ONNX frontend (tiers 2-5) needs onnx and onnxscript (tests/linalg/requirements.txt). Only probe
 # when those tiers run: the import takes a while, and a bad DHIR_PYTHON must not stop tier 0.
-if "2" in tiers or "3" in tiers:
+if set(tiers) & {"2", "3", "4", "5"}:
     try:
         have_onnx = subprocess.run([python_exe, "-c", "import onnx, onnxscript"],
                                    capture_output=True, timeout=120).returncode == 0

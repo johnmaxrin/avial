@@ -12,8 +12,13 @@ under `mpirun -np 4`. Compile-only tests run just the dhir-opt passes they check
 | 1 | `handwritten/` | One lowering feature per kernel (odd sizes, idle ranks, cost weights, broadcast, views, padding, …), checked numerically against a C reference. |
 | 2 | `generated/blocks/`, `handwritten/matmul_relu` | Small composed blocks. `mlp` is exported from PyTorch into the lit output dir on every run; `conformance.test` runs it again through `frontends/common/conformance.py`, at 8 ranks. |
 | 3 | `models/` | Whole models: PyTorch → torch-mlir → DHIR → executable (ResNet-18, batch 5; a transformer block, batch 2 x 16 tokens). |
+| 4 | `models/`, `models/matrix/` | Many kinds of model at moderate size, each for the ML lowering paths it adds, and a batch-by-rank matrix. What the compiler cannot do yet is kept as `XFAIL` ("Known limits" below). `.github/workflows/linalg-heavy-tests.yml` runs it, apart from tiers 0-3. |
+| 5 | `models/` | Real-size models and real-GPU runs. Started by hand only (that workflow's `workflow_dispatch`). No tests yet. |
 
 Tiers are lit features (`// REQUIRES: tierN`), so a test's directory is about where it came from, not its tier.
+Tests of tiers 4 and 5 are left out of a run that does not select their tier, not reported as unsupported; so are
+tests of tiers 0-3 when only tier 4 or 5 is selected. lit leaves tests out by file name, so a file name must not be
+used in two tiers (lit stops with an error if it is).
 
 ## Running
 
@@ -25,6 +30,17 @@ lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 
 Tiers 2 and 3 need torch, torchvision and torch-mlir from `requirements.txt`; tiers 0 and 1 only need `lit`.
 
+The heavier tiers are selected on their own, and need `requirements-heavy.txt`:
+
+```sh
+.venv-linalg-tests/bin/pip install -r tests/linalg/requirements-heavy.txt
+lit -sv tests -Dtiers=4 -j2 --timeout=900 --time-tests    # what linalg-heavy-tests.yml runs
+lit -sv tests -Dtiers=5 --filter NAME                     # by hand
+```
+
+`-j2` because every test runs 4 ranks (up to 8 in `models/matrix/`) of `OMP_NUM_THREADS` threads each. A tier-4 test
+may take 6 minutes and 4 GB on 4 CPUs; anything bigger belongs to tier 5.
+
 The tests need `FileCheck`; the runtime tests also need `mpirun`, `mpicc`/`mpicxx`, clang, hwloc,
 `mlir-translate` and `libmlir_c_runner_utils`. Open MPI and MPICH (or an MPICH-ABI derivative) both work: lit
 detects which one `mpirun` belongs to (`tools/mpi_impl.sh`) and lowers for it. Build `dhir_runtime` against the
@@ -34,9 +50,9 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_BUILD_DIR`: build tree holding `bin/dhir-opt` and `libdhir_runtime.a` (default `build/`).
 - `DHIR_TEST_OUTPUT`: lit output dir (default `build/lit_output`). Each run's work dir goes under `work/`, and is kept on failure.
 - `DHIR_KEEP_WORK=1`: keep every work dir (bufferized/lowered MLIR, `.ll`, binary).
-- `DHIR_MODEL_CACHE`: tier-3 export cache (default `~/.cache/dhir-models`). It is regenerated when the scripts in
+- `DHIR_MODEL_CACHE`: export cache of tiers 3-5 (default `~/.cache/dhir-models`). It is regenerated when the scripts in
   `frontends/torch/` or the torch packages change.
-- `DHIR_PYTHON`: Python for tiers 2-3 (default `.venv-linalg-tests` if present, else lit's Python).
+- `DHIR_PYTHON`: Python for tiers 2-5 (default `.venv-linalg-tests` if present, else lit's Python).
 - `DHIR_MPI_IMPL`: `openmpi` or `mpich`, to override the detection. Tests can require it as a lit feature.
 - `DHIR_CUDA_PATH`: a CUDA toolkit (else the one `ptxas` on `PATH` belongs to). Enables the optional tests that
   need `ptxas`, `fatbinary` or libdevice; without it, GPU tests compile kernels to PTX only. lit asks `ptxas`
@@ -80,6 +96,25 @@ For timings and per-rank MPI tables (not part of the suite), see "Benchmarking" 
 Nothing generated is committed. Models come from `frontends/torch/export.py` (see `frontends/README.md`), and
 their C drivers are generated from the entry function's signature by `frontends/common/emit_driver.py`:
 - Tier 2 `mlp`: exported into the test's `%t` dir on every run.
-- Tier 3: exported into `DHIR_MODEL_CACHE`, and skipped while the export there is current.
+- Tiers 3-5: exported into `DHIR_MODEL_CACHE`, and skipped while the export there is current.
 - `*_onnx` tests take the same models through ONNX (`frontends/onnx/`); they need the `onnx` lit
   feature, which `onnx` and `onnxscript` from `requirements.txt` provide.
+
+## Known limits found by the model tests
+
+What the compiler (or torch-mlir) cannot do yet with a model of tiers 4-5. Each has a test marked `XFAIL`, with the same
+reason in its `KNOWN-LIMIT` line. Stages: export, dhir-bufferize, linalg-to-dhir, std-to-dhir, dhir-to-mpi,
+lower-to-llvm, clang, run, compare (wrong numbers), mock GPU.
+
+| Model | Frontend | Failing stage | Op / pattern | Diagnostic | Test |
+|-------|----------|---------------|--------------|------------|------|
+
+## Tier-4 timings
+
+One run each on an Intel Core i3-1115G4 (2 cores, 4 threads, 7.5 GB; a laptop), Open MPI 5.0.11, LLVM 23.1.5, 4 ranks with
+`OMP_NUM_THREADS=2`, kernels compiled without optimization (the default). Compile is everything from the exported MLIR to
+the program; run is `mpirun`, including reading the inputs and comparing the outputs. Peak RSS is the largest process of
+export, compile and run.
+
+| Model | Source | Params | MLIR MB | Export s | Compile s | Run s (np 4) | Max abs diff | Peak RSS |
+|-------|--------|--------|---------|----------|-----------|--------------|--------------|----------|
