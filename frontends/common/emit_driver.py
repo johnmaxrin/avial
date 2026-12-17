@@ -186,10 +186,17 @@ def read_signature(path, function):
 
 
 def declared_tolerances(mlir):
-    """(rtol, atol) from the file the exporter writes beside MODEL.mlir, or the defaults."""
+    """(rtol, atol) from the file the exporter writes beside MODEL.mlir, or the defaults. Raises ValueError
+    when that file holds something else than an object with numbers there."""
     path = mlir.with_suffix(".json")
     meta = json.loads(path.read_text()) if path.is_file() else {}
-    return meta.get("rtol", RTOL), meta.get("atol", ATOL)
+    if not isinstance(meta, dict):
+        raise ValueError("expected a JSON object")
+    tolerances = meta.get("rtol", RTOL), meta.get("atol", ATOL)
+    for key, x in zip(("rtol", "atol"), tolerances):
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            raise ValueError(f"{key} is {x!r}, not a number")
+    return tolerances
 
 
 def emit(name, inputs, results, compare_on, rtol, atol, bench=None, warmup=0):
