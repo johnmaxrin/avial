@@ -1,11 +1,6 @@
 # REQUIRES: tier4, mpi, libdevice || config-kind-cpu
-# XFAIL: config-kind-cpu
 # DHIR-CATEGORY: model (LR-ASPP segmentation on MobileNetV3-Large, 6 x 3 x 128 x 128, 3.2 M parameters: dilated
 # depthwise convolutions, bilinear upsampling, an output per pixel).
-# KNOWN-LIMIT: compare: linalg.generic body reads computed tensor (tensor.extract, bilinear upsampling): max abs diff 1.3
-# The result is wrong, with any number of ranks. A buffer that only the body of an op reads is not an operand of its
-# task, so the task is scheduled before the tasks that write the buffer. The same export is right when lowered with
-# upstream MLIR passes. On GPU clusters under the mock runtime nothing is compared, so the test passes there.
 # RUN: %python %frontends/torch/export.py --model lraspp_mbv3 --out %model_cache/lraspp_mbv3
 # RUN: %python %frontends/common/emit_driver.py %model_cache/lraspp_mbv3/lraspp_mbv3.mlir --function lraspp_mbv3 -o %t.driver.c
 # RUN: %run_mpi %model_cache/lraspp_mbv3/lraspp_mbv3.mlir --driver %t.driver.c --np 4 -- %model_cache/lraspp_mbv3/lraspp_mbv3

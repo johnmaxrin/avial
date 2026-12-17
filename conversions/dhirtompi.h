@@ -452,29 +452,6 @@ materializeOpFoldResults(ConversionPatternRewriter &rewriter,
   return values;
 }
 
-// True if an op in `region` writes `buffer`, directly or through a view of it.
-static bool writesBuffer(Region &region, Value buffer) {
-  WalkResult result = region.walk([&](Operation *op) {
-    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
-    if (!effects)
-      return WalkResult::advance();
-    SmallVector<MemoryEffects::EffectInstance> instances;
-    effects.getEffects(instances);
-    for (MemoryEffects::EffectInstance &effect : instances) {
-      if (!isa<MemoryEffects::Write>(effect.getEffect()))
-        continue;
-      for (Value value = effect.getValue(); value;) {
-        if (value == buffer)
-          return WalkResult::interrupt();
-        auto view = value.getDefiningOp<ViewLikeOpInterface>();
-        value = view ? view.getViewSource() : Value();
-      }
-    }
-    return WalkResult::advance();
-  });
-  return result.wasInterrupted();
-}
-
 static Value createRuntimeTopology(ModuleOp module,
                                    ConversionPatternRewriter &rewriter,
                                    Location loc) {

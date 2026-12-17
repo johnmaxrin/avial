@@ -12,6 +12,9 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
+#include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 
 enum class TargetType { CPU, GPU };
 
@@ -19,6 +22,12 @@ struct TaskOpInfo {
   mlir::Operation *op;
   llvm::SmallVector<mlir::Value> reads;
   llvm::SmallVector<mlir::Value> writes;
+
+  // Buffers a task's body uses without taking them as operands (e.g. the
+  // tensor.extract of an interpolation, a load of the whole buffer). Only for
+  // the dependences: `writes` is what dhir-to-mpi communicates.
+  llvm::SmallVector<mlir::Value> capturedReads;
+  llvm::SmallVector<mlir::Value> capturedWrites;
 
   llvm::SmallVector<TaskOpInfo *> deps;
   TargetType target;
@@ -41,6 +50,29 @@ inline bool isDefinedInside(mlir::Operation *op, mlir::Value val) {
                                ? val.getDefiningOp()
                                : val.getParentRegion()->getParentOp();
   return owner && op->isAncestor(owner);
+}
+
+// True if an op in `region` writes `buffer`, directly or through a view of it.
+inline bool writesBuffer(mlir::Region &region, mlir::Value buffer) {
+  mlir::WalkResult result = region.walk([&](mlir::Operation *op) {
+    auto effects = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(op);
+    if (!effects)
+      return mlir::WalkResult::advance();
+    llvm::SmallVector<mlir::MemoryEffects::EffectInstance> instances;
+    effects.getEffects(instances);
+    for (mlir::MemoryEffects::EffectInstance &effect : instances) {
+      if (!mlir::isa<mlir::MemoryEffects::Write>(effect.getEffect()))
+        continue;
+      for (mlir::Value value = effect.getValue(); value;) {
+        if (value == buffer)
+          return mlir::WalkResult::interrupt();
+        auto view = value.getDefiningOp<mlir::ViewLikeOpInterface>();
+        value = view ? view.getViewSource() : mlir::Value();
+      }
+    }
+    return mlir::WalkResult::advance();
+  });
+  return result.wasInterrupted();
 }
 
 // Collect memrefs `op` reads/writes outside itself; true if it touches any
@@ -309,6 +341,18 @@ struct DependencyGraph {
       info.reads.push_back(in);
     for (auto out : task.getOutputs())
       info.writes.push_back(out);
+
+    llvm::SetVector<mlir::Value> captured;
+    mlir::getUsedValuesDefinedAbove(task->getRegion(0), captured);
+    for (mlir::Value value : captured) {
+      if (!mlir::isa<mlir::MemRefType>(value.getType()) ||
+          llvm::is_contained(info.reads, value) ||
+          llvm::is_contained(info.writes, value))
+        continue;
+      info.capturedReads.push_back(value);
+      if (writesBuffer(task->getRegion(0), value))
+        info.capturedWrites.push_back(value);
+    }
     return info;
   }
 
@@ -554,37 +598,35 @@ struct DependencyGraph {
     if (taskI.touchesUnknownMemory || taskJ.touchesUnknownMemory)
       return true;
 
-    // Check Read-After-Write (RAW): task j reads what task i writes
-    for (auto outi : taskI.writes) {
-      for (auto inj : taskJ.reads) {
-        if (memoryAccessesConflict(outi, inj)) {
-          DHIR_DEPGRAPH_LOG(llvm::errs() << "    RAW dependency detected\n");
-          return true;
-        }
-      }
-    }
+    auto conflict = [](auto first, auto second) {
+      for (mlir::Value a : first)
+        for (mlir::Value b : second)
+          if (memoryAccessesConflict(a, b))
+            return true;
+      return false;
+    };
+    auto readsI = llvm::concat<mlir::Value>(taskI.reads, taskI.capturedReads);
+    auto writesI =
+        llvm::concat<mlir::Value>(taskI.writes, taskI.capturedWrites);
+    auto readsJ = llvm::concat<mlir::Value>(taskJ.reads, taskJ.capturedReads);
+    auto writesJ =
+        llvm::concat<mlir::Value>(taskJ.writes, taskJ.capturedWrites);
 
-    // Check Write-After-Write (WAW): both tasks write to same/overlapping
-    // location
-    for (auto outi : taskI.writes) {
-      for (auto outj : taskJ.writes) {
-        if (memoryAccessesConflict(outi, outj)) {
-          DHIR_DEPGRAPH_LOG(llvm::errs() << "    WAW dependency detected\n");
-          return true;
-        }
-      }
+    // Read-after-write: task j reads what task i writes
+    if (conflict(writesI, readsJ)) {
+      DHIR_DEPGRAPH_LOG(llvm::errs() << "    RAW dependency detected\n");
+      return true;
     }
-
-    // Check Write-After-Read (WAR): task j writes what task i reads
-    for (auto ini : taskI.reads) {
-      for (auto outj : taskJ.writes) {
-        if (memoryAccessesConflict(ini, outj)) {
-          DHIR_DEPGRAPH_LOG(llvm::errs() << "    WAR dependency detected\n");
-          return true;
-        }
-      }
+    // Write-after-write: both tasks write to the same or overlapping memory
+    if (conflict(writesI, writesJ)) {
+      DHIR_DEPGRAPH_LOG(llvm::errs() << "    WAW dependency detected\n");
+      return true;
     }
-
+    // Write-after-read: task j writes what task i reads
+    if (conflict(readsI, writesJ)) {
+      DHIR_DEPGRAPH_LOG(llvm::errs() << "    WAR dependency detected\n");
+      return true;
+    }
     return false;
   }
 
