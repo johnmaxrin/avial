@@ -1,0 +1,6 @@
+# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# DHIR-CATEGORY: model (EfficientNet-B0, 6 x 3 x 224 x 224, 5.3 M parameters: many layers, depthwise convolutions, SiLU,
+# squeeze-and-excitation).
+# RUN: %python %frontends/torch/export.py --model efficientnet_b0 --out %model_cache/efficientnet_b0
+# RUN: %python %frontends/common/emit_driver.py %model_cache/efficientnet_b0/efficientnet_b0.mlir --function efficientnet_b0 -o %t.driver.c
+# RUN: %run_mpi %model_cache/efficientnet_b0/efficientnet_b0.mlir --driver %t.driver.c --np 4 -- %model_cache/efficientnet_b0/efficientnet_b0

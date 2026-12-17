@@ -144,6 +144,17 @@ def mobilenet_v3_small():
     return settle_batchnorm(torchvision.models.mobilenet_v3_small(weights=None), *shape), (torch.randn(shape),)
 
 
+def efficientnet_b0():
+    """torchvision efficientnet_b0(weights=None): a long graph (81
+    convolutions) of depthwise convolutions, SiLU,
+    squeeze-and-excitation with sigmoid. Stochastic depth and dropout do nothing in eval mode.
+    Input 6 x 3 x 224 x 224; 5.29 M parameters, 2.31 G multiply-adds per batch."""
+    import torchvision
+
+    shape = (6, 3, 224, 224)
+    return settle_batchnorm(torchvision.models.efficientnet_b0(weights=None), *shape), (torch.randn(shape),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
@@ -153,6 +164,7 @@ MODELS = {
     "resnet18_224": resnet18_224,
     "mobilenet_v2": mobilenet_v2,
     "mobilenet_v3_small": mobilenet_v3_small,
+    "efficientnet_b0": efficientnet_b0,
 }
 
 
