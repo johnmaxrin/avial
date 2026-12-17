@@ -123,6 +123,27 @@ def resnet18_224():
     return settle_batchnorm(torchvision.models.resnet18(weights=None), *shape), (torch.randn(shape),)
 
 
+def mobilenet_v2():
+    """torchvision mobilenet_v2(weights=None): inverted residuals, that is depthwise convolutions between 1 x
+    1 convolutions, and ReLU6.
+    Input 6 x 3 x 224 x 224; 3.50 M parameters, 1.80 G multiply-adds per batch."""
+    import torchvision
+
+    shape = (6, 3, 224, 224)
+    return settle_batchnorm(torchvision.models.mobilenet_v2(weights=None), *shape), (torch.randn(shape),)
+
+
+def mobilenet_v3_small():
+    """torchvision mobilenet_v3_small(weights=None): depthwise convolutions with 3 x 3 and 5 x 5 kernels,
+    squeeze-and-excitation (global average pooling, 1 x 1 convolutions, broadcast product), hardswish,
+    hardsigmoid.
+    Input 6 x 3 x 224 x 224; 2.54 M parameters, 0.34 G multiply-adds per batch."""
+    import torchvision
+
+    shape = (6, 3, 224, 224)
+    return settle_batchnorm(torchvision.models.mobilenet_v3_small(weights=None), *shape), (torch.randn(shape),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
@@ -130,6 +151,8 @@ MODELS = {
     "resnet18": resnet18,
     "transformer_block": transformer_block,
     "resnet18_224": resnet18_224,
+    "mobilenet_v2": mobilenet_v2,
+    "mobilenet_v3_small": mobilenet_v3_small,
 }
 
 
