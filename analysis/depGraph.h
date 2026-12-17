@@ -3,6 +3,7 @@
 #include "mlir/Conversion/Passes.h"
 #include "mlir/Pass/PassManager.h"
 
+#include "analysis/bodyWrites.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
 #include "includes/utils.h"
@@ -24,8 +25,11 @@ struct TaskOpInfo {
   llvm::SmallVector<mlir::Value> writes;
 
   // Buffers a task's body uses without taking them as operands (e.g. the
-  // tensor.extract of an interpolation, a load of the whole buffer). Only for
-  // the dependences: `writes` is what dhir-to-mpi communicates.
+  // tensor.extract of an interpolation, a load of the whole buffer), and those
+  // it writes that are not among its outputs, inputs included. They count for
+  // the dependences, and dhir-to-mpi stages them for a GPU task; but `writes`
+  // is all it communicates, so on several nodes it rejects a task with
+  // capturedWrites (linalg-to-dhir makes what a body writes an output).
   llvm::SmallVector<mlir::Value> capturedReads;
   llvm::SmallVector<mlir::Value> capturedWrites;
 
@@ -50,29 +54,6 @@ inline bool isDefinedInside(mlir::Operation *op, mlir::Value val) {
                                ? val.getDefiningOp()
                                : val.getParentRegion()->getParentOp();
   return owner && op->isAncestor(owner);
-}
-
-// True if an op in `region` writes `buffer`, directly or through a view of it.
-inline bool writesBuffer(mlir::Region &region, mlir::Value buffer) {
-  mlir::WalkResult result = region.walk([&](mlir::Operation *op) {
-    auto effects = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(op);
-    if (!effects)
-      return mlir::WalkResult::advance();
-    llvm::SmallVector<mlir::MemoryEffects::EffectInstance> instances;
-    effects.getEffects(instances);
-    for (mlir::MemoryEffects::EffectInstance &effect : instances) {
-      if (!mlir::isa<mlir::MemoryEffects::Write>(effect.getEffect()))
-        continue;
-      for (mlir::Value value = effect.getValue(); value;) {
-        if (value == buffer)
-          return mlir::WalkResult::interrupt();
-        auto view = value.getDefiningOp<mlir::ViewLikeOpInterface>();
-        value = view ? view.getViewSource() : mlir::Value();
-      }
-    }
-    return mlir::WalkResult::advance();
-  });
-  return result.wasInterrupted();
 }
 
 // Collect memrefs `op` reads/writes outside itself; true if it touches any
@@ -160,66 +141,6 @@ bool rangesOverlap(const std::vector<int64_t> &offset1,
       return false;
   }
 
-  return true;
-}
-
-// The buffers a memref value may point into. Views are traced to their
-// source, and arith.select, scf.if results and the base buffer of
-// memref.extract_strided_metadata to every value they may forward. Returns
-// false if a source cannot be traced (e.g. a call or loop result): the value
-// may then alias any buffer.
-inline bool
-collectUnderlyingMemRefs(mlir::Value val,
-                         llvm::SmallVectorImpl<mlir::Value> &bases) {
-  llvm::SmallVector<mlir::Value> worklist{val};
-  llvm::DenseSet<mlir::Value> visited;
-  while (!worklist.empty()) {
-    mlir::Value v = worklist.pop_back_val();
-    if (!visited.insert(v).second)
-      continue;
-    mlir::Operation *defOp = v.getDefiningOp();
-    if (!defOp) {
-      // A schedule or function argument; region arguments (loop iter_args)
-      // may carry any buffer.
-      if (mlir::isa<mlir::dhir::ScheduleOp, mlir::func::FuncOp>(
-              v.getParentRegion()->getParentOp()))
-        bases.push_back(v);
-      else
-        return false;
-      continue;
-    }
-    if (auto view = mlir::dyn_cast<mlir::ViewLikeOpInterface>(defOp)) {
-      worklist.push_back(view.getViewSource());
-      continue;
-    }
-    if (auto meta =
-            mlir::dyn_cast<mlir::memref::ExtractStridedMetadataOp>(defOp)) {
-      worklist.push_back(meta.getSource());
-      continue;
-    }
-    if (auto select = mlir::dyn_cast<mlir::arith::SelectOp>(defOp)) {
-      worklist.push_back(select.getTrueValue());
-      worklist.push_back(select.getFalseValue());
-      continue;
-    }
-    if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(defOp)) {
-      unsigned idx = mlir::cast<mlir::OpResult>(v).getResultNumber();
-      if (ifOp.getElseRegion().empty())
-        return false;
-      worklist.push_back(ifOp.thenYield().getOperand(idx));
-      worklist.push_back(ifOp.elseYield().getOperand(idx));
-      continue;
-    }
-    // A fresh buffer (alloc, alloca) or a global is its own base.
-    auto effects = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(defOp);
-    if (mlir::isa<mlir::memref::GetGlobalOp>(defOp) ||
-        (effects &&
-         effects.getEffectOnValue<mlir::MemoryEffects::Allocate>(v))) {
-      bases.push_back(v);
-      continue;
-    }
-    return false;
-  }
   return true;
 }
 
@@ -344,15 +265,14 @@ struct DependencyGraph {
 
     llvm::SetVector<mlir::Value> captured;
     mlir::getUsedValuesDefinedAbove(task->getRegion(0), captured);
-    for (mlir::Value value : captured) {
-      if (!mlir::isa<mlir::MemRefType>(value.getType()) ||
-          llvm::is_contained(info.reads, value) ||
-          llvm::is_contained(info.writes, value))
-        continue;
-      info.capturedReads.push_back(value);
-      if (writesBuffer(task->getRegion(0), value))
+    for (mlir::Value value : captured)
+      if (mlir::isa<mlir::MemRefType>(value.getType()) &&
+          !llvm::is_contained(info.reads, value) &&
+          !llvm::is_contained(info.writes, value))
+        info.capturedReads.push_back(value);
+    for (mlir::Value value : collectBodyWrites(task->getRegion(0)))
+      if (!llvm::is_contained(info.writes, value))
         info.capturedWrites.push_back(value);
-    }
     return info;
   }
 

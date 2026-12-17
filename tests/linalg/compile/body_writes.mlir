@@ -1,0 +1,81 @@
+// REQUIRES: tier0
+// DHIR-CATEGORY: linalg-partitioning (buffers written only in an op's body)
+// What an op's body writes is an output of its task, or the other nodes would not receive it; and since the part each
+// node would write is unknown, the op is not distributed.
+// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir | FileCheck %s
+
+#id = affine_map<(i) -> (i)>
+
+func.func private @opaque(memref<8xf32>, f32)
+func.func private @scalar(f32) -> f32
+
+// A store. The lookup after it reads all of %side on every node, so it is broadcast.
+// CHECK-LABEL: func.func @store(
+// CHECK-SAME:    %[[A:[^:]*]]: memref<8xf32>, %[[O:[^:]*]]: memref<8xf32>, %[[SIDE:[^:]*]]: memref<8xf32>
+// CHECK:         "dhir.task"(%[[A]], %[[O]], %[[SIDE]], %[[O]], %[[SIDE]])
+// CHECK-SAME:      operandSegmentSizes = array<i32: 1, 2, 2>
+// CHECK:           memref.store
+// CHECK:         {name = "unpartitioned", needBroadcast = true, partitioned = false
+// CHECK-COUNT-4: partitioned = true
+func.func @store(%a: memref<8xf32>, %o: memref<8xf32>, %side: memref<8xf32>, %p: memref<8xf32>) {
+  linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+      ins(%a : memref<8xf32>) outs(%o : memref<8xf32>) {
+  ^bb0(%x: f32, %y: f32):
+    %i = linalg.index 0 : index
+    memref.store %x, %side[%i] : memref<8xf32>
+    linalg.yield %x : f32
+  }
+  linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+      ins(%side : memref<8xf32>) outs(%p : memref<8xf32>) {
+  ^bb0(%x: f32, %y: f32):
+    linalg.yield %x : f32
+  }
+  return
+}
+
+// A store through a view of either of two buffers, and a call that may write the buffer it takes.
+// CHECK-LABEL: func.func @traced(
+// CHECK-SAME:    %[[A:[^:]*]]: memref<8xf32>, %[[O:[^:]*]]: memref<8xf32>, %[[S:[^:]*]]: memref<8xf32>, %[[T:[^:]*]]: memref<8xf32>, %[[U:[^:]*]]: memref<8xf32>
+// CHECK:         "dhir.task"(%[[A]], %[[O]], %[[T]], %[[S]], %[[U]], %[[O]], %[[T]], %[[S]], %[[U]])
+// CHECK-SAME:      operandSegmentSizes = array<i32: 1, 4, 4>
+// CHECK:         partitioned = false
+func.func @traced(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>, %t: memref<8xf32>, %u: memref<8xf32>,
+                  %c: i1) {
+  %c0 = arith.constant 0 : index
+  linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+      ins(%a : memref<8xf32>) outs(%o : memref<8xf32>) {
+  ^bb0(%x: f32, %y: f32):
+    %i = linalg.index 0 : index
+    %m = arith.select %c, %s, %t : memref<8xf32>
+    %v = memref.subview %m[%i] [1] [1] : memref<8xf32> to memref<1xf32, strided<[1], offset: ?>>
+    memref.store %x, %v[%c0] : memref<1xf32, strided<[1], offset: ?>>
+    func.call @opaque(%u, %x) : (memref<8xf32>, f32) -> ()
+    linalg.yield %x : f32
+  }
+  return
+}
+
+// No buffer from outside is written: the op is distributed as before. An assert's effect is on no buffer, a call on
+// scalars takes none, %s is only read, and %tmp is the body's own.
+// CHECK-LABEL: func.func @none(
+// CHECK-COUNT-4: partitioned = true
+// CHECK-NOT:     partitioned = false
+func.func @none(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>) {
+  %c8 = arith.constant 8 : index
+  %c0 = arith.constant 0 : index
+  linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+      ins(%a : memref<8xf32>) outs(%o : memref<8xf32>) {
+  ^bb0(%x: f32, %y: f32):
+    %i = linalg.index 0 : index
+    %ok = arith.cmpi ult, %i, %c8 : index
+    cf.assert %ok, "index out of range"
+    %tmp = memref.alloca() : memref<1xf32>
+    %r = func.call @scalar(%x) : (f32) -> f32
+    memref.store %r, %tmp[%c0] : memref<1xf32>
+    %v = memref.load %tmp[%c0] : memref<1xf32>
+    %w = memref.load %s[%i] : memref<8xf32>
+    %z = arith.addf %v, %w : f32
+    linalg.yield %z : f32
+  }
+  return
+}

@@ -56,16 +56,30 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
       return op->emitError(
           "linalg-to-dhir requires bufferized (memref) linalg ops");
 
+  // What the op writes: its outs and the buffers its body stores into. Only a
+  // task's outputs reach the other nodes, so the latter are outputs too.
+  SmallVector<Value> bases(op.getDpsInits().begin(), op.getDpsInits().end());
+  SmallVector<Value> bodyWrites;
+  for (Value written : collectBodyWrites(raw->getRegion(0))) {
+    if (llvm::is_contained(bases, written))
+      continue;
+    if (!isa<MemRefType>(written.getType()))
+      return op->emitError("linalg-to-dhir: the body writes an unranked "
+                           "memref, which cannot be sent to the other nodes");
+    bodyWrites.push_back(written);
+  }
+  bases.append(bodyWrites);
+
   // Must run before any IR changes: it inspects the later, still-unconverted
   // linalg ops.
   bool needBroadcast = false;
-  for (Value out : op.getDpsInits())
+  for (Value out : bases)
     if (doesOutputNeedBroadcast(raw, out))
       needBroadcast = true;
   // Outputs nothing reads afterwards (e.g. the indices of a max whose values
   // alone are used): dhir-to-mpi does not communicate them.
   SmallVector<int64_t> deadOutputs;
-  for (auto [i, out] : llvm::enumerate(op.getDpsInits()))
+  for (auto [i, out] : llvm::enumerate(bases))
     if (linalgOutputIsDead(op, out))
       deadOutputs.push_back(i);
   auto markDeadOutputs = [&](TaskOp task) {
@@ -74,7 +88,6 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
   };
 
   IntegerAttr repIdAttr = rw.getI64IntegerAttr(repId);
-  SmallVector<Value> bases(op.getDpsInits().begin(), op.getDpsInits().end());
   int64_t dp = chooseParallelDim(op);
 
   if (dp < 0) {
@@ -84,6 +97,7 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     spec.device = devices[0];
     for (OpOperand &opd : raw->getOpOperands())
       (op.isDpsInit(&opd) ? spec.writes : spec.reads).push_back(opd.get());
+    spec.writes.append(bodyWrites);
     spec.bases = bases;
     spec.outStart = 0;
     spec.outEnd = 0;

@@ -30,9 +30,9 @@ func.func @lookup(%idx: memref<4xi64>, %o: memref<4x2xf32>) {
   return
 }
 
-// A buffer the body writes without taking it as an output is copied back
-// after the kernel, like an output; otherwise the write would stay on the
-// device.
+// A buffer the body writes without taking it as an operand is an output of the
+// task, so it is copied back after the kernel; otherwise the write would stay
+// on the device.
 // CHECK-LABEL: func.func @side_write(
 // CHECK-SAME:    %[[SIDE:[^:]*]]: memref<5xf32>
 // CHECK:         scf.if

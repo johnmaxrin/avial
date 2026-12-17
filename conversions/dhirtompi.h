@@ -842,6 +842,14 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           return failure();
         int targetNodeIdx = *nodeIdxOr;
 
+        // Only outputs are communicated: the other nodes would silently keep
+        // the old contents.
+        if (devicesAttr.size() > 1 && !task->capturedWrites.empty())
+          return taskOp.emitError("task writes a buffer of type ")
+                 << task->capturedWrites.front().getType()
+                 << " that is not one of its outputs, so the other nodes "
+                    "would not receive it";
+
         auto targetNode =
             rewriter.create<arith::ConstantIntOp>(loc, targetNodeIdx, 32);
         auto cond = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
@@ -854,8 +862,6 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
               IRMapping rankMapping = mapping;
               // GPU staging buffers (device, host), freed after the task.
               SmallVector<std::pair<Value, Value>> staging;
-              // Buffers the body writes without taking them as outputs.
-              SmallVector<Value> capturedWrites;
 
               if (task->isGPU()) {
                 // Gives `original` (a buffer the task reads or writes) a
@@ -907,18 +913,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                 // Buffers the body uses without taking them as operands, such
                 // as a constant table that torch-mlir's embedding lookup
                 // loads from: the kernel cannot read them on the host.
-                SetVector<Value> captured;
-                getUsedValuesDefinedAbove(task->op->getRegion(0), captured);
-                for (Value value : captured) {
-                  if (!isa<MemRefType>(value.getType()))
-                    continue;
+                for (Value value : task->capturedReads)
                   stage(value);
-                  // One that the body writes is copied back below, like an
-                  // output, or the write would stay on the device.
-                  if (!llvm::is_contained(task->writes, value) &&
-                      writesBuffer(task->op->getRegion(0), value))
-                    capturedWrites.push_back(value);
-                }
               }
 
               for (auto &op : taskBlock) {
@@ -929,10 +925,11 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
               }
 
               if (task->isGPU()) {
-                // Process all writes - copy back from GPU to host
+                // Process all writes - copy back from GPU to host. The body
+                // may also write buffers that are not outputs (on one node).
                 SmallVector<Value> copyBack(task->writes.begin(),
                                             task->writes.end());
-                copyBack.append(capturedWrites);
+                copyBack.append(task->capturedWrites);
                 for (auto writeOp : copyBack) {
                   Value gpuBuffer = rankMapping.lookupOrNull(writeOp);
                   if (!gpuBuffer)
