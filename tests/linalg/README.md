@@ -140,3 +140,4 @@ export, compile and run.
 | `vit_tiny` | torchvision | 2.74 M | 22 | 4.8 | 51 | 6.0 | 1.1e-06 | 1.3 GB |
 | `norm_zoo` | torch.nn | 0.02 M | 0.2 | 3.4 | 2 | 1.5 | nan (XFAIL) | 0.5 GB |
 | `convt_decoder` | by hand | 0.06 M | 1 | 2.9 | 1 | 3.6 | 1.8e-07 | 0.5 GB |
+| `mlp_wide` | torch.nn | 8.39 M | 67 | 3.5 | 25 | 7.3 | 2.0e-06 | 1.4 GB |
