@@ -1,7 +1,8 @@
 # lit config for the DHIR test suite.
 #   lit -sv tests                    # tiers 0,1,2 (default)
 #   lit -sv tests -Dtiers=0,1,2,3    # what CI runs per PR
-#   lit -sv tests -Dtiers=4          # many kinds of model at moderate size (linalg-heavy-tests.yml)
+#   lit -sv tests -Dtiers=4          # many kinds of model at moderate size (linalg-heavy-tests.yml, also per PR
+#                                    # when it changes the compiler, the frontends or the tests)
 #   lit -sv tests -Dtiers=5          # real-size models and real-GPU runs, started by hand
 # Tiers 2-5 export from PyTorch; pip deps are in tests/linalg/requirements.txt (tiers 4-5: requirements-heavy.txt).
 # Tests may carry a `DHIR-CATEGORY: <tag>` comment; it is informational only (nothing reads it).

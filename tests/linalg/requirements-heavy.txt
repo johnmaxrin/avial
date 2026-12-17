@@ -1,3 +1,4 @@
-# Python deps for test tiers 4 and 5 (the heavier models): those of tiers 0-3, plus what only those models need.
+# Python deps for test tiers 4 and 5 (the heavier models): those of tiers 0-3, which so far are all they need (torchvision
+# is already there). Add here what only those models need.
 #   .venv-linalg-tests/bin/pip install -r tests/linalg/requirements-heavy.txt
 -r requirements.txt
