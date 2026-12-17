@@ -1,0 +1,8 @@
+# REQUIRES: tier4, mpi
+# DHIR-CATEGORY: matrix (a vision transformer with 12 images on 6 ranks; a test of its own, since compile time
+# grows quickly with the ranks).
+# On CPU nodes whatever DHIR_CONFIG_KIND is. The rows are split by cost, so only the results are checked.
+# RUN: env OMP_NUM_THREADS=1 %python %frontends/common/conformance.py --models vit_tiny --np 6 --config %configs/system_config_6_cpu.json --work %model_cache/matrix_np6 --report %t.vit_tiny.np6.md
+# RUN: FileCheck %s --input-file=%t.vit_tiny.np6.md
+
+# CHECK: | vit_tiny | torch | 6 | PASS | {{[0-9.e+-]+}} |
