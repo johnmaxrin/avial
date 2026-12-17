@@ -62,6 +62,7 @@ def main():
     ap.add_argument("--report", type=pathlib.Path, help="also write the table here")
     ap.add_argument("--timeout", type=int, default=900, help="seconds per step")
     args = ap.parse_args()
+    args.work = args.work.resolve()  # the programs run in a directory of their own
 
     exporter = REPO / "frontends" / args.frontend / "export.py"
     rows, statuses = [], []
