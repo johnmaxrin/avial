@@ -1,11 +1,5 @@
 # REQUIRES: tier4, mpi, libdevice || config-kind-cpu
-# XFAIL: config-kind-cpu
 # DHIR-CATEGORY: model (a small CNN with BatchNorm, GroupNorm, InstanceNorm, LayerNorm and RMSNorm, 6 x 3 x 32 x 32).
-# KNOWN-LIMIT: compare: linalg.generic body reads computed tensor (tensor.extract, GroupNorm): max abs diff nan
-# The result is wrong, with any number of ranks. A buffer that only the body of an op reads is not an operand of its
-# task, so the task is scheduled before the tasks that write the buffer. The same export is right when lowered with
-# upstream MLIR passes. On GPU clusters under the mock runtime nothing is compared, so the test passes there. The other
-# four normalizations are right on their own.
 # RUN: %python %frontends/torch/export.py --model norm_zoo --out %model_cache/norm_zoo
 # RUN: %python %frontends/common/emit_driver.py %model_cache/norm_zoo/norm_zoo.mlir --function norm_zoo -o %t.driver.c
 # RUN: %run_mpi %model_cache/norm_zoo/norm_zoo.mlir --driver %t.driver.c --np 4 -- %model_cache/norm_zoo/norm_zoo
