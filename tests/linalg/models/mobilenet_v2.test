@@ -1,0 +1,5 @@
+# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# DHIR-CATEGORY: model (MobileNetV2, 6 x 3 x 224 x 224, 3.5 M parameters: depthwise convolutions, ReLU6).
+# RUN: %python %frontends/torch/export.py --model mobilenet_v2 --out %model_cache/mobilenet_v2
+# RUN: %python %frontends/common/emit_driver.py %model_cache/mobilenet_v2/mobilenet_v2.mlir --function mobilenet_v2 -o %t.driver.c
+# RUN: %run_mpi %model_cache/mobilenet_v2/mobilenet_v2.mlir --driver %t.driver.c --np 4 -- %model_cache/mobilenet_v2/mobilenet_v2
