@@ -58,7 +58,8 @@ def main():
         mlir = import_onnx.import_onnx(onnx.load(onnx_path), name, opset)
         artifacts.write(out, name, mlir, [x.numpy() for x in inputs],
                         [y.numpy() for y in outputs], key, frontend="onnx", opset=opset,
-                        seed=args.seed, torch=torch.__version__, onnx=onnx.__version__)
+                        seed=args.seed, torch=torch.__version__, onnx=onnx.__version__,
+                        **models.declared_checks(name, model, inputs, outputs))
     except Exception as e:  # name the kind of error: a bare KeyError or ImportError says little
         sys.exit(f"export.py: error: {type(e).__name__}: {e}")
 

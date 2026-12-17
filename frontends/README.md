@@ -26,7 +26,7 @@ A frontend writes, for a model `NAME`, into one directory:
 | `NAME.mlir` | tensor-level module (Linalg on tensors, plus `arith`, `math`, `tensor`); entry function `@NAME`, static shapes |
 | `NAME.in<i>.bin` | input `i`: raw, little-endian, row-major |
 | `NAME.expected<j>.bin` | what the framework computes for result `j`, same layout |
-| `NAME.json` | entry function, input and result shapes and dtypes, frontend and versions |
+| `NAME.json` | entry function, input and result shapes and dtypes, tolerances (`rtol`, `atol`), frontend and versions |
 
 A frontend is a directory `frontends/<frontend>/` with an `export.py` that takes
 `--model NAME --out DIR`, writes the files above into `DIR`, and exits non-zero with an
@@ -38,6 +38,11 @@ The entry function takes and returns only tensors of `f32`, `f64`, `i64`, `i32`,
 (`dhir-opt --dhir-bufferize`), the entry function takes every input and then every result as a
 memref descriptor, which the generated driver passes. A new frontend (ONNX, JAX, ...) that writes
 these files gets the driver and the conformance runs for free.
+
+Float results are compared with `rtol = atol = 1e-4`, integers exactly. A model of `torch/models.py` that needs
+something else declares it with the `checks` decorator: its tolerances, which the golden checks and the driver then
+use, and for indices taken from floats (argmax, topk) the margin by which each row's winners must be ahead, without
+which the export fails.
 
 ## Usage
 

@@ -1,0 +1,67 @@
+# REQUIRES: tier4
+# DHIR-CATEGORY: harness (the tolerances and argmax margins a model of frontends/torch/models.py declares).
+# RUN: rm -rf %t && mkdir -p %t && %python %s %frontends %t | FileCheck %s
+# RUN: %python %frontends/common/emit_driver.py %t/loose.mlir | FileCheck %s --check-prefix=DECLARED
+# RUN: %python %frontends/common/emit_driver.py %t/loose.mlir --rtol 0 | FileCheck %s --check-prefix=FLAG
+# RUN: %python %frontends/common/emit_driver.py %t/plain.mlir | FileCheck %s --check-prefix=DEFAULT
+
+# DECLARED: dh_compare(out0, want0, 6, 0.0005f, 0.00025f);
+# FLAG: dh_compare(out0, want0, 6, 0.0f, 0.00025f);
+# DEFAULT: dh_compare(out0, want0, 6, 0.0001f, 0.0001f);
+
+import pathlib
+import sys
+
+frontends, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+sys.path[:0] = [str(frontends / "common"), str(frontends / "torch")]
+import artifacts  # noqa: E402
+import models  # noqa: E402
+import torch  # noqa: E402
+
+SCORES = torch.tensor([[1.0, 3.0, 2.0], [5.0, 4.99, 0.0]])
+
+
+class Top(torch.nn.Module):
+    """The scores and the indices of each row's k largest (or smallest)."""
+
+    def __init__(self, k, largest=True):
+        super().__init__()
+        self.k, self.largest = k, largest
+
+    def forward(self, x):
+        return x, torch.topk(x, self.k, dim=1, largest=self.largest).indices
+
+
+class Argmax(torch.nn.Module):
+    def forward(self, x):
+        return torch.argmax(x, dim=1)
+
+
+def write(name, model, **declared):
+    models.MODELS[name] = models.checks(**declared)(lambda: (model, (SCORES,)))
+    model, inputs, outputs = models.run(name)
+    try:
+        artifacts.write(out, name, f"func.func @{name}(%x: tensor<2x3xf32>) -> tensor<2x3xf32>\n",
+                        [x.numpy() for x in inputs], [y.numpy() for y in outputs], "key",
+                        **models.declared_checks(name, model, inputs, outputs))
+        print(f"{name}: written")
+    except ValueError as e:
+        print(e)
+
+
+write("plain", torch.nn.Identity())
+# CHECK: plain: written
+write("loose", torch.nn.Identity(), rtol=5e-4, atol=2.5e-4)
+# CHECK: loose: written
+write("nearly_constant", torch.nn.Identity(), rtol=1e-2)
+# CHECK: nearly_constant: expected output 0 is nearly constant
+write("argmax", Argmax(), margins={0: dict(scores=lambda model, x: x, margin=1e-3)})
+# CHECK: argmax: written
+write("argmax_near_tie", Argmax(), margins={0: dict(scores=lambda model, x: x, margin=0.1)})
+# CHECK: argmax_near_tie: expected output 0: row 1: the top candidates are within 0.01{{[0-9]*}} of each other, needs a margin of more than 0.1
+write("top2", Top(2), margins={1: dict(scores=0, dim=1, margin=0.1)})
+# CHECK: top2: expected output 1: row 1: the top candidates
+write("bottom1", Top(1, largest=False), margins={1: dict(scores=0, dim=1, largest=False, margin=0.9)})
+# CHECK: bottom1: written
+write("bottom2", Top(2, largest=False), margins={1: dict(scores=0, dim=1, largest=False, margin=0.9)})
+# CHECK: bottom2: expected output 1: row 1: the top candidates

@@ -13,7 +13,8 @@ The driver takes a data prefix P (`prog P`), reads input i from P.in<i>.bin,
 calls the function, and compares result j with P.expected<j>.bin, on rank 0
 (--compare-on root, where DHIR gathers results) or on every rank. It prints
 each result's largest absolute difference and exits non-zero on a mismatch.
-Only static shapes are supported.
+Only static shapes are supported. The tolerances are --rtol and --atol, else those
+the exporter wrote to MODEL.json, else 1e-4.
 
 With --bench ITERS [--warmup W] the driver also times the model: the first
 call (checked as above) is timed on its own, since it includes one-time setup;
@@ -24,6 +25,7 @@ per rank (first call, per-call mean/min/max in ms) and DHIR_BENCH_MAX (the
 largest of each over the ranks).
 """
 import argparse
+import json
 import math
 import pathlib
 import re
@@ -183,6 +185,13 @@ def read_signature(path, function):
     return (function, *parse_signature(*public[function]))
 
 
+def declared_tolerances(mlir):
+    """(rtol, atol) from the file the exporter writes beside MODEL.mlir, or the defaults."""
+    path = mlir.with_suffix(".json")
+    meta = json.loads(path.read_text()) if path.is_file() else {}
+    return meta.get("rtol", RTOL), meta.get("atol", ATOL)
+
+
 def emit(name, inputs, results, compare_on, rtol, atol, bench=None, warmup=0):
     params = [p for t in inputs + results for p in t.params()]
     lines = [
@@ -276,8 +285,8 @@ def main():
     ap.add_argument("-o", "--output", default="-", help="driver source (default: stdout)")
     ap.add_argument("--compare-on", choices=("root", "all"), default="root",
                     help="ranks that check the results (default: root)")
-    ap.add_argument("--rtol", type=float, default=RTOL)
-    ap.add_argument("--atol", type=float, default=ATOL)
+    ap.add_argument("--rtol", type=float, help="default: the model's, see above")
+    ap.add_argument("--atol", type=float, help="default: the model's, see above")
     ap.add_argument("--bench", type=int, metavar="ITERS",
                     help="after the checked first call, time ITERS calls")
     ap.add_argument("--warmup", type=int, default=0, metavar="W",
@@ -289,6 +298,12 @@ def main():
         sys.exit("emit_driver.py: error: --warmup needs --bench")
     if args.warmup < 0:
         sys.exit(f"emit_driver.py: error: --warmup {args.warmup} is negative")
+    try:
+        rtol, atol = declared_tolerances(args.mlir)
+    except (OSError, ValueError) as e:
+        sys.exit(f"emit_driver.py: error: {args.mlir.with_suffix('.json')}: {e}")
+    args.rtol = rtol if args.rtol is None else args.rtol
+    args.atol = atol if args.atol is None else args.atol
     for flag, x in (("--rtol", args.rtol), ("--atol", args.atol)):
         if not math.isfinite(x) or x < 0:
             sys.exit(f"emit_driver.py: error: {flag} {x} is not a finite, non-negative number")
