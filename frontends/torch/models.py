@@ -310,7 +310,7 @@ def resnet50_224():
 def vit_b16_224():
     """torchvision vit_b_16(weights=None), real size: 12 layers of self-attention over 197 tokens, width 768.
     The head's weight is drawn again, as in vit_tiny.
-    Input 4 x 3 x 224 x 224; 86.57 M parameters, 45.08 G multiply-adds per batch."""
+    Input 4 x 3 x 224 x 224; 86.57 M parameters, 70.24 G multiply-adds per batch (torchvision's 17.56 G per image)."""
     import torchvision
 
     model = torchvision.models.vit_b_16(weights=None)
