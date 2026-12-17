@@ -4,7 +4,8 @@
 # topology discovers the hardware (hwloc) and runs one MPI_Gather and two
 # MPI_Bcast; later calls with the same topology contents reuse the maps without
 # MPI calls. The profiler counts since MPI_Init (the driver never resets it).
-# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/runtime_init_once_driver.c --np 4 --profile | FileCheck %s
+# On 4 CPU nodes, whatever DHIR_CONFIG_KIND is.
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/runtime_init_once_driver.c --np 4 --config %config_4_cpu --profile | FileCheck %s
 
 # After 3 calls of the kernel: one set of collectives; Node and Type come from
 # the cached maps.

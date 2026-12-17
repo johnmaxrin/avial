@@ -5,10 +5,10 @@
 # 2,2,2,1. Per call, rank 0 receives each non-root rank's rows (2x6, 2x6, 1x6
 # floats = 48, 48, 24 B), each non-root rank sends once, and every rank passes 2
 # barriers (the level's and the final one). The driver resets the counters
-# before 3 calls. Times are never checked.
-# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 4 --profile | FileCheck %s
+# before 3 calls. Times are never checked. The counts are those of 4 CPU nodes, whatever DHIR_CONFIG_KIND is.
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 4 --config %config_4_cpu --profile | FileCheck %s
 # Without the profiler the same driver links (weak symbols) and prints only its timings.
-# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 4 | FileCheck %s --check-prefix=NOPROF
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 4 --config %config_4_cpu | FileCheck %s --check-prefix=NOPROF
 
 # CHECK: | Rank | Node | Type | MPI Send (freq, ms) | MPI Recv (freq, ms) | MPI Barrier (freq, ms) | Other MPI (freq, ms) | MPI Total (ms) | Bytes sent/recv | GPU memcpy (freq, ms) | GPU sync (ms) | Wall (ms) |
 # CHECK: | 0 | {{[^|]+}} | {{[^|]+}} | 0, {{[0-9.]+}} | 9, {{[0-9.]+}} | 6, {{[0-9.]+}} |

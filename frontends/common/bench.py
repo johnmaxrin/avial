@@ -271,9 +271,12 @@ def main():
             prog = work / f"np{np}" / "prog"
             prog.parent.mkdir(parents=True, exist_ok=True)
             print(f"bench.py: compiling {model} for {np} ranks", file=sys.stderr, flush=True)
+            # On CPU nodes whatever DHIR_CONFIG_KIND says: bench.py launches the program itself, without the
+            # GPU setup build_and_run_mpi.sh does for a cluster with GPU nodes.
             rc, log, _ = run(["bash", str(RUN_MPI), str(export_dir / f"{model}.mlir"),
                               "--driver", str(driver), "--np", str(np), "--profile",
-                              "--build-only", str(prog)], args.timeout)
+                              "--build-only", str(prog)], args.timeout,
+                             env={**os.environ, "DHIR_CONFIG_KIND": "cpu"})
             if rc != 0:
                 for t in threads:
                     record(model, np, t, "COMPILE FAILED", batch, notes=first_reason(log))

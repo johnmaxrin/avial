@@ -98,13 +98,17 @@ def main():
             rc, log, secs = run(cmd + ["--", str(out / model)], args.timeout)
             diffs = re.findall(r"max abs diff (\S+)", log)
             status = "PASS" if rc == 0 else ("TIMEOUT" if rc is None else "FAIL")
-            record(model, np, status, " ".join(diffs), secs,
-                   "" if rc == 0 else first_reason(log))
+            reason = "" if rc == 0 else first_reason(log)
+            if rc == 0 and "MOCK-GPU-DONE" in log:
+                # The cluster has GPU nodes (DHIR_CONFIG_KIND) and the mock GPU runtime ran no kernels: the
+                # outputs, and so the diffs, mean nothing.
+                status, diffs, reason = "UNCHECKED", [], "mock GPU runtime: kernels did not run"
+            record(model, np, status, " ".join(diffs), secs, reason)
 
     if args.report:
         args.report.write_text("| model | frontend | np | status | max abs diff | seconds | reason |\n"
                                "|---|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
-    sys.exit(0 if statuses and all(s == "PASS" for s in statuses) else 1)
+    sys.exit(0 if statuses and all(s in ("PASS", "UNCHECKED") for s in statuses) else 1)
 
 
 if __name__ == "__main__":
