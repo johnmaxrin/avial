@@ -140,6 +140,38 @@ class NormZoo(nn.Module):
         return self.net(x)
 
 
+class UpBlock(nn.Module):
+    """Doubles the resolution with a transposed convolution, then joins the skip connection."""
+
+    def __init__(self, c_in, c_skip, c_out):
+        super().__init__()
+        self.up = nn.ConvTranspose2d(c_in, c_out, 2, stride=2)
+        self.conv = nn.Conv2d(c_out + c_skip, c_out, 3, padding=1)
+
+    def forward(self, x, skip):
+        return torch.relu(self.conv(torch.cat([self.up(x), skip], dim=1)))
+
+
+class ConvTransposeDecoder(nn.Module):
+    """A small U-Net: three stride-2 convolutions down, three transposed convolutions up, skip connections."""
+
+    def __init__(self, w=16, classes=4):
+        super().__init__()
+        self.down1 = nn.Conv2d(3, w, 3, stride=2, padding=1)
+        self.down2 = nn.Conv2d(w, 2 * w, 3, stride=2, padding=1)
+        self.down3 = nn.Conv2d(2 * w, 4 * w, 3, stride=2, padding=1)
+        self.up1 = UpBlock(4 * w, 2 * w, 2 * w)
+        self.up2 = UpBlock(2 * w, w, w)
+        self.up3 = UpBlock(w, 3, w)
+        self.head = nn.Conv2d(w, classes, 1)
+
+    def forward(self, x):
+        d1 = torch.relu(self.down1(x))
+        d2 = torch.relu(self.down2(d1))
+        d3 = torch.relu(self.down3(d2))
+        return self.head(self.up3(self.up2(self.up1(d3, d2), d1), x))
+
+
 def resnet18_224():
     """torchvision resnet18(weights=None) at its real input size: plain strided and padded convolutions,
     BatchNorm, max and average pooling, residual additions. tier 3's resnet18 has 64 x 64 inputs.
@@ -250,6 +282,14 @@ def norm_zoo():
     return settle_batchnorm(NormZoo(), 6, 3, 32, 32), (torch.randn(6, 3, 32, 32),)
 
 
+def convt_decoder():
+    """A small U-Net written by hand, since torchvision has none (its segmentation models upsample by
+    interpolation): three stride-2 convolutions down, three ConvTranspose2d(kernel 2, stride 2) up, each
+    concatenated with a skip connection over channels.
+    Input 6 x 3 x 128 x 128, output 6 x 4 x 128 x 128; 61 K parameters, 0.62 G multiply-adds per batch."""
+    return ConvTransposeDecoder(), (torch.randn(6, 3, 128, 128),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
@@ -266,6 +306,7 @@ MODELS = {
     "convnext_small_cfg": convnext_small_cfg,
     "vit_tiny": vit_tiny,
     "norm_zoo": norm_zoo,
+    "convt_decoder": convt_decoder,
 }
 
 
