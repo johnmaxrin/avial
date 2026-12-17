@@ -315,6 +315,10 @@ MODELS = {
     "norm_zoo": norm_zoo,
     "convt_decoder": convt_decoder,
     "mlp_wide": mlp_wide,
+    "mlp_wide_b12": lambda: mlp_wide(12),
+    "mlp_wide_b10": lambda: mlp_wide(10),
+    "mlp_wide_b2": lambda: mlp_wide(2),
+    "mlp_wide_b1": lambda: mlp_wide(1),
 }
 
 

@@ -1,0 +1,13 @@
+# REQUIRES: tier4, mpi
+# DHIR-CATEGORY: matrix (10 rows on 3, 4, 6 and 8 ranks, none of which divides them).
+# On CPU nodes whatever DHIR_CONFIG_KIND is. The rows are split by cost, so only the results are checked.
+# RUN: %python %frontends/common/conformance.py --models mlp_wide_b10 --np 3 --config %configs/system_config_3_cpu.json --work %model_cache/matrix --report %t.mlp_wide_b10.np3.md
+# RUN: %python %frontends/common/conformance.py --models mlp_wide_b10 --np 4 --config %configs/system_config_4_cpu.json --work %model_cache/matrix --report %t.mlp_wide_b10.np4.md
+# RUN: env OMP_NUM_THREADS=1 %python %frontends/common/conformance.py --models mlp_wide_b10 --np 6 --config %configs/system_config_6_cpu.json --work %model_cache/matrix --report %t.mlp_wide_b10.np6.md
+# RUN: env OMP_NUM_THREADS=1 %python %frontends/common/conformance.py --models mlp_wide_b10 --np 8 --config %configs/system_config_8_cpu.json --work %model_cache/matrix --report %t.mlp_wide_b10.np8.md
+# RUN: cat %t.mlp_wide_b10.np3.md %t.mlp_wide_b10.np4.md %t.mlp_wide_b10.np6.md %t.mlp_wide_b10.np8.md | FileCheck %s
+
+# CHECK: | mlp_wide_b10 | torch | 3 | PASS | {{[0-9.e+-]+}} |
+# CHECK: | mlp_wide_b10 | torch | 4 | PASS | {{[0-9.e+-]+}} |
+# CHECK: | mlp_wide_b10 | torch | 6 | PASS | {{[0-9.e+-]+}} |
+# CHECK: | mlp_wide_b10 | torch | 8 | PASS | {{[0-9.e+-]+}} |

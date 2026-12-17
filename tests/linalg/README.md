@@ -141,3 +141,7 @@ export, compile and run.
 | `norm_zoo` | torch.nn | 0.02 M | 0.2 | 3.4 | 2 | 1.5 | nan (XFAIL) | 0.5 GB |
 | `convt_decoder` | by hand | 0.06 M | 1 | 2.9 | 1 | 3.6 | 1.8e-07 | 0.5 GB |
 | `mlp_wide` | torch.nn | 8.39 M | 67 | 3.5 | 25 | 7.3 | 2.0e-06 | 1.4 GB |
+
+The whole tier takes 19 minutes there with `-j2` and an empty export cache: 19 minutes of test time for the models and
+14 for `models/matrix/`, two tests at a time. Nearly all of it is compile time, and most of that is `mlir-translate`,
+whose time grows faster than the number of ranks: for `vit_tiny` 40 s of 50 s at 4 ranks, 149 s of 176 s at 8.
