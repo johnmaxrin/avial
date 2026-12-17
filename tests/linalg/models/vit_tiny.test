@@ -1,0 +1,6 @@
+# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# DHIR-CATEGORY: model (a small vision transformer, 12 x 3 x 64 x 64, 2.7 M parameters: 6 layers of self-attention over
+# 65 tokens, a class token concatenated to the patches).
+# RUN: %python %frontends/torch/export.py --model vit_tiny --out %model_cache/vit_tiny
+# RUN: %python %frontends/common/emit_driver.py %model_cache/vit_tiny/vit_tiny.mlir --function vit_tiny -o %t.driver.c
+# RUN: %run_mpi %model_cache/vit_tiny/vit_tiny.mlir --driver %t.driver.c --np 4 -- %model_cache/vit_tiny/vit_tiny

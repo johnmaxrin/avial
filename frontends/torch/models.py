@@ -214,6 +214,19 @@ def convnext_small_cfg():
     return ConvNeXt(blocks, layer_scale=1.0, num_classes=100), (torch.randn(6, 3, 64, 64),)
 
 
+def vit_tiny():
+    """torchvision VisionTransformer, small (64 x 64 images, patches of 8, 6 layers, 3 heads, width 192):
+    patch embedding by convolution, a class token concatenated to the sequence, self-attention over 65 tokens,
+    GELU. The head's weight is drawn again: torchvision initializes it to zero, so every output would be zero.
+    Input 12 x 3 x 64 x 64; 2.74 M parameters, 2.10 G multiply-adds per batch."""
+    from torchvision.models import VisionTransformer
+
+    model = VisionTransformer(image_size=64, patch_size=8, num_layers=6, num_heads=3, hidden_dim=192,
+                              mlp_dim=768, num_classes=100)
+    nn.init.trunc_normal_(model.heads.head.weight, std=0.02)
+    return model, (torch.randn(12, 3, 64, 64),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
@@ -228,6 +241,7 @@ MODELS = {
     "lraspp_mbv3": lraspp_mbv3,
     "deeplabv3_mbv3": deeplabv3_mbv3,
     "convnext_small_cfg": convnext_small_cfg,
+    "vit_tiny": vit_tiny,
 }
 
 
