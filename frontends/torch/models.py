@@ -7,6 +7,20 @@ import torch
 import torch.nn as nn
 
 
+def checks(**declared):
+    """Decorator of a builder whose outputs need other checks than the defaults:
+      rtol, atol  tolerances of the float outputs (default: emit_driver.RTOL and ATOL, 1e-4)
+      margins     for integer outputs derived from floats (argmax, argmin or topk indices), which are compared
+                  exactly: {output index: {"scores": ..., "margin": ..., "dim": ..., "largest": ...}}. The export
+                  fails unless each row's winners are ahead by more than margin (artifacts.check_margin). scores is
+                  what the indices were taken from: the index of a float output, or a function of the model and
+                  its inputs that computes it."""
+    def declare(builder):
+        builder.checks = declared
+        return builder
+    return declare
+
+
 class MLP(nn.Module):
     def __init__(self, d=8, h=16):
         super().__init__()
@@ -106,3 +120,15 @@ def run(name, seed=0):
     with torch.no_grad():
         outputs = model(*inputs)
     return model, inputs, outputs if isinstance(outputs, tuple) else (outputs,)
+
+
+def declared_checks(name, model, inputs, outputs):
+    """The checks a model of MODELS declares (see checks), as keyword arguments of artifacts.write."""
+    declared = dict(getattr(MODELS[name], "checks", {}))
+    margins = {}
+    for j, margin in declared.pop("margins", {}).items():
+        scores = margin["scores"]
+        with torch.no_grad():
+            scores = outputs[scores] if isinstance(scores, int) else scores(model, *inputs)
+        margins[j] = {**margin, "scores": scores.numpy()}
+    return {**declared, "margins": margins}

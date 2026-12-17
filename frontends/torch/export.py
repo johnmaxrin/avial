@@ -56,7 +56,8 @@ def main():
     try:
         artifacts.write(out, name, module.operation.get_asm(), [x.numpy() for x in inputs],
                         [y.numpy() for y in outputs], key, frontend="torch",
-                        output_type=args.output_type, seed=args.seed, torch=torch.__version__)
+                        output_type=args.output_type, seed=args.seed, torch=torch.__version__,
+                        **models.declared_checks(name, model, inputs, outputs))
     except ValueError as e:
         sys.exit(f"export.py: error: {e}")
 

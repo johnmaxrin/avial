@@ -11,7 +11,8 @@ import emit_driver  # same directory; standard library only
 
 
 def cache_key(scripts, *args, packages=()):
-    """Digest of the scripts that make an export, their arguments and package versions."""
+    """Digest of the scripts that make an export, their arguments and package versions. The scripts include models.py,
+    and with it the tolerances and margins its models declare."""
     h = hashlib.sha256()
     for script in scripts:
         h.update(pathlib.Path(script).read_bytes())
@@ -79,10 +80,32 @@ def check_golden(name, j, y, rtol=emit_driver.RTOL, atol=emit_driver.ATOL):
                     f"row 0, needs more than {min_row_diff:g}")
 
 
-def write(out, name, mlir, inputs, outputs, key, **meta):
-    """Writes a model's files. inputs and outputs are numpy arrays."""
+def check_margin(name, j, y, scores, margin, dim=-1, largest=True):
+    """Raises when the winners of output j (argmax, argmin or topk indices, a numpy array) are not clearly ahead.
+
+    Indices are compared exactly, but rounding may swap two candidates whose scores are nearly equal. scores is the
+    float array the indices were taken from, along dim, as the largest (or smallest) entries. In every row, each
+    winner and the next candidate must be more than margin apart."""
+    import numpy as np
+
+    k = y.shape[dim] if y.ndim == scores.ndim else 1
+    ranked = np.sort(np.moveaxis(scores.astype(np.float64), dim, -1), axis=-1)
+    top = (ranked[..., ::-1] if largest else ranked)[..., :k + 1]
+    gaps = np.abs(np.diff(top, axis=-1))
+    for row in np.ndindex(gaps.shape[:-1]):
+        if gaps[row].size and not gaps[row].min() > margin:
+            raise ValueError(f"{name}: expected output {j}: row {', '.join(map(str, row))}: the top candidates are "
+                             f"within {gaps[row].min():g} of each other, needs a margin of more than {margin:g}")
+
+
+def write(out, name, mlir, inputs, outputs, key, rtol=emit_driver.RTOL, atol=emit_driver.ATOL, margins=None, **meta):
+    """Writes a model's files. inputs and outputs are numpy arrays. rtol and atol are the model's tolerances: the
+    goldens are checked against them, and emit_driver.py reads them from NAME.json. margins maps the index of an
+    output to the keyword arguments of its check_margin."""
     for j, y in enumerate(outputs):
-        check_golden(name, j, y)
+        check_golden(name, j, y, rtol, atol)
+    for j, kwargs in (margins or {}).items():
+        check_margin(name, j, outputs[j], **kwargs)
     (out / f"{name}.mlir").write_text(mlir)
     for i, x in enumerate(inputs):
         x.tofile(out / f"{name}.in{i}.bin")
@@ -92,6 +115,6 @@ def write(out, name, mlir, inputs, outputs, key, **meta):
         return {"shape": list(a.shape), "dtype": str(a.dtype)}
 
     meta.update(function=name, inputs=[describe(x) for x in inputs],
-                outputs=[describe(y) for y in outputs])
+                outputs=[describe(y) for y in outputs], rtol=rtol, atol=atol)
     (out / f"{name}.json").write_text(json.dumps(meta, indent=2) + "\n")
     (out / f"{name}.cache_key").write_text(key + "\n")
