@@ -24,6 +24,17 @@ int main(int argc, char **argv) {
   void *f = mgpuModuleGetFunction(mgpuModuleLoadJIT("ptx", 2, 3), "k");
   mgpuLaunchKernel(f, 2, 3, 1, 32, 4, 1, 0, NULL, NULL, NULL, 0);
 
+  if (!strcmp(what, "zeros")) {
+    // What was copied in before the launch does not come back.
+    for (int i = 0; i < 16; i++)
+      host[i] = 5.0f;
+    mgpuMemcpy(dev, host, sizeof host, NULL);
+    mgpuMemcpy(host, dev, sizeof host, NULL);
+    printf("before: %g\n", host[15]);
+    mgpuLaunchKernel(f, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL, 0);
+    mgpuMemcpy(host, dev, sizeof host, NULL);
+    printf("after: %g %g\n", host[0], host[15]);
+  }
   if (!strcmp(what, "store"))
     dev[5] = 1.0f; // the host writes device memory
   if (!strcmp(what, "load"))
