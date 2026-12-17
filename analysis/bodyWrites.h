@@ -1,0 +1,122 @@
+#pragma once
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
+#include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SetVector.h"
+
+#include "includes/dhirOps.h"
+
+// The buffers a memref value may point into. Views are traced to their
+// source, and arith.select, scf.if results and the base buffer of
+// memref.extract_strided_metadata to every value they may forward. With
+// `within`, values defined outside that region are not traced further. Returns
+// false if a source cannot be traced (e.g. a call or loop result): the value
+// may then alias any buffer.
+inline bool collectUnderlyingMemRefs(mlir::Value val,
+                                     llvm::SmallVectorImpl<mlir::Value> &bases,
+                                     mlir::Region *within = nullptr) {
+  llvm::SmallVector<mlir::Value> worklist{val};
+  llvm::DenseSet<mlir::Value> visited;
+  while (!worklist.empty()) {
+    mlir::Value v = worklist.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    if (within && !within->isAncestor(v.getParentRegion())) {
+      bases.push_back(v);
+      continue;
+    }
+    mlir::Operation *defOp = v.getDefiningOp();
+    if (!defOp) {
+      // A schedule or function argument; region arguments (loop iter_args)
+      // may carry any buffer.
+      if (mlir::isa<mlir::dhir::ScheduleOp, mlir::func::FuncOp>(
+              v.getParentRegion()->getParentOp()))
+        bases.push_back(v);
+      else
+        return false;
+      continue;
+    }
+    if (auto view = mlir::dyn_cast<mlir::ViewLikeOpInterface>(defOp)) {
+      worklist.push_back(view.getViewSource());
+      continue;
+    }
+    if (auto meta =
+            mlir::dyn_cast<mlir::memref::ExtractStridedMetadataOp>(defOp)) {
+      worklist.push_back(meta.getSource());
+      continue;
+    }
+    if (auto select = mlir::dyn_cast<mlir::arith::SelectOp>(defOp)) {
+      worklist.push_back(select.getTrueValue());
+      worklist.push_back(select.getFalseValue());
+      continue;
+    }
+    if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(defOp)) {
+      unsigned idx = mlir::cast<mlir::OpResult>(v).getResultNumber();
+      if (ifOp.getElseRegion().empty())
+        return false;
+      worklist.push_back(ifOp.thenYield().getOperand(idx));
+      worklist.push_back(ifOp.elseYield().getOperand(idx));
+      continue;
+    }
+    // A fresh buffer (alloc, alloca) or a global is its own base.
+    auto effects = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(defOp);
+    if (mlir::isa<mlir::memref::GetGlobalOp>(defOp) ||
+        (effects &&
+         effects.getEffectOnValue<mlir::MemoryEffects::Allocate>(v))) {
+      bases.push_back(v);
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+// The memrefs defined outside `body` that the ops in it may write, as `body`
+// names them (a view taken outside is not traced to its source), each once and
+// in a deterministic order. An op whose effects are unknown, such as a call,
+// may write every memref it takes; a write that cannot be traced may go to any
+// memref `body` uses. Effects on no particular value, such as cf.assert's, are
+// not writes to a buffer.
+inline llvm::SetVector<mlir::Value> collectBodyWrites(mlir::Region &body) {
+  llvm::SetVector<mlir::Value> captured, writes;
+  mlir::getUsedValuesDefinedAbove(body, captured);
+  captured.remove_if([](mlir::Value v) {
+    return !mlir::isa<mlir::BaseMemRefType>(v.getType());
+  });
+  if (captured.empty())
+    return writes;
+
+  body.walk([&](mlir::Operation *op) {
+    llvm::SmallVector<mlir::Value> written;
+    if (auto effects = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(op)) {
+      llvm::SmallVector<mlir::MemoryEffects::EffectInstance> instances;
+      effects.getEffects(instances);
+      for (const mlir::MemoryEffects::EffectInstance &effect : instances)
+        if (mlir::isa<mlir::MemoryEffects::Write>(effect.getEffect()) &&
+            effect.getValue())
+          written.push_back(effect.getValue());
+    } else if (!op->hasTrait<mlir::OpTrait::HasRecursiveMemoryEffects>()) {
+      llvm::append_range(written, op->getOperands());
+    }
+    for (mlir::Value value : written) {
+      if (!mlir::isa<mlir::BaseMemRefType>(value.getType()))
+        continue;
+      llvm::SmallVector<mlir::Value> bases;
+      if (!collectUnderlyingMemRefs(value, bases, &body)) {
+        writes.insert(captured.begin(), captured.end());
+        continue;
+      }
+      // The other bases are buffers of the body itself.
+      for (mlir::Value base : bases)
+        if (captured.contains(base))
+          writes.insert(base);
+    }
+  });
+  return writes;
+}

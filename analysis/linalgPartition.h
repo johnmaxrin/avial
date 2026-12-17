@@ -8,6 +8,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "analysis/bodyWrites.h"
 #include "includes/utils.h"
 
 namespace mlir {
@@ -24,8 +25,12 @@ inline int64_t getOperandSliceDim(linalg::LinalgOp op, OpOperand &opd,
 }
 
 // Returns the loop dim to distribute, or -1 for a single unpartitioned task.
+// An op whose body writes memory is not distributed: which part of the buffer
+// each node would write is unknown, so it could not be communicated.
 inline int64_t chooseParallelDim(linalg::LinalgOp op) {
   if (op.getNumDpsInits() == 0)
+    return -1;
+  if (!collectBodyWrites(op->getRegion(0)).empty())
     return -1;
   for (Type t : op->getOperandTypes())
     if (mlir::isa<TensorType>(t))
