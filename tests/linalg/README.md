@@ -120,3 +120,4 @@ export, compile and run.
 
 | Model | Source | Params | MLIR MB | Export s | Compile s | Run s (np 4) | Max abs diff | Peak RSS |
 |-------|--------|--------|---------|----------|-----------|--------------|--------------|----------|
+| `resnet18_224` | torchvision | 11.69 M | 94 | 7.8 | 58 | 41.5 | 3.6e-06 | 2.4 GB |
