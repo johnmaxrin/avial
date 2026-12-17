@@ -39,7 +39,14 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_PYTHON`: Python for tiers 2-3 (default `.venv-linalg-tests` if present, else lit's Python).
 - `DHIR_MPI_IMPL`: `openmpi` or `mpich`, to override the detection. Tests can require it as a lit feature.
 - `DHIR_CUDA_PATH`: a CUDA toolkit (else the one `ptxas` on `PATH` belongs to). Enables the optional tests that
-  need `ptxas` or libdevice; without it, GPU tests compile kernels to PTX only.
+  need `ptxas`, `fatbinary` or libdevice; without it, GPU tests compile kernels to PTX only. lit asks `ptxas`
+  which architectures it assembles: CUDA 9 to 12 have sm_61, CUDA 10 and newer sm_75 (CUDA 13 dropped sm_50 to
+  sm_72), and lit prints what it found ("CUDA toolkit features: ...").
+- `DHIR_GPU_ARCH`: the GPU architecture of the GPU tests. The GPU configs in `tests/configs` (`1_gpu`, `2_gpu`,
+  `2_mixed`, `3_hetero`) are for the cluster's GPUs (sm_61, Pascal), and that is the default; with another one
+  (e.g. `sm_75` for Colab's T4) lit copies them with that architecture and the tests use the copies.
+  `system_config_1_t4.json` describes Colab's Tesla T4 and is never retargeted; `gpu_sm61.mlir` and `gpu_t4.mlir`
+  compile for each of the two whatever `DHIR_GPU_ARCH` is.
 
 GPU programs are tested without a GPU under a mock of MLIR's CUDA runtime wrappers (`tests/tools/mock_gpu`,
 `build_and_run_mpi.sh --mock-gpu`): device memory is inaccessible to the host, every GPU call is logged, and kernels

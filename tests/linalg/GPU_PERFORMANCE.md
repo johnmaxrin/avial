@@ -14,7 +14,8 @@ on the same VM's CPU. Anyone can rerun them: `tools/colab/make_bundle.sh`, then 
 | Software | LLVM/MLIR 23.1.8 (apt.llvm.org), Open MPI 4.1.6, kernels embedded as PTX (JIT-compiled by the driver at load) |
 | Harness | `tools/colab/gpu_checks.py`, check (d)/(f): a driver from `emit_driver.py --bench 5 --warmup 1`, linked with the profiler |
 
-Configs (`tests/configs/`):
+Configs (`tests/configs/`; they are written for the cluster's sm_61 GPUs, and the kit retargeted them to the T4's
+sm_75, as `setup.sh` arranges through `DHIR_GPU_ARCH`):
 
 | Name | Config | Ranks |
 |---|---|---|

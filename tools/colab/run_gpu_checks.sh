@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the GPU checks (a)-(f) on Colab, after setup.sh; see gpu_checks.py for what each check does, and COLAB.md.
 #
-#   bash run_gpu_checks.sh [--only REGEX] [--iters N]
+#   bash run_gpu_checks.sh [--only REGEX] [--iters N] [--mock] [--gpu-arch sm_NN]
 #
 # Writes $DHIR_COLAB/gpu_report.txt (paste it back) and $DHIR_COLAB/gpu_logs.zip (all logs), and prints the report.
 # Exits non-zero if any check fails.

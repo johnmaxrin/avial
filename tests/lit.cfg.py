@@ -3,7 +3,7 @@
 #   lit -sv tests -Dtiers=0,1,2,3    # what CI runs per PR
 # Tiers 2-3 export from PyTorch; pip deps are in tests/linalg/requirements.txt.
 # Tests may carry a `DHIR-CATEGORY: <tag>` comment; it is informational only (nothing reads it).
-import os, shutil, subprocess, sys
+import json, os, re, shutil, subprocess, sys
 import lit.formats
 
 config.name = "DHIR"
@@ -60,17 +60,37 @@ for k, v in os.environ.items():
         config.environment[k] = v
 config.environment["DHIR_MPI_IMPL"] = mpi_impl or "openmpi"
 
-# Optional CUDA toolkit: DHIR_CUDA_PATH (else the one ptxas on PATH belongs to). Feature `ptxas` if it has ptxas,
-# `libdevice` if it has nvvm/libdevice/libdevice.10.bc. gpu-module-to-binary finds both through CUDA_HOME.
+# Optional CUDA toolkit: DHIR_CUDA_PATH (else the one ptxas on PATH belongs to). gpu-module-to-binary finds its tools
+# through CUDA_HOME. Features: `ptxas-sm_NN` for each architecture its ptxas assembles, `fatbinary` if it has
+# fatbinary, `libdevice` if it has nvvm/libdevice/libdevice.10.bc; `ptxas` (below) if its ptxas assembles %gpu_arch.
 # Without a toolkit, GPU tests only compile to PTX (gpu-binary-format=isa).
 cuda_path = os.environ.get("DHIR_CUDA_PATH", "")
+ptxas_archs = set()
 if not cuda_path and shutil.which("ptxas"):
     cuda_path = os.path.dirname(os.path.dirname(os.path.realpath(shutil.which("ptxas"))))
 if cuda_path:
     config.environment["CUDA_HOME"] = cuda_path
-    if os.access(os.path.join(cuda_path, "bin", "ptxas"), os.X_OK):
-        config.available_features.add("ptxas")
-        config.substitutions.append(("%ptxas", os.path.join(cuda_path, "bin", "ptxas")))
+    ptxas = os.path.join(cuda_path, "bin", "ptxas")
+    if os.access(ptxas, os.X_OK):
+        config.substitutions.append(("%ptxas", ptxas))
+        # `ptxas --help` lists them ("Allowed values for this option: ... 'sm_61', ..."). If it does not, go by the
+        # release: CUDA 10 added sm_75 (Turing), CUDA 13 dropped sm_50 to sm_72 (Maxwell, Pascal, Volta).
+        try:
+            ptxas_archs = set(re.findall(r"'(sm_\d+)'", subprocess.run(
+                [ptxas, "--help"], capture_output=True, text=True, timeout=60).stdout))
+            if not ptxas_archs:
+                release = re.search(r"release (\d+)\.", subprocess.run(
+                    [ptxas, "--version"], capture_output=True, text=True, timeout=60).stdout)
+                if release:
+                    major = int(release.group(1))
+                    ptxas_archs = ({"sm_61"} if major < 13 else set()) | ({"sm_75"} if major >= 10 else set())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if not ptxas_archs:
+            lit_config.warning(f"cannot tell which GPU architectures {ptxas} assembles")
+        config.available_features.update(f"ptxas-{a}" for a in ptxas_archs)
+    if os.access(os.path.join(cuda_path, "bin", "fatbinary"), os.X_OK):
+        config.available_features.add("fatbinary")
     if os.path.isfile(os.path.join(cuda_path, "nvvm", "libdevice", "libdevice.10.bc")):
         config.available_features.add("libdevice")
 
@@ -79,10 +99,52 @@ build_dir = os.environ.get("DHIR_BUILD_DIR", os.path.join(repo, "build"))
 dhir_opt = os.environ.get("DHIR_OPT", os.path.join(build_dir, "bin", "dhir-opt"))
 config_4_cpu = os.path.join(config.test_source_root, "configs", "system_config_4_cpu.json")
 config_4_costs = os.path.join(config.test_source_root, "configs", "system_config_4_cpu_with_costs.json")
-config_2_gpu = os.path.join(config.test_source_root, "configs", "system_config_2_gpu.json")
-config_2_mixed = os.path.join(config.test_source_root, "configs", "system_config_2_mixed.json")
-config_1_gpu = os.path.join(config.test_source_root, "configs", "system_config_1_gpu.json")
-config_3_hetero = os.path.join(config.test_source_root, "configs", "system_config_3_hetero.json")
+
+# The GPU configs: 1, 2 and 2 mixed GPU nodes, and 1 GPU node + 2 CPU nodes. All have the architecture of the
+# cluster's GPUs (sm_61, Pascal). DHIR_GPU_ARCH=sm_NN (e.g. sm_75 for Colab's Tesla T4) retargets them: they are copied
+# into the output dir with every GPU's "arch" replaced, and the tests use the copies. %gpu_arch is the architecture
+# the GPU tests then compile for. system_config_1_t4.json (%config_1_t4) is never retargeted.
+configs_dir = os.path.join(config.test_source_root, "configs")
+gpu_configs = {name: os.path.join(configs_dir, f"system_config_{name}.json")
+               for name in ("1_gpu", "2_gpu", "2_mixed", "3_hetero")}
+config_1_t4 = os.path.join(configs_dir, "system_config_1_t4.json")
+
+
+def config_gpu_archs(cfg):
+    return {gpu["arch"] for node in cfg["nodes"].values() for gpu in node.get("gpus", [])}
+
+
+own_archs = set()
+for path in gpu_configs.values():
+    with open(path) as f:
+        own_archs |= config_gpu_archs(json.load(f))
+if len(own_archs) != 1:
+    lit_config.fatal(f"the GPU configs ({', '.join(gpu_configs.values())}) must share one GPU architecture, "
+                     f"not {sorted(own_archs)}")
+gpu_arch = os.environ.get("DHIR_GPU_ARCH") or next(iter(own_archs))
+if not re.fullmatch(r"sm_\d+", gpu_arch):
+    lit_config.fatal(f"DHIR_GPU_ARCH must be an NVIDIA architecture such as sm_61 or sm_75, not {gpu_arch!r}")
+retarget_dir = os.path.join(config.test_exec_root, f"gpu_configs_{gpu_arch}")
+for name, path in gpu_configs.items():
+    with open(path) as f:
+        cfg = json.load(f)
+    if config_gpu_archs(cfg) == {gpu_arch}:
+        continue
+    for node in cfg["nodes"].values():
+        for gpu in node.get("gpus", []):
+            gpu["arch"] = gpu_arch
+    os.makedirs(retarget_dir, exist_ok=True)
+    gpu_configs[name] = os.path.join(retarget_dir, os.path.basename(path))
+    with open(gpu_configs[name], "w") as f:
+        json.dump(cfg, f, indent=2)
+if gpu_arch in ptxas_archs:
+    config.available_features.add("ptxas")
+elif ptxas_archs:
+    lit_config.note(f"the CUDA toolkit's ptxas ({cuda_path}) cannot assemble {gpu_arch}: tests that need ptxas are "
+                    f"UNSUPPORTED (CUDA 13 dropped sm_50 to sm_72; CUDA 10 added sm_75)")
+cuda_features = sorted(f for f in config.available_features if f.startswith(("ptxas", "fatbinary", "libdevice")))
+lit_config.note(f"GPU tests target {gpu_arch}; CUDA toolkit features: {' '.join(cuda_features) or 'none'}")
+
 venv_python = os.path.join(repo, ".venv-linalg-tests", "bin", "python3")
 python_exe = os.environ.get("DHIR_PYTHON") or (
     venv_python if os.access(venv_python, os.X_OK) else sys.executable
@@ -111,10 +173,12 @@ config.substitutions += [
     ("%dhir_build", build_dir),
     ("%config_4_cpu", config_4_cpu),
     ("%config_4_costs", config_4_costs),
-    ("%config_2_gpu", config_2_gpu),
-    ("%config_2_mixed", config_2_mixed),
-    ("%config_1_gpu", config_1_gpu),
-    ("%config_3_hetero", config_3_hetero),
+    ("%config_2_gpu", gpu_configs["2_gpu"]),
+    ("%config_2_mixed", gpu_configs["2_mixed"]),
+    ("%config_1_gpu", gpu_configs["1_gpu"]),
+    ("%config_3_hetero", gpu_configs["3_hetero"]),
+    ("%config_1_t4", config_1_t4),
+    ("%gpu_arch", gpu_arch),
     ("%python", python_exe),
     ("%mpi_impl", mpi_impl or "openmpi"),
 ]
