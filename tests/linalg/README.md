@@ -47,14 +47,25 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
   (e.g. `sm_75` for Colab's T4) lit copies them with that architecture and the tests use the copies.
   `system_config_1_t4.json` describes Colab's Tesla T4 and is never retargeted; `gpu_sm61.mlir` and `gpu_t4.mlir`
   compile for each of the two whatever `DHIR_GPU_ARCH` is.
+- `DHIR_PIPELINE`: override the dhir-opt flags. Runtime tests pick their cluster config per test (`--config`,
+  default by `DHIR_CONFIG_KIND`, below); `DHIR_CONFIG` only applies to `tools/lower_linalg_to_llvmir.sh`.
+- `DHIR_CONFIG_KIND`: `cpu` (default), `hetero` or `gpu`: the cluster of every runtime test that names no config
+  of its own, for its rank count: `configs/system_config_<np>_cpu.json`, the same with one GPU on node0 (rank 0
+  sees a GPU, the others do not), or with one GPU on every node, of architecture `DHIR_GPU_ARCH`. Every workload
+  (the handwritten kernels, the generated blocks, the models) then also runs on heterogeneous and GPU-only
+  clusters. Tests whose expected output belongs to one cluster (exact MPI counts, node types, a CPU-side abort, the
+  match against PyTorch in `conformance.test`) name their config and run on it whatever the kind.
+- `DHIR_GPU_RUNTIME`: what the GPU kinds link: `mock` (default; see below) or `cuda`, MLIR's CUDA runtime wrappers
+  (`DHIR_GPU_LDFLAGS`), on a machine with a GPU. With `cuda`, the drivers check every result:
+  `DHIR_CONFIG_KIND=gpu DHIR_GPU_RUNTIME=cuda lit -sv tests -Dtiers=0,1,2,3` on a GPU node of the cluster runs
+  the whole suite on its GPU.
 
 GPU programs are tested without a GPU under a mock of MLIR's CUDA runtime wrappers (`tests/tools/mock_gpu`,
 `build_and_run_mpi.sh --mock-gpu`): device memory is inaccessible to the host, every GPU call is logged, and kernels
-do not run, so those tests check the log of GPU calls, never the results. `--gpu` links the real runtime
+do not run, so those tests check the log of GPU calls, never the results: a driver prints `MOCK-GPU-DONE` instead
+of comparing, and a run fails if a rank touches device memory from the host or leaves it allocated. `--gpu` links the real runtime
 (`DHIR_GPU_LDFLAGS`) instead. The models have run on a real GPU (Colab's T4, through `tools/colab`):
 `GPU_PERFORMANCE.md` has their results and timings.
-- `DHIR_PIPELINE`: override the dhir-opt flags. Runtime tests pick their cluster config per test (`--config`,
-  default `configs/system_config_<np>_cpu.json`); `DHIR_CONFIG` only applies to `tools/lower_linalg_to_llvmir.sh`.
 
 For timings and per-rank MPI tables (not part of the suite), see "Benchmarking" in `frontends/README.md`
 (`frontends/common/bench.py`; `bench_smoke.test` checks its output format).

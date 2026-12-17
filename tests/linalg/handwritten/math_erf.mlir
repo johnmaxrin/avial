@@ -1,4 +1,4 @@
-// REQUIRES: tier1, mpi
+// REQUIRES: tier1, mpi, libdevice || config-kind-cpu
 // DHIR-CATEGORY: math-lowering (math.erf has no LLVM intrinsic: lowered to libm's erff).
 // RUN: %run_mpi %s --driver %S/math_erf_driver.c --np 4
 

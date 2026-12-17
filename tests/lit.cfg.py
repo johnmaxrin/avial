@@ -142,6 +142,18 @@ if gpu_arch in ptxas_archs:
 elif ptxas_archs:
     lit_config.note(f"the CUDA toolkit's ptxas ({cuda_path}) cannot assemble {gpu_arch}: tests that need ptxas are "
                     f"UNSUPPORTED (CUDA 13 dropped sm_50 to sm_72; CUDA 10 added sm_75)")
+# DHIR_CONFIG_KIND (cpu, hetero or gpu; default cpu): the cluster of a runtime test that names no config
+# (build_and_run_mpi.sh). Feature config-kind-<kind>, e.g. for tests whose GPU kernels need libdevice.
+config_kind = os.environ.get("DHIR_CONFIG_KIND", "cpu")
+if config_kind not in ("cpu", "hetero", "gpu"):
+    lit_config.fatal(f"bad DHIR_CONFIG_KIND={config_kind!r}: expected cpu, hetero or gpu")
+config.available_features.add(f"config-kind-{config_kind}")
+gpu_runtime = os.environ.get("DHIR_GPU_RUNTIME", "mock")
+if gpu_runtime not in ("mock", "cuda"):
+    lit_config.fatal(f"bad DHIR_GPU_RUNTIME={gpu_runtime!r}: expected mock or cuda")
+if config_kind != "cpu":
+    lit_config.note(f"runtime tests without a config of their own run on {config_kind} clusters "
+                    f"(GPU runtime: {gpu_runtime})")
 cuda_features = sorted(f for f in config.available_features if f.startswith(("ptxas", "fatbinary", "libdevice")))
 lit_config.note(f"GPU tests target {gpu_arch}; CUDA toolkit features: {' '.join(cuda_features) or 'none'}")
 
@@ -173,6 +185,7 @@ config.substitutions += [
     ("%dhir_build", build_dir),
     ("%config_4_cpu", config_4_cpu),
     ("%config_4_costs", config_4_costs),
+    ("%configs", configs_dir),
     ("%config_2_gpu", gpu_configs["2_gpu"]),
     ("%config_2_mixed", gpu_configs["2_mixed"]),
     ("%config_1_gpu", gpu_configs["1_gpu"]),

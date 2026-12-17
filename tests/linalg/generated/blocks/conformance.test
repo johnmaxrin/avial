@@ -1,8 +1,13 @@
 # REQUIRES: tier2, mpi
 # DHIR-CATEGORY: harness (frontends/common/conformance.py runs export, driver generation, DHIR and mpirun).
 # mlp.test covers 4 ranks; this runs 8, more ranks than mlp's batch of 6 rows.
-# RUN: rm -rf %t && %python %frontends/common/conformance.py --models mlp --np 8 --work %t --report %t/report.md | FileCheck %s
+# On 8 CPU nodes whatever DHIR_CONFIG_KIND is.
+# RUN: rm -rf %t && %python %frontends/common/conformance.py --models mlp --np 8 --config %configs/system_config_8_cpu.json --work %t --report %t/report.md | FileCheck %s
 # RUN: FileCheck %s --input-file=%t/report.md
 
 # CHECK: | model | frontend | np | status | max abs diff | seconds | reason |
 # CHECK: | mlp | torch | 8 | PASS | {{[0-9.e+-]+}} |
+
+# On GPU nodes under the mock GPU runtime no kernel runs, so nothing is compared: UNCHECKED, which is no failure.
+# RUN: env DHIR_CONFIG_KIND=gpu DHIR_GPU_RUNTIME=mock %python %frontends/common/conformance.py --models mlp --np 2 --work %t/mock | FileCheck %s --check-prefix=MOCK
+# MOCK: | mlp | torch | 2 | UNCHECKED | | {{[0-9.]+}} | mock GPU runtime: kernels did not run |

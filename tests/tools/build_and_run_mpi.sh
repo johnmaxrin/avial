@@ -13,6 +13,14 @@
 # nodes, as `mpirun -np N -x CUDA_VISIBLE_DEVICES=0 prog : -np M -x CUDA_VISIBLE_DEVICES= prog` would arrange.
 # --expect-fail: the program must build, then fail when run (e.g. a run-time check aborts). The script succeeds
 # only if it does; output is passed through for FileCheck.
+#
+# DHIR_CONFIG_KIND (cpu, hetero or gpu; default cpu): the cluster of a run that names no --config, for its N ranks:
+#   cpu     configs/system_config_<N>_cpu.json
+#   hetero  the same with one GPU on node0: rank 0 sees a GPU (as --gpu-ranks 1), the other ranks do not
+#   gpu     the same with one GPU on every node
+# The GPUs' architecture is DHIR_GPU_ARCH (default: that of configs/system_config_1_gpu.json, the cluster's sm_61).
+# The GPU kinds link the GPU runtime DHIR_GPU_RUNTIME names: mock (the default, as --mock-gpu) or cuda (as --gpu).
+# Under the mock, a run also fails if a rank leaves device memory allocated.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/env.sh"
@@ -38,8 +46,31 @@ done
 [[ -z $gpu_ranks || $gpu_ranks =~ ^[0-9]+$ ]] || die "--gpu-ranks takes a number of ranks, not $gpu_ranks"
 export DHIR_CONFIG="${cfg:-$TESTS_DIR/configs/system_config_${np}_cpu.json}"
 [[ -f $DHIR_CONFIG ]] || die "no $DHIR_CONFIG for np=$np"
+kind=${DHIR_CONFIG_KIND:-cpu}
+case $kind in cpu|hetero|gpu) ;; *) die "bad DHIR_CONFIG_KIND=$kind: expected cpu, hetero or gpu";; esac
 
 dh_init_work mpi "$(basename "$mlir" .mlir)"
+if [[ -z $cfg && $kind != cpu && -z $gpu ]]; then
+  case ${DHIR_GPU_RUNTIME:-mock} in
+    mock) gpu=mock;;
+    cuda) gpu=cuda;;
+    *) die "bad DHIR_GPU_RUNTIME=$DHIR_GPU_RUNTIME: expected mock or cuda";;
+  esac
+  [[ $kind == hetero ]] && gpu_ranks=${gpu_ranks:-1}
+  python3 - "$DHIR_CONFIG" "$kind" "${DHIR_GPU_ARCH:-}" "$TESTS_DIR/configs/system_config_1_gpu.json" \
+    > "$DHIR_WORK/config.json" <<'PY'
+import json, sys
+base, kind, arch, gpu_config = sys.argv[1:]
+if not arch:
+    arch = next(g["arch"] for n in json.load(open(gpu_config))["nodes"].values() for g in n["gpus"])
+cfg = json.load(open(base))
+for i, node in enumerate(cfg["cluster"]["node_ids"]):
+    if kind == "gpu" or i == 0:
+        cfg["nodes"][node]["gpus"] = [{"id": 0, "arch": arch}]
+json.dump(cfg, sys.stdout, indent=2)
+PY
+  export DHIR_CONFIG="$DHIR_WORK/config.json"
+fi
 read -ra ld_flags <<< "$DHIR_LDFLAGS"
 if [[ $profile == 1 ]]; then
   [[ -f $BUILD_DIR/libdhir_profile.a ]] || die "no $BUILD_DIR/libdhir_profile.a: build target dhir_profile"
@@ -105,3 +136,8 @@ if [[ $expect_fail == 1 ]]; then
 fi
 "$MPIRUN" "${mpirun_flags[@]}" -np "$np" "${launch[@]}" "$@"
 print_mock_logs
+# grep reads the logs itself: under pipefail, `cat | grep -q` can fail with SIGPIPE when grep stops at the first
+# match of a large log, and the leak would go unreported.
+if [[ $gpu == mock ]] && grep -qs '^leak ' "$DHIR_MOCK_GPU_LOG".*; then
+  die "a rank left device memory allocated (the mock-gpu leak lines above)"
+fi

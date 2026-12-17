@@ -1,4 +1,4 @@
-// REQUIRES: tier1, mpi
+// REQUIRES: tier1, mpi, libdevice || config-kind-cpu
 // DHIR-CATEGORY: math-lowering (math.exp in a partitioned generic).
 // RUN: %run_mpi %s --driver %S/math_exp_driver.c --np 4
 

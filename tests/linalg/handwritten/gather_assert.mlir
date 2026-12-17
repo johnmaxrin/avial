@@ -2,9 +2,10 @@
 // DHIR-CATEGORY: control-flow (cf.assert in a partitioned generic, as torch-mlir emits for an embedding lookup).
 // The bounds checks lower to a branch to an abort, inside the loops the generic becomes.
 // The abort is expected with --expect-fail, not `not`: the script keeps its work dir whenever it fails.
-// RUN: %run_mpi %s --driver %S/gather_assert_driver.c --np 4
+// On CPU nodes whatever DHIR_CONFIG_KIND is: under the mock GPU runtime a GPU task's kernel, and its assert, do not run.
+// RUN: %run_mpi %s --driver %S/gather_assert_driver.c --np 4 --config %config_4_cpu
 // RUN: rm -rf %t.out
-// RUN: env DHIR_TEST_OUTPUT=%t.out %run_mpi %s --driver %S/gather_assert_driver.c --np 4 --expect-fail -- out-of-range 2>&1 | FileCheck %s
+// RUN: env DHIR_TEST_OUTPUT=%t.out %run_mpi %s --driver %S/gather_assert_driver.c --np 4 --config %config_4_cpu --expect-fail -- out-of-range 2>&1 | FileCheck %s
 // RUN: ls -A %t.out/work | FileCheck %s --allow-empty --check-prefix=NOWORK
 // NOWORK-NOT: {{.}}
 
