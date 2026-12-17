@@ -110,7 +110,8 @@ lower-to-llvm, clang, run, compare (wrong numbers), mock GPU.
 
 | Model | Frontend | Failing stage | Op / pattern | Diagnostic | Test |
 |-------|----------|---------------|--------------|------------|------|
-| `lraspp_mbv3` | torch | compare | `linalg.generic` whose body reads a computed tensor with `tensor.extract` (bilinear upsampling) | max abs diff 1.3 (wrong numbers) | `models/lraspp_mbv3.test` |
+| `norm_zoo` | torch | compare | `linalg.generic` whose body reads a computed tensor with `tensor.extract` (GroupNorm's scale and shift) | nan (wrong numbers) | `models/norm_zoo.test` |
+| `lraspp_mbv3` | torch | compare | the same (bilinear upsampling of a computed tensor) | max abs diff 1.3 (wrong numbers) | `models/lraspp_mbv3.test` |
 | `deeplabv3_mbv3` | torch | compare | the same (bilinear upsampling of a computed tensor) | max abs diff 1.8 (wrong numbers) | `models/deeplabv3_mbv3.test` |
 
 The wrong numbers have one cause. A buffer that an op reads only inside its body is not an operand of its task, so the
@@ -137,3 +138,4 @@ export, compile and run.
 | `deeplabv3_mbv3` | torchvision | 11.02 M | 89 | 11.2 | 136 | 23.9 | 1.8e+00 (XFAIL) | 3.1 GB |
 | `convnext_small_cfg` | torchvision | 0.93 M | 8 | 4.1 | 17 | 1.5 | 6.6e-07 | 0.5 GB |
 | `vit_tiny` | torchvision | 2.74 M | 22 | 4.8 | 51 | 6.0 | 1.1e-06 | 1.3 GB |
+| `norm_zoo` | torch.nn | 0.02 M | 0.2 | 3.4 | 2 | 1.5 | nan (XFAIL) | 0.5 GB |

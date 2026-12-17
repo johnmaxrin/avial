@@ -124,6 +124,22 @@ class SegmentationOut(nn.Module):
         return self.model(x)["out"]
 
 
+class NormZoo(nn.Module):
+    """Convolutions, each followed by another kind of normalization."""
+
+    def __init__(self, c=16, size=16):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(3, c, 3, padding=1), nn.BatchNorm2d(c), nn.ReLU(),
+            nn.Conv2d(c, c, 3, padding=1), nn.GroupNorm(4, c), nn.ReLU(),
+            nn.Conv2d(c, c, 3, stride=2, padding=1), nn.InstanceNorm2d(c, affine=True), nn.ReLU(),
+            nn.Conv2d(c, c, 3, padding=1), nn.LayerNorm([c, size, size]), nn.ReLU(),
+            nn.Conv2d(c, c, 3, padding=1), nn.RMSNorm([c, size, size]))
+
+    def forward(self, x):
+        return self.net(x)
+
+
 def resnet18_224():
     """torchvision resnet18(weights=None) at its real input size: plain strided and padded convolutions,
     BatchNorm, max and average pooling, residual additions. tier 3's resnet18 has 64 x 64 inputs.
@@ -227,6 +243,13 @@ def vit_tiny():
     return model, (torch.randn(12, 3, 64, 64),)
 
 
+def norm_zoo():
+    """torch.nn layers: a small CNN with another normalization after each convolution: BatchNorm2d (eval),
+    GroupNorm(4, C), InstanceNorm2d(affine=True), and LayerNorm and RMSNorm over [C, H, W].
+    Input 6 x 3 x 32 x 32, output 6 x 16 x 16 x 16; 22 K parameters, 27 M multiply-adds per batch."""
+    return settle_batchnorm(NormZoo(), 6, 3, 32, 32), (torch.randn(6, 3, 32, 32),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
@@ -242,6 +265,7 @@ MODELS = {
     "deeplabv3_mbv3": deeplabv3_mbv3,
     "convnext_small_cfg": convnext_small_cfg,
     "vit_tiny": vit_tiny,
+    "norm_zoo": norm_zoo,
 }
 
 
