@@ -10,7 +10,11 @@
 //   not a live device buffer, is an error (status 3).
 // - Kernel launches are recorded, not run: results are not computed, so tests
 //   must check the log, never the values. dhir_mock_gpu_active() lets drivers
-//   (tests/tools/driver_utils.h) skip their result check.
+//   (tests/tools/driver_utils.h) skip their result check. A launch zeroes every
+//   live device buffer, so what a kernel would have computed reads as zeros,
+//   not as the uninitialized host memory copied in before it: host code may use
+//   it as an index (the index tables of an interpolation, on a cluster where
+//   CPU nodes run part of the program).
 //
 // Module, allocation, copy, free and launch calls are logged, one line each, to
 // $DHIR_MOCK_GPU_LOG.<rank> (rank from the MPI launcher's environment, else the
@@ -209,6 +213,11 @@ void mgpuLaunchKernel(void *function, intptr_t gridX, intptr_t gridY,
     fail("launch of %s: block %ld,%ld,%ld exceeds 1024 threads",
          ((Function *)function)->name, (long)blockX, (long)blockY,
          (long)blockZ);
+  // Anonymous private pages read as zeros after MADV_DONTNEED, which needs no
+  // access to them.
+  for (size_t i = 0; i < numBuffers; i++)
+    if (madvise(buffers[i].base, buffers[i].mapped, MADV_DONTNEED) != 0)
+      fail("cannot zero d%d", buffers[i].id);
 }
 
 void *mgpuStreamCreate(void) {

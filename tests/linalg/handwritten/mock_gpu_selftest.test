@@ -21,6 +21,11 @@
 # RUN: FileCheck %s --check-prefix=FILE --input-file=%t/log.7
 # FILE: summary allocs=2
 
+# A launch zeroes the device buffers, for what the kernel would have computed.
+# RUN: %t/selftest zeros 2> %t/zeros.log | FileCheck %s --check-prefix=ZEROS
+# ZEROS: before: 5
+# ZEROS-NEXT: after: 0 0
+
 # RUN: not %t/selftest store 2>&1 | FileCheck %s --check-prefix=STORE
 # STORE: mock GPU: error: the host accessed device memory: d1+20 (a 64-byte device buffer)
 # RUN: not %t/selftest load 2>&1 | FileCheck %s --check-prefix=LOAD

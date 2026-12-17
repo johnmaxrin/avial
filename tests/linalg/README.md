@@ -82,7 +82,7 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 
 GPU programs are tested without a GPU under a mock of MLIR's CUDA runtime wrappers (`tests/tools/mock_gpu`,
 `build_and_run_mpi.sh --mock-gpu`): device memory is inaccessible to the host, every GPU call is logged, and kernels
-do not run, so those tests check the log of GPU calls, never the results: a driver prints `MOCK-GPU-DONE` instead
+do not run (what they would have computed reads as zeros), so those tests check the log of GPU calls, never the results: a driver prints `MOCK-GPU-DONE` instead
 of comparing, and a run fails if a rank touches device memory from the host or leaves it allocated. `--gpu` links the real runtime
 (`DHIR_GPU_LDFLAGS`) instead. The models have run on a real GPU (Colab's T4, through `tools/colab`):
 `GPU_PERFORMANCE.md` has their results and timings. The CI workflow `.github/workflows/gpu-mock-tests.yml` runs
