@@ -53,6 +53,8 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_MODEL_CACHE`: export cache of tiers 3-5 (default `~/.cache/dhir-models`). It is regenerated when the scripts in
   `frontends/torch/` or the torch packages change.
 - `DHIR_PYTHON`: Python for tiers 2-5 (default `.venv-linalg-tests` if present, else lit's Python).
+- `DHIR_KERNEL_OPT`: compiler flags for the lowered kernel, e.g. `-O2` (default none: it is compiled without
+  optimization, which keeps compile times low but makes the models run slowly).
 - `DHIR_MPI_IMPL`: `openmpi` or `mpich`, to override the detection. Tests can require it as a lit feature.
 - `DHIR_CUDA_PATH`: a CUDA toolkit (else the one `ptxas` on `PATH` belongs to). Enables the optional tests that
   need `ptxas`, `fatbinary` or libdevice; without it, GPU tests compile kernels to PTX only. lit asks `ptxas`
