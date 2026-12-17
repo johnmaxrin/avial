@@ -209,7 +209,7 @@ gpus=$(grep -cE 'id=10de:[0-9a-f]+ class=03' "$LOGS/smoke.log" || true)
 echo "hwloc: $gpus NVIDIA display device(s)"
 [[ $gpus -ge 1 ]] || fail "hwloc finds no NVIDIA display device, so no rank would match a GPU node"
 logged "$B/bin/dhir-opt" "$ROOT/avial/tests/linalg/compile/gpu_math_libdevice.mlir" \
-  "$ROOT/avial/tests/configs/system_config_1_gpu.json" --linalg-to-dhir --allow-gpu-nodes --std-to-dhir \
+  "$ROOT/avial/tests/configs/system_config_1_gpu.json" --linalg-to-dhir --std-to-dhir \
   --dhir-to-mpi --lower-to-llvm -o "$LOGS/smoke_kernel.mlir"
 python3 "$ROOT/avial/tests/linalg/compile/Inputs/extract_ptx.py" "$LOGS/smoke_kernel.mlir" act_kernel \
   > "$LOGS/smoke_kernel.ptx"

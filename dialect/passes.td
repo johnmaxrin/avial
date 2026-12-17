@@ -79,16 +79,9 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
   let summary = "Split linalg ops on memrefs into dhir.tasks across the "
                 "cluster's devices";
   let description = [{
-    What the linalg path makes of a GPU task is untested, so a cluster with a
-    GPU node is refused when there is a linalg op to split, unless
-    `allow-gpu-nodes` is set.
+    A task on a GPU node gets the GPU's target; dhir-map-gpu-tasks and
+    dhir-to-mpi turn its body into a GPU kernel.
   }];
-
-  let options = [
-    Option<"allowGpuNodes", "allow-gpu-nodes", "bool", "false",
-           "Experimental, for IR tests only: accept GPU nodes, whose tasks "
-           "are untested">
-  ];
 
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::linalg::LinalgDialect"];
 }

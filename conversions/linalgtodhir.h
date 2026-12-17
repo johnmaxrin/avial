@@ -162,21 +162,6 @@ struct ConvertLinalgToDhirPass
     SmallVector<linalg::LinalgOp> ops;
     module->walk([&](linalg::LinalgOp op) { ops.push_back(op); });
 
-    // No test covers what the linalg path makes of a GPU task: by default its
-    // body becomes parallel loops that dhir-to-mpi maps to a GPU kernel, and
-    // with task-parallel-loops=false host loops over device memory. Refuse any
-    // GPU node, not only those that would get a task, so that a mixed cluster
-    // does not quietly run on its CPUs.
-    if (!allowGpuNodes && llvm::any_of(*devicesOr, deviceHasGpus)) {
-      auto first = llvm::find_if(ops, becomesLinalgTasks);
-      if (first != ops.end()) {
-        first->emitError("GPU nodes are not supported on the linalg path yet: "
-                         "its GPU tasks are untested; use a CPU-only cluster "
-                         "config");
-        return signalPassFailure();
-      }
-    }
-
     IRRewriter rewriter(&getContext());
     int64_t repId = nextRepId(module);
     for (linalg::LinalgOp op : ops) {
