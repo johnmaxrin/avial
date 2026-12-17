@@ -3,7 +3,7 @@ name: heavier ML models (lit tiers 4 and 5)
 # Heavier model tests than linalg-tests.yml's (tests/linalg/README.md):
 #   tier4           many kinds of model at moderate size and a batch-by-rank matrix, on CPU nodes, with both MPIs
 #   tier4-gpu-mock  the same models on clusters with GPU nodes, under the mock GPU runtime (as gpu-mock-tests.yml)
-#   tier5           real-size models, only when started by hand
+#   tier5           real-size models, only when started by hand (which runs the tier-4 jobs only if asked)
 # What the compiler cannot do yet is marked XFAIL in the tests and listed in the README; those do not fail a job.
 
 on:
@@ -25,6 +25,10 @@ on:
     - cron: "0 3 * * 1"  # Mondays, 03:00 UTC
   workflow_dispatch:
     inputs:
+      tier4:
+        description: "Also run the tier-4 jobs"
+        type: boolean
+        default: false
       filter:
         description: "Tier 5: run the tests whose name matches this regex (lit --filter)"
         required: false
@@ -50,6 +54,7 @@ concurrency:
 jobs:
   tier4:
     name: tier4 (${{ matrix.mpi }})
+    if: github.event_name != 'workflow_dispatch' || inputs.tier4
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
@@ -159,6 +164,7 @@ jobs:
   # GPU calls, host accesses to device memory and leaks.
   tier4-gpu-mock:
     name: tier4-gpu-mock (sm75-cuda13.0, ${{ matrix.kind }})
+    if: github.event_name != 'workflow_dispatch' || inputs.tier4
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
