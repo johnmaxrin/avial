@@ -1,0 +1,5 @@
+# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# DHIR-CATEGORY: model (ResNet-18 at its real input size, 6 x 3 x 224 x 224; 11.7 M parameters).
+# RUN: %python %frontends/torch/export.py --model resnet18_224 --out %model_cache/resnet18_224
+# RUN: %python %frontends/common/emit_driver.py %model_cache/resnet18_224/resnet18_224.mlir --function resnet18_224 -o %t.driver.c
+# RUN: %run_mpi %model_cache/resnet18_224/resnet18_224.mlir --driver %t.driver.c --np 4 -- %model_cache/resnet18_224/resnet18_224

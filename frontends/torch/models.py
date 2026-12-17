@@ -96,12 +96,40 @@ def transformer_block():
     return TransformerBlock(), (torch.randint(0, 100, (2, 16)),)
 
 
+def settle_batchnorm(model, *shape):
+    """Sets the running statistics of a randomly initialized CNN's BatchNorm layers to those of two seeded random
+    batches. Untrained statistics (mean 0, variance 1) let the activations of a deep network shrink from layer
+    to layer until every batch row gets the same output, which check_golden rejects."""
+    norms = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d)]
+    momenta = [m.momentum for m in norms]
+    for m in norms:
+        m.momentum = None  # average over the passes
+    model.train()
+    with torch.no_grad():
+        for _ in range(2):
+            model(torch.randn(*shape))
+    for m, momentum in zip(norms, momenta):
+        m.momentum = momentum
+    return model
+
+
+def resnet18_224():
+    """torchvision resnet18(weights=None) at its real input size: plain strided and padded convolutions,
+    BatchNorm, max and average pooling, residual additions. tier 3's resnet18 has 64 x 64 inputs.
+    Input 6 x 3 x 224 x 224; 11.69 M parameters, 10.88 G multiply-adds per batch."""
+    import torchvision
+
+    shape = (6, 3, 224, 224)
+    return settle_batchnorm(torchvision.models.resnet18(weights=None), *shape), (torch.randn(shape),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
     "max_dim": max_dim,
     "resnet18": resnet18,
     "transformer_block": transformer_block,
+    "resnet18_224": resnet18_224,
 }
 
 
