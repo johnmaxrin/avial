@@ -13,7 +13,7 @@ under `mpirun -np 4`. Compile-only tests run just the dhir-opt passes they check
 | 2 | `generated/blocks/`, `handwritten/matmul_relu` | Small composed blocks. `mlp` is exported from PyTorch into the lit output dir on every run; `conformance.test` runs it again through `frontends/common/conformance.py`, at 8 ranks. |
 | 3 | `models/` | Whole models: PyTorch → torch-mlir → DHIR → executable (ResNet-18, batch 5; a transformer block, batch 2 x 16 tokens). |
 | 4 | `models/`, `models/matrix/` | Many kinds of model at moderate size, each for the ML lowering paths it adds, and a batch-by-rank matrix. What the compiler cannot do yet is kept as `XFAIL` ("Known limits" below). `.github/workflows/linalg-heavy-tests.yml` runs it, apart from tiers 0-3. |
-| 5 | `models/` | Real-size models and real-GPU runs. Started by hand only (that workflow's `workflow_dispatch`). No tests yet. |
+| 5 | `models/` | Real-size models (ResNet-50, ViT-B/16, ConvNeXt-Tiny, Swin-T at 224 x 224) and runs on 16 ranks. Started by hand only (that workflow's `workflow_dispatch`), apart from the time budget of tier 4. |
 
 Tiers are lit features (`// REQUIRES: tierN`), so a test's directory is about where it came from, not its tier.
 Tests of tiers 4 and 5 are left out of a run that does not select their tier, not reported as unsupported; so are
@@ -35,11 +35,13 @@ The heavier tiers are selected on their own, and need `requirements-heavy.txt`:
 ```sh
 .venv-linalg-tests/bin/pip install -r tests/linalg/requirements-heavy.txt
 lit -sv tests -Dtiers=4 -j2 --timeout=900 --time-tests    # what linalg-heavy-tests.yml runs
-lit -sv tests -Dtiers=5 --filter NAME                     # by hand
+lit -sv tests -Dtiers=5 -j1 --filter NAME --time-tests    # by hand
 ```
 
 `-j2` because every test runs 4 ranks (up to 8 in `models/matrix/`) of `OMP_NUM_THREADS` threads each. A tier-4 test
-may take 6 minutes and 4 GB on 4 CPUs; anything bigger belongs to tier 5.
+may take 6 minutes and 4 GB on 4 CPUs; anything bigger belongs to tier 5, whose tests run one at a time. Tier 5
+compiles its kernels with `-O2` unless `DHIR_KERNEL_OPT` is set. On a machine with a GPU,
+`DHIR_CONFIG_KIND=gpu DHIR_GPU_RUNTIME=cuda` (below) runs the models of either tier on it; that has not been done yet.
 
 The tests need `FileCheck`; the runtime tests also need `mpirun`, `mpicc`/`mpicxx`, clang, hwloc,
 `mlir-translate` and `libmlir_c_runner_utils`. Open MPI and MPICH (or an MPICH-ABI derivative) both work: lit
@@ -110,8 +112,10 @@ lower-to-llvm, clang, run, compare (wrong numbers), mock GPU.
 
 | Model | Frontend | Failing stage | Op / pattern | Diagnostic | Test |
 |-------|----------|---------------|--------------|------------|------|
+| `swin_t` | torch | export | `aten.index.Tensor` by a module buffer (the table of relative positions) | torch-mlir: `Heterogeneous lists are not supported` | `models/swin_t.test` |
+| `efficientnet_b0_b24` | torch | lower-to-llvm | 611 linalg ops on 16 ranks | `dhir-opt`: out of memory (2.2 GB on 4 ranks, over 5.6 GB on 8, over 12 GB on 16) | `models/efficientnet_b0_b24.test` |
 
-None at present.
+Through ONNX, `swin_t` does export, but with a `tm_tensor.scatter`, a dialect `dhir-opt` does not know.
 
 ## Tier-4 timings
 
@@ -138,3 +142,18 @@ export, compile and run.
 The whole tier takes 17 minutes there with `-j2`: 18 minutes of test time for the models and 15 for
 `models/matrix/`, two tests at a time. Nearly all of it is compile time, and most of that is
 `mlir-translate`, whose time grows faster than the number of ranks: for `vit_tiny` 40 s of 50 s at 4 ranks, 149 s of 176 s at 8.
+
+## Tier-5 results
+
+One run each on the same laptop, one at a time, with `DHIR_KERNEL_OPT=-O2`; `OMP_NUM_THREADS` is 2 on 4 ranks and 1 on 16. Link
+is the `mpicxx` command, which also compiles the kernel. Memory was capped at 5.5 GB plus swap, so a peak near that may be
+higher elsewhere.
+
+| Model | Params | Ranks | MLIR MB | Export s | dhir-opt s | mlir-translate s | Link s | Peak RSS | Run s | Result (max abs diff) |
+|-------|--------|-------|---------|----------|------------|------------------|--------|----------|-------|-----------------------|
+| `resnet50_224` | 25.56 M | 4 | 205 | 20 | 11 | 155 | 109 | 5.6 GB | 15 | PASS, 4.9e-05 |
+| `vit_b16_224` | 86.57 M | 4 | 693 | 19 | 32 | 363 | 104 | 5.5 GB | 133 | PASS, 5.0e-06 |
+| `convnext_tiny` | 28.59 M | 4 | 229 | 13 | 18 | 131 | 47 | 3.6 GB | 20 | PASS, 2.1e-06 |
+| `resnet18_224_b32` | 11.69 M | 16 | 94 | 11 | 19 | 101 | 55 | 3.6 GB | 61 | PASS, 3.2e-06 |
+| `swin_t` | 28.29 M | 4 | - | - | - | - | - | - | - | XFAIL: export |
+| `efficientnet_b0_b24` | 5.29 M | 16 | 43 | 14 | out of memory (> 12 GB) | - | - | - | - | XFAIL: lower-to-llvm |

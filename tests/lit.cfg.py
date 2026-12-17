@@ -219,5 +219,7 @@ config.substitutions += [
     ("%config_1_t4", config_1_t4),
     ("%gpu_arch", gpu_arch),
     ("%python", python_exe),
+    # Tier 5 compiles its kernels with -O2 unless DHIR_KERNEL_OPT says otherwise.
+    ("%tier5_kernel_opt", os.environ.get("DHIR_KERNEL_OPT", "-O2")),
     ("%mpi_impl", mpi_impl or "openmpi"),
 ]

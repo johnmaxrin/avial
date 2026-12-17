@@ -172,13 +172,13 @@ class ConvTransposeDecoder(nn.Module):
         return self.head(self.up3(self.up2(self.up1(d3, d2), d1), x))
 
 
-def resnet18_224():
+def resnet18_224(batch=6):
     """torchvision resnet18(weights=None) at its real input size: plain strided and padded convolutions,
     BatchNorm, max and average pooling, residual additions. tier 3's resnet18 has 64 x 64 inputs.
     Input 6 x 3 x 224 x 224; 11.69 M parameters, 10.88 G multiply-adds per batch."""
     import torchvision
 
-    shape = (6, 3, 224, 224)
+    shape = (batch, 3, 224, 224)
     return settle_batchnorm(torchvision.models.resnet18(weights=None), *shape), (torch.randn(shape),)
 
 
@@ -203,14 +203,14 @@ def mobilenet_v3_small():
     return settle_batchnorm(torchvision.models.mobilenet_v3_small(weights=None), *shape), (torch.randn(shape),)
 
 
-def efficientnet_b0():
+def efficientnet_b0(batch=6):
     """torchvision efficientnet_b0(weights=None): a long graph (81
     convolutions) of depthwise convolutions, SiLU,
     squeeze-and-excitation with sigmoid. Stochastic depth and dropout do nothing in eval mode.
     Input 6 x 3 x 224 x 224; 5.29 M parameters, 2.31 G multiply-adds per batch."""
     import torchvision
 
-    shape = (6, 3, 224, 224)
+    shape = (batch, 3, 224, 224)
     return settle_batchnorm(torchvision.models.efficientnet_b0(weights=None), *shape), (torch.randn(shape),)
 
 
@@ -297,6 +297,45 @@ def mlp_wide(batch=96):
     return MLP(1024, 4096), (torch.randn(batch, 1024),)
 
 
+def resnet50_224():
+    """torchvision resnet50(weights=None), real size: bottleneck blocks, 1 x 1 convolutions with up to 2048
+    channels.
+    Input 8 x 3 x 224 x 224; 25.56 M parameters, 32.71 G multiply-adds per batch."""
+    import torchvision
+
+    shape = (8, 3, 224, 224)
+    return settle_batchnorm(torchvision.models.resnet50(weights=None), *shape), (torch.randn(shape),)
+
+
+def vit_b16_224():
+    """torchvision vit_b_16(weights=None), real size: 12 layers of self-attention over 197 tokens, width 768.
+    The head's weight is drawn again, as in vit_tiny.
+    Input 4 x 3 x 224 x 224; 86.57 M parameters, 45.08 G multiply-adds per batch."""
+    import torchvision
+
+    model = torchvision.models.vit_b_16(weights=None)
+    nn.init.trunc_normal_(model.heads.head.weight, std=0.02)
+    return model, (torch.randn(4, 3, 224, 224),)
+
+
+def convnext_tiny():
+    """torchvision convnext_tiny(weights=None), real size: 18 blocks. layer_scale is 1 for the reason given in
+    convnext_small_cfg.
+    Input 4 x 3 x 224 x 224; 28.59 M parameters, 17.82 G multiply-adds per batch."""
+    import torchvision
+
+    return torchvision.models.convnext_tiny(weights=None, layer_scale=1.0), (torch.randn(4, 3, 224, 224),)
+
+
+def swin_t():
+    """torchvision swin_t(weights=None), real size: attention in shifted windows (torch.roll, an attention
+    mask), relative position bias looked up in a table, patch merging.
+    Input 4 x 3 x 224 x 224; 28.29 M parameters, 17.96 G multiply-adds per batch."""
+    import torchvision
+
+    return torchvision.models.swin_t(weights=None), (torch.randn(4, 3, 224, 224),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
@@ -319,6 +358,12 @@ MODELS = {
     "mlp_wide_b10": lambda: mlp_wide(10),
     "mlp_wide_b2": lambda: mlp_wide(2),
     "mlp_wide_b1": lambda: mlp_wide(1),
+    "resnet50_224": resnet50_224,
+    "vit_b16_224": vit_b16_224,
+    "convnext_tiny": convnext_tiny,
+    "swin_t": swin_t,
+    "resnet18_224_b32": lambda: resnet18_224(32),
+    "efficientnet_b0_b24": lambda: efficientnet_b0(24),
 }
 
 

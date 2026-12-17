@@ -283,7 +283,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # Started by hand only. Until tier 5 has tests, lit fails here because it finds none.
+  # Started by hand only. One test at a time: the real-size models take several GB each.
   tier5:
     name: tier5 (${{ inputs.mpi }})
     if: github.event_name == 'workflow_dispatch'
@@ -353,7 +353,7 @@ jobs:
           ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu
 
       - name: lit tier 5
-        run: lit -sv tests -Dtiers=5 --filter "$LIT_FILTER_REGEX" --time-tests 2>&1 | tee "$RUNNER_TEMP/lit.log"
+        run: lit -sv tests -Dtiers=5 -j1 --filter "$LIT_FILTER_REGEX" --time-tests 2>&1 | tee "$RUNNER_TEMP/lit.log"
 
       - name: Report
         if: always()

@@ -1,0 +1,9 @@
+# REQUIRES: tier5, mpi, libdevice || config-kind-cpu
+# XFAIL: *
+# DHIR-CATEGORY: real-size model (Swin-T, 4 x 3 x 224 x 224, 28.3 M parameters: attention in shifted windows).
+# KNOWN-LIMIT: export: aten.index.Tensor by a module buffer: "Heterogeneous lists are not supported"
+# The buffer is Swin's table of relative positions. torch-mlir's importer stops, before DHIR sees the model. Through
+# ONNX the model does export, but with a tm_tensor.scatter, a dialect dhir-opt does not know.
+# RUN: %python %frontends/torch/export.py --model swin_t --out %model_cache/swin_t
+# RUN: %python %frontends/common/emit_driver.py %model_cache/swin_t/swin_t.mlir --function swin_t -o %t.driver.c
+# RUN: env "DHIR_KERNEL_OPT=%tier5_kernel_opt" %run_mpi %model_cache/swin_t/swin_t.mlir --driver %t.driver.c --np 4 -- %model_cache/swin_t/swin_t
