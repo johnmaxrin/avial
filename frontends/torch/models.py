@@ -290,6 +290,13 @@ def convt_decoder():
     return ConvTransposeDecoder(), (torch.randn(6, 3, 128, 128),)
 
 
+def mlp_wide(batch=96):
+    """torch.nn layers: Linear(1024, 4096), ReLU, Linear(4096, 1024). Large matrix products, with weights that
+    every rank needs whole. The smaller batches are for the batch-by-rank matrix (tests/linalg/models/matrix).
+    Input batch x 1024, 96 rows by default; 8.39 M parameters, 0.81 G multiply-adds for 96 rows."""
+    return MLP(1024, 4096), (torch.randn(batch, 1024),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
@@ -307,6 +314,7 @@ MODELS = {
     "vit_tiny": vit_tiny,
     "norm_zoo": norm_zoo,
     "convt_decoder": convt_decoder,
+    "mlp_wide": mlp_wide,
 }
 
 
