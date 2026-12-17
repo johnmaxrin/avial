@@ -135,3 +135,4 @@ export, compile and run.
 | `regnet_x_400mf` | torchvision | 5.50 M | 45 | 9.9 | 99 | 14.3 | 2.3e-05 | 2.6 GB |
 | `lraspp_mbv3` | torchvision | 3.22 M | 26 | 7.5 | 86 | 5.3 | 1.3e+00 (XFAIL) | 2.6 GB |
 | `deeplabv3_mbv3` | torchvision | 11.02 M | 89 | 11.2 | 136 | 23.9 | 1.8e+00 (XFAIL) | 3.1 GB |
+| `convnext_small_cfg` | torchvision | 0.93 M | 8 | 4.1 | 17 | 1.5 | 6.6e-07 | 0.5 GB |

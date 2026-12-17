@@ -202,6 +202,18 @@ def deeplabv3_mbv3():
     return SegmentationOut(settle_batchnorm(model, *shape)), (torch.randn(shape),)
 
 
+def convnext_small_cfg():
+    """torchvision ConvNeXt with a small configuration (three stages of two blocks, 48, 96 and 192 channels):
+    7 x 7 depthwise convolutions, LayerNorm over the channels of NCHW tensors (by permuting them), GELU, layer
+    scale. layer_scale is 1, not the default 1e-6, with which untrained blocks would contribute less than the
+    tolerance.
+    Input 6 x 3 x 64 x 64; 0.93 M parameters, 0.20 G multiply-adds per batch."""
+    from torchvision.models.convnext import CNBlockConfig, ConvNeXt
+
+    blocks = [CNBlockConfig(48, 96, 2), CNBlockConfig(96, 192, 2), CNBlockConfig(192, None, 2)]
+    return ConvNeXt(blocks, layer_scale=1.0, num_classes=100), (torch.randn(6, 3, 64, 64),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
@@ -215,6 +227,7 @@ MODELS = {
     "regnet_x_400mf": regnet_x_400mf,
     "lraspp_mbv3": lraspp_mbv3,
     "deeplabv3_mbv3": deeplabv3_mbv3,
+    "convnext_small_cfg": convnext_small_cfg,
 }
 
 
