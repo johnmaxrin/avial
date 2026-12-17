@@ -65,7 +65,12 @@ GPU programs are tested without a GPU under a mock of MLIR's CUDA runtime wrappe
 do not run, so those tests check the log of GPU calls, never the results: a driver prints `MOCK-GPU-DONE` instead
 of comparing, and a run fails if a rank touches device memory from the host or leaves it allocated. `--gpu` links the real runtime
 (`DHIR_GPU_LDFLAGS`) instead. The models have run on a real GPU (Colab's T4, through `tools/colab`):
-`GPU_PERFORMANCE.md` has their results and timings.
+`GPU_PERFORMANCE.md` has their results and timings. The CI workflow `.github/workflows/gpu-mock-tests.yml` runs
+the whole suite under the mock, with MPICH (Ubuntu 26.04's Open MPI crashes on MPMD launches), in six jobs: on `hetero` and on `gpu` clusters, each with three CUDA toolkits:
+the cluster's (sm_61, CUDA 9.0), sm_61 with CUDA 12.9, and Colab's (sm_75, CUDA 13.0). The toolkits' `ptxas`,
+`fatbinary` and libdevice come from NVIDIA's package repositories (`tests/tools/fetch_cuda_toolkit.sh VERSION DIR`,
+pinned by SHA-256, nothing installed), and no test may be unsupported. The `gpu` jobs also run the Colab kit's
+checks under the mock (`tools/colab/run_gpu_checks.sh --mock`).
 
 For timings and per-rank MPI tables (not part of the suite), see "Benchmarking" in `frontends/README.md`
 (`frontends/common/bench.py`; `bench_smoke.test` checks its output format).
