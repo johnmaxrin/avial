@@ -131,3 +131,4 @@ ran the model. The import upgrades a model below opset 20 (`--opset`) and needs 
 | `max_dim` | passes; tier 2 (`max_dim.test`, 4 ranks): `torch.max(x, dim=1)`, values and int64 indices |
 | `resnet18` | passes; tier 3 (`resnet18.test`, 4 ranks) |
 | `transformer_block` | passes; tier 3 (`transformer_block.test`, 4 ranks) |
+| the models of tier 4 | outcomes, timings and known limits in `tests/linalg/README.md` |
