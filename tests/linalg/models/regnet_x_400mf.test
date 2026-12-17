@@ -1,0 +1,5 @@
+# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# DHIR-CATEGORY: model (RegNetX-400MF, 6 x 3 x 224 x 224, 5.5 M parameters: grouped convolutions).
+# RUN: %python %frontends/torch/export.py --model regnet_x_400mf --out %model_cache/regnet_x_400mf
+# RUN: %python %frontends/common/emit_driver.py %model_cache/regnet_x_400mf/regnet_x_400mf.mlir --function regnet_x_400mf -o %t.driver.c
+# RUN: %run_mpi %model_cache/regnet_x_400mf/regnet_x_400mf.mlir --driver %t.driver.c --np 4 -- %model_cache/regnet_x_400mf/regnet_x_400mf

@@ -155,6 +155,16 @@ def efficientnet_b0():
     return settle_batchnorm(torchvision.models.efficientnet_b0(weights=None), *shape), (torch.randn(shape),)
 
 
+def regnet_x_400mf():
+    """torchvision regnet_x_400mf(weights=None): grouped convolutions (groups of 16 channels, neither 1 nor
+    depthwise).
+    Input 6 x 3 x 224 x 224; 5.50 M parameters, 2.48 G multiply-adds per batch."""
+    import torchvision
+
+    shape = (6, 3, 224, 224)
+    return settle_batchnorm(torchvision.models.regnet_x_400mf(weights=None), *shape), (torch.randn(shape),)
+
+
 MODELS = {
     "mlp": mlp,
     "argmax_head": argmax_head,
@@ -165,6 +175,7 @@ MODELS = {
     "mobilenet_v2": mobilenet_v2,
     "mobilenet_v3_small": mobilenet_v3_small,
     "efficientnet_b0": efficientnet_b0,
+    "regnet_x_400mf": regnet_x_400mf,
 }
 
 

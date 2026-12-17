@@ -124,3 +124,4 @@ export, compile and run.
 | `mobilenet_v2` | torchvision | 3.50 M | 29 | 8.2 | 56 | 14.1 | 3.2e-06 | 1.5 GB |
 | `mobilenet_v3_small` | torchvision | 2.54 M | 21 | 6.8 | 48 | 3.5 | 8.9e-08 | 1.5 GB |
 | `efficientnet_b0` | torchvision | 5.29 M | 43 | 9.6 | 91 | 16.7 | 8.3e-07 | 2.2 GB |
+| `regnet_x_400mf` | torchvision | 5.50 M | 45 | 9.9 | 99 | 14.3 | 2.3e-05 | 2.6 GB |
