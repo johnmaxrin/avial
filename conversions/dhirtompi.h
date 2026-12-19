@@ -1197,6 +1197,21 @@ struct ConvertDhirToMPIPass
     if (topology.wasInterrupted())
       return signalPassFailure();
 
+    // The task loop is rebuilt without iter_args (the dependence graph already
+    // rejects a loop whose results are used), so loop-carried values would
+    // be left referring to the erased loop.
+    WalkResult carried = module.walk([](dhir::ScheduleOp schedule) {
+      scf::ForOp taskLoop = findTaskLoop(schedule);
+      if (!taskLoop || taskLoop.getNumRegionIterArgs() == 0)
+        return WalkResult::advance();
+      taskLoop.emitOpError()
+          << "is the task loop of a dhir.schedule and carries values "
+             "(iter_args), which convert-dhir-to-mpi does not support";
+      return WalkResult::interrupt();
+    });
+    if (carried.wasInterrupted())
+      return signalPassFailure();
+
     // Each schedule becomes a function of its name, which must therefore be
     // the name of no other schedule or symbol.
     llvm::StringMap<dhir::ScheduleOp> scheduleNames;
