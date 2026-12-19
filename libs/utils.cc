@@ -752,8 +752,8 @@ generateBroadcastCommunication(OpBuilder &rewriter, Location loc,
     entries.push_back(std::move(e));
   }
 
-  // Merge regions of one base buffer that are identical or adjacent along a
-  // single dim.
+  // Merge regions of one base buffer that are identical, or adjacent along a
+  // single dim with a contiguous union.
   bool changed = true;
   while (changed) {
     changed = false;
@@ -779,7 +779,14 @@ generateBroadcastCommunication(OpBuilder &rewriter, Location loc,
         if (!ok)
           continue;
         if (k >= 0) {
-          ea.sizes[k] += eb.sizes[k];
+          // MPI sends the merged region as one contiguous block: two half
+          // rows of adjacent rows are each contiguous, but together they
+          // are not. Such regions are broadcast one by one.
+          SmallVector<int64_t> merged = ea.sizes;
+          merged[k] += eb.sizes[k];
+          if (!isContiguousRegion(ea.offsets, merged, ea.baseShape))
+            continue;
+          ea.sizes = std::move(merged);
           ea.modified = true;
         }
         entries.erase(entries.begin() + b);
