@@ -1,9 +1,8 @@
-#ifndef DHIRDIALECT_TYPES_H
-#define DHIRDIALECT_TYPES_H
+#pragma once
 
-#include "mlir/IR/DialectImplementation.h"
+#include "includes/dhirDialect.h"
+
+#include "mlir/IR/Types.h"
 
 #define GET_TYPEDEF_CLASSES
 #include "dialect/Types.h.inc"
-
-#endif // DHIRDIALECT_TYPES_H
