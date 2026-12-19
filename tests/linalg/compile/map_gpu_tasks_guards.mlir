@@ -21,7 +21,7 @@ func.func @strided(%m: memref<13xf32>, %f: f32) {
   %c0 = arith.constant 0 : index
   %c3 = arith.constant 3 : index
   %c13 = arith.constant 13 : index
-  %t = "dhir.task"(%m) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 13>, target = #gpu_node}> ({
+  %t = "dhir.task"(%m) <{operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 13>, target = #gpu_node}> ({
   ^bb0(%a: memref<13xf32>):
     scf.parallel (%i) = (%c0) to (%c13) step (%c3) {
       memref.store %f, %a[%i] : memref<13xf32>
@@ -44,7 +44,7 @@ func.func @mapped(%m: memref<4xf32>, %f: f32) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
-  %t = "dhir.task"(%m) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 4>, target = #gpu_node}> ({
+  %t = "dhir.task"(%m) <{operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 4>, target = #gpu_node}> ({
   ^bb0(%a: memref<4xf32>):
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       memref.store %f, %a[%i] : memref<4xf32>
@@ -64,7 +64,7 @@ func.func @reduction(%m: memref<4xf32>, %out: memref<f32>) {
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
   %zero = arith.constant 0.0 : f32
-  %t = "dhir.task"(%m, %out) <{inpRanges = array<i64: 0, 4>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 0>, target = #gpu_node}> ({
+  %t = "dhir.task"(%m, %out) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 0>, target = #gpu_node}> ({
   ^bb0(%a: memref<4xf32>, %o: memref<f32>):
     // expected-error @below {{the outermost parallel loop of a GPU task has 1 reduction(s), which dhir-map-gpu-tasks cannot tile}}
     %sum = scf.parallel (%i) = (%c0) to (%c4) step (%c1) init (%zero) -> f32 {
