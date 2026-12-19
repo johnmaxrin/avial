@@ -127,8 +127,13 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     for (OpOperand &opd : raw->getOpOperands()) {
       Value view = opd.get();
       int64_t sd = getOperandSliceDim(op, opd, dp);
-      if (sd >= 0 && isa<MemRefType>(view.getType()))
-        view = makeSliceAlongDim(rw, loc, view, sd, c.start, size);
+      if (sd >= 0 && isa<MemRefType>(view.getType())) {
+        FailureOr<Value> slice =
+            makeSliceAlongDim(rw, loc, view, sd, c.start, size);
+        if (failed(slice))
+          return failure();
+        view = *slice;
+      }
       views.push_back(view);
       (op.isDpsInit(&opd) ? spec.writes : spec.reads).push_back(view);
     }
