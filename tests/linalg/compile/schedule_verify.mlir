@@ -13,6 +13,7 @@
 // RUN: not %dhir_opt %t/wrong_type.mlir 2>&1 | FileCheck %s --check-prefix=WRONG_TYPE
 // RUN: not %dhir_opt %t/unknown_key.mlir 2>&1 | FileCheck %s --check-prefix=UNKNOWN_KEY
 // RUN: not %dhir_opt %t/bad_name.mlir 2>&1 | FileCheck %s --check-prefix=BAD_NAME
+// RUN: not %dhir_opt %t/bad_attrs.mlir 2>&1 | FileCheck %s --check-prefix=BAD_ATTRS
 // RUN: not %dhir_opt %t/empty_name.mlir 2>&1 | FileCheck %s --check-prefix=EMPTY_NAME
 // RUN: not %dhir_opt %t/duplicate.mlir --convert-dhir-to-mpi 2>&1 | FileCheck %s --check-prefix=DUPLICATE
 // RUN: not %dhir_opt %t/symbol.mlir --convert-dhir-to-mpi 2>&1 | FileCheck %s --check-prefix=SYMBOL
@@ -22,8 +23,9 @@
 // NOT_DICT: error: 'dhir.schedule' op 'inputs' entry 0 is not a dictionary
 // NO_TYPE: error: 'dhir.schedule' op 'inputs' entry 1 needs a type attribute 'type'
 // WRONG_TYPE: error: 'dhir.schedule' op 'inputs' entry 0 has type 'memref<8xf32>' but the body's argument 0 has type 'memref<4xf32>'
-// UNKNOWN_KEY: error: 'dhir.schedule' op 'inputs' entry 0 has an unknown key 'size' (expected 'type' and, optionally, 'name')
+// UNKNOWN_KEY: error: 'dhir.schedule' op 'inputs' entry 0 has an unknown key 'size' (expected 'type' and, optionally, 'name' and 'attrs')
 // BAD_NAME: error: 'dhir.schedule' op 'inputs' entry 0 has a 'name' that is not a string
+// BAD_ATTRS: error: 'dhir.schedule' op 'inputs' entry 0 has 'attrs' that are not a dictionary
 // EMPTY_NAME: error: 'dhir.schedule' op needs a non-empty 'scheduleName'
 // DUPLICATE: error: another dhir.schedule is named 's', so they would lower to two functions of one name
 // DUPLICATE: note: the other schedule
@@ -88,6 +90,15 @@ module attributes {dhir.target_devices = [#node0]} {
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   "dhir.schedule"() <{inputs = [{type = memref<4xf32>, name = 0 : i32}], scheduleName = "s"}> ({
+  ^bb0(%a: memref<4xf32>):
+    "dhir.yield"() : () -> ()
+  }) : () -> ()
+}
+
+//--- bad_attrs.mlir
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
+module attributes {dhir.target_devices = [#node0]} {
+  "dhir.schedule"() <{inputs = [{type = memref<4xf32>, attrs = [1 : i32]}], scheduleName = "s"}> ({
   ^bb0(%a: memref<4xf32>):
     "dhir.yield"() : () -> ()
   }) : () -> ()

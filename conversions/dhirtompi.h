@@ -642,6 +642,14 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         rewriter.getContext(), op.getBody().front().getArgumentTypes(), {});
     auto func = rewriter.create<mlir::func::FuncOp>(loc, op.getScheduleName(),
                                                     funcType);
+    // The attributes std-to-dhir kept of the function the schedule came from.
+    if (DictionaryAttr funcAttrs = op.getFuncAttrsAttr())
+      for (NamedAttribute attr : funcAttrs)
+        func->setAttr(attr.getName(), attr.getValue());
+    for (auto [index, input] : llvm::enumerate(op.getInputs()))
+      if (auto argAttrs = dyn_cast_or_null<DictionaryAttr>(
+              cast<DictionaryAttr>(input).get("attrs")))
+        func.setArgAttrs(index, argAttrs);
 
     Block *block = func.addEntryBlock();
 
