@@ -451,7 +451,7 @@ computeCostBasedChunks(Operation *anchor,
   }
 
   const size_t n = devices.size();
-  SmallVector<double> weights;
+  SmallVector<double> costs, weights;
   double weightSum = 0.0;
   for (size_t i = 0; i < n; ++i) {
     double cost = 1.0;
@@ -462,21 +462,35 @@ computeCostBasedChunks(Operation *anchor,
       anchor->emitError("device cost must be > 0");
       return failure();
     }
+    costs.push_back(cost);
     weights.push_back(1.0 / cost);
     weightSum += 1.0 / cost;
   }
 
+  // Largest-remainder apportionment: each device gets the whole part of its
+  // share of the iterations, and the iterations left over go one each to the
+  // devices with the largest fractional parts (on a tie, the cheaper device,
+  // then the earlier one). So a device never gets an iteration that a device
+  // with a larger claim to it does not.
   SmallVector<int64_t> sizes;
+  SmallVector<double> fractions;
   int64_t assigned = 0;
   for (size_t i = 0; i < n; ++i) {
-    int64_t c = static_cast<int64_t>((weights[i] / weightSum) *
-                                     static_cast<double>(total));
+    double share = (weights[i] / weightSum) * static_cast<double>(total);
+    int64_t c = static_cast<int64_t>(share);
     sizes.push_back(c);
+    fractions.push_back(share - static_cast<double>(c));
     assigned += c;
   }
+  auto order = llvm::to_vector(llvm::seq<size_t>(0, n));
+  llvm::stable_sort(order, [&](size_t a, size_t b) {
+    if (fractions[a] != fractions[b])
+      return fractions[a] > fractions[b];
+    return costs[a] < costs[b];
+  });
   int64_t remainder = total - assigned;
   for (int64_t i = 0; i < remainder; ++i)
-    sizes[i % n]++;
+    sizes[order[i % n]]++;
 
   SmallVector<DeviceChunk> chunks;
   int64_t cur = lb;
