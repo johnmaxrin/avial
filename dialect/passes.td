@@ -3,6 +3,8 @@
 // original interface (--affine-to-dhir, --dhir-to-mpi, ...), which select
 // stages of the dhir-pipeline in main.cc rather than single passes.
 
+include "mlir/Pass/PassBase.td"
+
 def AttachTopologyPass : Pass<"dhir-attach-topology", "::mlir::ModuleOp"> {
   let summary = "Attach a cluster topology from a system config to the module";
   let description = [{
