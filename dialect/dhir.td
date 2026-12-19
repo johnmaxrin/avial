@@ -82,7 +82,10 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
 }
 
 
-def ScheduleOp : Op<DhirDialect, "schedule", [IsolatedFromAbove,SingleBlockImplicitTerminator<"YieldOp">]>
+// AutomaticAllocationScope: a function's memref.alloca ops end up in the
+// schedule, which then stands for the function's stack frame.
+def ScheduleOp : Op<DhirDialect, "schedule", [AutomaticAllocationScope,
+    IsolatedFromAbove, SingleBlockImplicitTerminator<"YieldOp">]>
 {
   let summary = "A function's body, to be run as tasks across the cluster";
   let description = [{
