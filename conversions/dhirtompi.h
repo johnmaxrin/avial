@@ -907,6 +907,13 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                   stage(value);
               }
 
+              // The body's arguments, if it has any, stand for the task's
+              // inputs and outputs (on a GPU node, for their device copies).
+              for (BlockArgument arg : taskBlock.getArguments())
+                rankMapping.map(arg,
+                                rankMapping.lookupOrDefault(
+                                    taskOp->getOperand(arg.getArgNumber())));
+
               for (auto &op : taskBlock) {
                 if (mlir::isa<mlir::dhir::YieldOp>(op))
                   continue;
