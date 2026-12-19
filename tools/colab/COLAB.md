@@ -63,6 +63,54 @@ Open a new notebook, choose **Runtime > Change runtime type > T4 GPU**, then run
    from google.colab import files; files.download('/content/dhir/gpu_logs.zip')
    ```
 
+## On Kaggle
+
+The same kit runs on a Kaggle notebook with **GPU T4 x2**, where the two ranks of check (b) and of the `gpu2` model
+runs each get a T4 of their own. Each rank is launched with `CUDA_VISIBLE_DEVICES` set to one GPU, since every GPU
+node in the configs has one GPU and the runtime matches ranks to nodes by the number of GPUs they see. Setup was
+checked there on 2026-12-19 (Ubuntu 24.04, 4 CPUs, 31 GB, CUDA 13.0, Open MPI 4.1.6, libcuda in
+`/usr/local/nvidia/lib64`).
+
+1. Upload `dhir-bundle-<sha>.tar.gz` as a Kaggle dataset (**Create > New Dataset**). Kaggle unpacks it: the dataset
+   holds `avial/` and `models/`, not the archive. In a new notebook, under **Settings**, choose **Accelerator > GPU
+   T4 x2** and turn **Internet** on (setup downloads from apt.llvm.org and GitHub), then add the dataset with **Add
+   Input**. Add only one bundle: the next cell takes the first one it finds under `/kaggle/input`.
+2. Set up into `/kaggle/working`, so that the report and logs show in the notebook's Output:
+
+   ```
+   %env DHIR_COLAB=/kaggle/working/dhir
+   ```
+
+   Then this cell, which must end with `SETUP OK`. `/kaggle/input` is read-only and the build goes in
+   `avial/build`, so it copies the source and links the models; `--toolchain-only` installs LLVM, Open MPI and
+   `libmlir_cuda_runtime` (it ends with "toolchain ready; run setup.sh again with the bundle", and the cell goes on),
+   then `--rebuild` builds from the copy:
+
+   ```
+   %%bash
+   A=$(find /kaggle/input -path '*/avial/BUNDLE_INFO' | head -1)
+   [ -n "$A" ] || { echo "no avial/BUNDLE_INFO under /kaggle/input: add the bundle's dataset"; exit 1; }
+   A=$(dirname "$(dirname "$A")")
+   echo "unpacked bundle: $A"; grep '^commit=' "$A/avial/BUNDLE_INFO"
+   mkdir -p "$DHIR_COLAB" && rm -rf "$DHIR_COLAB/avial" && cp -r "$A/avial" "$DHIR_COLAB/" && ln -sfn "$A/models" "$DHIR_COLAB/models"
+   bash "$DHIR_COLAB/avial/tools/colab/setup.sh" --toolchain-only && bash "$DHIR_COLAB/avial/tools/colab/setup.sh" --rebuild
+   ```
+
+3. Run the checks:
+
+   ```
+   !bash /kaggle/working/dhir/avial/tools/colab/run_gpu_checks.sh
+   ```
+
+   The report's GPU line lists both T4s and ends with `gpu2 config: a GPU per rank`.
+4. Paste `/kaggle/working/dhir/gpu_report.txt` back; `gpu_logs.zip` is in the same directory, under the notebook's
+   Output.
+
+There is no Google Drive, so leave `DHIR_COLAB_CACHE` unset. After a restart, run steps 2 and 3 again. For a later
+round, upload a new version of the dataset and run step 2 again (it rebuilds). Or add a diff from `--diff-since` to a
+dataset and apply it to the copy: `!bash /kaggle/working/dhir/avial/tools/colab/setup.sh --apply <the .diff under
+/kaggle/input>`, then step 3.
+
 ## Later rounds
 
 If I send a diff (`dhir-update-<old>-<new>.diff`) and not a new bundle: upload it to `/content`, then
@@ -83,8 +131,9 @@ its output and, for a GPU run, compute-sanitizer's summary of the same run, then
 against their C reference with a tolerance and print only PASS or FAIL.
 
 Checks: (a) small kernels on one GPU node, plus `matmul_odd` with a fatbin; (b) the same on two GPU nodes, both
-ranks sharing the T4; (c) one GPU rank and two CPU ranks in one MPMD launch (if mpirun cannot launch MPMD, as
-Ubuntu 26.04's Open MPI cannot, these fail and say so); (d) mlp, resnet18 and transformer_block on those three
+ranks sharing the T4 (on a host with two GPUs, such as Kaggle's, a GPU per rank: the header says which); (c) one
+GPU rank and two CPU ranks in one MPMD launch (if mpirun cannot launch MPMD, as Ubuntu 26.04's Open MPI cannot,
+these fail and say so); (d) mlp, resnet18 and transformer_block on those three
 configs and on CPU-only configs of 1 and 3 ranks; (e) compute-sanitizer memcheck on `matmul_odd`;
 (f) the profiler tables of the (d) runs, in the paper's column order.
 

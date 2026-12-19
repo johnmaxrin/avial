@@ -13,7 +13,8 @@ works), the heterogeneous checks fail and say so.
 Checks:
   a/<kernel>       small kernels on a 1-GPU-node config (1 rank), checked against the driver's C reference;
                    a/matmul_odd.fatbin also embeds a fatbin (ptxas) instead of PTX
-  b/<kernel>       the same on a 2-GPU-node config, both ranks sharing the one GPU
+  b/<kernel>       the same on a 2-GPU-node config: on a host with two GPUs (Kaggle) a rank on each, else
+                   both ranks sharing GPU 0
   c/<kernel>       heterogeneous: 1 GPU rank + 2 CPU ranks (MPMD)
   d/<model>.<cfg>  mlp, resnet18, transformer_block against the PyTorch goldens, on gpu1, gpu2, hetero, and on
                    CPU-only configs of 1 and 3 ranks for comparison
@@ -127,6 +128,7 @@ class Runner:
         # Open MPI refuses more ranks than cores without --oversubscribe; MPICH's Hydra allows them.
         self.mpi_flags = ["--oversubscribe"] if self.mpi_impl == "openmpi" else []
         self.mpmd = self.can_launch_mpmd()
+        self.gpus = self.count_gpus()
         self.sanitizer = shutil.which("compute-sanitizer")
         self.checks, self.profiles = [], []
         if self.results.exists():
@@ -194,17 +196,34 @@ class Runner:
         """mpirun's arguments that set an environment variable for the app context they precede."""
         return ["-x", f"{name}={value}"] if self.mpi_impl == "openmpi" else ["-env", name, value]
 
+    def count_gpus(self):
+        """The GPUs on this host, as nvidia-smi lists them (it ignores CUDA_VISIBLE_DEVICES); 1 under the mock."""
+        if self.args.mock:
+            return 1
+        return len(command_output(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"]).splitlines())
+
+    def own_gpus(self, ranks):
+        """Whether the ranks of a GPU config each get a GPU of their own (else they share GPU 0)."""
+        return 1 < ranks <= self.gpus and self.mpmd
+
     def launch(self, prog, cfg, args, wrap=()):
         """The mpirun command line for config cfg; `wrap` (e.g. compute-sanitizer) goes before the program."""
         _, ranks, kind = CONFIGS[cfg]
         exe = [*wrap, str(prog), *args]
+        if kind == "gpu":
+            # Every GPU node of the configs has one GPU, and the runtime matches a rank to a node by the number of
+            # GPUs it sees: each rank must see exactly one, also on a host with several (Kaggle's two T4s).
+            if self.own_gpus(ranks):
+                cmd = [self.mpirun, *self.mpi_flags]
+                for r in range(ranks):
+                    cmd += [*([":"] if r else []), "-np", "1", *self.set_env("CUDA_VISIBLE_DEVICES", str(r)), *exe]
+                return cmd
+            return [self.mpirun, *self.mpi_flags, "-np", str(ranks), *self.set_env("CUDA_VISIBLE_DEVICES", "0"), *exe]
         if kind == "hetero":
             return [self.mpirun, *self.mpi_flags, "-np", "1", *self.set_env("CUDA_VISIBLE_DEVICES", "0"), *exe, ":",
                     "-np", str(ranks - 1), *self.set_env("CUDA_VISIBLE_DEVICES", ""), *exe]
-        if kind == "cpu":
-            # A CPU-only config: hide the GPU, so that ranks match its CPU nodes.
-            return [self.mpirun, *self.mpi_flags, "-np", str(ranks), *self.set_env("CUDA_VISIBLE_DEVICES", ""), *exe]
-        return [self.mpirun, *self.mpi_flags, "-np", str(ranks), *exe]
+        # A CPU-only config: hide the GPUs, so that ranks match its CPU nodes.
+        return [self.mpirun, *self.mpi_flags, "-np", str(ranks), *self.set_env("CUDA_VISIBLE_DEVICES", ""), *exe]
 
     def run_prog(self, check, prog, cfg, args=()):
         env = self.env()
@@ -365,8 +384,9 @@ class Runner:
             for line in bundle_info.read_text().splitlines():
                 k, _, v = line.partition("=")
                 info[k] = v
-        gpu = command_output(["nvidia-smi", "--query-gpu=name,driver_version,compute_cap",
-                              "--format=csv,noheader"]) or "none"
+        gpu = "; ".join(command_output(["nvidia-smi", "--query-gpu=name,driver_version,compute_cap",
+                                        "--format=csv,noheader"]).splitlines()) or "none"
+        placement = "a GPU per rank" if self.own_gpus(CONFIGS["gpu2"][1]) else "ranks share GPU 0"
         cuda = re.search(r"release ([0-9.]+)", command_output(["ptxas", "--version"]))
         llvm = command_output([os.environ.get("LLVM_CONFIG", "llvm-config"), "--version"])
         mpi = command_output([self.mpirun, "--version"]).splitlines()
@@ -382,7 +402,7 @@ class Runner:
             + ("  (MOCK GPU RUNTIME: kernels did not run)" if self.args.mock else "")
             + (f"  (GPU configs retargeted to {self.args.gpu_arch})" if self.retargeted else ""),
             f"bundle: {info.get('commit', '?')} on {info.get('branch', '?')} ({info.get('subject', '')})",
-            f"GPU: {gpu}; CUDA toolkit {cuda.group(1) if cuda else '?'}",
+            f"GPU: {gpu}; CUDA toolkit {cuda.group(1) if cuda else '?'}; gpu2 config: {placement}",
             f"LLVM {llvm}; {mpi_line}; {os.cpu_count()} CPUs",
         ]
 
