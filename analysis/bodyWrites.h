@@ -34,10 +34,16 @@ inline bool collectUnderlyingMemRefs(mlir::Value val,
     mlir::Operation *defOp = v.getDefiningOp();
     if (!defOp) {
       // A schedule or function argument; region arguments (loop iter_args)
-      // may carry any buffer.
-      if (mlir::isa<mlir::dhir::ScheduleOp, mlir::func::FuncOp>(
-              v.getParentRegion()->getParentOp()))
+      // may carry any buffer. A dhir.task body's argument stands for the
+      // task's input or output of its index.
+      mlir::Operation *owner = v.getParentRegion()->getParentOp();
+      auto task = mlir::dyn_cast<mlir::dhir::TaskOp>(owner);
+      unsigned index = mlir::cast<mlir::BlockArgument>(v).getArgNumber();
+      if (mlir::isa<mlir::dhir::ScheduleOp, mlir::func::FuncOp>(owner))
         bases.push_back(v);
+      else if (task &&
+               index < task.getInputs().size() + task.getOutputs().size())
+        worklist.push_back(task->getOperand(index));
       else
         return false;
       continue;
@@ -89,6 +95,11 @@ inline llvm::SetVector<mlir::Value> collectBodyWrites(mlir::Region &body) {
   captured.remove_if([](mlir::Value v) {
     return !mlir::isa<mlir::BaseMemRefType>(v.getType());
   });
+  // A dhir.task's body may use its inputs and outputs through its arguments.
+  if (auto task = mlir::dyn_cast<mlir::dhir::TaskOp>(body.getParentOp()))
+    for (mlir::BlockArgument arg : body.front().getArguments())
+      if (!arg.use_empty() && mlir::isa<mlir::BaseMemRefType>(arg.getType()))
+        captured.insert(task->getOperand(arg.getArgNumber()));
   if (captured.empty())
     return writes;
 
