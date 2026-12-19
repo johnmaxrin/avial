@@ -15,8 +15,8 @@ using namespace mlir::dhir;
 void mlir::dhir::TaskOp::build(
     OpBuilder &builder, OperationState &state, TaskRefType resType,
     mlir::Attribute target, ::mlir::ValueRange inputs,
-    mlir::DenseI64ArrayAttr inpRanges, ::mlir::ValueRange outputs,
-    mlir::DenseI64ArrayAttr outRanges, mlir::ValueRange actualBuffers,
+    ::mlir::ValueRange outputs, mlir::DenseI64ArrayAttr outRanges,
+    mlir::ValueRange actualBuffers,
     function_ref<void(OpBuilder &, Location, mlir::ValueRange)> bodyBuilder) {
   state.addTypes(resType);
   state.addOperands(inputs);
@@ -25,7 +25,6 @@ void mlir::dhir::TaskOp::build(
 
   Properties &props = state.getOrAddProperties<Properties>();
   props.target = target;
-  props.inpRanges = inpRanges;
   props.outRanges = outRanges;
   ::llvm::copy(
       ::llvm::ArrayRef<int32_t>({static_cast<int32_t>(inputs.size()),

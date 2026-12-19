@@ -554,9 +554,8 @@ dhir::TaskOp createTaskShell(RewriterBase &rw, Location loc,
                              const TaskSpec &s) {
   auto task = rw.create<dhir::TaskOp>(
       loc, dhir::TaskRefType::get(rw.getContext()), s.device,
-      ValueRange(s.reads), rw.getDenseI64ArrayAttr({0, 0}),
-      ValueRange(s.writes), rw.getDenseI64ArrayAttr({s.outStart, s.outEnd}),
-      ValueRange(s.bases));
+      ValueRange(s.reads), ValueRange(s.writes),
+      rw.getDenseI64ArrayAttr({s.outStart, s.outEnd}), ValueRange(s.bases));
 
   task->setAttr("name", rw.getStringAttr(s.name));
   task->setAttr("needBroadcast", rw.getBoolAttr(s.needBroadcast));

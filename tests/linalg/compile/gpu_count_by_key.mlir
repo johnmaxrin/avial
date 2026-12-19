@@ -38,7 +38,7 @@ module attributes {dhir.target_devices = [#cpu_node, #gpu_node]} {
     %c2 = arith.constant 2 : index
     %one = arith.constant 1.0 : f32
     %s0 = memref.subview %o[0] [2] [1] : memref<4xf32> to memref<2xf32, strided<[1]>>
-    %t0 = "dhir.task"(%s0, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 0, 2>, target = #cpu_node}> ({
+    %t0 = "dhir.task"(%s0, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 0, 2>, target = #cpu_node}> ({
     ^bb0(%a: memref<2xf32, strided<[1]>>):
       scf.for %i = %c0 to %c2 step %c1 {
         memref.store %one, %s0[%i] : memref<2xf32, strided<[1]>>
@@ -46,7 +46,7 @@ module attributes {dhir.target_devices = [#cpu_node, #gpu_node]} {
       "dhir.yield"() : () -> ()
     }) {name = "0", needBroadcast = false, partitioned = true, repId = 1 : i64} : (memref<2xf32, strided<[1]>>, memref<4xf32>) -> !dhir.taskref
     %s1 = memref.subview %o[2] [2] [1] : memref<4xf32> to memref<2xf32, strided<[1], offset: 2>>
-    %t1 = "dhir.task"(%s1, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 2, 4>, target = #gpu_node}> ({
+    %t1 = "dhir.task"(%s1, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 2, 4>, target = #gpu_node}> ({
     ^bb0(%a: memref<2xf32, strided<[1], offset: 2>>):
       scf.for %i = %c0 to %c2 step %c1 {
         memref.store %one, %s1[%i] : memref<2xf32, strided<[1], offset: 2>>

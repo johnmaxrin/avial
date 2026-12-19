@@ -11,7 +11,7 @@ func.func @two(%m: memref<16xf32>, %f: f32) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c16 = arith.constant 16 : index
-  %t0 = "dhir.task"(%m) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 16>, target = #gpu_node}> ({
+  %t0 = "dhir.task"(%m) <{operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 16>, target = #gpu_node}> ({
   ^bb0(%a: memref<16xf32>):
     %s = scf.parallel (%i) = (%c0) to (%c16) step (%c1) init (%f) -> f32 {
       scf.reduce(%f : f32) {
@@ -22,7 +22,7 @@ func.func @two(%m: memref<16xf32>, %f: f32) {
     }
     "dhir.yield"() : () -> ()
   }) {name = "0", repId = 1 : i64} : (memref<16xf32>) -> !dhir.taskref
-  %t1 = "dhir.task"(%m) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 16>, target = #gpu_node}> ({
+  %t1 = "dhir.task"(%m) <{operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 16>, target = #gpu_node}> ({
   ^bb0(%a: memref<16xf32>):
     %s = scf.parallel (%i) = (%c0) to (%c16) step (%c1) init (%f) -> f32 {
       scf.reduce(%f : f32) {

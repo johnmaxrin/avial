@@ -22,7 +22,7 @@ func.func @gpu(%m: memref<4xf32>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
-  %t = "dhir.task"(%m) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 4>, target = #gpu_node}> ({
+  %t = "dhir.task"(%m) <{operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 4>, target = #gpu_node}> ({
   ^bb0(%a: memref<4xf32>):
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       scf.reduce
@@ -36,7 +36,7 @@ func.func @gpu_count_first(%m: memref<4xf32>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
-  %t = "dhir.task"(%m) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 4>, target = #gpu_count_first}> ({
+  %t = "dhir.task"(%m) <{operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 4>, target = #gpu_count_first}> ({
   ^bb0(%a: memref<4xf32>):
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       scf.reduce
@@ -50,7 +50,7 @@ func.func @cpu(%m: memref<4xf32>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
-  %t = "dhir.task"(%m) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 4>, target = #cpu_node}> ({
+  %t = "dhir.task"(%m) <{operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 4>, target = #cpu_node}> ({
   ^bb0(%a: memref<4xf32>):
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       scf.reduce

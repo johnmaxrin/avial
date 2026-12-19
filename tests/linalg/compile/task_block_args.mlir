@@ -17,7 +17,7 @@ module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%o: memref<4xf32>) {
     %c0 = arith.constant 0 : index
     %one = arith.constant 1.0 : f32
-    %t = "dhir.task"(%o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    %t = "dhir.task"(%o) <{operandSegmentSizes = array<i32: 0, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
     ^bb0(%a: memref<4xf32>):
       memref.store %one, %a[%c0] : memref<4xf32>
       "dhir.yield"() : () -> ()
@@ -37,7 +37,7 @@ module attributes {dhir.target_devices = [#node0]} {
 module attributes {dhir.target_devices = [#gpu_node]} {
   func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
     %c0 = arith.constant 0 : index
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #gpu_node}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #gpu_node}> ({
     ^bb0(%a: memref<4xf32>, %b: memref<4xf32>):
       %x = memref.load %a[%c0] : memref<4xf32>
       memref.store %x, %b[%c0] : memref<4xf32>

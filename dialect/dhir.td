@@ -70,7 +70,6 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
   let arguments = (
                    ins AnyAttr : $target,  
                    Variadic<AnyType>: $inputs,
-                   DenseI64ArrayAttr:$inpRanges,
                    Variadic<AnyType>: $outputs,
                    DenseI64ArrayAttr:$outRanges,
                    Variadic<AnyType>: $actualBuffer
@@ -81,7 +80,7 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
   let regions = (region SizedRegion<1> : $body);
 
   let builders = [
-    OpBuilder<(ins "TaskRefType":$taskref, "mlir::Attribute":$target, "ValueRange":$inputs, "mlir::DenseI64ArrayAttr":$inpRanges, "ValueRange":$outputs, "mlir::DenseI64ArrayAttr":$outRanges, "ValueRange": $actualBuffer,
+    OpBuilder<(ins "TaskRefType":$taskref, "mlir::Attribute":$target, "ValueRange":$inputs, "ValueRange":$outputs, "mlir::DenseI64ArrayAttr":$outRanges, "ValueRange": $actualBuffer,
       CArg<"function_ref<void(OpBuilder &, Location, ValueRange)>",
            "nullptr">)>
   ];

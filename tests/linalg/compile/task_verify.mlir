@@ -34,7 +34,7 @@
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
     ^bb0(%a: memref<4xf32>, %b: memref<4xf32>):
       "dhir.yield"() : () -> ()
     }) {name = "0", repId = 1 : i64} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
@@ -46,7 +46,7 @@ module attributes {dhir.target_devices = [#node0]} {
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 3, 1>, target = #node0}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 3, 1>, target = #node0}> ({
       "dhir.yield"() : () -> ()
     }) {name = "0"} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
     return
@@ -57,7 +57,7 @@ module attributes {dhir.target_devices = [#node0]} {
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 2>, target = #node0}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 2>, target = #node0}> ({
       "dhir.yield"() : () -> ()
     }) {name = "0"} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
     return
@@ -68,7 +68,7 @@ module attributes {dhir.target_devices = [#node0]} {
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: -1, 2>, target = #node0}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: -1, 2>, target = #node0}> ({
       "dhir.yield"() : () -> ()
     }) {name = "0"} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
     return
@@ -79,7 +79,7 @@ module attributes {dhir.target_devices = [#node0]} {
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
     ^bb0(%a: memref<4xf32>, %b: memref<4xf32>, %c: i32):
       "dhir.yield"() : () -> ()
     }) {name = "0"} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
@@ -91,7 +91,7 @@ module attributes {dhir.target_devices = [#node0]} {
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
     ^bb0(%a: memref<4xf32>, %b: memref<8xf32>):
       "dhir.yield"() : () -> ()
     }) {name = "0"} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
@@ -103,7 +103,7 @@ module attributes {dhir.target_devices = [#node0]} {
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = "node0"}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = "node0"}> ({
       "dhir.yield"() : () -> ()
     }) {name = "0"} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
     return
@@ -114,7 +114,7 @@ module attributes {dhir.target_devices = [#node0]} {
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
       "dhir.yield"() : () -> ()
     }) {name = "0", repId = 1 : ui32} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
     return
@@ -125,7 +125,7 @@ module attributes {dhir.target_devices = [#node0]} {
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%i: memref<4xf32>, %o: f32) {
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
       "dhir.yield"() : () -> ()
     }) {name = "0"} : (memref<4xf32>, f32) -> !dhir.taskref
     return
@@ -136,7 +136,7 @@ module attributes {dhir.target_devices = [#node0]} {
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#node0]} {
   func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-    %t = "dhir.task"(%i, %o) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 2, 6>, target = #node0}> ({
+    %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 2, 6>, target = #node0}> ({
       "dhir.yield"() : () -> ()
     }) {name = "0"} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
     return

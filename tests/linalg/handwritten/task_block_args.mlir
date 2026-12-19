@@ -20,7 +20,7 @@ func.func @task_block_args(%in: memref<4xf32>, %out: memref<4xf32>) {
   %c2 = arith.constant 2 : index
   %two = arith.constant 2.0 : f32
   %s0 = memref.subview %out[0] [2] [1] : memref<4xf32> to memref<2xf32, strided<[1]>>
-  %t0 = "dhir.task"(%in, %s0, %out) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 1>, outRanges = array<i64: 0, 2>, target = #node0}> ({
+  %t0 = "dhir.task"(%in, %s0, %out) <{operandSegmentSizes = array<i32: 1, 1, 1>, outRanges = array<i64: 0, 2>, target = #node0}> ({
   ^bb0(%a: memref<4xf32>, %b: memref<2xf32, strided<[1]>>):
     scf.for %i = %c0 to %c2 step %c1 {
       %x = memref.load %a[%i] : memref<4xf32>
@@ -30,7 +30,7 @@ func.func @task_block_args(%in: memref<4xf32>, %out: memref<4xf32>) {
     "dhir.yield"() : () -> ()
   }) {name = "0", needBroadcast = false, partitioned = true, repId = 1 : i64} : (memref<4xf32>, memref<2xf32, strided<[1]>>, memref<4xf32>) -> !dhir.taskref
   %s1 = memref.subview %out[2] [2] [1] : memref<4xf32> to memref<2xf32, strided<[1], offset: 2>>
-  %t1 = "dhir.task"(%in, %s1, %out) <{inpRanges = array<i64>, operandSegmentSizes = array<i32: 1, 1, 1>, outRanges = array<i64: 2, 4>, target = #node1}> ({
+  %t1 = "dhir.task"(%in, %s1, %out) <{operandSegmentSizes = array<i32: 1, 1, 1>, outRanges = array<i64: 2, 4>, target = #node1}> ({
   ^bb0(%a: memref<4xf32>, %b: memref<2xf32, strided<[1], offset: 2>>):
     scf.for %i = %c0 to %c2 step %c1 {
       %j = arith.addi %i, %c2 : index
