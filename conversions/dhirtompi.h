@@ -597,11 +597,21 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         loc, mlir::mpi::CommType::get(rewriter.getContext()));
     auto rank = rewriter.create<mpi::CommRankOp>(loc, rewriter.getI32Type(),
                                                  comm->getResult(0));
-    auto getNodes = rewriter.create<mpi::CommSizeOp>(
-        loc, mpi::RetvalType::get(rewriter.getContext()), rewriter.getI32Type(),
-        comm->getResult(0));
-
-    // End of MPI Boilerplate
+    // The number of ranks, which only broadcasts need: made on first use,
+    // next to the rank, so that it dominates every level.
+    Value numRanks;
+    auto getNumRanks = [&]() -> Value {
+      if (!numRanks) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointAfter(rank);
+        numRanks =
+            rewriter
+                .create<mpi::CommSizeOp>(loc, retVal, rewriter.getI32Type(),
+                                         comm->getResult(0))
+                .getResult(1);
+      }
+      return numRanks;
+    };
 
     FailureOr<Value> topologyOr = createRuntimeTopology(module, rewriter, loc);
     if (failed(topologyOr))
@@ -981,18 +991,17 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           toBroadcast.append(subBuffers.begin(), subBuffers.end());
       }
 
-      Value broadcastRootNodeIndex =
-          rewriter.create<arith::ConstantIndexOp>(loc, 0);
-      Value broadcastRootRank = rewriter.create<memref::LoadOp>(
-          loc, nodeToRankMap, ValueRange{broadcastRootNodeIndex});
-
-      if (failed(generateBroadcastCommunication(
-              rewriter, loc, toBroadcast, rank.getResult(0), broadcastRootRank,
-              comm->getResult(0), retVal, tag.getResult(),
-              getNodes->getResult(1))))
-        return failure();
-
-      toBroadcast.clear();
+      if (!toBroadcast.empty()) {
+        Value broadcastRootNodeIndex =
+            rewriter.create<arith::ConstantIndexOp>(loc, 0);
+        Value broadcastRootRank = rewriter.create<memref::LoadOp>(
+            loc, nodeToRankMap, ValueRange{broadcastRootNodeIndex});
+        if (failed(generateBroadcastCommunication(
+                rewriter, loc, toBroadcast, rank.getResult(0),
+                broadcastRootRank, comm->getResult(0), retVal, tag.getResult(),
+                getNumRanks())))
+          return failure();
+      }
     }
 
     // The task loop body's ops after its tasks run at the end of each
