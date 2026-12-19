@@ -41,7 +41,10 @@ def ConvertDhirToMPIPass : Pass<"convert-dhir-to-mpi", "::mlir::ModuleOp"> {
     Needs the cluster's devices (dhir-attach-topology). DHIR ops outside a
     dhir.schedule are an error. The program that calls the lowered function
     initializes MPI, unless `emit-mpi-init` is set: MPI_Init may be called
-    only once, so a function called twice must not call it.
+    only once, so a function called twice must not call it. The lowered
+    function never finalizes MPI, even with `emit-mpi-init`: the caller calls
+    MPI_Finalize once, after its last call (a function that finalized could
+    not be called again).
   }];
 
   let options = [
