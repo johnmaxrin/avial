@@ -39,6 +39,8 @@ void attachDLTISpec(ModuleOp module, const SystemTopology &topology) {
 
     auto gpuArch = DataLayoutEntryAttr::get(builder.getStringAttr("gpu_arch"),
                                             builder.getArrayAttr(gpuArchs));
+    // "gpu_id" records the config's GPU ids for reference: no pass or
+    // runtime library reads it.
     auto gpuId = DataLayoutEntryAttr::get(builder.getStringAttr("gpu_id"),
                                           builder.getArrayAttr(gpuIDs));
 
@@ -218,7 +220,6 @@ std::optional<std::string> decodeGPU(const json &gpu, GPUInfo &out) {
 
   out.id = id->get<int>();
   out.arch = arch->get<std::string>();
-  out.model = model != gpu.end() ? model->get<std::string>() : "unknown";
   return std::nullopt;
 }
 
@@ -297,7 +298,6 @@ std::optional<std::string> decodeConfig(const json &config,
     return "'cluster.world_size' must equal the number of 'cluster.node_ids' "
            "(" +
            std::to_string(seen.size()) + ")";
-  out.cluster.world_size = static_cast<int>(seen.size());
 
   for (auto node = nodes->begin(); node != nodes->end(); ++node) {
     std::string where = "node '" + node.key() + "': ";
@@ -444,8 +444,7 @@ dhir::TaskOp createTaskShell(RewriterBase &rw, Location loc,
     task->setAttr("partitioned", rw.getBoolAttr(*s.partitioned));
 
   OpBuilder::InsertionGuard guard(rw);
-  Block *blk = task.getRegion().empty() ? rw.createBlock(&task.getRegion())
-                                        : &task.getRegion().front();
+  Block *blk = &task.getRegion().front();
   rw.setInsertionPointToEnd(blk);
   if (blk->empty() || !blk->back().hasTrait<OpTrait::IsTerminator>())
     rw.create<dhir::YieldOp>(rw.getUnknownLoc());

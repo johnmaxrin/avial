@@ -75,7 +75,7 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
 
   let builders = [
     OpBuilder<(ins "TaskRefType":$taskref, "mlir::Attribute":$target, "ValueRange":$inputs, "mlir::DenseI64ArrayAttr":$inpRanges, "ValueRange":$outputs, "mlir::DenseI64ArrayAttr":$outRanges, "ValueRange": $actualBuffer,
-      CArg<"function_ref<void(OpBuilder &, Location, Value, ValueRange)>",
+      CArg<"function_ref<void(OpBuilder &, Location, ValueRange)>",
            "nullptr">)>
   ];
 
@@ -97,7 +97,7 @@ def ScheduleOp : Op<DhirDialect, "schedule", [IsolatedFromAbove,SingleBlockImpli
 
   let builders = [
     OpBuilder<(ins  "::mlir::ArrayAttr":$inputs,"::mlir::StringAttr":$scheduleName, 
-      CArg<"function_ref<void(OpBuilder &, Location, Value, ValueRange)>",
+      CArg<"function_ref<void(OpBuilder &, Location, ValueRange)>",
            "nullptr">)>
   ];
 
