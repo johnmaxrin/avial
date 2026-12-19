@@ -72,5 +72,39 @@ void mlir::dhir::ScheduleOp::build(
   }
 }
 
+LogicalResult mlir::dhir::ScheduleOp::verify() {
+  if (getScheduleName().empty())
+    return emitOpError("needs a non-empty 'scheduleName'");
+  Block &body = getBody().front();
+  ArrayAttr inputs = getInputs();
+  if (inputs.size() != body.getNumArguments())
+    return emitOpError() << "has " << inputs.size()
+                         << " entries in 'inputs' but its body has "
+                         << body.getNumArguments() << " arguments";
+  for (auto [index, attr, arg] : llvm::enumerate(inputs, body.getArguments())) {
+    auto entryError = [&, index = index]() {
+      return emitOpError() << "'inputs' entry " << index << " ";
+    };
+    auto dict = dyn_cast<DictionaryAttr>(attr);
+    if (!dict)
+      return entryError() << "is not a dictionary";
+    for (NamedAttribute field : dict)
+      if (field.getName() != "name" && field.getName() != "type")
+        return entryError()
+               << "has an unknown key '" << field.getName().getValue()
+               << "' (expected 'type' and, optionally, 'name')";
+    auto type = dyn_cast_or_null<TypeAttr>(dict.get("type"));
+    if (!type)
+      return entryError() << "needs a type attribute 'type'";
+    if (Attribute name = dict.get("name"); name && !isa<StringAttr>(name))
+      return entryError() << "has a 'name' that is not a string";
+    if (type.getValue() != arg.getType())
+      return entryError() << "has type " << type.getValue()
+                          << " but the body's argument " << index
+                          << " has type " << arg.getType();
+  }
+  return success();
+}
+
 #define GET_OP_CLASSES
 #include "dialect/Ops.cpp.inc"

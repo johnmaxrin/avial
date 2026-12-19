@@ -90,13 +90,16 @@ def ScheduleOp : Op<DhirDialect, "schedule", [AutomaticAllocationScope,
   let summary = "A function's body, to be run as tasks across the cluster";
   let description = [{
     Made by convert-std-to-dhir from a `func.func`: `scheduleName` is the
-    function's name, and `inputs` describes its arguments, one
-    `{name, type}` dictionary per block argument. convert-dhir-to-mpi turns it
-    back into a function of that name.
+    function's name, and `inputs` describes its arguments: one dictionary per
+    block argument, with the argument's `type` (which must be the block
+    argument's type) and, optionally, its `name` (a string).
+    convert-dhir-to-mpi turns it back into a function of that name, so it
+    must not be the name of another symbol of the module.
   }];
   let regions = (region SizedRegion<1> : $body); 
 
   let arguments = (ins ArrayAttr:$inputs, StrAttr:$scheduleName);
+  let hasVerifier = 1;
 
   let builders = [
     OpBuilder<(ins  "::mlir::ArrayAttr":$inputs,"::mlir::StringAttr":$scheduleName, 
