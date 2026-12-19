@@ -4,14 +4,17 @@ include "mlir/IR/AttrTypeBase.td"
 include "mlir/IR/SymbolInterfaces.td"
 include "mlir/IR/OpBase.td"
 include "mlir/IR/BuiltinAttributes.td"
-include "mlir/IR/EnumAttr.td"
-
-include "mlir/Pass/PassBase.td"
-
-include "passes.td"
 
 def DhirDialect : Dialect {
-    let summary = "A sample dialect for understanding";
+    let summary = "Tasks of a program and the cluster devices they run on";
+    let description = [{
+      DHIR describes a program as tasks (`dhir.task`), each bound to one
+      device of the cluster that the `dhir.target_devices` module attribute
+      lists, inside a schedule (`dhir.schedule`, made from a function by
+      convert-std-to-dhir). `dhir.replicate` and `dhir.converge` mark work to
+      be partitioned into tasks. convert-dhir-to-mpi lowers a schedule to a
+      function that every MPI rank runs.
+    }];
     let name = "dhir";
     let cppNamespace = "mlir::dhir";
     let useDefaultTypePrinterParser = 1;
@@ -19,41 +22,45 @@ def DhirDialect : Dialect {
     let hasOperationAttrVerify = 1;
 }
 
-// Types 
-
-
-
+//===----------------------------------------------------------------------===//
+// Types
+//===----------------------------------------------------------------------===//
 
 class DhirDialectType<string name, string typeMnemonic, list<Trait> traits = []>
     : TypeDef<DhirDialect, name, traits> {
   let mnemonic = typeMnemonic;
 }
 
-
 def TaskRef : DhirDialectType<"TaskRef", "taskref"> {
-  let summary = "Task Ref";
+  let summary = "The result of a dhir.task";
+  let description = [{
+    A handle that names a task. Nothing reads it; a task's dependences come
+    from the buffers it reads and writes.
+  }];
 }
 
-def TargetRef : DhirDialectType<"TargetRef", "targetref"> {
-  let summary = "Target Ref";
-  let parameters = (ins StringRefParameter<"arch">:$value);
-  let assemblyFormat = " `<` $value `>` ";
-}
-
-
-// End of types
-
-
-
+//===----------------------------------------------------------------------===//
 // Ops
-class DhirDialectOp<string mnemonic> : Op<DhirDialect, mnemonic>
-{
-  let summary = "Operation Class";
-}
+//===----------------------------------------------------------------------===//
 
 def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImplicitTerminator<"YieldOp">]>
 {
-  let summary = "Task Operation"; 
+  let summary = "Work that runs on one device of the cluster";
+  let description = [{
+    The body runs on the node `target` names (a `#dlti.target_device_spec`
+    from `dhir.target_devices`), on its GPU if the node has one. `inputs` are
+    the buffers the body reads and `outputs` the ones it writes; the other
+    nodes receive the region `outRanges` = [start, end) of each output (rows
+    of dimension 0 of the buffer, unless the output is already a view of that
+    region). `actualBuffer` lists the buffers the outputs are views of; the
+    lowering does not read them.
+
+    Discardable attributes: `name` (a label for diagnostics), `repId` (the
+    replication the task came from), `needBroadcast` (every node needs the
+    outputs, not only node 0), `partitioned` (false: the task writes all of
+    each output) and `deadOutputs` (indices of outputs nothing reads after
+    the task, which are not communicated).
+  }];
   let arguments = (
                    ins AnyAttr : $target,  
                    Variadic<AnyType>: $inputs,
@@ -77,7 +84,13 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
 
 def ScheduleOp : Op<DhirDialect, "schedule", [IsolatedFromAbove,SingleBlockImplicitTerminator<"YieldOp">]>
 {
-  let summary = "ScheduleOp"; 
+  let summary = "A function's body, to be run as tasks across the cluster";
+  let description = [{
+    Made by convert-std-to-dhir from a `func.func`: `scheduleName` is the
+    function's name, and `inputs` describes its arguments, one
+    `{name, type}` dictionary per block argument. convert-dhir-to-mpi turns it
+    back into a function of that name.
+  }];
   let regions = (region SizedRegion<1> : $body); 
 
   let arguments = (ins ArrayAttr:$inputs, StrAttr:$scheduleName);
@@ -92,7 +105,12 @@ def ScheduleOp : Op<DhirDialect, "schedule", [IsolatedFromAbove,SingleBlockImpli
 
 def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, SingleBlockImplicitTerminator<"YieldOp">]>
 {
-  let summary = "ReplicateOp"; 
+  let summary = "A loop to be partitioned across the cluster's devices";
+  let description = [{
+    dhir-lower-replicate splits the loop in its body into one task per
+    device, by the devices' costs. `reads` and `writes` are the buffers the
+    loop reads and writes, in the order it first accesses them.
+  }];
   let arguments = (ins
                    Variadic<AnyType>: $reads,
                    Variadic<AnyType>: $writes );
@@ -102,7 +120,12 @@ def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, Single
 
 def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBlockImplicitTerminator<"YieldOp">]>
 {
-  let summary = "Converge"; 
+  let summary = "Stages whose final results every node needs";
+  let description = [{
+    dhir-lower-converge marks the tasks of the last replication in its body
+    (the highest `repId`) to broadcast their outputs, then inlines the body.
+    `reads` and `writes` are as in `dhir.replicate`.
+  }];
   let arguments = (ins
                    Variadic<AnyType>: $reads,
                    Variadic<AnyType>: $writes
@@ -114,13 +137,7 @@ def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBl
 
 def YieldOp : Op<DhirDialect, "yield", [Terminator]>
 {
-  let summary = "A Terminator";
-}
-
-def TaskGraphOp : DhirDialectOp<"taskGraph">
-{
-  let summary = "Task Operation"; 
-  let results = (outs AnyType);
+  let summary = "Terminates the body of a DHIR op";
 }
 
 
