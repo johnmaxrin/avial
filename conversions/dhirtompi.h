@@ -51,12 +51,6 @@
 #include "llvm/ADT/STLExtras.h" // for llvm::to_vector
 #include <functional>
 
-mlir::Value materializeOpFoldResult(mlir::OpFoldResult ofr,
-                                    mlir::ConversionPatternRewriter &rewriter);
-static mlir::SmallVector<mlir::Value>
-materializeOpFoldResults(mlir::ConversionPatternRewriter &rewriter,
-                         mlir::ArrayRef<mlir::OpFoldResult> ofrs);
-
 using namespace mlir;
 using namespace dhir;
 
@@ -65,93 +59,8 @@ using namespace dhir;
 
 namespace {
 
-// Copy these from the ParallelLoopMapper.cpp since they're in anonymous
-// namespace
-enum MappingLevel { MapGrid = 0, MapBlock = 1, Sequential = 2 };
-enum class MappingPolicy { OutermostFirst, InnermostFirst };
-
+// The GPU's hardware dimensions (x, y, z) a parallel loop nest is mapped to.
 static constexpr int kNumHardwareIds = 3;
-
-static MappingLevel &operator++(MappingLevel &mappingLevel) {
-  if (mappingLevel < Sequential) {
-    mappingLevel = static_cast<MappingLevel>(mappingLevel + 1);
-  }
-  return mappingLevel;
-}
-
-static mlir::gpu::Processor getHardwareIdForMapping(MappingLevel level,
-                                                    int dimension) {
-  if (dimension >= kNumHardwareIds || level == Sequential)
-    return mlir::gpu::Processor::Sequential;
-
-  switch (level) {
-  case MapGrid:
-    switch (dimension) {
-    case 0:
-      return mlir::gpu::Processor::BlockX;
-    case 1:
-      return mlir::gpu::Processor::BlockY;
-    case 2:
-      return mlir::gpu::Processor::BlockZ;
-    default:
-      return mlir::gpu::Processor::Sequential;
-    }
-  case MapBlock:
-    switch (dimension) {
-    case 0:
-      return mlir::gpu::Processor::ThreadX;
-    case 1:
-      return mlir::gpu::Processor::ThreadY;
-    case 2:
-      return mlir::gpu::Processor::ThreadZ;
-    default:
-      return mlir::gpu::Processor::Sequential;
-    }
-  default:
-    return mlir::gpu::Processor::Sequential;
-  }
-}
-
-static void
-mapParallelOp(mlir::scf::ParallelOp parallelOp,
-              MappingLevel mappingLevel = MapGrid,
-              MappingPolicy mappingPolicy = MappingPolicy::OutermostFirst) {
-  // Do not try to add a mapping to already mapped loops or nested loops.
-  if (parallelOp->getAttr(mlir::gpu::getMappingAttrName()) ||
-      ((mappingLevel == MapGrid) &&
-       parallelOp->getParentOfType<mlir::scf::ParallelOp>()))
-    return;
-
-  const int numLoops = static_cast<int>(parallelOp.getNumLoops());
-  const int loopsToMap = std::min(numLoops, kNumHardwareIds);
-
-  mlir::MLIRContext *ctx = parallelOp.getContext();
-  mlir::Builder b(ctx);
-  llvm::SmallVector<mlir::gpu::ParallelLoopDimMappingAttr, 4> attrs;
-  attrs.reserve(numLoops);
-
-  for (int i = 0; i < numLoops; ++i) {
-    int hwMapping = kNumHardwareIds;
-    if (i < loopsToMap) {
-      hwMapping = (mappingPolicy == MappingPolicy::OutermostFirst)
-                      ? i
-                      : (loopsToMap - 1 - i);
-    }
-
-    attrs.push_back(b.getAttr<mlir::gpu::ParallelLoopDimMappingAttr>(
-        getHardwareIdForMapping(mappingLevel, hwMapping), b.getDimIdentityMap(),
-        b.getDimIdentityMap()));
-  }
-
-  (void)mlir::gpu::setMappingAttr(parallelOp, attrs);
-
-  ++mappingLevel;
-  // Parallel loop operations are immediately nested
-  for (mlir::Operation &op : *parallelOp.getBody()) {
-    if (auto nested = llvm::dyn_cast<mlir::scf::ParallelOp>(op))
-      mapParallelOp(nested, mappingLevel, mappingPolicy);
-  }
-}
 
 // Threads per block of a GPU task's kernels, and CUDA's limits (compute
 // capability 3.0 and later) on the grid and on a block's z dimension.
@@ -317,14 +226,19 @@ static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
   }
   setMapping(tiles, blocks);
 
+  const mlir::gpu::Processor threadIds[kNumHardwareIds] = {
+      mlir::gpu::Processor::ThreadX, mlir::gpu::Processor::ThreadY,
+      mlir::gpu::Processor::ThreadZ};
   llvm::SmallVector<mlir::gpu::Processor> threads(numLoops);
   for (unsigned i = 0; i < numLoops; ++i)
-    threads[numLoops - 1 - i] = getHardwareIdForMapping(MapBlock, i);
+    threads[numLoops - 1 - i] = threadIds[i];
   setMapping(inner, threads);
 
   inner.walk([&](mlir::scf::ParallelOp nested) {
-    if (nested != inner)
-      mapParallelOp(nested, Sequential);
+    if (nested != inner && !nested->hasAttr(mlir::gpu::getMappingAttrName()))
+      setMapping(nested,
+                 llvm::SmallVector<mlir::gpu::Processor>(
+                     nested.getNumLoops(), mlir::gpu::Processor::Sequential));
   });
   return mlir::success();
 }
@@ -335,6 +249,8 @@ namespace mlir {
 namespace dhir {
 #define GEN_PASS_DEF_SELECTIVEGPUCONVERSIONPASS
 #define GEN_PASS_DEF_LOWERMPIDIALECTTOLLVMPASS
+#define GEN_PASS_DECL_CONVERTDHIRTOMPIPASS
+#define GEN_PASS_DEF_CONVERTDHIRTOMPIPASS
 #include "dialect/Passes.h.inc"
 
 namespace {
@@ -431,30 +347,6 @@ struct LowerMPIDialectToLLVMPass
 } // namespace
 } // namespace dhir
 } // namespace mlir
-
-mlir::Value materializeOpFoldResult(OpFoldResult ofr,
-                                    ConversionPatternRewriter &rewriter) {
-  if (auto val = ofr.dyn_cast<mlir::Value>())
-    return val;
-  if (auto attr = mlir::dyn_cast<mlir::Attribute>(ofr)) {
-    mlir::IntegerAttr intAttr =
-        mlir::dyn_cast<mlir::IntegerAttr>(ofr.get<Attribute>());
-    return rewriter.create<arith::ConstantIndexOp>(
-        rewriter.getUnknownLoc(), intAttr.getValue().getSExtValue());
-  }
-
-  llvm_unreachable("Unsupported OpFoldResult kind");
-}
-
-static SmallVector<Value>
-materializeOpFoldResults(ConversionPatternRewriter &rewriter,
-                         ArrayRef<OpFoldResult> ofrs) {
-  SmallVector<Value> values;
-  values.reserve(ofrs.size());
-  for (OpFoldResult ofr : ofrs)
-    values.push_back(materializeOpFoldResult(ofr, rewriter));
-  return values;
-}
 
 // Returns the constant string global `name` holding `value`, which another
 // schedule of the module may have made already. Any other symbol of that name
@@ -838,7 +730,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                                         dependencyGraph.loopEpilogueStart))
           continue;
 
-        Operation *clonedOp = rewriter.clone(loopOp, mapping);
+        rewriter.clone(loopOp, mapping);
       }
 
       // Set insertion point at the END of loop body, before the yield
@@ -865,7 +757,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           continue;
         }
 
-        auto taskOp = dyn_cast<dhir::TaskOp>(task->op);
+        auto taskOp = cast<dhir::TaskOp>(task->op);
         auto nodeIdxOr = resolveNodeIndex(taskOp);
         if (failed(nodeIdxOr))
           return failure();
@@ -957,7 +849,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                 if (mlir::isa<mlir::dhir::YieldOp>(op))
                   continue;
 
-                Operation *clonedOp = ifbuilder.clone(op, rankMapping);
+                ifbuilder.clone(op, rankMapping);
               }
 
               if (task->isGPU()) {
@@ -1126,12 +1018,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
   }
 };
 
-namespace mlir {
-namespace dhir {
-#define GEN_PASS_DECL_CONVERTDHIRTOMPIPASS
-#define GEN_PASS_DEF_CONVERTDHIRTOMPIPASS
-#include "dialect/Passes.h.inc"
-
+namespace {
 struct ConvertDhirToMPIPass
     : public mlir::dhir::impl::ConvertDhirToMPIPassBase<ConvertDhirToMPIPass> {
   using ConvertDhirToMPIPassBase::ConvertDhirToMPIPassBase;
@@ -1142,8 +1029,6 @@ struct ConvertDhirToMPIPass
     ModuleOp module = getOperation();
 
     ConversionTarget target(getContext());
-    ConversionTarget targetReplicateOp(getContext());
-    ConversionTarget targetTaskOp(getContext());
     target.addLegalDialect<mlir::scf::SCFDialect>();
     target.addLegalDialect<mlir::memref::MemRefDialect>();
     target.addLegalDialect<mlir::arith::ArithDialect>();
@@ -1157,43 +1042,6 @@ struct ConvertDhirToMPIPass
     target.addLegalDialect<mlir::cf::ControlFlowDialect>();
 
     target.addIllegalOp<dhir::ScheduleOp>();
-
-    targetReplicateOp.addLegalDialect<mlir::arith::ArithDialect>();
-    targetReplicateOp.addLegalDialect<mlir::scf::SCFDialect>();
-
-    targetReplicateOp.addLegalOp<mlir::dhir::TaskOp>();
-    targetReplicateOp.addIllegalOp<dhir::ReplicateOp>();
-    targetReplicateOp.addLegalOp<mlir::dhir::YieldOp>();
-    targetReplicateOp.addLegalDialect<mlir::memref::MemRefDialect>();
-
-    targetTaskOp.addLegalDialect<mlir::omp::OpenMPDialect>();
-    // targetTaskOp.addIllegalDialect<mlir::scf::SCFDialect>();
-    // targetTaskOp.addIllegalOp<mlir::scf::ForOp>();
-    targetTaskOp.addLegalOp<mlir::omp::ParallelOp>();
-    targetTaskOp.markOpRecursivelyLegal<mlir::omp::ParallelOp>();
-    targetTaskOp.addLegalDialect<mlir::dhir::DhirDialect>();
-    targetTaskOp.addLegalDialect<mlir::arith::ArithDialect>();
-
-    // RewritePatternSet dhirpatterns(context);
-    // dhirpatterns.add<ConvertReplicateOp>(context);
-
-    // if (failed(applyPartialConversion(module, targetReplicateOp,
-    // std::move(dhirpatterns))))
-    // {
-    //     signalPassFailure();
-    // }
-
-    // RewritePatternSet taskPattern(context);
-    // taskPattern.add<ConvertTaskOp>(context);
-
-    // if (failed(applyPartialConversion(module, targetTaskOp,
-    // std::move(taskPattern))))
-    // {
-    //     signalPassFailure();
-    // }
-
-    // llvm::errs() << "After Converting Outermost ForLoop\n";
-    // module->dump();
 
     // Only dhir.schedule is lowered, so a DHIR op outside one would be left
     // behind.
@@ -1279,7 +1127,4 @@ struct ConvertDhirToMPIPass
     }
   }
 };
-
-} // namespace dhir
-
-} // namespace mlir
+} // namespace
