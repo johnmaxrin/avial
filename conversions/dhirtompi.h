@@ -456,9 +456,39 @@ materializeOpFoldResults(ConversionPatternRewriter &rewriter,
   return values;
 }
 
-static Value createRuntimeTopology(ModuleOp module,
-                                   ConversionPatternRewriter &rewriter,
-                                   Location loc) {
+// Returns the constant string global `name` holding `value`, which another
+// schedule of the module may have made already. Any other symbol of that name
+// is an error: DHIR's names start with __dhir_, so a user's symbol does not
+// take its place.
+static FailureOr<LLVM::GlobalOp>
+getOrCreateStringGlobal(ModuleOp module, ConversionPatternRewriter &rewriter,
+                        Location loc, StringRef name, StringRef value) {
+  auto type = LLVM::LLVMArrayType::get(
+      IntegerType::get(rewriter.getContext(), 8), value.size());
+  auto valueAttr = rewriter.getStringAttr(value);
+  Operation *existing = SymbolTable::lookupSymbolIn(module, name);
+  if (!existing) {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(module.getBody());
+    return rewriter.create<LLVM::GlobalOp>(loc, type, /*isConstant=*/true,
+                                           LLVM::Linkage::Internal, name,
+                                           valueAttr);
+  }
+  auto global = dyn_cast<LLVM::GlobalOp>(existing);
+  if (global && global.getConstant() && global.getGlobalType() == type &&
+      global.getValueAttr() == valueAttr)
+    return global;
+  InFlightDiagnostic diag = emitError(loc)
+                            << "the module already has a symbol '" << name
+                            << "', which dhir-to-mpi needs for a constant "
+                               "string of the cluster's topology";
+  diag.attachNote(existing->getLoc()) << "the existing symbol";
+  return diag;
+}
+
+static FailureOr<Value>
+createRuntimeTopology(ModuleOp module, ConversionPatternRewriter &rewriter,
+                      Location loc) {
   auto devicesAttr = module->getAttrOfType<ArrayAttr>(kTargetDevicesAttrName);
   assert(devicesAttr && "ConvertDhirToMPIPass checks for the devices");
 
@@ -481,8 +511,6 @@ static Value createRuntimeTopology(ModuleOp module,
   auto runtimeTopologyTy = LLVM::LLVMStructType::getLiteral(
       rewriter.getContext(), {rewriter.getI32Type(), ptrTy});
 
-  auto llvmI8Type = IntegerType::get(rewriter.getContext(), 8);
-
   int nodeIdx = 0;
 
   for (auto deviceAttr : devicesAttr) {
@@ -499,38 +527,15 @@ static Value createRuntimeTopology(ModuleOp module,
     std::string archTerminated = cast<StringAttr>(archAttr).getValue().str();
     archTerminated.push_back('\0');
 
-    std::string nodeIdGlobalName = "node_str_" + std::to_string(nodeIdx);
-    std::string archGlobalName = "arch_str_" + std::to_string(nodeIdx);
-    auto nodeIdStringType =
-        LLVM::LLVMArrayType::get(llvmI8Type, nodeIdTerminated.size());
-    auto nodeIdStringAttr = StringAttr::get(
-        rewriter.getContext(),
-        StringRef(nodeIdTerminated.data(), nodeIdTerminated.size()));
-    auto archStringType =
-        LLVM::LLVMArrayType::get(llvmI8Type, archTerminated.size());
-    auto archStringAttr = StringAttr::get(
-        rewriter.getContext(),
-        StringRef(archTerminated.data(), archTerminated.size()));
-
-    if (!module.lookupSymbol<LLVM::GlobalOp>(nodeIdGlobalName)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(module.getBody());
-
-      // emit global string constants containing node hostnames
-      rewriter.create<LLVM::GlobalOp>(loc, nodeIdStringType, true,
-                                      LLVM::Linkage::Internal, nodeIdGlobalName,
-                                      nodeIdStringAttr);
-    }
-
-    if (!module.lookupSymbol<LLVM::GlobalOp>(archGlobalName)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(module.getBody());
-
-      // emit global string constants containing node cpu arch
-      rewriter.create<LLVM::GlobalOp>(loc, archStringType, true,
-                                      LLVM::Linkage::Internal, archGlobalName,
-                                      archStringAttr);
-    }
+    std::string nodeIdGlobalName = "__dhir_node_str_" + std::to_string(nodeIdx);
+    std::string archGlobalName = "__dhir_arch_str_" + std::to_string(nodeIdx);
+    // Host names and CPU architectures, for the runtime to match ranks to
+    // nodes.
+    if (failed(getOrCreateStringGlobal(module, rewriter, loc, nodeIdGlobalName,
+                                       nodeIdTerminated)) ||
+        failed(getOrCreateStringGlobal(module, rewriter, loc, archGlobalName,
+                                       archTerminated)))
+      return failure();
 
     NodeInfo info;
 
@@ -615,6 +620,34 @@ static Value createRuntimeTopology(ModuleOp module,
   return topology;
 }
 
+// The runtime's buildRankNodeMaps (libs/runtimeHardwareMapping.cc), declared
+// once per module; its name is the runtime library's, so any other symbol of
+// that name is an error.
+static FailureOr<func::FuncOp> getOrDeclareBuildRankNodeMaps(
+    ModuleOp module, ConversionPatternRewriter &rewriter, Location loc) {
+  constexpr StringLiteral name = "buildRankNodeMaps";
+  auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext());
+  auto fnType = rewriter.getFunctionType({ptrTy, ptrTy, ptrTy}, {});
+  Operation *existing = SymbolTable::lookupSymbolIn(module, name);
+  if (!existing) {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(module.getBody());
+    auto decl = rewriter.create<func::FuncOp>(loc, name, fnType);
+    decl.setPrivate();
+    return decl;
+  }
+  auto decl = dyn_cast<func::FuncOp>(existing);
+  if (decl && decl.isDeclaration() && decl.getFunctionType() == fnType)
+    return decl;
+  InFlightDiagnostic diag =
+      emitError(loc) << "the module already has a symbol '" << name
+                     << "' that is not a func.func declaration of type "
+                     << fnType << ", the DHIR runtime function the lowered "
+                     << "schedule calls";
+  diag.attachNote(existing->getLoc()) << "the existing symbol";
+  return diag;
+}
+
 struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
   bool emitMpiInit;
 
@@ -678,7 +711,10 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
     // End of MPI Boilerplate
 
-    Value topology = createRuntimeTopology(module, rewriter, loc);
+    FailureOr<Value> topologyOr = createRuntimeTopology(module, rewriter, loc);
+    if (failed(topologyOr))
+      return failure();
+    Value topology = *topologyOr;
 
     auto devicesAttr = module->getAttrOfType<ArrayAttr>(kTargetDevicesAttrName);
     int numNodes = devicesAttr.size();
@@ -711,22 +747,13 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     Value nodeMapPtr =
         rewriter.create<LLVM::IntToPtrOp>(loc, ptrTy, nodeMapI64);
 
-    auto runtimeFunc = module.lookupSymbol<func::FuncOp>("buildRankNodeMaps");
-
-    // declare the runtime helper if it has not been emitted yet
-    if (!runtimeFunc) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(&module.getBodyRegion().front());
-
-      auto fnType =
-          rewriter.getFunctionType({topology.getType(), ptrTy, ptrTy}, {});
-      runtimeFunc =
-          rewriter.create<func::FuncOp>(loc, "buildRankNodeMaps", fnType);
-      runtimeFunc.setPrivate();
-    }
+    FailureOr<func::FuncOp> runtimeFunc =
+        getOrDeclareBuildRankNodeMaps(module, rewriter, loc);
+    if (failed(runtimeFunc))
+      return failure();
 
     // emit a call to the runtime function buildRankNodeMaps
-    rewriter.create<func::CallOp>(loc, runtimeFunc,
+    rewriter.create<func::CallOp>(loc, *runtimeFunc,
                                   ValueRange{topology, rankMapPtr, nodeMapPtr});
 
     Value rankIndex = rewriter.create<arith::IndexCastOp>(
