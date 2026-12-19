@@ -48,9 +48,16 @@ def ConvertDhirToMPIPass : Pass<"convert-dhir-to-mpi", "::mlir::ModuleOp"> {
            "caller initializes MPI)">
   ];
 
-  let dependentDialects = ["mlir::dhir::DhirDialect", 
-  "::mlir::scf::SCFDialect", "::mlir::memref::MemRefDialect", "mlir::arith::ArithDialect", "mlir::LLVM::LLVMDialect", "mlir::func::FuncDialect", "mlir::mpi::MPIDialect", "mlir::omp::OpenMPDialect"];
-
+  // What the lowered function is built from: scf/arith/memref/func/mpi for
+  // the rank logic, LLVM for the runtime topology, gpu for staging GPU
+  // tasks' buffers (math and cf for the task bodies it clones).
+  let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::gpu::GPUDialect",
+                           "mlir::memref::MemRefDialect",
+                           "mlir::arith::ArithDialect", "mlir::scf::SCFDialect",
+                           "mlir::func::FuncDialect", "mlir::mpi::MPIDialect",
+                           "mlir::math::MathDialect",
+                           "mlir::cf::ControlFlowDialect",
+                           "mlir::LLVM::LLVMDialect"];
 }
 
 def ConvertStdToDhirPass : Pass<"convert-std-to-dhir", "::mlir::ModuleOp"> {
@@ -184,6 +191,7 @@ def LowerMPIDialectToLLVMPass
     "MPI:Implementation" DLTI entry names (MPICH, with a warning, if there is
     none). Applies the finalize-memref-to-llvm patterns too.
   }];
+  let dependentDialects = ["mlir::LLVM::LLVMDialect"];
 }
 
 def LowerRemainingMathToLibmPass
