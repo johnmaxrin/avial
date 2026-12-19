@@ -1,4 +1,5 @@
 #include "includes/dhirOps.h"
+#include "includes/utils.h"
 
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/IR/Builders.h"
@@ -115,16 +116,11 @@ LogicalResult mlir::dhir::TaskOp::verify() {
                << operand.getType();
   }
 
-  // Read with IntegerAttr::getInt by the passes, which needs a signless
-  // integer (a 1-bit one would read as negative).
-  if (Attribute repId = (*this)->getAttr("repId")) {
-    auto value = dyn_cast<IntegerAttr>(repId);
-    if (!value || !(value.getType().isIndex() ||
-                    (value.getType().isSignlessInteger() &&
-                     value.getType().getIntOrFloatBitWidth() > 1)))
+  // Read with getSignlessIntValue by the passes.
+  if (Attribute repId = (*this)->getAttr("repId"))
+    if (!getSignlessIntValue(repId))
       return emitOpError() << "needs a signless integer or index 'repId', not "
                            << repId;
-  }
   return success();
 }
 

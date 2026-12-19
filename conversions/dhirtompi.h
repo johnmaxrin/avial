@@ -409,7 +409,6 @@ createRuntimeTopology(ModuleOp module, ConversionPatternRewriter &rewriter,
     auto targetSpec = cast<mlir::TargetDeviceSpecAttr>(deviceAttr);
     auto nodeIdAttr = getDeviceAttribute(targetSpec, "node_id");
     auto archAttr = getDeviceAttribute(targetSpec, "arch");
-    auto gpuCountAttr = getDeviceAttribute(targetSpec, "gpu_count");
     auto costAttr = getDeviceAttribute(targetSpec, "cost");
 
     std::string nodeIdTerminated =
@@ -433,7 +432,10 @@ createRuntimeTopology(ModuleOp module, ConversionPatternRewriter &rewriter,
 
     info.nodeIdGlobalName = nodeIdGlobalName;
     info.archGlobalName = archGlobalName;
-    info.gpuCount = cast<IntegerAttr>(gpuCountAttr).getInt();
+    // DhirDialect's verifier has checked that it is a signless integer that
+    // fits the runtime's i32.
+    info.gpuCount = static_cast<int>(
+        *getSignlessIntValue(getDeviceAttribute(targetSpec, "gpu_count")));
     info.cost = cast<FloatAttr>(costAttr).getValueAsDouble();
 
     nodes.push_back(info);

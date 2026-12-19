@@ -40,6 +40,12 @@ inline constexpr llvm::StringLiteral kTargetDevicesAttrName =
 void attachDLTISpec(mlir::ModuleOp module, const SystemTopology &topology);
 mlir::Attribute getDeviceAttribute(mlir::TargetDeviceSpecAttr deviceSpec,
                                    llvm::StringRef key);
+/// The value of `attr` if it is an IntegerAttr that IntegerAttr::getInt can
+/// read: of index type, or of a signless integer type of 2 to 64 bits (a
+/// 1-bit `1` reads as -1, and getInt asserts on a wider value that does not
+/// fit an int64_t). Otherwise std::nullopt. DHIR's integer attributes
+/// (gpu_count, repId, ...) are read with this, and verified to pass it.
+std::optional<int64_t> getSignlessIntValue(mlir::Attribute attr);
 /// True if `deviceSpec` has a positive integer "gpu_count". Looked up by key:
 /// a hand-written spec may list its entries in any order.
 bool deviceHasGpus(mlir::TargetDeviceSpecAttr deviceSpec);
