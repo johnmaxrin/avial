@@ -9,7 +9,7 @@
 struct GPUInfo {
   int id;
   std::string arch;
-  std::string model;
+  // The config may also give a GPU's "model"; nothing uses it.
 };
 
 struct NodeInfo {
@@ -18,8 +18,8 @@ struct NodeInfo {
   float cost;
 };
 
+// The config's cluster.world_size must equal node_ids.size().
 struct ClusterInfo {
-  int world_size;
   std::vector<std::string> node_ids;
 };
 
