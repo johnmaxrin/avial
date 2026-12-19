@@ -37,78 +37,28 @@ struct ConvertToDhir : public OpConversionPattern<mlir::func::FuncOp> {
   LogicalResult
   matchAndRewrite(mlir::func::FuncOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // Replace this with scheduleOp.
-    auto args = op.getArguments();
-    int idx = 0;
+    // One {name, type} entry per argument (see dhir.schedule's verifier).
     SmallVector<mlir::Attribute, 4> argsAttr;
-
-    mlir::Region &oldRegion = op.getBody();
-
-    mlir::IRMapping mapping;
-
-    mlir::StringAttr schName = rewriter.getStringAttr(op.getName());
-
-    for (auto arg : args) {
-      std::string nameStr = "arg" + std::to_string(idx);
-      mlir::NamedAttribute nameAttr =
-          rewriter.getNamedAttr("name", rewriter.getStringAttr(nameStr));
-      mlir::NamedAttribute typeAttr =
-          rewriter.getNamedAttr("type", mlir::TypeAttr::get(arg.getType()));
-      mlir::DictionaryAttr dictAttr =
-          rewriter.getDictionaryAttr({nameAttr, typeAttr});
-      argsAttr.push_back(dictAttr);
-
-      ++idx;
-    }
-    mlir::ArrayAttr insAttr = rewriter.getArrayAttr(argsAttr);
+    for (auto [idx, arg] : llvm::enumerate(op.getArguments()))
+      argsAttr.push_back(rewriter.getDictionaryAttr(
+          {rewriter.getNamedAttr(
+               "name", rewriter.getStringAttr("arg" + std::to_string(idx))),
+           rewriter.getNamedAttr("type", mlir::TypeAttr::get(arg.getType()))}));
 
     rewriter.setInsertionPoint(op);
     auto schOp = rewriter.create<dhir::ScheduleOp>(
-        op.getLoc(), insAttr, rewriter.getStringAttr(op.getName()));
-
-    for (const auto &arg :
-         llvm::enumerate(op.getRegion().getBlocks().front().getArguments())) {
-      mapping.map(
-          arg.value(),
-          schOp.getRegion().getBlocks().front().getArgument(arg.index()));
-    }
-
-    rewriter.setInsertionPointToStart(
-        &schOp.getBodyRegion().getBlocks().front());
+        op.getLoc(), rewriter.getArrayAttr(argsAttr),
+        rewriter.getStringAttr(op.getName()));
 
     Block &funcBlock = op.getBody().front();
     Block &schBlock = schOp.getBodyRegion().front();
+    mlir::IRMapping mapping;
+    mapping.map(funcBlock.getArguments(), schBlock.getArguments());
 
-    for (Operation &innerop : funcBlock.getOperations()) {
-
-      if (mlir::isa<mlir::func::ReturnOp>(innerop))
-        continue;
-
-      if (innerop.hasAttr("task")) {
-        // The task is on no node yet, so its target has no entries (no GPU
-        // architecture either: dhir-attach-gpu-target takes that from the
-        // cluster config).
-        auto targetDlti =
-            mlir::TargetDeviceSpecAttr::get(innerop.getContext(), {});
-        auto taskOp = rewriter.create<dhir::TaskOp>(
-            innerop.getLoc(), dhir::TaskRefType::get(rewriter.getContext()),
-            targetDlti, mlir::ValueRange{}, mlir::DenseI64ArrayAttr{},
-            mlir::ValueRange{}, mlir::DenseI64ArrayAttr{}, mlir::ValueRange{});
-
-        rewriter.setInsertionPointToStart(
-            &taskOp.getBodyRegion().getBlocks().front());
-
-        innerop.removeAttr("task");
-        Operation *cloned = rewriter.clone(innerop, mapping);
-        rewriter.create<mlir::dhir::YieldOp>(rewriter.getUnknownLoc());
-      } else
-        Operation *cloned = rewriter.clone(innerop, mapping);
-
-      rewriter.setInsertionPointToEnd(
-          &schOp.getBodyRegion().getBlocks().front());
-    }
-
-    rewriter.setInsertionPointToEnd(&schOp.getBodyRegion().getBlocks().front());
+    rewriter.setInsertionPointToStart(&schBlock);
+    for (Operation &innerop : funcBlock.getOperations())
+      if (!mlir::isa<mlir::func::ReturnOp>(innerop))
+        rewriter.clone(innerop, mapping);
     rewriter.create<mlir::dhir::YieldOp>(rewriter.getUnknownLoc());
 
     rewriter.eraseOp(op);
@@ -128,24 +78,30 @@ struct ConvertStdToDhirPass
     mlir::MLIRContext *context = &getContext();
     ModuleOp module = getOperation();
 
-    // A function the module calls that holds no DHIR work (no task, no dhir
-    // op), such as the dealloc_helper buffer-deallocation-pipeline emits,
-    // stays a plain function that each rank calls.
-    llvm::DenseSet<StringAttr> callees;
-    module.walk([&](func::CallOp call) {
-      callees.insert(call.getCalleeAttr().getAttr());
+    // A function the module refers to (by func.call, func.constant or any
+    // other symbol use) that holds no DHIR op, such as the dealloc_helper
+    // buffer-deallocation-pipeline emits, stays a plain function that each
+    // rank calls.
+    llvm::DenseSet<StringAttr> referenced;
+    if (std::optional<SymbolTable::UseRange> uses =
+            SymbolTable::getSymbolUses(&module.getBodyRegion()))
+      for (const SymbolTable::SymbolUse &use : *uses)
+        referenced.insert(use.getSymbolRef().getRootReference());
+    llvm::DenseSet<Operation *> helpers;
+    module.walk([&](func::FuncOp func) {
+      if (!referenced.contains(func.getSymNameAttr()))
+        return;
+      bool hasDhirOp =
+          func.walk([](Operation *op) {
+                return isa_and_nonnull<dhir::DhirDialect>(op->getDialect())
+                           ? WalkResult::interrupt()
+                           : WalkResult::advance();
+              })
+              .wasInterrupted();
+      if (!hasDhirOp)
+        helpers.insert(func);
     });
-    auto isHelper = [&](func::FuncOp func) {
-      if (!callees.contains(func.getSymNameAttr()))
-        return false;
-      return !func.walk([](Operation *op) {
-                    return op->hasAttr("task") ||
-                                   isa<dhir::DhirDialect>(op->getDialect())
-                               ? WalkResult::interrupt()
-                               : WalkResult::advance();
-                  })
-                  .wasInterrupted();
-    };
+    auto isHelper = [&](func::FuncOp func) { return helpers.contains(func); };
 
     // dhir.schedule has no results and a single block, so the values a
     // function returns, or its blocks after the first, would be silently lost.
