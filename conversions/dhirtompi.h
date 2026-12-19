@@ -1100,14 +1100,6 @@ struct ConvertDhirToMPIPass
     : public mlir::dhir::impl::ConvertDhirToMPIPassBase<ConvertDhirToMPIPass> {
   using ConvertDhirToMPIPassBase::ConvertDhirToMPIPassBase;
 
-  void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<mlir::gpu::GPUDialect, mlir::memref::MemRefDialect,
-                    mlir::arith::ArithDialect, mlir::scf::SCFDialect,
-                    mlir::func::FuncDialect, mlir::mpi::MPIDialect,
-                    mlir::math::MathDialect, mlir::cf::ControlFlowDialect,
-                    mlir::LLVM::LLVMDialect>();
-  }
-
   void runOnOperation() override {
     mlir::MLIRContext *context = &getContext();
 
