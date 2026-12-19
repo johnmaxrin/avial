@@ -37,18 +37,38 @@ struct ConvertToDhir : public OpConversionPattern<mlir::func::FuncOp> {
   LogicalResult
   matchAndRewrite(mlir::func::FuncOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // One {name, type} entry per argument (see dhir.schedule's verifier).
+    // One {name, type, attrs} entry per argument (see dhir.schedule's
+    // verifier); attrs are the argument's attributes, if it has any.
     SmallVector<mlir::Attribute, 4> argsAttr;
-    for (auto [idx, arg] : llvm::enumerate(op.getArguments()))
-      argsAttr.push_back(rewriter.getDictionaryAttr(
-          {rewriter.getNamedAttr(
-               "name", rewriter.getStringAttr("arg" + std::to_string(idx))),
-           rewriter.getNamedAttr("type", mlir::TypeAttr::get(arg.getType()))}));
+    for (auto [idx, arg] : llvm::enumerate(op.getArguments())) {
+      SmallVector<NamedAttribute, 3> entry = {
+          rewriter.getNamedAttr(
+              "name", rewriter.getStringAttr("arg" + std::to_string(idx))),
+          rewriter.getNamedAttr("type", mlir::TypeAttr::get(arg.getType()))};
+      if (DictionaryAttr argAttrs = op.getArgAttrDict(idx);
+          argAttrs && !argAttrs.empty())
+        entry.push_back(rewriter.getNamedAttr("attrs", argAttrs));
+      argsAttr.push_back(rewriter.getDictionaryAttr(entry));
+    }
+
+    // The function's other attributes (its visibility, no_inline,
+    // llvm.emit_c_interface, ...), which dhir-to-mpi puts back. The name and
+    // type are the schedule's own, the argument attributes are in `inputs`,
+    // and a converted function has no results.
+    SmallVector<NamedAttribute> funcAttrs;
+    for (NamedAttribute attr : op->getAttrDictionary())
+      if (attr.getName() != op.getSymNameAttrName() &&
+          attr.getName() != op.getFunctionTypeAttrName() &&
+          attr.getName() != op.getArgAttrsAttrName() &&
+          attr.getName() != op.getResAttrsAttrName())
+        funcAttrs.push_back(attr);
 
     rewriter.setInsertionPoint(op);
     auto schOp = rewriter.create<dhir::ScheduleOp>(
         op.getLoc(), rewriter.getArrayAttr(argsAttr),
         rewriter.getStringAttr(op.getName()));
+    if (!funcAttrs.empty())
+      schOp.setFuncAttrsAttr(rewriter.getDictionaryAttr(funcAttrs));
 
     Block &funcBlock = op.getBody().front();
     Block &schBlock = schOp.getBodyRegion().front();

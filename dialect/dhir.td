@@ -99,13 +99,18 @@ def ScheduleOp : Op<DhirDialect, "schedule", [AutomaticAllocationScope,
     Made by convert-std-to-dhir from a `func.func`: `scheduleName` is the
     function's name, and `inputs` describes its arguments: one dictionary per
     block argument, with the argument's `type` (which must be the block
-    argument's type) and, optionally, its `name` (a string).
-    convert-dhir-to-mpi turns it back into a function of that name, so it
-    must not be the name of another symbol of the module.
+    argument's type) and, optionally, its `name` (a string) and its argument
+    attributes `attrs` (a dictionary, such as {llvm.noalias}). `funcAttrs`
+    holds the function's other attributes, such as its `sym_visibility` and
+    `llvm.emit_c_interface`.
+    convert-dhir-to-mpi turns it back into a function of that name, with
+    those attributes, so the name must not be that of another symbol of the
+    module.
   }];
   let regions = (region SizedRegion<1> : $body); 
 
-  let arguments = (ins ArrayAttr:$inputs, StrAttr:$scheduleName);
+  let arguments = (ins ArrayAttr:$inputs, StrAttr:$scheduleName,
+                       OptionalAttr<DictionaryAttr>:$funcAttrs);
   let hasVerifier = 1;
 
   let builders = [

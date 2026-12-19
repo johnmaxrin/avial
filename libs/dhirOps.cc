@@ -145,15 +145,19 @@ LogicalResult mlir::dhir::ScheduleOp::verify() {
     if (!dict)
       return entryError() << "is not a dictionary";
     for (NamedAttribute field : dict)
-      if (field.getName() != "name" && field.getName() != "type")
+      if (!llvm::is_contained({"name", "type", "attrs"},
+                              field.getName().getValue()))
         return entryError()
                << "has an unknown key '" << field.getName().getValue()
-               << "' (expected 'type' and, optionally, 'name')";
+               << "' (expected 'type' and, optionally, 'name' and 'attrs')";
     auto type = dyn_cast_or_null<TypeAttr>(dict.get("type"));
     if (!type)
       return entryError() << "needs a type attribute 'type'";
     if (Attribute name = dict.get("name"); name && !isa<StringAttr>(name))
       return entryError() << "has a 'name' that is not a string";
+    if (Attribute attrs = dict.get("attrs");
+        attrs && !isa<DictionaryAttr>(attrs))
+      return entryError() << "has 'attrs' that are not a dictionary";
     if (type.getValue() != arg.getType())
       return entryError() << "has type " << type.getValue()
                           << " but the body's argument " << index
