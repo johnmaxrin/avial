@@ -662,11 +662,6 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
     rewriter.setInsertionPointToEnd(block);
 
-    for (auto allocOp : dependencyGraph.allocs) {
-      auto newOp = rewriter.clone(*allocOp.getOperation());
-      allocOp.getResult().replaceAllUsesWith(newOp->getResult(0));
-    }
-
     // MPI Boilerplate
     auto retVal = mlir::mpi::RetvalType::get(rewriter.getContext());
     if (emitMpiInit)
@@ -766,7 +761,12 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         memoryOps.insert(info.op);
 
     // Prologue: everything except tasks, the task loop, scheduled memory ops
-    // (emitted per level below) and the epilogue after the task loop.
+    // (emitted per level below) and the epilogue after the task loop. This
+    // includes the schedule's memref.alloca ops, cloned once each, at the top
+    // of the function, before any rank's scf.if: an alloca has no read or
+    // write effects, so the dependence graph schedules one at a level only if
+    // its size comes from a scheduled op, and then it is cloned there, also
+    // outside every scf.if.
     auto &scheduleOps = op.getBodyRegion().front().getOperations();
     for (auto it = scheduleOps.begin(); it != scheduleOps.end(); ++it) {
       if (mlir::isa<mlir::dhir::TaskOp>(*it) ||
