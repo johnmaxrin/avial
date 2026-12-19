@@ -1,5 +1,8 @@
 #include "includes/dhirOps.h"
 
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/OpImplementation.h"
+
 using namespace mlir;
 using namespace mlir::dhir;
 
@@ -72,3 +75,6 @@ void mlir::dhir::ScheduleOp::build(
     bodyBuilder(builder, state.location, Value(), block->getArguments());
   }
 }
+
+#define GET_OP_CLASSES
+#include "dialect/Ops.cpp.inc"
