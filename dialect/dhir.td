@@ -4,6 +4,8 @@ include "mlir/IR/AttrTypeBase.td"
 include "mlir/IR/SymbolInterfaces.td"
 include "mlir/IR/OpBase.td"
 include "mlir/IR/BuiltinAttributes.td"
+include "mlir/Interfaces/ControlFlowInterfaces.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
 
 def DhirDialect : Dialect {
     let summary = "Tasks of a program and the cluster devices they run on";
@@ -146,7 +148,8 @@ def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBl
 }
 
 
-def YieldOp : Op<DhirDialect, "yield", [Terminator]>
+def YieldOp : Op<DhirDialect, "yield", [Pure, ReturnLike, Terminator,
+    ParentOneOf<["TaskOp", "ScheduleOp", "ReplicateOp", "ConvergeOp"]>]>
 {
   let summary = "Terminates the body of a DHIR op";
 }
