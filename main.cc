@@ -298,7 +298,7 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
 }
 
 void registerDhirPassesAndPipelines() {
-  dhir::registerPasses();
+  dhir::registerDhirPasses();
   PassPipelineRegistration<DhirPipelineOptions>(
       "dhir-pipeline",
       "DHIR's compilation pipeline; the selected stages always run in the "

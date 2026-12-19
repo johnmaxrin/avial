@@ -1,7 +1,7 @@
 # The passes have a .td of their own, so that editing one regenerates only
 # Passes.h.inc. Targets that depend on MLIRDhirDialectIncGen get it too.
 set(LLVM_TARGET_DEFINITIONS passes.td)
-mlir_tablegen(Passes.h.inc -gen-pass-decls)
+mlir_tablegen(Passes.h.inc -gen-pass-decls -name Dhir)
 add_public_tablegen_target(MLIRDhirPassesIncGen)
 
 set(LLVM_TARGET_DEFINITIONS dhir.td)
