@@ -20,7 +20,8 @@ def AttachTopologyPass : Pass<"dhir-attach-topology", "::mlir::ModuleOp"> {
     Option<"mpiImpl", "mpi-impl", "std::string", "\"\"",
            "MPI implementation to lower for: openmpi or mpich">
   ];
-  let dependentDialects = ["mlir::DLTIDialect"];
+  // DhirDialect verifies the dhir.target_devices it attaches.
+  let dependentDialects = ["mlir::DLTIDialect", "mlir::dhir::DhirDialect"];
 }
 
 def StripMPIImplementationPass

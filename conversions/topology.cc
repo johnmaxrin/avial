@@ -3,6 +3,7 @@
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/MPI/IR/MPI.h"
 
+#include "includes/dhirDialect.h"
 #include "includes/utils.h"
 
 namespace mlir {

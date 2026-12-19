@@ -199,6 +199,79 @@ struct ParseErrorRecorder : nlohmann::json_sax<json> {
   }
 };
 
+/// Finds the first key given twice in one object of a valid JSON text, which
+/// json::parse accepts, keeping the last value. Records it as a JSON pointer
+/// (RFC 6901), such as /nodes/n0.
+struct DuplicateKeyFinder : nlohmann::json_sax<json> {
+  struct Level {
+    bool isObject;
+    llvm::StringSet<> keys;
+    std::string lastKey;
+    size_t index = 0;
+  };
+  std::vector<Level> stack;
+  std::optional<std::string> duplicate;
+
+  static std::string escape(StringRef key) {
+    std::string out;
+    for (char c : key)
+      out += c == '~' ? "~0" : c == '/' ? "~1" : std::string(1, c);
+    return out;
+  }
+  // The pointer of the value being parsed.
+  std::string pointer() const {
+    std::string out;
+    for (const Level &level : stack)
+      out += "/" + (level.isObject ? escape(level.lastKey)
+                                   : std::to_string(level.index));
+    return out;
+  }
+  bool value() {
+    if (!stack.empty() && !stack.back().isObject)
+      ++stack.back().index;
+    return true;
+  }
+
+  bool null() override { return value(); }
+  bool boolean(bool) override { return value(); }
+  bool number_integer(number_integer_t) override { return value(); }
+  bool number_unsigned(number_unsigned_t) override { return value(); }
+  bool number_float(number_float_t, const string_t &) override {
+    return value();
+  }
+  bool string(string_t &) override { return value(); }
+  bool binary(binary_t &) override { return value(); }
+  bool start_object(std::size_t) override {
+    stack.push_back({/*isObject=*/true, {}, {}});
+    return true;
+  }
+  bool key(string_t &key) override {
+    Level &level = stack.back();
+    level.lastKey = key;
+    if (!level.keys.insert(key).second) {
+      duplicate = pointer();
+      return false;
+    }
+    return true;
+  }
+  bool end_object() override {
+    stack.pop_back();
+    return value();
+  }
+  bool start_array(std::size_t) override {
+    stack.push_back({/*isObject=*/false, {}, {}});
+    return true;
+  }
+  bool end_array() override {
+    stack.pop_back();
+    return value();
+  }
+  bool parse_error(std::size_t, const std::string &,
+                   const nlohmann::detail::exception &) override {
+    return false;
+  }
+};
+
 /// The first key of `object` that is not in `known`.
 std::optional<std::string> findUnknownKey(const json &object,
                                           ArrayRef<StringRef> known) {
@@ -265,14 +338,16 @@ std::optional<std::string> decodeNode(const json &node, NodeInfo &out) {
     out.gpus.push_back(std::move(info));
   }
 
-  // The cost is stored as an f32, so it has to fit one.
+  // The cost is stored as an f32, so it has to fit one: below FLT_MIN it
+  // would lose precision or round to 0, which the device verifier rejects.
   out.cost = 1.0f;
   auto cost = node.find("cost");
   if (cost != node.end()) {
     double value = cost->is_number() ? cost->get<double>() : 0.0;
-    if (!(value > 0) || value > FLT_MAX)
+    if (!(value >= FLT_MIN) || value > FLT_MAX)
       return std::string("'cost' must be a positive number that fits a "
-                         "32-bit float");
+                         "32-bit float (from 1.17549435e-38 to "
+                         "3.40282347e+38)");
     out.cost = static_cast<float>(value);
   }
   return std::nullopt;
@@ -346,6 +421,14 @@ FailureOr<SystemTopology> parseSystemConfig(StringRef configFile,
     return emitError(loc, "system config '")
            << configFile << "' is not valid JSON: " << recorder.message;
   }
+  // json::parse keeps the last of two values of one key: a node given twice
+  // would silently replace the first.
+  DuplicateKeyFinder duplicates;
+  json::sax_parse(text.begin(), text.end(), &duplicates);
+  if (duplicates.duplicate)
+    return emitError(loc, "system config '")
+           << configFile << "' gives the key at " << *duplicates.duplicate
+           << " twice";
 
   SystemTopology topology;
   if (std::optional<std::string> error = decodeConfig(config, topology))
