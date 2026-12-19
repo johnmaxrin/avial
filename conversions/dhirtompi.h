@@ -631,25 +631,15 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
     // Now that we have the level vector. Let's generate code for it!
 
-    llvm::SmallVector<mlir::Type> inputTypes;
     auto loc = op.getLoc();
     auto module = op->getParentOfType<mlir::ModuleOp>();
-    auto oldInps = op.getInputs();
 
     mlir::IRMapping mapping;
 
-    for (auto inputAttr : oldInps) {
-      auto dict = llvm::cast<mlir::DictionaryAttr>(inputAttr);
-      if (!dict)
-        continue;
-
-      auto typeAttr = llvm::cast<mlir::TypeAttr>(dict.get("type"));
-      if (typeAttr)
-        inputTypes.push_back(typeAttr.getValue());
-    }
-
-    auto funcType =
-        mlir::FunctionType::get(rewriter.getContext(), inputTypes, {});
+    // The schedule's verifier has checked that `inputs` describes these
+    // arguments.
+    auto funcType = mlir::FunctionType::get(
+        rewriter.getContext(), op.getBody().front().getArgumentTypes(), {});
     auto func = rewriter.create<mlir::func::FuncOp>(loc, op.getScheduleName(),
                                                     funcType);
 
@@ -1190,6 +1180,34 @@ struct ConvertDhirToMPIPass
       return WalkResult::interrupt();
     });
     if (topology.wasInterrupted())
+      return signalPassFailure();
+
+    // Each schedule becomes a function of its name, which must therefore be
+    // the name of no other schedule or symbol.
+    llvm::StringMap<dhir::ScheduleOp> scheduleNames;
+    WalkResult nameClash = module.walk([&](dhir::ScheduleOp schedule) {
+      StringRef name = schedule.getScheduleName();
+      auto [it, inserted] = scheduleNames.try_emplace(name, schedule);
+      if (!inserted) {
+        InFlightDiagnostic diag = mlir::emitError(schedule.getLoc())
+                                  << "another dhir.schedule is named '" << name
+                                  << "', so they would lower to two functions "
+                                     "of one name";
+        diag.attachNote(it->second.getLoc()) << "the other schedule";
+        return WalkResult::interrupt();
+      }
+      if (Operation *symbol = SymbolTable::lookupSymbolIn(module, name)) {
+        InFlightDiagnostic diag =
+            mlir::emitError(schedule.getLoc())
+            << "dhir.schedule '" << name
+            << "' would lower to a function of the name of an existing '"
+            << symbol->getName() << "'";
+        diag.attachNote(symbol->getLoc()) << "the existing symbol";
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (nameClash.wasInterrupted())
       return signalPassFailure();
 
     RewritePatternSet patterns(context);
