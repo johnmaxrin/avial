@@ -342,9 +342,13 @@ namespace {
 struct SelectiveGPUConversionPass
     : public impl::SelectiveGPUConversionPassBase<SelectiveGPUConversionPass> {
   void runOnOperation() override {
+    SmallVector<TaskOp> gpuTasks;
     getOperation().walk([&](TaskOp taskOp) {
-      if (!hasGPU(taskOp))
-        return;
+      if (hasGPU(taskOp))
+        gpuTasks.push_back(taskOp);
+    });
+    // Stops at the first task it cannot map.
+    for (TaskOp taskOp : gpuTasks) {
 
       // convert-parallel-loops-to-gpu refuses to move an op that writes
       // memory it cannot name, such as cf.assert (torch-mlir's index bounds
@@ -368,7 +372,7 @@ struct SelectiveGPUConversionPass
       for (scf::ParallelOp nest : nests)
         if (failed(tileAndMapForGpu(nest)))
           return signalPassFailure();
-    });
+    }
   }
 
 private:
