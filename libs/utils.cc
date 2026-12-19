@@ -84,10 +84,13 @@ verifyTargetDevices(Attribute attr,
     if (!cost || !std::isfinite(cost.getValueAsDouble()) ||
         !(cost.getValueAsDouble() > 0))
       return entryError() << "needs a positive, finite float \"cost\"";
-    auto gpuCount =
-        dyn_cast_or_null<IntegerAttr>(getDeviceAttribute(spec, "gpu_count"));
-    if (!gpuCount || gpuCount.getValue().isNegative())
-      return entryError() << "needs a non-negative integer \"gpu_count\"";
+    // The runtime's node table holds it in an i32.
+    std::optional<int64_t> gpuCount =
+        getSignlessIntValue(getDeviceAttribute(spec, "gpu_count"));
+    if (!gpuCount || *gpuCount < 0 ||
+        *gpuCount > std::numeric_limits<int32_t>::max())
+      return entryError() << "needs a non-negative integer \"gpu_count\" "
+                             "(signless or index, at most 2^31 - 1)";
 
     // Per-GPU arrays, if given, have one entry per GPU.
     auto checkGpuArray = [&](StringRef key, auto isElement) -> LogicalResult {
@@ -95,11 +98,11 @@ verifyTargetDevices(Attribute attr,
       if (!value)
         return success();
       auto array = dyn_cast<ArrayAttr>(value);
-      if (array && static_cast<int64_t>(array.size()) == gpuCount.getInt() &&
+      if (array && static_cast<int64_t>(array.size()) == *gpuCount &&
           llvm::all_of(array, isElement))
         return success();
       return entryError() << "has a \"" << key << "\" that is not an array of "
-                          << gpuCount.getInt() << " (\"gpu_count\") "
+                          << *gpuCount << " (\"gpu_count\") "
                           << (key == "gpu_arch" ? "strings" : "integers");
     };
     if (failed(checkGpuArray("gpu_arch", llvm::IsaPred<StringAttr>)) ||
@@ -142,10 +145,24 @@ Attribute getDeviceAttribute(TargetDeviceSpecAttr deviceSpec, StringRef key) {
   return nullptr;
 }
 
+std::optional<int64_t> getSignlessIntValue(Attribute attr) {
+  auto value = dyn_cast_or_null<IntegerAttr>(attr);
+  if (!value)
+    return std::nullopt;
+  // getInt asserts on a value that does not fit an int64_t; a type of at
+  // most 64 bits rules that out without looking at the value.
+  Type type = value.getType();
+  if (!type.isIndex() &&
+      !(type.isSignlessInteger() && type.getIntOrFloatBitWidth() > 1 &&
+        type.getIntOrFloatBitWidth() <= 64))
+    return std::nullopt;
+  return value.getInt();
+}
+
 bool deviceHasGpus(TargetDeviceSpecAttr deviceSpec) {
-  auto gpuCount = dyn_cast_or_null<IntegerAttr>(
-      getDeviceAttribute(deviceSpec, "gpu_count"));
-  return gpuCount && gpuCount.getInt() > 0;
+  std::optional<int64_t> gpuCount =
+      getSignlessIntValue(getDeviceAttribute(deviceSpec, "gpu_count"));
+  return gpuCount && *gpuCount > 0;
 }
 
 //===----------------------------------------------------------------------===//
@@ -399,8 +416,8 @@ int64_t nextRepId(Operation *root) {
       key = "replicateID";
     else
       return;
-    if (auto a = op->getAttrOfType<IntegerAttr>(key))
-      maxId = std::max<int64_t>(maxId, a.getInt());
+    if (std::optional<int64_t> id = getSignlessIntValue(op->getAttr(key)))
+      maxId = std::max<int64_t>(maxId, *id);
   });
   return maxId + 1;
 }
