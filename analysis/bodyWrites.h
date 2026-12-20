@@ -20,11 +20,17 @@
 // source, and arith.select, scf.if results and the base buffer of
 // memref.extract_strided_metadata to every value they may forward. With
 // `within`, values defined outside that region are not traced further. Returns
-// false if a source cannot be traced (e.g. a call or loop result): the value
-// may then alias any buffer.
+// false if a source cannot be traced (e.g. a call or loop result), which it
+// stores in *untraced if given: the value may then alias any buffer.
 inline bool collectUnderlyingMemRefs(mlir::Value val,
                                      llvm::SmallVectorImpl<mlir::Value> &bases,
-                                     mlir::Region *within = nullptr) {
+                                     mlir::Region *within = nullptr,
+                                     mlir::Value *untraced = nullptr) {
+  auto fail = [&](mlir::Value v) {
+    if (untraced)
+      *untraced = v;
+    return false;
+  };
   llvm::SmallVector<mlir::Value> worklist{val};
   llvm::DenseSet<mlir::Value> visited;
   while (!worklist.empty()) {
@@ -49,7 +55,7 @@ inline bool collectUnderlyingMemRefs(mlir::Value val,
                index < task.getInputs().size() + task.getOutputs().size())
         worklist.push_back(task->getOperand(index));
       else
-        return false;
+        return fail(v);
       continue;
     }
     if (auto view = mlir::dyn_cast<mlir::ViewLikeOpInterface>(defOp)) {
@@ -69,7 +75,7 @@ inline bool collectUnderlyingMemRefs(mlir::Value val,
     if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(defOp)) {
       unsigned idx = mlir::cast<mlir::OpResult>(v).getResultNumber();
       if (ifOp.getElseRegion().empty())
-        return false;
+        return fail(v);
       worklist.push_back(ifOp.thenYield().getOperand(idx));
       worklist.push_back(ifOp.elseYield().getOperand(idx));
       continue;
@@ -82,7 +88,7 @@ inline bool collectUnderlyingMemRefs(mlir::Value val,
       bases.push_back(v);
       continue;
     }
-    return false;
+    return fail(v);
   }
   return true;
 }

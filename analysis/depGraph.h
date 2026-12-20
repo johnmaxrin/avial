@@ -62,13 +62,20 @@ inline bool isDefinedInside(mlir::Operation *op, mlir::Value val) {
 // `op`, may touch, appended to `out`; false if they are unknown. Buffers `op`
 // allocates are its own, and constant globals are never written, so neither is
 // listed; another global has no value outside `op` to name it by. A value
-// that cannot be traced (e.g. a loop's iter_arg) may point into any buffer
-// `op` uses from outside, as `usedOutside` lists them.
+// traced back to a block argument of a region inside `op` (a loop's iter_arg)
+// may point into any buffer `op` uses from outside, as `usedOutside` lists
+// them: an iter_arg starts as, and is yielded, a value `op` has. Any other
+// value that cannot be traced (a memref made from a pointer or an integer, a
+// loop's result) may point anywhere.
 inline bool collectOuterBuffers(mlir::Operation *op, mlir::Value val,
                                 llvm::ArrayRef<mlir::Value> usedOutside,
                                 llvm::SmallVectorImpl<mlir::Value> &out) {
   llvm::SmallVector<mlir::Value> bases;
-  if (!collectUnderlyingMemRefs(val, bases)) {
+  mlir::Value untraced;
+  if (!collectUnderlyingMemRefs(val, bases, nullptr, &untraced)) {
+    if (!mlir::isa<mlir::BlockArgument>(untraced) ||
+        !isDefinedInside(op, untraced))
+      return false;
     llvm::append_range(out, usedOutside);
     return true;
   }

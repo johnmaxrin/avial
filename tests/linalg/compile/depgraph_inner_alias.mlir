@@ -74,3 +74,35 @@ func.func @through_global(%x: memref<16xf32>, %y: memref<16xf32>) {
   linalg.add ins(%g, %g : memref<16xf32>, memref<16xf32>) outs(%y : memref<16xf32>)
   return
 }
+
+// The loop loads the memref it stores into from %box: the stored buffer cannot be traced, and is none the loop uses
+// from outside (only %box), so it may be any buffer. The loop must come after rank 0 has gathered the second op's
+// rows of %a, or they overwrite its stores.
+// CHECK-LABEL: func.func @through_box(
+// CHECK:         mpi.barrier
+// CHECK-COUNT-3: mpi.recv
+// CHECK:         mpi.barrier
+// CHECK-COUNT-3: mpi.recv
+// CHECK:         scf.for
+// CHECK-NEXT:      memref.load %{{.*}}[%c0] : memref<1xmemref<16xf32>>
+// CHECK-NEXT:      memref.store %cst
+// CHECK-NEXT:    }
+// CHECK-NEXT:    mpi.barrier
+// CHECK-NOT:     mpi.recv
+// CHECK:         mpi.barrier
+func.func @through_box(%x: memref<16xf32>, %t: memref<16xf32>, %a: memref<16xf32>, %y: memref<16xf32>,
+                       %box: memref<1xmemref<16xf32>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c16 = arith.constant 16 : index
+  %f = arith.constant 7.0 : f32
+  memref.store %a, %box[%c0] : memref<1xmemref<16xf32>>
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%t : memref<16xf32>)
+  linalg.add ins(%t, %t : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
+  scf.for %i = %c0 to %c16 step %c1 {
+    %m = memref.load %box[%c0] : memref<1xmemref<16xf32>>
+    memref.store %f, %m[%i] : memref<16xf32>
+  }
+  linalg.add ins(%a, %a : memref<16xf32>, memref<16xf32>) outs(%y : memref<16xf32>)
+  return
+}
