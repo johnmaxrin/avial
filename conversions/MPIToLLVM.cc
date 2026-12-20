@@ -27,7 +27,7 @@ using namespace mlir;
 namespace {
 
 template <typename Op, typename... Args>
-static Op getOrDefineGlobal(ModuleOp &moduleOp, const Location loc,
+static Op getOrDefineGlobal(ModuleOp moduleOp, const Location loc,
                             ConversionPatternRewriter &rewriter, StringRef name,
                             Args &&...args) {
   Op ret;
@@ -39,7 +39,7 @@ static Op getOrDefineGlobal(ModuleOp &moduleOp, const Location loc,
   return ret;
 }
 
-static LLVM::LLVMFuncOp getOrDefineFunction(ModuleOp &moduleOp,
+static LLVM::LLVMFuncOp getOrDefineFunction(ModuleOp moduleOp,
                                             const Location loc,
                                             ConversionPatternRewriter &rewriter,
                                             StringRef name,
@@ -192,21 +192,16 @@ static LogicalResult checkReduction(Operation *op, Type elemType,
 /// When lowering the mpi dialect to functions calls certain details
 /// differ between various MPI implementations. This class will provide
 /// these in a generic way, depending on the MPI implementation that got
-/// selected by the DLTI attribute on the module.
+/// selected by the DLTI attribute on the module (see MPIImplResolver).
 class MPIImplTraits {
-  ModuleOp &moduleOp;
+  ModuleOp moduleOp;
 
 public:
-  /// Instantiate a new MPIImplTraits object according to the DLTI attribute
-  /// on the given module. Default to MPICH if no attribute is present or
-  /// the value is unknown.
-  static std::unique_ptr<MPIImplTraits> get(ModuleOp &moduleOp);
-
-  explicit MPIImplTraits(ModuleOp &moduleOp) : moduleOp(moduleOp) {}
+  explicit MPIImplTraits(ModuleOp moduleOp) : moduleOp(moduleOp) {}
 
   virtual ~MPIImplTraits() = default;
 
-  ModuleOp &getModuleOp() { return moduleOp; }
+  ModuleOp getModuleOp() { return moduleOp; }
 
   /// Gets or creates MPI_COMM_WORLD as a Value.
   /// Different MPI implementations have different communicator types.
@@ -516,18 +511,63 @@ public:
   }
 };
 
-std::unique_ptr<MPIImplTraits> MPIImplTraits::get(ModuleOp &moduleOp) {
-  auto attr = dlti::query(*&moduleOp, {"MPI:Implementation"}, false);
-  if (failed(attr))
-    return std::make_unique<MPICHImplTraits>(moduleOp);
-  auto strAttr = dyn_cast<StringAttr>(attr.value());
-  if (strAttr && strAttr.getValue() == "OpenMPI")
-    return std::make_unique<OMPIImplTraits>(moduleOp);
-  if (!strAttr || strAttr.getValue() != "MPICH")
-    moduleOp.emitWarning() << "Unknown \"MPI:Implementation\" value in DLTI ("
-                           << attr.value() << "), defaulting to MPICH";
-  return std::make_unique<MPICHImplTraits>(moduleOp);
-}
+/// Resolves the "MPI:Implementation" DLTI entry once per module for all the
+/// patterns of one conversion, which share it, so that a missing or unknown
+/// entry is one error rather than one per MPI op. The entry must be "OpenMPI"
+/// or "MPICH": a module lowered for the wrong ABI crashes at its first MPI
+/// call, so there is no default.
+class MPIImplResolver {
+  DenseMap<Operation *, std::unique_ptr<MPIImplTraits>> traits;
+
+  static std::unique_ptr<MPIImplTraits> resolve(ModuleOp moduleOp) {
+    // At the module's location: Operation::emitError would print the whole
+    // module with the error.
+    FailureOr<Attribute> attr =
+        dlti::query(moduleOp, {"MPI:Implementation"}, false);
+    if (failed(attr)) {
+      emitError(moduleOp.getLoc())
+          << "the module has MPI ops but no \"MPI:Implementation\" in DLTI "
+             "to say which MPI to lower them for: set it to \"OpenMPI\" or "
+             "\"MPICH\" (mpi-impl on dhir-attach-topology, or --mpi-impl with "
+             "the original interface)";
+      return nullptr;
+    }
+    auto name = dyn_cast<StringAttr>(*attr);
+    if (name && name.getValue() == "OpenMPI")
+      return std::make_unique<OMPIImplTraits>(moduleOp);
+    if (name && name.getValue() == "MPICH")
+      return std::make_unique<MPICHImplTraits>(moduleOp);
+    emitError(moduleOp.getLoc())
+        << "unknown \"MPI:Implementation\" value in DLTI (" << *attr
+        << "): expected \"OpenMPI\" or \"MPICH\"";
+    return nullptr;
+  }
+
+public:
+  /// The traits of the MPI implementation of the module that holds `op`, or
+  /// null, after one error per module, if its DLTI names none.
+  MPIImplTraits *get(Operation *op) {
+    auto moduleOp = op->getParentOfType<ModuleOp>();
+    auto [it, inserted] = traits.try_emplace(moduleOp);
+    if (inserted)
+      it->second = resolve(moduleOp);
+    return it->second.get();
+  }
+};
+
+/// A lowering of an MPI op that needs the module's MPI implementation.
+template <typename Op>
+struct MPIOpLowering : public ConvertOpToLLVMPattern<Op> {
+  MPIOpLowering(const LLVMTypeConverter &converter,
+                std::shared_ptr<MPIImplResolver> resolver)
+      : ConvertOpToLLVMPattern<Op>(converter), resolver(std::move(resolver)) {}
+
+  /// See MPIImplResolver::get.
+  MPIImplTraits *getTraits(Operation *op) const { return resolver->get(op); }
+
+private:
+  std::shared_ptr<MPIImplResolver> resolver;
+};
 
 //===----------------------------------------------------------------------===//
 // Call helpers
@@ -585,8 +625,8 @@ struct InitOpLowering : public ConvertOpToLLVMPattern<mpi::InitOp> {
 // CommSizeOpLowering
 //===----------------------------------------------------------------------===//
 
-struct CommSizeOpLowering : public ConvertOpToLLVMPattern<mpi::CommSizeOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct CommSizeOpLowering : public MPIOpLowering<mpi::CommSizeOp> {
+  using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::CommSizeOp op, OpAdaptor adaptor,
@@ -602,7 +642,9 @@ struct CommSizeOpLowering : public ConvertOpToLLVMPattern<mpi::CommSizeOp> {
     // grab a reference to the global module op:
     auto moduleOp = op->getParentOfType<ModuleOp>();
 
-    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIImplTraits *mpiTraits = getTraits(op);
+    if (!mpiTraits)
+      return failure();
     // get communicator
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
 
@@ -657,15 +699,15 @@ struct FinalizeOpLowering : public ConvertOpToLLVMPattern<mpi::FinalizeOp> {
 // CommWorldOpLowering
 //===----------------------------------------------------------------------===//
 
-struct CommWorldOpLowering : public ConvertOpToLLVMPattern<mpi::CommWorldOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct CommWorldOpLowering : public MPIOpLowering<mpi::CommWorldOp> {
+  using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::CommWorldOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // grab a reference to the global module op:
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIImplTraits *mpiTraits = getTraits(op);
+    if (!mpiTraits)
+      return failure();
     // get MPI_COMM_WORLD
     rewriter.replaceOp(op, mpiTraits->getCommWorld(op.getLoc(), rewriter));
 
@@ -677,15 +719,17 @@ struct CommWorldOpLowering : public ConvertOpToLLVMPattern<mpi::CommWorldOp> {
 // CommSplitOpLowering
 //===----------------------------------------------------------------------===//
 
-struct CommSplitOpLowering : public ConvertOpToLLVMPattern<mpi::CommSplitOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct CommSplitOpLowering : public MPIOpLowering<mpi::CommSplitOp> {
+  using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::CommSplitOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     // grab a reference to the global module op:
     auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIImplTraits *mpiTraits = getTraits(op);
+    if (!mpiTraits)
+      return failure();
     Type i32 = rewriter.getI32Type();
     Type ptrType = LLVM::LLVMPointerType::get(op->getContext());
     Location loc = op.getLoc();
@@ -730,14 +774,15 @@ struct CommSplitOpLowering : public ConvertOpToLLVMPattern<mpi::CommSplitOp> {
 // BarrierOpLowering
 //===----------------------------------------------------------------------===//
 
-struct BarrierOpLowering : public ConvertOpToLLVMPattern<mpi::Barrier> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct BarrierOpLowering : public MPIOpLowering<mpi::Barrier> {
+  using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::Barrier op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIImplTraits *mpiTraits = getTraits(op);
+    if (!mpiTraits)
+      return failure();
     Value comm = mpiTraits->castComm(op.getLoc(), rewriter, adaptor.getComm());
     // int MPI_Barrier(MPI_Comm comm)
     replaceWithMPICall(op, rewriter, "MPI_Barrier", {comm});
@@ -749,8 +794,8 @@ struct BarrierOpLowering : public ConvertOpToLLVMPattern<mpi::Barrier> {
 // CommRankOpLowering
 //===----------------------------------------------------------------------===//
 
-struct CommRankOpLowering : public ConvertOpToLLVMPattern<mpi::CommRankOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct CommRankOpLowering : public MPIOpLowering<mpi::CommRankOp> {
+  using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::CommRankOp op, OpAdaptor adaptor,
@@ -766,7 +811,9 @@ struct CommRankOpLowering : public ConvertOpToLLVMPattern<mpi::CommRankOp> {
     // grab a reference to the global module op:
     auto moduleOp = op->getParentOfType<ModuleOp>();
 
-    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIImplTraits *mpiTraits = getTraits(op);
+    if (!mpiTraits)
+      return failure();
     // get communicator
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
 
@@ -1021,8 +1068,8 @@ static void emitCountCheck(Location loc, ConversionPatternRewriter &rewriter,
 // SendOpLowering
 //===----------------------------------------------------------------------===//
 
-struct SendOpLowering : public ConvertOpToLLVMPattern<mpi::SendOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct SendOpLowering : public MPIOpLowering<mpi::SendOp> {
+  using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::SendOp op, OpAdaptor adaptor,
@@ -1034,7 +1081,9 @@ struct SendOpLowering : public ConvertOpToLLVMPattern<mpi::SendOp> {
 
     Location loc = op.getLoc();
     auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIImplTraits *mpiTraits = getTraits(op);
+    if (!mpiTraits)
+      return failure();
     MPIBuffer buf = getMPIBuffer(loc, rewriter, *getTypeConverter(),
                                  op.getRef(), adaptor.getRef());
     Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
@@ -1053,8 +1102,8 @@ struct SendOpLowering : public ConvertOpToLLVMPattern<mpi::SendOp> {
 // RecvOpLowering
 //===----------------------------------------------------------------------===//
 
-struct RecvOpLowering : public ConvertOpToLLVMPattern<mpi::RecvOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct RecvOpLowering : public MPIOpLowering<mpi::RecvOp> {
+  using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::RecvOp op, OpAdaptor adaptor,
@@ -1066,7 +1115,9 @@ struct RecvOpLowering : public ConvertOpToLLVMPattern<mpi::RecvOp> {
 
     Location loc = op.getLoc();
     auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIImplTraits *mpiTraits = getTraits(op);
+    if (!mpiTraits)
+      return failure();
     MPIBuffer buf = getMPIBuffer(loc, rewriter, *getTypeConverter(),
                                  op.getRef(), adaptor.getRef());
     Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
@@ -1087,8 +1138,8 @@ struct RecvOpLowering : public ConvertOpToLLVMPattern<mpi::RecvOp> {
 // AllReduceOpLowering
 //===----------------------------------------------------------------------===//
 
-struct AllReduceOpLowering : public ConvertOpToLLVMPattern<mpi::AllReduceOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct AllReduceOpLowering : public MPIOpLowering<mpi::AllReduceOp> {
+  using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::AllReduceOp op, OpAdaptor adaptor,
@@ -1105,7 +1156,9 @@ struct AllReduceOpLowering : public ConvertOpToLLVMPattern<mpi::AllReduceOp> {
 
     Location loc = op.getLoc();
     auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIImplTraits *mpiTraits = getTraits(op);
+    if (!mpiTraits)
+      return failure();
     MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(),
                                   op.getSendbuf(), adaptor.getSendbuf());
     MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(),
@@ -1137,8 +1190,8 @@ struct AllReduceOpLowering : public ConvertOpToLLVMPattern<mpi::AllReduceOp> {
 // AllGatherOpLowering
 //===----------------------------------------------------------------------===//
 
-struct AllGatherOpLowering : public ConvertOpToLLVMPattern<mpi::AllGatherOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct AllGatherOpLowering : public MPIOpLowering<mpi::AllGatherOp> {
+  using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::AllGatherOp op, OpAdaptor adaptor,
@@ -1151,7 +1204,9 @@ struct AllGatherOpLowering : public ConvertOpToLLVMPattern<mpi::AllGatherOp> {
 
     Location loc = op.getLoc();
     auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIImplTraits *mpiTraits = getTraits(op);
+    if (!mpiTraits)
+      return failure();
     MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(),
                                   op.getSendbuf(), adaptor.getSendbuf());
     MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(),
@@ -1179,8 +1234,8 @@ struct AllGatherOpLowering : public ConvertOpToLLVMPattern<mpi::AllGatherOp> {
 //===----------------------------------------------------------------------===//
 
 struct ReduceScatterBlockOpLowering
-    : public ConvertOpToLLVMPattern<mpi::ReduceScatterBlockOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+    : public MPIOpLowering<mpi::ReduceScatterBlockOp> {
+  using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::ReduceScatterBlockOp op, OpAdaptor adaptor,
@@ -1195,7 +1250,9 @@ struct ReduceScatterBlockOpLowering
 
     Location loc = op.getLoc();
     auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto mpiTraits = MPIImplTraits::get(moduleOp);
+    MPIImplTraits *mpiTraits = getTraits(op);
+    if (!mpiTraits)
+      return failure();
     MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(),
                                   op.getSendbuf(), adaptor.getSendbuf());
     MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(),
@@ -1248,12 +1305,13 @@ void mpi::populateMPIToLLVMConversionPatterns(LLVMTypeConverter &converter,
   converter.addConversion([](mpi::CommType type) {
     return IntegerType::get(type.getContext(), 64);
   });
-  patterns
-      .add<CommRankOpLowering, CommSplitOpLowering, CommWorldOpLowering,
-           FinalizeOpLowering, InitOpLowering, SendOpLowering, RecvOpLowering,
-           AllReduceOpLowering, AllGatherOpLowering,
-           ReduceScatterBlockOpLowering, CommSizeOpLowering, BarrierOpLowering>(
-          converter);
+  patterns.add<FinalizeOpLowering, InitOpLowering>(converter);
+  // An lvalue: add() passes its arguments to each pattern's constructor.
+  auto resolver = std::make_shared<MPIImplResolver>();
+  patterns.add<CommRankOpLowering, CommSplitOpLowering, CommWorldOpLowering,
+               SendOpLowering, RecvOpLowering, AllReduceOpLowering,
+               AllGatherOpLowering, ReduceScatterBlockOpLowering,
+               CommSizeOpLowering, BarrierOpLowering>(converter, resolver);
 }
 
 void mpi::registerConvertMPIToLLVMInterface(DialectRegistry &registry) {

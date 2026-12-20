@@ -5,9 +5,9 @@
 // compiles PTX when the program loads it, so building needs no CUDA toolkit.
 // bin and fatbin assemble it at compile time with ptxas.
 
-// RUN: %dhir_opt %s %config_1_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm | FileCheck %s -DARCH=%gpu_arch
-// RUN: %dhir_opt %s %config_1_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm --gpu-binary-format=isa | FileCheck %s -DARCH=%gpu_arch
-// RUN: %dhir_opt %s --pass-pipeline="builtin.module(dhir-attach-topology{config=%config_1_gpu}, dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi lower-to-llvm gpu-binary-format=isa})" | FileCheck %s -DARCH=%gpu_arch
+// RUN: %dhir_opt %s %config_1_gpu --mpi-impl=mpich --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm | FileCheck %s -DARCH=%gpu_arch
+// RUN: %dhir_opt %s %config_1_gpu --mpi-impl=mpich --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm --gpu-binary-format=isa | FileCheck %s -DARCH=%gpu_arch
+// RUN: %dhir_opt %s --pass-pipeline="builtin.module(dhir-attach-topology{config=%config_1_gpu mpi-impl=mpich}, dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi lower-to-llvm gpu-binary-format=isa})" | FileCheck %s -DARCH=%gpu_arch
 // CHECK: gpu.binary @add_kernel  [#gpu.object<#nvvm.target{{(<[^>]*>)?}}, {{.*}}assembly = "{{.*}}.target [[ARCH]]{{.*}}.visible .entry add_kernel(
 
 // The option is passed on to gpu-module-to-binary.

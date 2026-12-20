@@ -1,7 +1,7 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: negative-check
 // MPI lowering must reject non-contiguous strided memrefs.
-// RUN: not %dhir_opt %s %config_4_cpu --dhir-to-mpi --lower-to-llvm 2>&1 | FileCheck %s
+// RUN: not %dhir_opt %s %config_4_cpu --mpi-impl=mpich --dhir-to-mpi --lower-to-llvm 2>&1 | FileCheck %s
 
 // CHECK: error: non-contiguous strided memref is not supported in MPI lowering
 func.func @noncontig_send(%buf: memref<4xf32, strided<[2]>>, %dest: i32, %tag: i32) {

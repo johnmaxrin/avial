@@ -10,14 +10,11 @@
 // RUN: %dhir_opt %S/task_parallel_loops.mlir --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline=linalg-to-dhir -o %t.linalg.pipeline.mlir
 // RUN: diff %t.linalg.passes.mlir %t.linalg.pipeline.mlir
 
-// RUN: %dhir_opt %t.passes.mlir --dhir-pipeline="dhir-to-mpi emit-mpi-init=true" -o %t.mpi.mlir
-// RUN: %dhir_opt %t.mpi.mlir --dhir-convert-mpi-to-llvm 2>%t.tompi.stderr | FileCheck %s --check-prefix=TOMPI
-// RUN: FileCheck %s --check-prefix=WARN --input-file=%t.tompi.stderr --implicit-check-not="see current operation"
-// RUN: %dhir_opt %t.mpi.mlir --dhir-lower-to-llvm 2>%t.llvm.stderr | FileCheck %s --check-prefix=LLVM
-// RUN: FileCheck %s --check-prefix=WARN --input-file=%t.llvm.stderr --implicit-check-not="see current operation"
+// RUN: %dhir_opt %t.passes.mlir --dhir-attach-topology="config=%config_4_cpu mpi-impl=mpich" --dhir-pipeline="dhir-to-mpi emit-mpi-init=true" -o %t.mpi.mlir
+// RUN: %dhir_opt %t.mpi.mlir --dhir-convert-mpi-to-llvm | FileCheck %s --check-prefix=TOMPI
+// RUN: %dhir_opt %t.mpi.mlir --dhir-lower-to-llvm | FileCheck %s --check-prefix=LLVM
 // RUN: %dhir_opt %s --dhir-attach-topology="config=%config_4_cpu mpi-impl=openmpi" --dhir-strip-mpi-dlti | FileCheck %s --check-prefix=STRIP
 
-// WARN: warning: no "MPI:Implementation" in DLTI, defaulting to MPICH (set mpi-impl on dhir-attach-topology, or pass --mpi-impl with the original interface)
 // TOMPI: llvm.call @MPI_Init(
 // LLVM: llvm.func @square(
 // LLVM-NOT: dhir.
