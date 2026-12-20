@@ -120,8 +120,8 @@ mlir::FailureOr<mlir::Value>
 getTaskOutputRegion(mlir::OpBuilder &b, mlir::Location loc, mlir::Value written,
                     llvm::ArrayRef<int64_t> outRanges);
 
-// Errors on statically non-contiguous subviews; emits a runtime assert when
-// strides are dynamic.
+// Errors on statically non-contiguous subviews. Strides are left to the MPI
+// lowering, which checks dynamic ones when the program runs.
 mlir::LogicalResult checkContiguousForMPI(mlir::OpBuilder &b,
                                           mlir::Location loc, mlir::Value buf);
 
