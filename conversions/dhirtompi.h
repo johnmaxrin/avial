@@ -753,11 +753,12 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                         << "Insertion point set inside loop body\n");
     }
 
-    DHIR_DEPGRAPH_LOG(
-        llvm::errs() << "Size: " << dependencyGraph.levelVector.size() << "\n");
+    DHIR_DEPGRAPH_LOG(llvm::errs()
+                      << "Size: " << dependencyGraph.levels.size() << "\n");
 
     // Lower the tasks (they will be inserted at current insertion point)
-    for (std::vector<TaskOpInfo *> level : dependencyGraph.levelVector) {
+    for (const std::vector<size_t> &levelIndices : dependencyGraph.levels) {
+      std::vector<TaskOpInfo *> level = dependencyGraph.tasksAt(levelIndices);
       llvm::DenseMap<Value, Value> gpuBufferMap;
       llvm::SmallVector<Value> toBroadcast;
 
