@@ -4,8 +4,8 @@
 // arith.select, an scf.if result. dhir-to-mpi took such a store for one into the loop's own buffer, judged the loop
 // pure and hoisted it ahead of the tasks, so the first task overwrote the 7s: y = 2 * (x + x) instead of 14, on any
 // number of ranks. tests/linalg/compile/depgraph_inner_alias.mlir checks where the loop goes.
-// RUN: %run_mpi %s --driver %S/depgraph_inner_alias_driver.c --np 4
-// RUN: %run_mpi %s --driver %S/depgraph_inner_alias_driver.c --np 1 --config %configs/system_config_1_cpu.json
+// RUN: %run_mpi %s --driver %S/loop_store_through_alias_driver.c --np 4
+// RUN: %run_mpi %s --driver %S/loop_store_through_alias_driver.c --np 1 --config %configs/system_config_1_cpu.json
 
 // a = x + x; (c ? a : b)[i] = 7; y = a + a
 func.func @through_select(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>, %y: memref<16xf32>,
