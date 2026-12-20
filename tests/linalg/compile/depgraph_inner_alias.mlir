@@ -1,0 +1,76 @@
+// REQUIRES: tier0
+// DHIR-CATEGORY: depgraph-regression (a loop's stores through a buffer value defined inside it; AN-16)
+// A top-level loop stores into %a (or the global @g) through a value defined inside it that is not a view. It must
+// run between the task that writes %a and the one that reads it, not be hoisted into the prologue as a pure op.
+// tests/linalg/handwritten/depgraph_inner_alias.mlir runs the first two end to end (dhir-bufferize would CSE the
+// third's memref.get_global out of the loop).
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
+
+memref.global "private" @g : memref<16xf32> = dense<0.0>
+
+// CHECK-LABEL: func.func @through_select(
+// CHECK:         mpi.barrier
+// CHECK:         scf.for
+// CHECK-NEXT:      arith.select
+// CHECK-NEXT:      memref.store %cst
+// CHECK:         mpi.barrier
+func.func @through_select(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>, %y: memref<16xf32>,
+                          %c: i1) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c16 = arith.constant 16 : index
+  %f = arith.constant 7.0 : f32
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
+  scf.for %i = %c0 to %c16 step %c1 {
+    %s = arith.select %c, %a, %b : memref<16xf32>
+    memref.store %f, %s[%i] : memref<16xf32>
+  }
+  linalg.add ins(%a, %a : memref<16xf32>, memref<16xf32>) outs(%y : memref<16xf32>)
+  return
+}
+
+// CHECK-LABEL: func.func @through_if(
+// CHECK:         mpi.barrier
+// CHECK:         scf.for
+// CHECK-NEXT:      scf.if
+// CHECK:           memref.store %cst
+// CHECK:         mpi.barrier
+func.func @through_if(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>, %y: memref<16xf32>, %c: i1) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c16 = arith.constant 16 : index
+  %f = arith.constant 7.0 : f32
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
+  scf.for %i = %c0 to %c16 step %c1 {
+    %s = scf.if %c -> memref<16xf32> {
+      scf.yield %a : memref<16xf32>
+    } else {
+      scf.yield %b : memref<16xf32>
+    }
+    memref.store %f, %s[%i] : memref<16xf32>
+  }
+  linalg.add ins(%a, %a : memref<16xf32>, memref<16xf32>) outs(%y : memref<16xf32>)
+  return
+}
+
+// A global the loop takes itself is not the loop's own buffer.
+// CHECK-LABEL: func.func @through_global(
+// CHECK:         mpi.barrier
+// CHECK:         scf.for
+// CHECK-NEXT:      memref.get_global @g
+// CHECK-NEXT:      memref.store %cst
+// CHECK:         mpi.barrier
+func.func @through_global(%x: memref<16xf32>, %y: memref<16xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c16 = arith.constant 16 : index
+  %f = arith.constant 7.0 : f32
+  %g = memref.get_global @g : memref<16xf32>
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%g : memref<16xf32>)
+  scf.for %i = %c0 to %c16 step %c1 {
+    %g1 = memref.get_global @g : memref<16xf32>
+    memref.store %f, %g1[%i] : memref<16xf32>
+  }
+  linalg.add ins(%g, %g : memref<16xf32>, memref<16xf32>) outs(%y : memref<16xf32>)
+  return
+}

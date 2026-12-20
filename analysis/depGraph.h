@@ -12,6 +12,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "llvm/ADT/STLExtras.h"
@@ -56,6 +57,37 @@ inline bool isDefinedInside(mlir::Operation *op, mlir::Value val) {
   return owner && op->isAncestor(owner);
 }
 
+// The buffers outside `op` that an access to `val`, a memref defined inside
+// `op`, may touch, appended to `out`; false if they are unknown. Buffers `op`
+// allocates are its own, and constant globals are never written, so neither is
+// listed; another global has no value outside `op` to name it by. A value
+// that cannot be traced (e.g. a loop's iter_arg) may point into any buffer
+// `op` uses from outside, as `usedOutside` lists them.
+inline bool collectOuterBuffers(mlir::Operation *op, mlir::Value val,
+                                llvm::ArrayRef<mlir::Value> usedOutside,
+                                llvm::SmallVectorImpl<mlir::Value> &out) {
+  llvm::SmallVector<mlir::Value> bases;
+  if (!collectUnderlyingMemRefs(val, bases)) {
+    llvm::append_range(out, usedOutside);
+    return true;
+  }
+  for (mlir::Value base : bases) {
+    if (!isDefinedInside(op, base)) {
+      out.push_back(base);
+      continue;
+    }
+    auto get = base.getDefiningOp<mlir::memref::GetGlobalOp>();
+    if (!get)
+      continue; // A fresh allocation of op's own
+    auto global =
+        mlir::SymbolTable::lookupNearestSymbolFrom<mlir::memref::GlobalOp>(
+            get, get.getNameAttr());
+    if (!global || !global.getConstant())
+      return false;
+  }
+  return true;
+}
+
 // Collect memrefs `op` reads/writes outside itself; true if it touches any
 // external memref or has unknown effects. Region ops with memref operands are
 // conservatively treated as read+write.
@@ -75,6 +107,22 @@ inline bool collectMemoryEffects(mlir::Operation *op,
     return true;
   }
 
+  // The memrefs op takes or that its nested ops use from outside it, computed
+  // on first need.
+  std::optional<llvm::SmallVector<mlir::Value>> usedOutside;
+  auto getUsedOutside = [&]() -> llvm::ArrayRef<mlir::Value> {
+    if (!usedOutside) {
+      llvm::SetVector<mlir::Value> used(op->operand_begin(), op->operand_end());
+      for (mlir::Region &region : op->getRegions())
+        mlir::getUsedValuesDefinedAbove(region, used);
+      usedOutside.emplace();
+      for (mlir::Value v : used)
+        if (mlir::isa<mlir::BaseMemRefType>(v.getType()))
+          usedOutside->push_back(v);
+    }
+    return *usedOutside;
+  };
+
   for (const auto &inst : *effectsOpt) {
     auto *eff = inst.getEffect();
     bool isRead = mlir::isa<mlir::MemoryEffects::Read>(eff);
@@ -89,16 +137,20 @@ inline bool collectMemoryEffects(mlir::Operation *op,
       continue;
     }
 
-    if (isDefinedInside(op, val)) {
-      val = getUnderlyingMemRef(val);
-      if (isDefinedInside(op, val))
-        continue;
-    }
+    // A value defined inside op (a view, an arith.select or scf.if of buffers,
+    // an iter_arg) stands for the buffers outside op it may point into.
+    llvm::SmallVector<mlir::Value, 2> targets;
+    if (!isDefinedInside(op, val))
+      targets.push_back(val);
+    else if (!collectOuterBuffers(op, val, getUsedOutside(), targets))
+      touchesUnknown = true;
 
-    if (isRead)
-      reads.push_back(val);
-    if (isWrite)
-      writes.push_back(val);
+    for (mlir::Value target : targets) {
+      if (isRead && !llvm::is_contained(reads, target))
+        reads.push_back(target);
+      if (isWrite && !llvm::is_contained(writes, target))
+        writes.push_back(target);
+    }
   }
 
   // Region ops: count every memref operand as read+write, since e.g.
