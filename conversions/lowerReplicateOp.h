@@ -100,11 +100,14 @@ struct ConvertReplicateOp
       if (mlir::dhir::doesOutputNeedBroadcast(op, out))
         needBroadcast = true;
 
-    IntegerAttr repIdAttr;
-    if (auto a = op->getAttrOfType<IntegerAttr>("replicateID"))
-      repIdAttr = a;
-    else
-      repIdAttr = rewriter.getI32IntegerAttr(0);
+    // Becomes the tasks' repId, which dhir.task verifies the same way.
+    IntegerAttr repIdAttr = rewriter.getI32IntegerAttr(0);
+    if (Attribute a = op->getAttr("replicateID")) {
+      if (!getSignlessIntValue(a))
+        return op.emitError()
+               << "needs a signless integer or index 'replicateID', not " << a;
+      repIdAttr = cast<IntegerAttr>(a);
+    }
 
     Location loc = op.getLoc();
     const auto rowPartition = mlir::dhir::ArrayPartitioningInfo::ROW_PARTITION;
