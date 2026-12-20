@@ -21,7 +21,7 @@
 enum class TargetType { CPU, GPU };
 
 struct TaskOpInfo {
-  mlir::Operation *op;
+  mlir::Operation *op = nullptr;
   llvm::SmallVector<mlir::Value> reads;
   llvm::SmallVector<mlir::Value> writes;
 
@@ -34,12 +34,13 @@ struct TaskOpInfo {
   llvm::SmallVector<mlir::Value> capturedReads;
   llvm::SmallVector<mlir::Value> capturedWrites;
 
-  llvm::SmallVector<TaskOpInfo *> deps;
-  TargetType target;
+  // The tasks this one depends on, as indices into DependencyGraph::tasks.
+  llvm::SmallVector<size_t> deps;
+  TargetType target = TargetType::CPU;
 
-  int64_t repId;   // Which replicate this task came from
-  bool insideLoop; // Whether this task is in the task loop body (all tasks of a
-                   // looped schedule are)
+  int64_t repId = -1;      // Which replicate this task came from, or -1
+  bool insideLoop = false; // Whether this task is in the task loop body (all
+                           // tasks of a looped schedule are)
 
   // Non-task memory op (e.g. memref.copy): runs on every rank, never
   // communicates.
@@ -286,9 +287,22 @@ inline mlir::scf::ForOp findTaskLoop(mlir::dhir::ScheduleOp schedule) {
 struct DependencyGraph {
   std::vector<TaskOpInfo> tasks;
   std::vector<mlir::memref::AllocaOp> allocs;
+  // The levels schedule() makes, each the indices into `tasks` of the tasks
+  // that run in it, in program order.
+  std::vector<std::vector<size_t>> levels;
+  // The same as pointers into `tasks`, until dhirtompi.h reads `levels`.
   std::vector<std::vector<TaskOpInfo *>> levelVector;
 
-  bool hasLoop; // Whether tasks are inside a loop
+  bool hasLoop = false; // Whether tasks are inside a loop
+
+  // The tasks of a level; the pointers last while `tasks` is unchanged.
+  std::vector<TaskOpInfo *> tasksAt(llvm::ArrayRef<size_t> level) {
+    std::vector<TaskOpInfo *> result;
+    result.reserve(level.size());
+    for (size_t index : level)
+      result.push_back(&tasks[index]);
+    return result;
+  }
 
   // Looped schedules: the first op of the task loop body that runs after the
   // tasks, and the first op of the schedule that runs after the task loop
@@ -539,7 +553,7 @@ struct DependencyGraph {
         }
 
         if (depends) {
-          tasks[j].deps.push_back(&tasks[i]);
+          tasks[j].deps.push_back(i);
 
           auto nameAttrI = tasks[i].op->getAttrOfType<mlir::StringAttr>("name");
           auto nameAttrJ = tasks[j].op->getAttrOfType<mlir::StringAttr>("name");
@@ -631,19 +645,20 @@ struct DependencyGraph {
       auto nameAttr = task.op->getAttrOfType<mlir::StringAttr>("name");
       std::string name = nameAttr ? nameAttr.getValue().str() : "unnamed";
 
-      for (auto *dep : task.deps) {
-        auto depNameAttr = dep->op->getAttrOfType<mlir::StringAttr>("name");
+      for (size_t depIndex : task.deps) {
+        const TaskOpInfo &dep = tasks[depIndex];
+        auto depNameAttr = dep.op->getAttrOfType<mlir::StringAttr>("name");
         std::string depName =
             depNameAttr ? depNameAttr.getValue().str() : "unnamed";
 
-        llvm::errs() << "  \"" << depName << "_" << dep->repId << "\" -> \""
+        llvm::errs() << "  \"" << depName << "_" << dep.repId << "\" -> \""
                      << name << "_" << task.repId << "\";\n";
       }
     }
 
     // Add subgraph clusters for each repId
-    std::map<int64_t, std::vector<TaskOpInfo *>> repIdGroups;
-    for (auto &task : tasks) {
+    std::map<int64_t, std::vector<const TaskOpInfo *>> repIdGroups;
+    for (const TaskOpInfo &task : tasks) {
       repIdGroups[task.repId].push_back(&task);
     }
 
@@ -666,7 +681,7 @@ struct DependencyGraph {
     llvm::errs() << "-- End Task Dependency Graph --\n\n";
   }
 
-  // Groups the tasks into levels (levelVector). buildDependencies() only adds
+  // Groups the tasks into `levels`. buildDependencies() only adds
   // edges from a task to later ones, so the graph has no cycle; if that ever
   // changes, a cycle is an error at `scheduleOp` rather than tasks silently
   // left out of every level.
@@ -674,39 +689,30 @@ struct DependencyGraph {
     DHIR_DEPGRAPH_LOG(llvm::errs()
                       << "-- Scheduling tasks using topological sort\n");
 
-    std::map<TaskOpInfo *, int> inDegree;
-    std::map<TaskOpInfo *, int> outDegree;
-    std::set<TaskOpInfo *> scheduled;
-
-    // Initialize in-degree and out-degree
-    for (auto &task : tasks) {
-      outDegree[&task] = 0;
-      inDegree[&task] = task.deps.size();
-
-      for (auto *dep : task.deps)
-        outDegree[dep]++;
-    }
+    std::vector<size_t> inDegree(tasks.size());
+    std::vector<bool> scheduled(tasks.size(), false);
+    size_t numScheduled = 0;
+    for (size_t i = 0; i < tasks.size(); ++i)
+      inDegree[i] = tasks[i].deps.size();
 
     // Topological sort with level-by-level scheduling
     int level = 0;
-    while (scheduled.size() < tasks.size()) {
-      std::vector<TaskOpInfo *> currentLevel;
+    while (numScheduled < tasks.size()) {
+      std::vector<size_t> currentLevel;
 
       // Find all tasks with in-degree 0 (ready to execute)
-      for (TaskOpInfo &task : tasks) {
-        if (inDegree[&task] == 0 && !scheduled.count(&task)) {
-          currentLevel.push_back(&task);
-        }
-      }
+      for (size_t i = 0; i < tasks.size(); ++i)
+        if (inDegree[i] == 0 && !scheduled[i])
+          currentLevel.push_back(i);
 
       if (currentLevel.empty()) {
         mlir::InFlightDiagnostic diag =
             scheduleOp.emitError()
-            << "dependence cycle: " << tasks.size() - scheduled.size()
+            << "dependence cycle: " << tasks.size() - numScheduled
             << " tasks cannot be scheduled";
-        for (TaskOpInfo &task : tasks)
-          if (!scheduled.count(&task))
-            diag.attachNote(task.op->getLoc()) << "not scheduled";
+        for (size_t i = 0; i < tasks.size(); ++i)
+          if (!scheduled[i])
+            diag.attachNote(tasks[i].op->getLoc()) << "not scheduled";
         return diag;
       }
 
@@ -715,28 +721,26 @@ struct DependencyGraph {
                      << " tasks\n";
 
         // Print tasks in this level
-        for (auto *t : currentLevel) {
-          auto nameAttr = t->op->getAttrOfType<mlir::StringAttr>("name");
+        for (size_t i : currentLevel) {
+          auto nameAttr = tasks[i].op->getAttrOfType<mlir::StringAttr>("name");
           std::string name = nameAttr ? nameAttr.getValue().str() : "unnamed";
-          llvm::errs() << "  - Task " << name << " (repId=" << t->repId
+          llvm::errs() << "  - Task " << name << " (repId=" << tasks[i].repId
                        << ")\n";
         }
       }
 
       // Mark tasks as scheduled and update in-degrees
-      for (auto *t : currentLevel) {
-        scheduled.insert(t);
+      for (size_t t : currentLevel) {
+        scheduled[t] = true;
+        ++numScheduled;
 
         // Decrease in-degree of dependent tasks
-        for (auto &task : tasks) {
-          if (std::find(task.deps.begin(), task.deps.end(), t) !=
-              task.deps.end()) {
-            inDegree[&task]--;
-          }
-        }
+        for (TaskOpInfo &task : tasks)
+          inDegree[&task - tasks.data()] -= llvm::count(task.deps, t);
       }
 
-      levelVector.push_back(currentLevel);
+      levelVector.push_back(tasksAt(currentLevel));
+      levels.push_back(std::move(currentLevel));
       level++;
     }
 
