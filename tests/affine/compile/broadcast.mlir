@@ -1,0 +1,58 @@
+// REQUIRES: tier0
+// DHIR-CATEGORY: gather, then broadcast
+// Which loops' results lower-replicate marks for a broadcast: exactly those that something later needs on a node that
+// did not compute them. runtime/broadcast.mlir runs the same kernels and checks the results.
+// RUN: %dhir_opt %S/../runtime/broadcast.mlir %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate | FileCheck %s --check-prefix=OWN
+
+// CHECK-LABEL: scheduleName = "shifted_range"
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-LABEL: scheduleName = "serial_between"
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-LABEL: scheduleName = "second_reader"
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-LABEL: scheduleName = "in_place"
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-LABEL: scheduleName = "part_of_row"
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-LABEL: scheduleName = "next_row"
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-LABEL: scheduleName = "next_iteration"
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
+
+// OWN-LABEL: scheduleName = "own_rows"
+// OWN-NOT: needBroadcast = true
+// OWN-COUNT-12: needBroadcast = false
+// OWN-NOT: needBroadcast = true
+// Both later loops use only rows their own node computed, so nothing is broadcast.
+func.func @own_rows(%a: memref<16x4xf32>, %b: memref<16x4xf32>, %c: memref<16x4xf32>) {
+  affine.for %i = 0 to 16 {
+    affine.for %j = 0 to 4 {
+      %x = affine.load %a[%i, %j] : memref<16x4xf32>
+      affine.store %x, %b[%i, %j] : memref<16x4xf32>
+    }
+  }
+  affine.for %i = 0 to 16 {
+    affine.for %j = 0 to 4 {
+      %x = affine.load %b[%i, %j] : memref<16x4xf32>
+      %y = arith.addf %x, %x : f32
+      affine.store %y, %b[%i, %j] : memref<16x4xf32>
+    }
+  }
+  affine.for %i = 0 to 16 {
+    affine.for %j = 0 to 4 {
+      %x = affine.load %b[%i, %j] : memref<16x4xf32>
+      affine.store %x, %c[%i, %j] : memref<16x4xf32>
+    }
+  }
+  return
+}
