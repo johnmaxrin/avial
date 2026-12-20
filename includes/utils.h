@@ -75,9 +75,12 @@ computeCostBasedChunks(mlir::Operation *anchor,
 
 int64_t nextRepId(mlir::Operation *root);
 
-mlir::Value makeSliceAlongDim(mlir::RewriterBase &rw, mlir::Location loc,
-                              mlir::Value v, int64_t dim, int64_t start,
-                              int64_t size);
+// A subview of `v` that is [start, start + size) along `dim` and all of the
+// other dimensions; an error if `v` is not a memref or has no such slice.
+mlir::FailureOr<mlir::Value> makeSliceAlongDim(mlir::RewriterBase &rw,
+                                               mlir::Location loc,
+                                               mlir::Value v, int64_t dim,
+                                               int64_t start, int64_t size);
 
 struct TaskSpec {
   mlir::TargetDeviceSpecAttr device;

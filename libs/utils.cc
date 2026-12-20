@@ -405,11 +405,18 @@ int64_t nextRepId(Operation *root) {
   return maxId + 1;
 }
 
-Value makeSliceAlongDim(RewriterBase &rw, Location loc, Value v, int64_t dim,
-                        int64_t start, int64_t size) {
+FailureOr<Value> makeSliceAlongDim(RewriterBase &rw, Location loc, Value v,
+                                   int64_t dim, int64_t start, int64_t size) {
   auto type = dyn_cast<MemRefType>(v.getType());
-  if (!type || type.getRank() <= dim)
-    return v;
+  if (!type)
+    return emitError(loc) << "cannot slice a value of type " << v.getType()
+                          << ", which is not a memref";
+  if (dim < 0 || dim >= type.getRank())
+    return emitError(loc) << "cannot slice dimension " << dim << " of " << type;
+  if (start < 0 || size < 0 ||
+      (!type.isDynamicDim(dim) && start + size > type.getDimSize(dim)))
+    return emitError(loc) << "cannot slice [" << start << ", " << start + size
+                          << ") of dimension " << dim << " of " << type;
 
   SmallVector<OpFoldResult> offsets, sizes, strides;
   for (int64_t d = 0; d < type.getRank(); ++d) {
@@ -426,7 +433,7 @@ Value makeSliceAlongDim(RewriterBase &rw, Location loc, Value v, int64_t dim,
         sizes.push_back(rw.getIndexAttr(type.getDimSize(d)));
     }
   }
-  return rw.create<memref::SubViewOp>(loc, v, offsets, sizes, strides);
+  return Value(rw.create<memref::SubViewOp>(loc, v, offsets, sizes, strides));
 }
 
 dhir::TaskOp createTaskShell(RewriterBase &rw, Location loc,
@@ -547,6 +554,10 @@ LogicalResult checkContiguousForMPI(OpBuilder &b, Location loc, Value buf) {
 
 FailureOr<Value> getTaskOutputRegion(OpBuilder &b, Location loc, Value written,
                                      ArrayRef<int64_t> outRanges) {
+  // A subview is the region the task wrote: linalg-to-dhir and
+  // dhir-lower-replicate make one per task, along the partitioned dimension,
+  // which is not always dimension 0, so outRanges cannot be checked against
+  // it.
   if (written.getDefiningOp<memref::SubViewOp>())
     return written;
 
@@ -555,8 +566,14 @@ FailureOr<Value> getTaskOutputRegion(OpBuilder &b, Location loc, Value written,
     return emitError(loc) << "task output is not a memref";
   if (type.getRank() == 0)
     return written;
-  if (outRanges.size() < 2)
+  // TaskOp's verifier checks the shape of outRanges; these checks only guard
+  // the subview below.
+  if (outRanges.size() != 2 || outRanges[0] < 0 || outRanges[0] > outRanges[1])
     return emitError(loc) << "task has malformed outRanges";
+  if (!type.isDynamicDim(0) && outRanges[1] > type.getDimSize(0))
+    return emitError(loc) << "task's outRanges [" << outRanges[0] << ", "
+                          << outRanges[1] << ") exceed dimension 0 of its "
+                          << "output " << type;
 
   SmallVector<OpFoldResult> offsets, sizes, strides;
   for (int64_t d = 0; d < type.getRank(); ++d) {

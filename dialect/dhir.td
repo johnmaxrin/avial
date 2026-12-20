@@ -49,11 +49,15 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
   let description = [{
     The body runs on the node `target` names (a `#dlti.target_device_spec`
     from `dhir.target_devices`), on its GPU if the node has one. `inputs` are
-    the buffers the body reads and `outputs` the ones it writes; the other
+    the values the body reads and `outputs` the memrefs it writes; the other
     nodes receive the region `outRanges` = [start, end) of each output (rows
-    of dimension 0 of the buffer, unless the output is already a view of that
-    region). `actualBuffer` lists the buffers the outputs are views of; the
-    lowering does not read them.
+    of dimension 0 of the buffer, unless the output is a memref.subview,
+    which is then the region). `actualBuffer` lists the memrefs the outputs
+    are views of; the lowering does not read them.
+
+    The body may have no arguments, using the values defined above it, or one
+    argument per input and output, in that order and of the same types, which
+    stand for them.
 
     Discardable attributes: `name` (a label for diagnostics), `repId` (the
     replication the task came from), `needBroadcast` (every node needs the
@@ -69,6 +73,7 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
                    DenseI64ArrayAttr:$outRanges,
                    Variadic<AnyType>: $actualBuffer
                    );
+  let hasVerifier = 1;
 
   let results = (outs TaskRef : $result);
   let regions = (region SizedRegion<1> : $body);
