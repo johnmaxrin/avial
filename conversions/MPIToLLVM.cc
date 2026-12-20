@@ -20,6 +20,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/MPI/IR/MPI.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/StringExtras.h"
 #include <memory>
 
 using namespace mlir;
@@ -48,8 +49,8 @@ static LLVM::LLVMFuncOp getOrDefineFunction(ModuleOp moduleOp,
       moduleOp, loc, rewriter, name, name, type, LLVM::Linkage::External);
 }
 
-// Assumes contiguous row-major storage after the memref offset and element
-// count <= INT32_MAX.
+// Returns the address of the first element (the memref offset applied) and the
+// element count, an i64. Assumes contiguous row-major storage after the offset.
 std::pair<Value, Value> getRawPtrAndSize(const Location loc,
                                          ConversionPatternRewriter &rewriter,
                                          Value memRef, Type elType) {
@@ -65,7 +66,7 @@ std::pair<Value, Value> getRawPtrAndSize(const Location loc,
   auto descriptorType = cast<LLVM::LLVMStructType>(memRef.getType());
   if (descriptorType.getBody().size() <= 3)
     return {resPtr,
-            rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI32Type(), 1)};
+            rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI64Type(), 1)};
   auto sizesType = cast<LLVM::LLVMArrayType>(descriptorType.getBody()[3]);
   const unsigned rank = sizesType.getNumElements();
   Value total = rewriter.create<LLVM::ExtractValueOp>(loc, memRef,
@@ -75,14 +76,11 @@ std::pair<Value, Value> getRawPtrAndSize(const Location loc,
         loc, memRef, ArrayRef<int64_t>{3, static_cast<int64_t>(dim)});
     total = rewriter.create<LLVM::MulOp>(loc, total, extent);
   }
-  Value count =
-      rewriter.create<LLVM::TruncOp>(loc, rewriter.getI32Type(), total);
-  return {resPtr, count};
+  return {resPtr, total};
 }
 
 // True only for layouts provably non-contiguous from static strides. Dynamic
-// strides pass here; dhir-to-mpi guards those with a runtime check
-// (checkContiguousForMPI).
+// strides pass here; getMPIBuffer checks them when the program runs.
 static bool hasNonContiguousStaticLayout(MemRefType type) {
   if (type.getRank() == 0)
     return false;
@@ -111,11 +109,24 @@ static LogicalResult checkContiguousMemRef(Operation *op, MemRefType type) {
   if (hasNonContiguousStaticLayout(type))
     return op->emitError(
         "non-contiguous strided memref is not supported in MPI lowering");
+  // A dynamic shape is checked when the program runs (getMPIBuffer).
   if (type.hasStaticShape() &&
       type.getNumElements() > std::numeric_limits<int32_t>::max())
     return op->emitError(
         "memref has more elements than an MPI count (int32) can hold");
   return success();
+}
+
+/// Whether a memref of type `type`, which passed checkContiguousMemRef, may
+/// still be non-contiguous: only its run-time strides tell. An identity layout
+/// is contiguous whatever its shape.
+static bool hasDynamicStrides(MemRefType type) {
+  if (type.getRank() == 0 || type.getLayout().isIdentity())
+    return false;
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  return succeeded(type.getStridesAndOffset(strides, offset)) &&
+         llvm::any_of(strides, ShapedType::isDynamic);
 }
 
 /// Returns the type whose MPI datatype is used to transfer elements of
@@ -903,27 +914,6 @@ static FailureOr<Type> checkMPIBuffer(Operation *op, MemRefType type,
   return getTransferType(op, type.getElementType(), converter);
 }
 
-/// A memref operand prepared for an MPI call.
-struct MPIBuffer {
-  /// Pointer to the first element, with the memref offset applied.
-  Value ptr;
-  /// Element count as an i32, MPI's `int count`.
-  Value count;
-};
-
-/// Returns the data pointer and element count of the memref `ref`, whose
-/// lowered descriptor is `adaptedRef`. Check `ref` with checkMPIBuffer first.
-static MPIBuffer getMPIBuffer(Location loc, ConversionPatternRewriter &rewriter,
-                              const LLVMTypeConverter &converter, Value ref,
-                              Value adaptedRef) {
-  // GEP needs an LLVM-compatible element type. index and signed or unsigned
-  // integers are not, so step over the converted type.
-  Type llvmElemType =
-      converter.convertType(cast<MemRefType>(ref.getType()).getElementType());
-  auto [ptr, count] = getRawPtrAndSize(loc, rewriter, adaptedRef, llvmElemType);
-  return {ptr, count};
-}
-
 /// How the element counts of a collective's send and receive buffers relate.
 enum class CountRelation {
   /// One count for both buffers (allreduce).
@@ -991,7 +981,7 @@ checkCollectiveBuffers(Operation *op, Value sendbuf, Value recvbuf,
 }
 
 //===----------------------------------------------------------------------===//
-// Run-time count checks
+// Run-time checks
 //===----------------------------------------------------------------------===//
 
 /// Returns the address of the NUL-terminated string constant `value`, defined
@@ -1009,6 +999,31 @@ static Value getStringConstant(Location loc,
   MLIRContext *ctx = rewriter.getContext();
   return rewriter.create<LLVM::AddressOfOp>(
       loc, LLVM::LLVMPointerType::get(ctx), SymbolRefAttr::get(ctx, name));
+}
+
+/// Emits, at the rewriter's insertion point, code that prints `format` with
+/// `args` to stderr (format global `formatName`), calls MPI_Abort on `comm`
+/// and ends the block.
+static void emitAbort(Location loc, ConversionPatternRewriter &rewriter,
+                      ModuleOp moduleOp, Value comm, StringRef formatName,
+                      StringRef format, ValueRange args) {
+  Type i32 = rewriter.getI32Type();
+  Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
+  LLVM::LLVMFuncOp abortDecl = getOrDefineFunction(
+      moduleOp, loc, rewriter, "MPI_Abort",
+      LLVM::LLVMFunctionType::get(i32, {comm.getType(), i32}));
+  LLVM::LLVMFuncOp dprintfDecl = getOrDefineFunction(
+      moduleOp, loc, rewriter, "dprintf",
+      LLVM::LLVMFunctionType::get(i32, {i32, ptrType}, /*isVarArg=*/true));
+  SmallVector<Value> dprintfArgs = {
+      rewriter.create<LLVM::ConstantOp>(loc, i32, 2),
+      getStringConstant(loc, rewriter, moduleOp, formatName, format)};
+  llvm::append_range(dprintfArgs, args);
+  rewriter.create<LLVM::CallOp>(loc, dprintfDecl, dprintfArgs);
+  rewriter.create<LLVM::CallOp>(
+      loc, abortDecl,
+      ValueRange{comm, rewriter.create<LLVM::ConstantOp>(loc, i32, 1)});
+  rewriter.create<LLVM::UnreachableOp>(loc);
 }
 
 static constexpr StringLiteral kCountCheckName = "__dhir_mpi_check_count";
@@ -1034,12 +1049,6 @@ getOrDefineCountCheck(ModuleOp moduleOp, Location loc,
   LLVM::LLVMFuncOp commSizeDecl = getOrDefineFunction(
       moduleOp, loc, rewriter, "MPI_Comm_size",
       LLVM::LLVMFunctionType::get(i32, {commType, ptrType}));
-  LLVM::LLVMFuncOp abortDecl =
-      getOrDefineFunction(moduleOp, loc, rewriter, "MPI_Abort",
-                          LLVM::LLVMFunctionType::get(i32, {commType, i32}));
-  LLVM::LLVMFuncOp dprintfDecl = getOrDefineFunction(
-      moduleOp, loc, rewriter, "dprintf",
-      LLVM::LLVMFunctionType::get(i32, {i32, ptrType}, /*isVarArg=*/true));
 
   ConversionPatternRewriter::InsertionGuard guard(rewriter);
   rewriter.setInsertionPointToStart(moduleOp.getBody());
@@ -1074,19 +1083,75 @@ getOrDefineCountCheck(ModuleOp moduleOp, Location loc,
   rewriter.create<LLVM::ReturnOp>(loc, ValueRange{});
 
   rewriter.setInsertionPointToEnd(mismatch);
-  Value stderrFd = rewriter.create<LLVM::ConstantOp>(loc, i32, 2);
-  Value format =
-      getStringConstant(loc, rewriter, moduleOp, "__dhir_mpi_count_format",
-                        "error: %s: %lld elements, expected %lld\n");
-  rewriter.create<LLVM::CallOp>(
-      loc, dprintfDecl, ValueRange{stderrFd, format, what, actual, expected});
-  rewriter.create<LLVM::CallOp>(loc, abortDecl, ValueRange{comm, one});
-  rewriter.create<LLVM::UnreachableOp>(loc);
+  emitAbort(loc, rewriter, moduleOp, comm, "__dhir_mpi_count_format",
+            "error: %s: %lld elements, expected %lld\n",
+            ValueRange{what, actual, expected});
   return func;
 }
 
-/// Emits a call that aborts the job unless the i32 count `actual` equals the
-/// i32 count `base`, times the size of `comm` if `perProcess`. `what`, stored
+static constexpr StringLiteral kBufferCheckName = "__dhir_mpi_check_buffer";
+
+/// Returns the module's internal function
+///   void __dhir_mpi_check_buffer(MPI_Comm comm, const char *what,
+///                                int64_t count, bool contiguous)
+/// defining it on first use. Unless `contiguous`, it prints that the buffer
+/// `what` is not contiguous and calls MPI_Abort; unless `count` fits MPI's int
+/// count, it prints `what` and the count and calls MPI_Abort. A function, as
+/// for __dhir_mpi_check_count, keeps the caller straight-line.
+static LLVM::LLVMFuncOp
+getOrDefineBufferCheck(ModuleOp moduleOp, Location loc,
+                       ConversionPatternRewriter &rewriter, Type commType) {
+  if (auto func = moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(kBufferCheckName))
+    return func;
+  MLIRContext *ctx = rewriter.getContext();
+  Type i1 = rewriter.getI1Type();
+  Type i64 = rewriter.getI64Type();
+  Type ptrType = LLVM::LLVMPointerType::get(ctx);
+
+  ConversionPatternRewriter::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointToStart(moduleOp.getBody());
+  SmallVector<Type> argTypes = {commType, ptrType, i64, i1};
+  auto func = rewriter.create<LLVM::LLVMFuncOp>(
+      loc, kBufferCheckName,
+      LLVM::LLVMFunctionType::get(LLVM::LLVMVoidType::get(ctx), argTypes),
+      LLVM::Linkage::Internal);
+  Region &body = func.getBody();
+  Block *entry = rewriter.createBlock(&body, body.end(), argTypes,
+                                      SmallVector<Location>(4, loc));
+  Block *scattered = rewriter.createBlock(&body, body.end());
+  Block *contiguous = rewriter.createBlock(&body, body.end());
+  Block *tooLarge = rewriter.createBlock(&body, body.end());
+  Block *fits = rewriter.createBlock(&body, body.end());
+  Value comm = entry->getArgument(0), what = entry->getArgument(1),
+        count = entry->getArgument(2), isContiguous = entry->getArgument(3);
+
+  rewriter.setInsertionPointToEnd(entry);
+  rewriter.create<LLVM::CondBrOp>(loc, isContiguous, contiguous, scattered);
+
+  rewriter.setInsertionPointToEnd(scattered);
+  emitAbort(loc, rewriter, moduleOp, comm, "__dhir_mpi_layout_format",
+            "error: %s is not contiguous in memory, as MPI needs\n",
+            ValueRange{what});
+
+  rewriter.setInsertionPointToEnd(contiguous);
+  Value intMax = rewriter.create<LLVM::ConstantOp>(
+      loc, i64, std::numeric_limits<int32_t>::max());
+  Value isTooLarge = rewriter.create<LLVM::ICmpOp>(
+      loc, LLVM::ICmpPredicate::sgt, count, intMax);
+  rewriter.create<LLVM::CondBrOp>(loc, isTooLarge, tooLarge, fits);
+
+  rewriter.setInsertionPointToEnd(tooLarge);
+  emitAbort(loc, rewriter, moduleOp, comm, "__dhir_mpi_size_format",
+            "error: %s: %lld elements, more than an MPI count (int) holds\n",
+            ValueRange{what, count});
+
+  rewriter.setInsertionPointToEnd(fits);
+  rewriter.create<LLVM::ReturnOp>(loc, ValueRange{});
+  return func;
+}
+
+/// Emits a call that aborts the job unless the i64 count `actual` equals the
+/// i64 count `base`, times the size of `comm` if `perProcess`. `what`, stored
 /// as the global `whatName`, states the rule in the error message.
 static void emitCountCheck(Location loc, ConversionPatternRewriter &rewriter,
                            ModuleOp moduleOp, Value comm, StringRef whatName,
@@ -1094,14 +1159,89 @@ static void emitCountCheck(Location loc, ConversionPatternRewriter &rewriter,
                            bool perProcess) {
   LLVM::LLVMFuncOp check =
       getOrDefineCountCheck(moduleOp, loc, rewriter, comm.getType());
-  Type i64 = rewriter.getI64Type();
   Value whatPtr = getStringConstant(loc, rewriter, moduleOp, whatName, what);
-  Value actual64 = rewriter.create<LLVM::SExtOp>(loc, i64, actual);
-  Value base64 = rewriter.create<LLVM::SExtOp>(loc, i64, base);
   Value perProcessFlag =
       rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI1Type(), perProcess);
   rewriter.create<LLVM::CallOp>(
-      loc, check, ValueRange{comm, whatPtr, actual64, base64, perProcessFlag});
+      loc, check, ValueRange{comm, whatPtr, actual, base, perProcessFlag});
+}
+
+/// Returns an i1 that is true when the strided memref descriptor `descriptor`
+/// of rank `rank` is row-major contiguous: each dimension of size other than 1
+/// has the stride of the elements after it, or some dimension is empty.
+static Value emitIsContiguous(Location loc, ConversionPatternRewriter &rewriter,
+                              Value descriptor, int64_t rank) {
+  Type i64 = rewriter.getI64Type();
+  Value one = rewriter.create<LLVM::ConstantOp>(loc, i64, 1);
+  Value zero = rewriter.create<LLVM::ConstantOp>(loc, i64, 0);
+  Value ok = rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI1Type(), 1);
+  Value empty = rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI1Type(), 0);
+  Value expected = one;
+  for (int64_t d = rank - 1; d >= 0; --d) {
+    Value size = rewriter.create<LLVM::ExtractValueOp>(loc, descriptor,
+                                                       ArrayRef<int64_t>{3, d});
+    Value stride = rewriter.create<LLVM::ExtractValueOp>(
+        loc, descriptor, ArrayRef<int64_t>{4, d});
+    Value unitDim =
+        rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::eq, size, one);
+    Value match = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::eq,
+                                                stride, expected);
+    ok = rewriter.create<LLVM::AndOp>(
+        loc, ok, rewriter.create<LLVM::OrOp>(loc, unitDim, match));
+    empty = rewriter.create<LLVM::OrOp>(
+        loc, empty,
+        rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::eq, size,
+                                      zero));
+    expected = rewriter.create<LLVM::MulOp>(loc, expected, size);
+  }
+  return rewriter.create<LLVM::OrOp>(loc, ok, empty);
+}
+
+/// A memref operand prepared for an MPI call.
+struct MPIBuffer {
+  /// Pointer to the first element, with the memref offset applied.
+  Value ptr;
+  /// Element count as an i64, for the run-time checks.
+  Value count64;
+  /// Element count as an i32, MPI's `int count`.
+  Value count;
+};
+
+/// Returns the data pointer and element count of the memref `ref`, whose
+/// lowered descriptor is `adaptedRef`. Check `ref` with checkMPIBuffer first;
+/// what its type cannot show is checked when the program runs: a dynamic shape
+/// must have a count that fits MPI's int count, and dynamic strides must be
+/// contiguous, else the job aborts with an error naming the buffer `what`.
+/// `comm` (of the native communicator type) is the communicator to abort.
+static MPIBuffer getMPIBuffer(Location loc, ConversionPatternRewriter &rewriter,
+                              const LLVMTypeConverter &converter,
+                              ModuleOp moduleOp, Value comm, Value ref,
+                              Value adaptedRef, StringRef what) {
+  auto type = cast<MemRefType>(ref.getType());
+  // GEP needs an LLVM-compatible element type. index and signed or unsigned
+  // integers are not, so step over the converted type.
+  Type llvmElemType = converter.convertType(type.getElementType());
+  auto [ptr, count64] =
+      getRawPtrAndSize(loc, rewriter, adaptedRef, llvmElemType);
+  bool checkLayout = hasDynamicStrides(type);
+  if (!type.hasStaticShape() || checkLayout) {
+    LLVM::LLVMFuncOp check =
+        getOrDefineBufferCheck(moduleOp, loc, rewriter, comm.getType());
+    Value isContiguous =
+        checkLayout
+            ? emitIsContiguous(loc, rewriter, adaptedRef, type.getRank())
+            : rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI1Type(), 1);
+    // The global's name is `what` with every other character an underscore.
+    std::string whatName = "__dhir_mpi_what_";
+    for (char c : what)
+      whatName += llvm::isAlnum(c) ? c : '_';
+    Value whatPtr = getStringConstant(loc, rewriter, moduleOp, whatName, what);
+    rewriter.create<LLVM::CallOp>(
+        loc, check, ValueRange{comm, whatPtr, count64, isContiguous});
+  }
+  Value count =
+      rewriter.create<LLVM::TruncOp>(loc, rewriter.getI32Type(), count64);
+  return {ptr, count64, count};
 }
 
 //===----------------------------------------------------------------------===//
@@ -1124,10 +1264,11 @@ struct SendOpLowering : public MPIOpLowering<mpi::SendOp> {
     MPIImplTraits *mpiTraits = getTraits(op);
     if (!mpiTraits)
       return failure();
-    MPIBuffer buf = getMPIBuffer(loc, rewriter, *getTypeConverter(),
-                                 op.getRef(), adaptor.getRef());
-    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    MPIBuffer buf =
+        getMPIBuffer(loc, rewriter, *getTypeConverter(), moduleOp, comm,
+                     op.getRef(), adaptor.getRef(), "mpi.send buffer");
+    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
 
     // int MPI_Send(const void *buf, int count, MPI_Datatype datatype, int dest,
     //              int tag, MPI_Comm comm)
@@ -1158,10 +1299,11 @@ struct RecvOpLowering : public MPIOpLowering<mpi::RecvOp> {
     MPIImplTraits *mpiTraits = getTraits(op);
     if (!mpiTraits)
       return failure();
-    MPIBuffer buf = getMPIBuffer(loc, rewriter, *getTypeConverter(),
-                                 op.getRef(), adaptor.getRef());
-    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    MPIBuffer buf =
+        getMPIBuffer(loc, rewriter, *getTypeConverter(), moduleOp, comm,
+                     op.getRef(), adaptor.getRef(), "mpi.recv buffer");
+    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value statusIgnore =
         createPtrConstant(loc, rewriter, mpiTraits->getStatusIgnore());
 
@@ -1199,24 +1341,28 @@ struct AllReduceOpLowering : public MPIOpLowering<mpi::AllReduceOp> {
     MPIImplTraits *mpiTraits = getTraits(op);
     if (!mpiTraits)
       return failure();
-    MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(),
-                                  op.getSendbuf(), adaptor.getSendbuf());
-    MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(),
-                                  op.getRecvbuf(), adaptor.getRecvbuf());
+    Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(), moduleOp,
+                                  comm, op.getRecvbuf(), adaptor.getRecvbuf(),
+                                  "mpi.allreduce receive buffer");
+    MPIBuffer send =
+        inPlace ? recv
+                : getMPIBuffer(loc, rewriter, *getTypeConverter(), moduleOp,
+                               comm, op.getSendbuf(), adaptor.getSendbuf(),
+                               "mpi.allreduce send buffer");
     Value sendPtr = send.ptr;
     if (inPlace)
       sendPtr = createPtrConstant(
           loc, rewriter, reinterpret_cast<intptr_t>(mpiTraits->getInPlace()));
     Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value mpiOp = mpiTraits->getMPIOp(loc, rewriter, op.getOp());
-    Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
     // MPI writes the send count into recvbuf; static shapes were checked above.
     if (!inPlace && !(op.getSendbuf().getType().hasStaticShape() &&
                       op.getRecvbuf().getType().hasStaticShape()))
       emitCountCheck(loc, rewriter, moduleOp, comm, "__dhir_mpi_allreduce_what",
                      "mpi.allreduce receive buffer must have as many elements "
                      "as the send buffer",
-                     recv.count, send.count, /*perProcess=*/false);
+                     recv.count64, send.count64, /*perProcess=*/false);
 
     // int MPI_Allreduce(const void *sendbuf, void *recvbuf, int count,
     //                   MPI_Datatype datatype, MPI_Op op, MPI_Comm comm)
@@ -1247,16 +1393,18 @@ struct AllGatherOpLowering : public MPIOpLowering<mpi::AllGatherOp> {
     MPIImplTraits *mpiTraits = getTraits(op);
     if (!mpiTraits)
       return failure();
-    MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(),
-                                  op.getSendbuf(), adaptor.getSendbuf());
-    MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(),
-                                  op.getRecvbuf(), adaptor.getRecvbuf());
-    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(), moduleOp,
+                                  comm, op.getSendbuf(), adaptor.getSendbuf(),
+                                  "mpi.allgather send buffer");
+    MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(), moduleOp,
+                                  comm, op.getRecvbuf(), adaptor.getRecvbuf(),
+                                  "mpi.allgather receive buffer");
+    Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     emitCountCheck(loc, rewriter, moduleOp, comm, "__dhir_mpi_allgather_what",
                    "mpi.allgather receive buffer must hold one send buffer per "
                    "process",
-                   recv.count, send.count, /*perProcess=*/true);
+                   recv.count64, send.count64, /*perProcess=*/true);
 
     // int MPI_Allgather(const void *sendbuf, int sendcount,
     //                   MPI_Datatype sendtype, void *recvbuf, int recvcount,
@@ -1293,18 +1441,20 @@ struct ReduceScatterBlockOpLowering
     MPIImplTraits *mpiTraits = getTraits(op);
     if (!mpiTraits)
       return failure();
-    MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(),
-                                  op.getSendbuf(), adaptor.getSendbuf());
-    MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(),
-                                  op.getRecvbuf(), adaptor.getRecvbuf());
+    Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    MPIBuffer send = getMPIBuffer(loc, rewriter, *getTypeConverter(), moduleOp,
+                                  comm, op.getSendbuf(), adaptor.getSendbuf(),
+                                  "mpi.reduce_scatter_block send buffer");
+    MPIBuffer recv = getMPIBuffer(loc, rewriter, *getTypeConverter(), moduleOp,
+                                  comm, op.getRecvbuf(), adaptor.getRecvbuf(),
+                                  "mpi.reduce_scatter_block receive buffer");
     Value dataType = mpiTraits->getDataType(loc, rewriter, *transferType);
     Value mpiOp = mpiTraits->getMPIOp(loc, rewriter, op.getOp());
-    Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
     emitCountCheck(loc, rewriter, moduleOp, comm,
                    "__dhir_mpi_reduce_scatter_block_what",
                    "mpi.reduce_scatter_block send buffer must hold one receive "
                    "buffer per process",
-                   send.count, recv.count, /*perProcess=*/true);
+                   send.count64, recv.count64, /*perProcess=*/true);
 
     // int MPI_Reduce_scatter_block(const void *sendbuf, void *recvbuf,
     //                              int recvcount, MPI_Datatype datatype,

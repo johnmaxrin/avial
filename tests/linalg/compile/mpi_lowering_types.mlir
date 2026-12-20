@@ -60,11 +60,13 @@ func.func @send_types(%flags: memref<8xi1>, %h: memref<4xf16>, %b: memref<4xbf16
 
 // A rank-0 memref holds one element. An op with an !mpi.retval result lowers to the same call.
 // OMPI-LABEL: llvm.func @scalar_send
-// OMPI: %[[ONE:.*]] = llvm.mlir.constant(1 : i32) : i32
+// OMPI: %[[ONE64:.*]] = llvm.mlir.constant(1 : i64) : i64
+// OMPI: %[[ONE:.*]] = llvm.trunc %[[ONE64]] : i64 to i32
 // OMPI: llvm.mlir.addressof @ompi_mpi_double
 // OMPI: llvm.call @MPI_Send(%{{.*}}, %[[ONE]], {{.*}}) : (!llvm.ptr, i32, !llvm.ptr, i32, i32, !llvm.ptr) -> i32
 // MPICH-LABEL: llvm.func @scalar_send
-// MPICH: %[[ONE:.*]] = llvm.mlir.constant(1 : i32) : i32
+// MPICH: %[[ONE64:.*]] = llvm.mlir.constant(1 : i64) : i64
+// MPICH: %[[ONE:.*]] = llvm.trunc %[[ONE64]] : i64 to i32
 // MPI_DOUBLE
 // MPICH: llvm.mlir.constant(1275070475 : i32) : i32
 // MPICH: llvm.call @MPI_Send(%{{.*}}, %[[ONE]], {{.*}}) : (!llvm.ptr, i32, i32, i32, i32, i32) -> i32
