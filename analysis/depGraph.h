@@ -589,6 +589,10 @@ struct DependencyGraph {
             (readsUnknown[t] && writesMemory[u]))
           addConflict(t, u);
     }
+    // Each write is compared with every other use of its buffer, so a buffer
+    // many tasks write (k uses) still costs O(k^2), and a task of unknown
+    // effects is compared with every task: only tasks that share nothing are
+    // no longer compared.
     for (auto &entry : usesByBase) {
       llvm::ArrayRef<Use> uses = entry.second;
       for (const Use &w : uses) {
