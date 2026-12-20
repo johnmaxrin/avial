@@ -125,15 +125,27 @@ struct ConvertReplicateOp
 
       for (size_t i = 0; i < insVec.size(); ++i) {
         Value v = insVec[i];
-        if (inInfo[i].strategy == rowPartition && !isStencil)
-          v = makeSliceAlongDim(rewriter, loc, insVec[i], 0, c.start, chunk);
+        if (inInfo[i].strategy == rowPartition && !isStencil &&
+            isa<MemRefType>(v.getType())) {
+          FailureOr<Value> slice =
+              makeSliceAlongDim(rewriter, loc, v, 0, c.start, chunk);
+          if (failed(slice))
+            return failure();
+          v = *slice;
+        }
         mapping.map(insVec[i], v);
         spec.reads.push_back(v);
       }
       for (size_t i = 0; i < outsVec.size(); ++i) {
         Value v = outsVec[i];
-        if (outInfo[i].strategy == rowPartition && !isStencil)
-          v = makeSliceAlongDim(rewriter, loc, outsVec[i], 0, c.start, chunk);
+        if (outInfo[i].strategy == rowPartition && !isStencil &&
+            isa<MemRefType>(v.getType())) {
+          FailureOr<Value> slice =
+              makeSliceAlongDim(rewriter, loc, v, 0, c.start, chunk);
+          if (failed(slice))
+            return failure();
+          v = *slice;
+        }
         mapping.map(outsVec[i], v);
         spec.writes.push_back(v);
       }
