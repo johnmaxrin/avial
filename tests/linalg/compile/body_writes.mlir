@@ -55,8 +55,8 @@ func.func @traced(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>, %t: m
   return
 }
 
-// No buffer from outside is written: the op is distributed as before. An assert's effect is on no buffer, a call on
-// scalars takes none, %s is only read, and %tmp is the body's own.
+// No buffer from outside is written: the op is distributed as before. An assert's and a print's effects are on no
+// buffer, a call on scalars takes none, %s is only read, and %tmp is the body's own.
 // CHECK-LABEL: func.func @none(
 // CHECK-COUNT-4: partitioned = true
 // CHECK-NOT:     partitioned = false
@@ -74,6 +74,7 @@ func.func @none(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>) {
     memref.store %r, %tmp[%c0] : memref<1xf32>
     %v = memref.load %tmp[%c0] : memref<1xf32>
     %w = memref.load %s[%i] : memref<8xf32>
+    vector.print %w : f32
     %z = arith.addf %v, %w : f32
     linalg.yield %z : f32
   }
