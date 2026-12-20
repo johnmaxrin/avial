@@ -3,7 +3,8 @@
 // A partitioned output is broadcast when something reads more of it than each node computed. Readers hidden in the
 // body of an earlier op of the loop, behind an arith.select, in a loop with unknown effects, or in a dhir.task's body
 // count; each case has a twin whose reader does not touch the output, which must stay without broadcast.
-// tests/linalg/handwritten/bcast_missed_readers.mlir runs the first, third and fifth end to end.
+// tests/linalg/handwritten/bcast_missed_readers.mlir runs @loop_reader, @rows_in_loop, @select_reader and @with_call
+// end to end.
 // RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir | FileCheck %s
 
 #id = affine_map<(d0) -> (d0)>
@@ -64,6 +65,23 @@ func.func @loop_other(%buf: memref<16xf32>, %out: memref<16xf32>, %side: memref<
       %w = arith.addf %a, %a : f32
       linalg.yield %w : f32
     }
+  }
+  return
+}
+
+// The first op reads %a, which the second writes, by the rows each node computes itself: no broadcast.
+// CHECK-LABEL: func.func @rows_in_loop(
+// CHECK-COUNT-8: needBroadcast = false
+// CHECK-NOT:     needBroadcast = true
+func.func @rows_in_loop(%a: memref<16x16xf32>, %b: memref<16x16xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  scf.for %i = %c0 to %c3 step %c1 {
+    %t = memref.alloc() : memref<16x16xf32>
+    linalg.mul ins(%a, %b : memref<16x16xf32>, memref<16x16xf32>) outs(%t : memref<16x16xf32>)
+    linalg.add ins(%t, %b : memref<16x16xf32>, memref<16x16xf32>) outs(%a : memref<16x16xf32>)
+    memref.dealloc %t : memref<16x16xf32>
   }
   return
 }

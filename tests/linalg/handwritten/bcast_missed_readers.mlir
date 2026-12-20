@@ -2,10 +2,11 @@
 // DHIR-CATEGORY: broadcast-analysis (readers of a partitioned output that linalg-to-dhir used to miss; AN-24).
 // Each producer below is partitioned, so its rows must be broadcast before something reads more of the buffer than
 // a node computed. The readers are:
-//   @loop_reader:   the task an earlier op of the same loop became, whose body reads all of %buf (next iteration);
+//   @loop_reader:   an earlier op of the same loop, whose body reads all of %buf (next iteration);
 //   @select_reader: a load through arith.select of the buffer;
 //   @with_call:     a load nested in a loop whose effects are unknown (it calls a function).
-// Without the broadcast, ranks other than the one that computed a row read stale data.
+// Without the broadcast, ranks other than the one that computed a row read stale data. In @rows_in_loop, by
+// contrast, the earlier op of the loop reads %a by the rows each node computed itself, so no broadcast is needed.
 // RUN: %run_mpi %s --driver %S/bcast_missed_readers_driver.c --np 4
 // RUN: %run_mpi %s --driver %S/bcast_missed_readers_driver.c --np 1 --config %configs/system_config_1_cpu.json
 
@@ -61,6 +62,20 @@ func.func @with_call(%x: memref<16xf32>, %a: memref<16xf32>, %res: memref<2xf32>
     func.call @tick() : () -> ()
     %v = memref.load %a[%c5] : memref<16xf32>
     memref.store %v, %res[%t] : memref<2xf32>
+  }
+  return
+}
+
+// 3 times { t = a * b; a = t + b }, each op by rows.
+func.func @rows_in_loop(%a: memref<16x16xf32>, %b: memref<16x16xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  scf.for %i = %c0 to %c3 step %c1 {
+    %t = memref.alloc() : memref<16x16xf32>
+    linalg.mul ins(%a, %b : memref<16x16xf32>, memref<16x16xf32>) outs(%t : memref<16x16xf32>)
+    linalg.add ins(%t, %b : memref<16x16xf32>, memref<16x16xf32>) outs(%a : memref<16x16xf32>)
+    memref.dealloc %t : memref<16x16xf32>
   }
   return
 }
