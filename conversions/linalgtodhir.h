@@ -12,7 +12,6 @@
 #include "includes/dhirTypes.h"
 #include "includes/utils.h"
 #include "analysis/linalgPartition.h"
-#include "analysis/broadcastAnalysis.h"
 
 using namespace mlir;
 using namespace dhir;
@@ -44,10 +43,9 @@ static void rebaseLinalgIndex(Operation *tiled, int64_t dim, int64_t offset,
   }
 }
 
-static LogicalResult
-lowerLinalgOpToTasks(linalg::LinalgOp op,
-                     ArrayRef<TargetDeviceSpecAttr> devices, int64_t repId,
-                     RewriterBase &rw) {
+static LogicalResult lowerLinalgOpToTasks(
+    linalg::LinalgOp op, ArrayRef<TargetDeviceSpecAttr> devices, int64_t repId,
+    const LinalgBroadcastAnalysis &analysis, RewriterBase &rw) {
   Location loc = op.getLoc();
   Operation *raw = op.getOperation();
 
@@ -70,12 +68,9 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
   }
   bases.append(bodyWrites);
 
-  // Must run before this op is changed: it inspects the later, still
-  // unconverted linalg ops, and the earlier ones of its loop, which are tasks
-  // by now.
   bool needBroadcast = false;
   for (Value out : bases)
-    if (doesOutputNeedBroadcast(raw, out))
+    if (analysis.outputNeedsBroadcast(op, out))
       needBroadcast = true;
   // Outputs nothing reads afterwards (e.g. the indices of a max whose values
   // alone are used): dhir-to-mpi does not communicate them.
@@ -89,7 +84,7 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
   };
 
   IntegerAttr repIdAttr = rw.getI64IntegerAttr(repId);
-  int64_t dp = chooseParallelDim(op);
+  int64_t dp = analysis.parallelDim(op);
 
   if (dp < 0) {
     rw.setInsertionPoint(raw);
@@ -182,13 +177,27 @@ struct ConvertLinalgToDhirPass
     SmallVector<linalg::LinalgOp> ops;
     module->walk([&](linalg::LinalgOp op) { ops.push_back(op); });
 
+    // The analyses see each function as it is before any of its ops is
+    // converted.
+    llvm::DenseMap<Operation *, std::unique_ptr<LinalgBroadcastAnalysis>>
+        analyses;
+    for (linalg::LinalgOp op : ops) {
+      std::unique_ptr<LinalgBroadcastAnalysis> &analysis =
+          analyses[linalgBroadcastScope(op)];
+      if (!analysis)
+        analysis =
+            std::make_unique<LinalgBroadcastAnalysis>(linalgBroadcastScope(op));
+    }
+
     IRRewriter rewriter(&getContext());
     int64_t repId = nextRepId(module);
     for (linalg::LinalgOp op : ops) {
       if (!becomesLinalgTasks(op))
         continue;
 
-      if (failed(lowerLinalgOpToTasks(op, *devicesOr, repId++, rewriter)))
+      if (failed(lowerLinalgOpToTasks(op, *devicesOr, repId++,
+                                      *analyses[linalgBroadcastScope(op)],
+                                      rewriter)))
         return signalPassFailure();
     }
   }

@@ -1,17 +1,18 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: broadcast-analysis (which readers make a partitioned output need a broadcast; AN-24)
-// A partitioned output is broadcast when something reads more of it than each node computed. Readers hidden behind
-// a task an earlier op of the loop became, an arith.select, or a loop with unknown effects count; each case has a
-// twin whose reader does not touch the output, which must stay without broadcast.
+// A partitioned output is broadcast when something reads more of it than each node computed. Readers hidden in the
+// body of an earlier op of the loop, behind an arith.select, in a loop with unknown effects, or in a dhir.task's body
+// count; each case has a twin whose reader does not touch the output, which must stay without broadcast.
 // tests/linalg/handwritten/bcast_missed_readers.mlir runs the first, third and fifth end to end.
 // RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir | FileCheck %s
 
 #id = affine_map<(d0) -> (d0)>
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 
 func.func private @tick()
 
-// The first op becomes tasks before the second is converted; on the next iteration it reads all of %buf in its
-// body, so the second op's output is broadcast.
+// On the next iteration the first op reads all of %buf in its body, where each node has computed only its own rows,
+// so the second op's output is broadcast.
 // CHECK-LABEL: func.func @loop_reader(
 // CHECK-COUNT-4: needBroadcast = false, partitioned = true, repId = 1
 // CHECK-COUNT-4: needBroadcast = true, partitioned = true, repId = 2
@@ -128,5 +129,36 @@ func.func @call_other(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>
     %v = memref.load %b[%c5] : memref<16xf32>
     memref.store %v, %res[%t] : memref<2xf32>
   }
+  return
+}
+
+// A hand-written task (as an earlier pass may leave) whose body, not its operands, reads %a.
+// CHECK-LABEL: func.func @task_reader(
+// CHECK-COUNT-4: needBroadcast = true
+func.func @task_reader(%x: memref<16xf32>, %a: memref<16xf32>, %res: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %c5 = arith.constant 5 : index
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
+  %t = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+    %v = memref.load %a[%c5] : memref<16xf32>
+    memref.store %v, %res[%c0] : memref<1xf32>
+    "dhir.yield"() : () -> ()
+  }) : () -> !dhir.taskref
+  return
+}
+
+// The same task, reading another buffer.
+// CHECK-LABEL: func.func @task_other(
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-NOT:     needBroadcast = true
+func.func @task_other(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>, %res: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %c5 = arith.constant 5 : index
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
+  %t = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+    %v = memref.load %b[%c5] : memref<16xf32>
+    memref.store %v, %res[%c0] : memref<1xf32>
+    "dhir.yield"() : () -> ()
+  }) : () -> !dhir.taskref
   return
 }

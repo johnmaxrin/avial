@@ -131,18 +131,6 @@ inline bool becomesLinalgTasks(linalg::LinalgOp op) {
   return !isPureInitLinalgOp(op) && !isConstantInputLinalgOp(op);
 }
 
-// Whether a memref value may point into one of `bases`. Values that cannot be
-// traced (e.g. a call result) may point anywhere.
-inline bool mayAliasAnyOf(Value v, ArrayRef<Value> bases) {
-  if (!isa<BaseMemRefType>(v.getType()))
-    return false;
-  SmallVector<Value> vBases;
-  if (!collectUnderlyingMemRefs(v, vBases))
-    return true;
-  return llvm::any_of(vBases,
-                      [&](Value b) { return llvm::is_contained(bases, b); });
-}
-
 // The memrefs `op` takes as operands or that ops nested in it use from outside
 // it.
 inline SmallVector<Value> memrefsUsedBy(Operation *op) {
@@ -158,120 +146,241 @@ inline SmallVector<Value> memrefsUsedBy(Operation *op) {
   return memrefs;
 }
 
-// Whether the rows of `out` that `producer` computes on each node must be
+// The op whose body linalgOutputNeedsBroadcast searches for the readers of an
+// output: the producer's function, else its parent.
+inline Operation *linalgBroadcastScope(Operation *producer) {
+  if (auto func = producer->getParentOfType<func::FuncOp>())
+    return func;
+  return producer->getParentOp();
+}
+
+// Whether the rows of an output that a linalg op computes on each node must be
 // broadcast after it: an op that runs on every rank (or a task on another
-// node) reads more of it than the node computed. Readers are the ops after
-// `producer` and, in a loop, the ops before it in that loop (next iteration).
-// Aliases are traced through views, arith.select and scf.if; dhir.tasks (the
-// linalg ops linalg-to-dhir has already converted) read their operands and
-// whatever their bodies use; an op with unknown effects reads every buffer used
+// node) reads more of it than the node computed. Readers are the ops after the
+// producer and, in a loop, the ops before it in that loop (next iteration).
+// Aliases are traced through views, arith.select and scf.if; a dhir.task reads
+// its operands and whatever its body uses, and so does a linalg op before the
+// producer in its loop that becomes tasks (it has become them by the time the
+// producer is converted); an op with unknown effects reads every buffer used
 // in it.
-inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
-  Operation *scope = producer->getParentOfType<func::FuncOp>();
-  if (!scope)
-    scope = producer->getParentOp();
-  if (!scope)
-    return false;
+//
+// One walk of the scope, before any of its linalg ops is converted, records
+// the readers by the buffers they read and the partitioning dim of every
+// linalg op; a query then looks only at the readers of its output's buffers.
+class LinalgBroadcastAnalysis {
+public:
+  explicit LinalgBroadcastAnalysis(Operation *scope) {
+    for (Region &region : scope->getRegions())
+      for (Block &block : region)
+        for (Operation &op : block)
+          visit(&op, /*outerLoop=*/-1);
+  }
 
-  // In a loop, ops before the producer read its output on the next iteration.
-  Operation *loop = nullptr;
-  for (Operation *p = producer->getParentOp(); p && p != scope;
-       p = p->getParentOp())
-    if (isa<LoopLikeOpInterface>(p))
-      loop = p;
+  // chooseParallelDim(op) as of construction.
+  int64_t parallelDim(linalg::LinalgOp op) const {
+    auto it = producers.find(op.getOperation());
+    return it != producers.end() ? it->second.parallelDim
+                                 : chooseParallelDim(op);
+  }
 
-  SmallVector<Value> outBases;
-  if (!collectUnderlyingMemRefs(out, outBases))
-    return true;
-  bool producerPartitioned = chooseParallelDim(producer) >= 0;
-  bool seen = false, need = false;
-  auto touchesOut = [&](ValueRange values) {
-    return llvm::any_of(values,
-                        [&](Value v) { return mayAliasAnyOf(v, outBases); });
+  bool outputNeedsBroadcast(linalg::LinalgOp producer, Value out) const {
+    auto producerIt = producers.find(producer.getOperation());
+    if (producerIt == producers.end())
+      return true; // Not in the scope, or created since
+    const Producer &p = producerIt->second;
+    SmallVector<Value> outBases;
+    if (!collectUnderlyingMemRefs(out, outBases))
+      return true;
+    auto touchesOut = [&](const Access &a) {
+      return a.unknown || llvm::any_of(a.bases, [&](Value b) {
+               return llvm::is_contained(outBases, b);
+             });
+    };
+    auto needs = [&](unsigned r) {
+      const Reader &reader = readers[r];
+      unsigned begin = reader.position, end = subtreeEnd[begin];
+      // The producer itself and the ops that contain it.
+      if (begin <= p.position && p.position <= end)
+        return false;
+      bool after = begin > p.position;
+      bool inLoop = p.outerLoop >= 0 &&
+                    static_cast<unsigned>(p.outerLoop) < begin &&
+                    begin <= subtreeEnd[p.outerLoop];
+      if (!after && !inLoop)
+        return false;
+      if (!reader.isLinalg)
+        return true; // It was indexed under one of outBases.
+      if (!after)
+        return reader.becomesTasks;
+      if (reader.parallelDim < 0)
+        return false; // It runs on the root, which has every row.
+      // A partitioned consumer reads what its body captures in full, and its
+      // operands by slices, which match the producer's only for the same view
+      // sliced on its first dim.
+      if (touchesOut(reader.body))
+        return true;
+      for (const LinalgOperand &opd : reader.operands)
+        if (touchesOut(opd.access) &&
+            (p.parallelDim < 0 || opd.value != out || opd.sliceDim != 0))
+          return true;
+      return false;
+    };
+    for (Value base : outBases)
+      if (auto it = readersByBase.find(base); it != readersByBase.end())
+        for (unsigned r : it->second)
+          if (needs(r))
+            return true;
+    return llvm::any_of(unknownReaders, needs);
+  }
+
+private:
+  // The buffers a value may point into; `unknown` if it cannot be traced.
+  struct Access {
+    SmallVector<Value, 2> bases;
+    bool unknown = false;
   };
-  scope->walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
-    if (op == scope)
-      return WalkResult::advance();
-    if (op == producer.getOperation()) {
-      seen = true;
-      return WalkResult::skip();
+  struct LinalgOperand {
+    Value value;
+    int64_t sliceDim;
+    Access access;
+  };
+  // An op that reads buffers: a linalg op, whose operands and body are told
+  // apart, or any other reader, which needs the broadcast whenever it reads
+  // the output at all.
+  struct Reader {
+    unsigned position; // Preorder index of the op
+    bool isLinalg = false;
+    bool becomesTasks = false; // Linalg: whether linalg-to-dhir converts it
+    int64_t parallelDim = -1;  // Linalg: its partitioning dim, or -1
+    Access body;               // Linalg: what its body captures
+    SmallVector<LinalgOperand> operands; // Linalg: its operands
+  };
+  struct Producer {
+    unsigned position;
+    int64_t parallelDim;
+    int64_t outerLoop; // Position of its outermost enclosing loop, or -1
+  };
+
+  llvm::DenseMap<Operation *, Producer> producers;
+  std::vector<Reader> readers;
+  llvm::DenseMap<Value, SmallVector<unsigned>> readersByBase;
+  SmallVector<unsigned> unknownReaders;
+  std::vector<unsigned> subtreeEnd; // By position: last position in the op
+  llvm::DenseMap<Value, Access> accessCache;
+
+  const Access &access(Value v) {
+    auto [it, inserted] = accessCache.try_emplace(v);
+    if (inserted)
+      it->second.unknown = !collectUnderlyingMemRefs(v, it->second.bases);
+    return it->second;
+  }
+
+  // Indexes reader `r` under the buffers of `a`.
+  void index(unsigned r, const Access &a) {
+    if (a.unknown) {
+      if (unknownReaders.empty() || unknownReaders.back() != r)
+        unknownReaders.push_back(r);
+      return;
     }
-    if (op->isAncestor(producer))
-      return WalkResult::advance();
-    if (!seen && !(loop && loop->isAncestor(op)))
-      return isa<dhir::TaskOp>(op) ? WalkResult::skip() : WalkResult::advance();
+    for (Value base : a.bases) {
+      SmallVector<unsigned> &list = readersByBase[base];
+      if (list.empty() || list.back() != r)
+        list.push_back(r);
+    }
+  }
+
+  // A reader of the memrefs among `values`.
+  void addReader(unsigned position, ArrayRef<Value> values) {
+    unsigned r = readers.size();
+    readers.push_back({position});
+    for (Value v : values)
+      if (isa<BaseMemRefType>(v.getType()))
+        index(r, access(v));
+  }
+
+  void addLinalgReader(unsigned position, linalg::LinalgOp op, int64_t dp) {
+    unsigned r = readers.size();
+    Reader reader{position};
+    reader.isLinalg = true;
+    reader.becomesTasks = becomesLinalgTasks(op);
+    reader.parallelDim = dp;
+    llvm::SetVector<Value> captured;
+    getUsedValuesDefinedAbove(op->getRegion(0), captured);
+    for (Value v : captured) {
+      if (!isa<BaseMemRefType>(v.getType()))
+        continue;
+      const Access &a = access(v);
+      reader.body.unknown |= a.unknown;
+      llvm::append_range(reader.body.bases, a.bases);
+    }
+    for (OpOperand &opd : op->getOpOperands())
+      if (isa<BaseMemRefType>(opd.get().getType()))
+        reader.operands.push_back(
+            {opd.get(), getOperandSliceDim(op, opd, dp), access(opd.get())});
+    index(r, reader.body);
+    for (const LinalgOperand &opd : reader.operands)
+      index(r, opd.access);
+    readers.push_back(std::move(reader));
+  }
+
+  void visit(Operation *op, int64_t outerLoop) {
+    unsigned position = subtreeEnd.size();
+    subtreeEnd.push_back(position);
+    bool descend = true;
 
     if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op)) {
-      if (!isPureInitLinalgOp(linalgOp)) {
-        int64_t dp = chooseParallelDim(linalgOp);
-        // A partitioned consumer whose body captures the buffer reads all of
-        // it.
-        if (dp >= 0) {
-          llvm::SetVector<Value> captured;
-          getUsedValuesDefinedAbove(linalgOp->getRegion(0), captured);
-          if (touchesOut(captured.getArrayRef())) {
-            need = true;
-            return WalkResult::interrupt();
+      int64_t dp = chooseParallelDim(linalgOp);
+      producers[op] = {position, dp, outerLoop};
+      // Pure initializers read nothing.
+      if (!isPureInitLinalgOp(linalgOp))
+        addLinalgReader(position, linalgOp, dp);
+      descend = false;
+    } else if (isa<dhir::TaskOp>(op)) {
+      // Neither a task's operands nor its body have a memory effect interface.
+      // Its nested ops are still visited, for producers inside it.
+      addReader(position, memrefsUsedBy(op));
+    } else if (!isa<ViewLikeOpInterface>(op) &&
+               !op->hasTrait<OpTrait::IsTerminator>()) {
+      if (op->getNumRegions() > 0)
+        addReader(position, llvm::to_vector(op->getOperands()));
+      if (auto effects = getEffectsRecursively(op)) {
+        if (op->getNumRegions() == 0)
+          for (const MemoryEffects::EffectInstance &inst : *effects) {
+            if (!isa<MemoryEffects::Read>(inst.getEffect()))
+              continue;
+            if (Value val = inst.getValue())
+              addReader(position, val);
+            else
+              addReader(position, llvm::to_vector(op->getOperands()));
           }
-        }
-        for (OpOperand &opd : linalgOp->getOpOperands()) {
-          if (dp < 0 || !mayAliasAnyOf(opd.get(), outBases))
-            continue;
-          if (!producerPartitioned || opd.get() != out ||
-              getOperandSliceDim(linalgOp, opd, dp) != 0) {
-            need = true;
-            return WalkResult::interrupt();
-          }
-        }
-      }
-      return WalkResult::skip();
-    }
-
-    // A task reads its operands and what its body uses: neither has a memory
-    // effect interface.
-    if (isa<dhir::TaskOp>(op)) {
-      if (touchesOut(memrefsUsedBy(op))) {
-        need = true;
-        return WalkResult::interrupt();
-      }
-      return WalkResult::skip();
-    }
-
-    if (isa<ViewLikeOpInterface>(op) || op->hasTrait<OpTrait::IsTerminator>())
-      return WalkResult::advance();
-
-    if (op->getNumRegions() > 0 && touchesOut(op->getOperands())) {
-      need = true;
-      return WalkResult::interrupt();
-    }
-
-    // Unknown effects (e.g. a loop that calls a function): any buffer used in
-    // it may be read.
-    auto effectsOpt = getEffectsRecursively(op);
-    if (!effectsOpt) {
-      if (touchesOut(memrefsUsedBy(op))) {
-        need = true;
-        return WalkResult::interrupt();
-      }
-      return WalkResult::skip();
-    }
-
-    if (op->getNumRegions() > 0)
-      return WalkResult::advance();
-
-    for (const auto &inst : *effectsOpt) {
-      if (!isa<MemoryEffects::Read>(inst.getEffect()))
-        continue;
-      Value val = inst.getValue();
-      if ((val && mayAliasAnyOf(val, outBases)) ||
-          (!val && touchesOut(op->getOperands()))) {
-        need = true;
-        return WalkResult::interrupt();
+      } else {
+        // Unknown effects (e.g. a loop that calls a function): any buffer used
+        // in it may be read. Its nested ops are still visited, for producers
+        // inside it.
+        addReader(position, memrefsUsedBy(op));
       }
     }
-    return WalkResult::advance();
-  });
-  return need;
+
+    if (descend) {
+      int64_t loop = outerLoop < 0 && isa<LoopLikeOpInterface>(op)
+                         ? static_cast<int64_t>(position)
+                         : outerLoop;
+      for (Region &region : op->getRegions())
+        for (Block &block : region)
+          for (Operation &nested : block)
+            visit(&nested, loop);
+    }
+    subtreeEnd[position] = subtreeEnd.size() - 1;
+  }
+};
+
+// For a single query; linalg-to-dhir builds one LinalgBroadcastAnalysis per
+// function instead.
+inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
+  Operation *scope = linalgBroadcastScope(producer);
+  if (!scope)
+    return false;
+  return LinalgBroadcastAnalysis(scope).outputNeedsBroadcast(producer, out);
 }
 
 // True if nothing reads `out` after `producer` writes it, so the rows each
