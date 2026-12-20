@@ -10,6 +10,8 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 
+#include <cstdlib>
+
 namespace mlir {
 namespace dhir {
 
@@ -84,6 +86,32 @@ struct AttachGpuTargetPass
   }
 };
 
+/// Says where gpu-module-to-binary looks for libdevice and how to change
+/// that, for the error when it is not there. NVVM::getCUDAToolkitPath reads
+/// the first of CUDA_ROOT, CUDA_HOME and CUDA_PATH that is set, even if it is
+/// empty, else uses the LLVM build's default.
+static std::string describeToolkitChoice(StringRef libdevice) {
+  for (const char *name : {"CUDA_ROOT", "CUDA_HOME", "CUDA_PATH"}) {
+    const char *value = std::getenv(name);
+    if (!value)
+      continue;
+    if (*value == '\0')
+      return (Twine(name) + " is set and empty, which makes " +
+              "gpu-module-to-binary look for " + libdevice +
+              " in the working directory, and there is none: unset " + name +
+              " or set it to a CUDA toolkit")
+          .str();
+    return (Twine("there is no ") + libdevice + " in the CUDA toolkit " + name +
+            " names (CUDA_ROOT, CUDA_HOME and CUDA_PATH are read in " +
+            "that order): set " + name + " to a CUDA toolkit")
+        .str();
+  }
+  return (Twine("there is no ") + libdevice +
+          " in the LLVM build's default CUDA toolkit: set CUDA_HOME to a CUDA "
+          "toolkit")
+      .str();
+}
+
 struct CheckLibdevicePass : impl::CheckLibdevicePassBase<CheckLibdevicePass> {
   void runOnOperation() override {
     std::string libdevice;
@@ -109,8 +137,7 @@ struct CheckLibdevicePass : impl::CheckLibdevicePassBase<CheckLibdevicePass> {
       diag << "the GPU kernels in '" << gpuModule.getName()
            << "' call libdevice math functions (";
       llvm::interleaveComma(calls, diag);
-      diag << "), but there is no " << libdevice
-           << ": set CUDA_HOME to a CUDA toolkit";
+      diag << "), but " << describeToolkitChoice(libdevice);
       signalPassFailure();
     });
   }
