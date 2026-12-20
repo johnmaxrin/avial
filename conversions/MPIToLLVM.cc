@@ -618,6 +618,34 @@ static Value createPtrConstant(Location loc,
       loc, LLVM::LLVMPointerType::get(rewriter.getContext()), i);
 }
 
+/// A stack slot for the value an MPI call writes through a pointer, such as
+/// MPI_Comm_rank's rank.
+struct OutParam {
+  /// The stack pointer before the slot was allocated.
+  Value savedStack;
+  /// The slot.
+  Value ptr;
+};
+
+/// Allocates an OutParam of `type` where the MPI op is. Release it with
+/// releaseOutParam once its value is loaded: an alloca outside the entry block
+/// is freed only when the function returns, so in a loop body each iteration
+/// would take more stack.
+static OutParam
+allocateOutParam(Location loc, ConversionPatternRewriter &rewriter, Type type) {
+  Type ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
+  Value savedStack = rewriter.create<LLVM::StackSaveOp>(loc, ptrType);
+  Value one = rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI32Type(), 1);
+  Value ptr = rewriter.create<LLVM::AllocaOp>(loc, ptrType, type, one);
+  return {savedStack, ptr};
+}
+
+/// Frees an OutParam's slot.
+static void releaseOutParam(Location loc, ConversionPatternRewriter &rewriter,
+                            const OutParam &outParam) {
+  rewriter.create<LLVM::StackRestoreOp>(loc, outParam.savedStack);
+}
+
 //===----------------------------------------------------------------------===//
 // InitOpLowering
 //===----------------------------------------------------------------------===//
@@ -671,14 +699,13 @@ struct CommSizeOpLowering : public MPIOpLowering<mpi::CommSizeOp> {
         moduleOp, loc, rewriter, "MPI_Comm_size", rankFuncType);
 
     // replace with function call
-    auto one = rewriter.create<LLVM::ConstantOp>(loc, i32, 1);
-    auto sizeptr = rewriter.create<LLVM::AllocaOp>(loc, ptrType, i32, one);
-    auto callOp = rewriter.create<LLVM::CallOp>(
-        loc, initDecl, ValueRange{comm, sizeptr.getRes()});
+    OutParam size = allocateOutParam(loc, rewriter, i32);
+    auto callOp = rewriter.create<LLVM::CallOp>(loc, initDecl,
+                                                ValueRange{comm, size.ptr});
 
-    // load the rank into a register
-    auto loadedRank =
-        rewriter.create<LLVM::LoadOp>(loc, i32, sizeptr.getResult());
+    // load the size into a register
+    auto loadedRank = rewriter.create<LLVM::LoadOp>(loc, i32, size.ptr);
+    releaseOutParam(loc, rewriter, size);
 
     // if retval is checked, replace uses of retval with the results from the
     // call op
@@ -751,9 +778,7 @@ struct CommSplitOpLowering : public MPIOpLowering<mpi::CommSplitOp> {
 
     // get communicator
     Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
-    auto one = rewriter.create<LLVM::ConstantOp>(loc, i32, 1);
-    auto outPtr =
-        rewriter.create<LLVM::AllocaOp>(loc, ptrType, comm.getType(), one);
+    OutParam newComm = allocateOutParam(loc, rewriter, comm.getType());
 
     // int MPI_Comm_split(MPI_Comm comm, int color, int key, MPI_Comm * newcomm)
     auto funcType =
@@ -764,13 +789,12 @@ struct CommSplitOpLowering : public MPIOpLowering<mpi::CommSplitOp> {
 
     auto callOp = rewriter.create<LLVM::CallOp>(
         loc, funcDecl,
-        ValueRange{comm, adaptor.getColor(), adaptor.getKey(),
-                   outPtr.getRes()});
+        ValueRange{comm, adaptor.getColor(), adaptor.getKey(), newComm.ptr});
 
     // load the communicator, of the native type (a pointer for Open MPI), into
     // a register
-    Value res =
-        rewriter.create<LLVM::LoadOp>(loc, comm.getType(), outPtr.getResult());
+    Value res = rewriter.create<LLVM::LoadOp>(loc, comm.getType(), newComm.ptr);
+    releaseOutParam(loc, rewriter, newComm);
     res = mpiTraits->uncastComm(loc, rewriter, res);
 
     // if retval is checked, replace uses of retval with the results from the
@@ -842,14 +866,13 @@ struct CommRankOpLowering : public MPIOpLowering<mpi::CommRankOp> {
         moduleOp, loc, rewriter, "MPI_Comm_rank", rankFuncType);
 
     // replace with function call
-    auto one = rewriter.create<LLVM::ConstantOp>(loc, i32, 1);
-    auto rankptr = rewriter.create<LLVM::AllocaOp>(loc, ptrType, i32, one);
-    auto callOp = rewriter.create<LLVM::CallOp>(
-        loc, initDecl, ValueRange{comm, rankptr.getRes()});
+    OutParam rank = allocateOutParam(loc, rewriter, i32);
+    auto callOp = rewriter.create<LLVM::CallOp>(loc, initDecl,
+                                                ValueRange{comm, rank.ptr});
 
     // load the rank into a register
-    auto loadedRank =
-        rewriter.create<LLVM::LoadOp>(loc, i32, rankptr.getResult());
+    auto loadedRank = rewriter.create<LLVM::LoadOp>(loc, i32, rank.ptr);
+    releaseOutParam(loc, rewriter, rank);
 
     // if retval is checked, replace uses of retval with the results from the
     // call op
