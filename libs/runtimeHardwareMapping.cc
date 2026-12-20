@@ -5,6 +5,7 @@
 #include <hwloc.h>
 #include <sys/utsname.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -18,17 +19,55 @@ struct DiscoveredNode {
   int gpuCount;
 };
 
+// The number of devices CUDA_VISIBLE_DEVICES (`visible`) makes visible out of
+// `devices`. As the CUDA runtime does, entries count up to the first invalid
+// one: an entry is valid if, with surrounding blanks removed, it is an index
+// below `devices` or a GPU-/MIG- UUID (which cannot be checked here), and it
+// is not a repeat of an earlier entry. So an empty value, "-1", "NoDevFiles"
+// (SLURM's placeholder) or an index past the host's GPUs hide every GPU, and
+// "0,,1" shows only GPU 0.
+static int countVisibleDevices(const char *visible, int devices) {
+  std::vector<std::string> seen;
+  for (const char *p = visible;; p++) {
+    const char *end = strchr(p, ',');
+    if (!end)
+      end = p + strlen(p);
+    const char *first = p, *last = end;
+    while (first < last && isspace((unsigned char)*first))
+      first++;
+    while (last > first && isspace((unsigned char)last[-1]))
+      last--;
+    std::string entry(first, last);
+    bool valid = false;
+    if (!entry.empty() &&
+        entry.find_first_not_of("0123456789") == std::string::npos) {
+      // An index, in canonical form so that "01" repeats "1".
+      size_t digits = entry.find_first_not_of('0');
+      entry = digits == std::string::npos ? "0" : entry.substr(digits);
+      valid = entry.size() <= 9 && atoi(entry.c_str()) < devices;
+    } else if (entry.size() > 4 && (entry.compare(0, 4, "GPU-") == 0 ||
+                                    entry.compare(0, 4, "MIG-") == 0)) {
+      valid = true;
+    }
+    for (const std::string &earlier : seen)
+      valid = valid && earlier != entry;
+    if (!valid)
+      break;
+    seen.push_back(entry);
+    if (*end == '\0')
+      break;
+    p = end;
+  }
+  return (int)seen.size();
+}
+
 // The GPUs this process may use, out of the `hostGpus` hwloc found.
 //
 // DHIR_FAKE_GPU_COUNT, a testing override, replaces hwloc's count, so that a
 // configuration with GPU nodes can run on a host without NVIDIA hardware (under
 // the mock GPU runtime of tests/tools/mock_gpu). CUDA_VISIBLE_DEVICES, when
-// set, limits the count to its number of comma-separated entries (empty means
-// none), as the CUDA runtime does, so that `CUDA_VISIBLE_DEVICES=` makes a rank
-// on a GPU host match a CPU node. Entries are counted, not checked against the
-// devices, except that counting stops at a negative index: the CUDA runtime
-// ignores an invalid entry and every one after it, and
-// `CUDA_VISIBLE_DEVICES=-1` is the usual way to hide all GPUs.
+// set, limits the count to the devices it makes visible (countVisibleDevices),
+// so that `CUDA_VISIBLE_DEVICES=` makes a rank on a GPU host match a CPU node.
 static int visibleGpuCount(int hostGpus) {
   int count = hostGpus;
   if (const char *fake = getenv("DHIR_FAKE_GPU_COUNT")) {
@@ -45,15 +84,7 @@ static int visibleGpuCount(int hostGpus) {
     count = (int)n;
   }
   if (const char *visible = getenv("CUDA_VISIBLE_DEVICES")) {
-    int entries = 0;
-    for (const char *p = visible; *p;) {
-      const char *comma = strchr(p, ',');
-      size_t len = comma ? (size_t)(comma - p) : strlen(p);
-      if (*p == '-')
-        break;
-      entries += len > 0;
-      p += len + (comma ? 1 : 0);
-    }
+    int entries = countVisibleDevices(visible, count);
     if (entries < count)
       count = entries;
   }

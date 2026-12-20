@@ -1,7 +1,8 @@
 // The runtime's GPU count, which buildRankNodeMaps matches against each node's
 // gpu_count: DHIR_FAKE_GPU_COUNT replaces what hwloc finds, and
-// CUDA_VISIBLE_DEVICES, when set, limits it to its number of entries (empty
-// means none; counting stops at a negative one). Each rank sets its own
+// CUDA_VISIBLE_DEVICES, when set, limits it to the devices it makes visible
+// (empty means none; counting stops at an invalid entry, see
+// runtime_visible_devices_driver.c). Each rank sets its own
 // variables before a topology is first seen, as
 // `mpirun -x CUDA_VISIBLE_DEVICES=0 ... : -x CUDA_VISIBLE_DEVICES=` would. Run
 // with 2 ranks.
@@ -72,7 +73,8 @@ int main(int argc, char **argv) {
   bad += check(rank, "gpu+cpu", 1, 0, 1.0f, inOrder);
   bad += check(rank, "cpu+gpu", 0, 1, 2.0f, swapped);
 
-  // Entries are counted, whatever the ids, but never above the host's GPUs.
+  // Valid entries are counted (a UUID cannot be checked, so it counts), but
+  // never above the host's GPUs.
   env("DHIR_FAKE_GPU_COUNT", "2");
   env("CUDA_VISIBLE_DEVICES", rank == 0 ? "1,0" : "GPU-1234abcd");
   bad += check(rank, "two and one entries", 2, 1, 3.0f, inOrder);
