@@ -1,0 +1,10 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: harness (profiler)
+# The profiler counts the bytes an MPI_Recv received, not the size of its
+# buffer: 10 and 5 doubles sent, received into buffers of 1000, are 80 + 40
+# bytes on both sides (they were 16000 received). A status the caller passes
+# still gets the count. matmul_odd is only linked; the driver calls MPI itself.
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/profile_recv_bytes_driver.c --np 2 --config %configs/system_config_2_cpu.json --profile | FileCheck %s
+# CHECK: DHIR_PROF,rank=0,{{.*}},MPI_Send=0/{{[0-9.]+}}/0/0,MPI_Recv=2/{{[0-9.]+}}/0/120,
+# CHECK-NEXT: DHIR_PROF,rank=1,{{.*}},MPI_Send=2/{{[0-9.]+}}/120/0,MPI_Recv=0/{{[0-9.]+}}/0/0,
+# CHECK: PASS
