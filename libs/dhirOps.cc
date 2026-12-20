@@ -1,5 +1,6 @@
 #include "includes/dhirOps.h"
 
+#include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OpImplementation.h"
 
@@ -70,6 +71,61 @@ void mlir::dhir::ScheduleOp::build(
     builder.setInsertionPointToStart(block);
     bodyBuilder(builder, state.location, block->getArguments());
   }
+}
+
+LogicalResult mlir::dhir::TaskOp::verify() {
+  if (!isa<TargetDeviceSpecAttr>(getTarget()))
+    return emitOpError() << "needs a #dlti.target_device_spec 'target', not "
+                         << getTarget();
+
+  ArrayRef<int64_t> outRanges = getOutRanges();
+  if (outRanges.size() != 2 || outRanges[0] < 0 ||
+      outRanges[0] > outRanges[1]) {
+    InFlightDiagnostic diag = emitOpError()
+                              << "needs 'outRanges' = [start, end] with 0 <= "
+                                 "start <= end, not [";
+    llvm::interleaveComma(outRanges, diag);
+    return diag << "]";
+  }
+
+  for (Value output : getOutputs())
+    if (!isa<MemRefType>(output.getType()))
+      return emitOpError() << "has an output of type " << output.getType()
+                           << ", which is not a memref";
+  for (Value buffer : getActualBuffer())
+    if (!isa<MemRefType>(buffer.getType()))
+      return emitOpError() << "has an 'actualBuffer' of type "
+                           << buffer.getType() << ", which is not a memref";
+
+  Block &body = getBody().front();
+  if (body.getNumArguments() != 0) {
+    auto operands =
+        llvm::to_vector(llvm::concat<Value>(getInputs(), getOutputs()));
+    if (body.getNumArguments() != operands.size())
+      return emitOpError() << "has " << body.getNumArguments()
+                           << " body arguments; expected none or one per "
+                              "input and output ("
+                           << operands.size() << ")";
+    for (auto [index, arg, operand] :
+         llvm::enumerate(body.getArguments(), operands))
+      if (arg.getType() != operand.getType())
+        return emitOpError()
+               << "body argument " << index << " has type " << arg.getType()
+               << " but the input or output it stands for has type "
+               << operand.getType();
+  }
+
+  // Read with IntegerAttr::getInt by the passes, which needs a signless
+  // integer (a 1-bit one would read as negative).
+  if (Attribute repId = (*this)->getAttr("repId")) {
+    auto value = dyn_cast<IntegerAttr>(repId);
+    if (!value || !(value.getType().isIndex() ||
+                    (value.getType().isSignlessInteger() &&
+                     value.getType().getIntOrFloatBitWidth() > 1)))
+      return emitOpError() << "needs a signless integer or index 'repId', not "
+                           << repId;
+  }
+  return success();
 }
 
 LogicalResult mlir::dhir::ScheduleOp::verify() {

@@ -64,7 +64,7 @@ func.func @reduction(%m: memref<4xf32>, %out: memref<f32>) {
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
   %zero = arith.constant 0.0 : f32
-  %t = "dhir.task"(%m, %out) <{inpRanges = array<i64: 0, 4>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64>, target = #gpu_node}> ({
+  %t = "dhir.task"(%m, %out) <{inpRanges = array<i64: 0, 4>, operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 0>, target = #gpu_node}> ({
   ^bb0(%a: memref<4xf32>, %o: memref<f32>):
     // expected-error @below {{the outermost parallel loop of a GPU task has 1 reduction(s), which dhir-map-gpu-tasks cannot tile}}
     %sum = scf.parallel (%i) = (%c0) to (%c4) step (%c1) init (%zero) -> f32 {
