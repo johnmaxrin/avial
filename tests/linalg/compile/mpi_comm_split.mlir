@@ -10,6 +10,7 @@
 // OMPI: %[[OUT:.*]] = llvm.alloca %{{.*}} x !llvm.ptr
 // OMPI: llvm.call @MPI_Comm_split(%{{.*}}, %{{.*}}, %{{.*}}, %[[OUT]]) : (!llvm.ptr, i32, i32, !llvm.ptr) -> i32
 // OMPI-NEXT: %[[NEW:.*]] = llvm.load %[[OUT]] : !llvm.ptr -> !llvm.ptr
+// OMPI-NEXT: llvm.intr.stackrestore
 // OMPI-NEXT: %[[I64:.*]] = llvm.ptrtoint %[[NEW]] : !llvm.ptr to i64
 // OMPI-NEXT: %[[COMM:.*]] = llvm.inttoptr %[[I64]] : i64 to !llvm.ptr
 // OMPI: llvm.call @MPI_Comm_rank(%[[COMM]],
@@ -17,6 +18,7 @@
 // MPICH: %[[OUT:.*]] = llvm.alloca %{{.*}} x i32
 // MPICH: llvm.call @MPI_Comm_split(%{{.*}}, %{{.*}}, %{{.*}}, %[[OUT]]) : (i32, i32, i32, !llvm.ptr) -> i32
 // MPICH-NEXT: %[[NEW:.*]] = llvm.load %[[OUT]] : !llvm.ptr -> i32
+// MPICH-NEXT: llvm.intr.stackrestore
 // MPICH-NEXT: %[[I64:.*]] = llvm.sext %[[NEW]] : i32 to i64
 // MPICH-NEXT: %[[COMM:.*]] = llvm.trunc %[[I64]] : i64 to i32
 // MPICH: llvm.call @MPI_Comm_rank(%[[COMM]],
