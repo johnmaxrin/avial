@@ -1,0 +1,14 @@
+// REQUIRES: tier0
+// DHIR-CATEGORY: compile-time (linalg-to-dhir and the dependency graph must stay linear in the number of ops;
+// AN-17, AN-25)
+// A chain of 1,000 linalg.add, 4,000 tasks on 4 nodes, through linalg-to-dhir and dhir-to-mpi. When the broadcast
+// analysis walked the function per output and the dependency graph compared every pair of tasks, this took 16-19 s
+// on a 4-core machine (66 s for 2,000 ops); it now takes under 2 s. The timeout leaves room for slow machines.
+// RUN: %python %S/../../tools/gen_linalg_chain.py 1000 > %t.mlir
+// RUN: timeout 10 %dhir_opt %t.mlir %config_4_cpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi --debug-depgraph \
+// RUN:   -o %t.out 2> %t.log
+// RUN: FileCheck %s --input-file %t.log
+
+// Each op reads the previous one's output: one level per op.
+// CHECK: Collected 4000 tasks
+// CHECK: Scheduling complete: 1000 levels
