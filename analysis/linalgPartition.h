@@ -148,7 +148,7 @@ inline SmallVector<Value> memrefsUsedBy(Operation *op) {
   return memrefs;
 }
 
-// The op whose body linalgOutputNeedsBroadcast searches for the readers of an
+// The op whose body LinalgBroadcastAnalysis searches for the readers of an
 // output: the producer's function, else its parent.
 inline Operation *linalgBroadcastScope(Operation *producer) {
   if (auto func = producer->getParentOfType<func::FuncOp>())
@@ -368,7 +368,9 @@ private:
 };
 
 // For a single query; linalg-to-dhir builds one LinalgBroadcastAnalysis per
-// function instead.
+// function instead. Its only caller is doesOutputNeedBroadcast
+// (broadcastAnalysis.h), for a linalg producer, but lower-replicate calls that
+// only with a dhir.replicate, so nothing reaches it today.
 inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
   Operation *scope = linalgBroadcastScope(producer);
   if (!scope)
