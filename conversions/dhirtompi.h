@@ -7,7 +7,6 @@
 #include "includes/dhirDialect.h"
 #include "includes/dhirTypes.h"
 #include "includes/utils.h"
-#include "conversions/topology.h"
 #include "conversions/wrapAsserts.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 
@@ -302,25 +301,6 @@ struct LowerMPIDialectToLLVMPass
     : public impl::LowerMPIDialectToLLVMPassBase<LowerMPIDialectToLLVMPass> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
-
-    // MPI handle constants differ between implementations; say when we fall
-    // back to MPICH. At the module's location: Operation::emitWarning would
-    // print the whole module.
-    bool hasMpiOps =
-        module
-            .walk([](Operation *o) {
-              return isa_and_nonnull<mpi::MPIDialect>(o->getDialect())
-                         ? WalkResult::interrupt()
-                         : WalkResult::advance();
-            })
-            .wasInterrupted();
-    if (hasMpiOps &&
-        failed(dlti::query(module, {kMpiImplementationKey}, false)))
-      mlir::emitWarning(module.getLoc())
-          << "no \"" << kMpiImplementationKey
-          << "\" in DLTI, defaulting to MPICH (set mpi-impl on "
-             "dhir-attach-topology, or pass --mpi-impl with the original "
-             "interface)";
 
     // Step 1: Set up conversion target
     MLIRContext *context = &getContext();
