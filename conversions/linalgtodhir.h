@@ -70,8 +70,9 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
   }
   bases.append(bodyWrites);
 
-  // Must run before any IR changes: it inspects the later, still-unconverted
-  // linalg ops.
+  // Must run before this op is changed: it inspects the later, still
+  // unconverted linalg ops, and the earlier ones of its loop, which are tasks
+  // by now.
   bool needBroadcast = false;
   for (Value out : bases)
     if (doesOutputNeedBroadcast(raw, out))
