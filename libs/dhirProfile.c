@@ -2,8 +2,8 @@
 //
 // Each wrapper calls the PMPI_ entry point, adds the call's time to its
 // function's counter and the bytes it moves on this rank:
-// - point to point: count x type size (MPI_Recv: the count requested, since the
-//   generated code passes MPI_STATUS_IGNORE);
+// - point to point: count x type size (MPI_Recv: the count received, which
+//   can be less than the count requested);
 // - collectives: the bytes of this rank's send buffer (none for MPI_IN_PLACE)
 //   and of its receive buffer (MPI_Gather: at the root only; MPI_Bcast: sent at
 //   the root, received elsewhere).
@@ -167,9 +167,19 @@ int MPI_Send(const void *buf, int count, MPI_Datatype datatype, int dest,
 
 int MPI_Recv(void *buf, int count, MPI_Datatype datatype, int source, int tag,
              MPI_Comm comm, MPI_Status *status) {
+  // The generated code passes MPI_STATUS_IGNORE: receive into a status of our
+  // own to learn the count received.
+  MPI_Status own;
+  if (status == MPI_STATUS_IGNORE)
+    status = &own;
   double t = PMPI_Wtime();
   int rc = PMPI_Recv(buf, count, datatype, source, tag, comm, status);
-  record(P_RECV, t, 0, bytes(count, datatype));
+  int received = count;
+  if (rc == MPI_SUCCESS &&
+      (PMPI_Get_count(status, datatype, &received) != MPI_SUCCESS ||
+       received == MPI_UNDEFINED))
+    received = count;
+  record(P_RECV, t, 0, bytes(received, datatype));
   return rc;
 }
 
