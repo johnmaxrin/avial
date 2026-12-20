@@ -1,7 +1,9 @@
 #pragma once
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -86,9 +88,11 @@ inline bool collectUnderlyingMemRefs(mlir::Value val,
 // The memrefs defined outside `body` that the ops in it may write, as `body`
 // names them (a view taken outside is not traced to its source), each once and
 // in a deterministic order. An op whose effects are unknown, such as a call,
-// may write every memref it takes; a write that cannot be traced may go to any
-// memref `body` uses. Effects on no particular value, such as cf.assert's, are
-// not writes to a buffer.
+// may write every memref it takes. A write that cannot be traced may go to any
+// memref `body` uses: one through a memref of unknown source, through a value
+// that is not a memref (an !llvm.ptr), by an op without effects that takes a
+// pointer, or one on no particular value (writes unknown memory), except
+// cf.assert's, which only keeps the assert in place.
 inline llvm::SetVector<mlir::Value> collectBodyWrites(mlir::Region &body) {
   llvm::SetVector<mlir::Value> captured, writes;
   mlir::getUsedValuesDefinedAbove(body, captured);
@@ -105,19 +109,32 @@ inline llvm::SetVector<mlir::Value> collectBodyWrites(mlir::Region &body) {
 
   body.walk([&](mlir::Operation *op) {
     llvm::SmallVector<mlir::Value> written;
+    bool writesUnknown = false;
     if (auto effects = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(op)) {
       llvm::SmallVector<mlir::MemoryEffects::EffectInstance> instances;
       effects.getEffects(instances);
-      for (const mlir::MemoryEffects::EffectInstance &effect : instances)
-        if (mlir::isa<mlir::MemoryEffects::Write>(effect.getEffect()) &&
-            effect.getValue())
-          written.push_back(effect.getValue());
+      for (const mlir::MemoryEffects::EffectInstance &effect : instances) {
+        if (!mlir::isa<mlir::MemoryEffects::Write>(effect.getEffect()))
+          continue;
+        mlir::Value value = effect.getValue();
+        if (value && mlir::isa<mlir::BaseMemRefType>(value.getType()))
+          written.push_back(value);
+        else if (value || !mlir::isa<mlir::cf::AssertOp>(op))
+          writesUnknown = true;
+      }
     } else if (!op->hasTrait<mlir::OpTrait::HasRecursiveMemoryEffects>()) {
-      llvm::append_range(written, op->getOperands());
+      for (mlir::Value operand : op->getOperands()) {
+        if (mlir::isa<mlir::BaseMemRefType>(operand.getType()))
+          written.push_back(operand);
+        else if (mlir::isa<mlir::LLVM::LLVMPointerType>(operand.getType()))
+          writesUnknown = true;
+      }
+    }
+    if (writesUnknown) {
+      writes.insert(captured.begin(), captured.end());
+      return;
     }
     for (mlir::Value value : written) {
-      if (!mlir::isa<mlir::BaseMemRefType>(value.getType()))
-        continue;
       llvm::SmallVector<mlir::Value> bases;
       if (!collectUnderlyingMemRefs(value, bases, &body)) {
         writes.insert(captured.begin(), captured.end());
