@@ -290,8 +290,6 @@ struct DependencyGraph {
   // The levels schedule() makes, each the indices into `tasks` of the tasks
   // that run in it, in program order.
   std::vector<std::vector<size_t>> levels;
-  // The same as pointers into `tasks`, until dhirtompi.h reads `levels`.
-  std::vector<std::vector<TaskOpInfo *>> levelVector;
 
   bool hasLoop = false; // Whether tasks are inside a loop
 
@@ -739,7 +737,6 @@ struct DependencyGraph {
           inDegree[&task - tasks.data()] -= llvm::count(task.deps, t);
       }
 
-      levelVector.push_back(tasksAt(currentLevel));
       levels.push_back(std::move(currentLevel));
       level++;
     }
