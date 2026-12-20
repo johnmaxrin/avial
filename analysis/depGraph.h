@@ -175,12 +175,15 @@ inline TargetType getTargetTypeFromAttr(mlir::Attribute attr) {
   return spec && deviceHasGpus(spec) ? TargetType::GPU : TargetType::CPU;
 }
 
-bool rangesOverlap(const std::vector<int64_t> &offset1,
-                   const std::vector<int64_t> &size1,
-                   const std::vector<int64_t> &offset2,
-                   const std::vector<int64_t> &size2) {
-  if (offset1.size() != offset2.size() || size1.size() != size2.size())
-    return false;
+// Whether two boxes, given by offsets and sizes per dim, overlap. Boxes whose
+// ranks differ cannot be compared, so they may overlap.
+inline bool rangesOverlap(llvm::ArrayRef<int64_t> offset1,
+                          llvm::ArrayRef<int64_t> size1,
+                          llvm::ArrayRef<int64_t> offset2,
+                          llvm::ArrayRef<int64_t> size2) {
+  if (offset1.size() != size1.size() || offset2.size() != size2.size() ||
+      offset1.size() != offset2.size())
+    return true;
 
   for (size_t dim = 0; dim < offset1.size(); ++dim) {
     int64_t start1 = offset1[dim];
@@ -201,8 +204,8 @@ bool rangesOverlap(const std::vector<int64_t> &offset1,
 struct MemRefAccess {
   llvm::SmallVector<mlir::Value> bases;
   bool unknownBase = false; // May alias any buffer
-  std::vector<int64_t> offsets;
-  std::vector<int64_t> sizes;
+  llvm::SmallVector<int64_t> offsets;
+  llvm::SmallVector<int64_t> sizes;
   bool isSubview = false;
 };
 
@@ -224,10 +227,8 @@ inline MemRefAccess getMemRefAccess(mlir::Value val) {
                     [](int64_t s) { return s == 1; });
   if (sourceIsBase && !hasDynamicOrStrided) {
     access.isSubview = true;
-    for (auto offset : subviewOp.getStaticOffsets())
-      access.offsets.push_back(offset);
-    for (auto size : subviewOp.getStaticSizes())
-      access.sizes.push_back(size);
+    llvm::append_range(access.offsets, subviewOp.getStaticOffsets());
+    llvm::append_range(access.sizes, subviewOp.getStaticSizes());
   }
   return access;
 }
