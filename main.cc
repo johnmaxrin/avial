@@ -171,26 +171,46 @@ void buildDhirLowerToLLVMPipeline(OpPassManager &pm,
   pm.addPass(dhir::createStripMPIImplementationPass());
 }
 
-/// dhir-bufferize's last step: runs buffer-deallocation-pipeline, which frees
-/// every buffer the module allocates after its last use, once it has checked
-/// that the module's buffers can all be given an owner.
+/// dhir-bufferize's last step: frees every buffer the module allocates after
+/// its last use, once it has checked that the module's buffers can all be given
+/// an owner. It is buffer-deallocation-pipeline, run function by function: a
+/// function that frees buffers itself (memref.dealloc, which the pipeline
+/// rejects) is left to do so, and the module's other functions are still
+/// processed.
 struct DeallocateBuffersPass
     : public PassWrapper<DeallocateBuffersPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(DeallocateBuffersPass)
 
-  DeallocateBuffersPass() : deallocPipeline(ModuleOp::getOperationName()) {
-    bufferization::buildBufferDeallocationPipeline(deallocPipeline);
+  // The passes of bufferization::buildBufferDeallocationPipeline before and
+  // after its ownership-based-buffer-deallocation, which runOnOperation runs
+  // on each function that has no memref.dealloc.
+  DeallocateBuffersPass()
+      : prepare(ModuleOp::getOperationName()),
+        finish(ModuleOp::getOperationName()) {
+    memref::ExpandReallocPassOptions expandReallocOptions;
+    expandReallocOptions.emitDeallocs = false;
+    prepare.addPass(memref::createExpandReallocPass(expandReallocOptions));
+    prepare.addPass(createCanonicalizerPass());
+    finish.addPass(createCanonicalizerPass());
+    finish.addPass(bufferization::createBufferDeallocationSimplificationPass());
+    finish.addPass(bufferization::createLowerDeallocationsPass());
+    finish.addPass(createCSEPass());
+    finish.addPass(createCanonicalizerPass());
   }
   DeallocateBuffersPass(const DeallocateBuffersPass &other)
-      : PassWrapper(other), deallocPipeline(other.deallocPipeline) {}
+      : PassWrapper(other), prepare(other.prepare), finish(other.finish) {}
 
   StringRef getArgument() const override { return "dhir-deallocate-buffers"; }
   StringRef getDescription() const override {
     return "Free every buffer the module allocates (buffer-deallocation-"
-           "pipeline), rejecting buffers whose owner is unknown";
+           "pipeline, per function), rejecting buffers whose owner is unknown";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
-    deallocPipeline.getDependentDialects(registry);
+    prepare.getDependentDialects(registry);
+    finish.getDependentDialects(registry);
+    // Those of ownership-based-buffer-deallocation.
+    registry.insert<bufferization::BufferizationDialect, arith::ArithDialect,
+                    memref::MemRefDialect, scf::SCFDialect>();
   }
 
   void runOnOperation() override {
@@ -214,25 +234,40 @@ struct DeallocateBuffersPass
     if (external.wasInterrupted())
       return signalPassFailure();
 
-    // buffer-deallocation-pipeline rejects memref.dealloc, so input that
-    // already frees its buffers is left to do so.
-    memref::DeallocOp existing;
-    module.walk([&](memref::DeallocOp dealloc) {
-      existing = dealloc;
-      return WalkResult::interrupt();
-    });
-    if (existing) {
-      existing.emitWarning(
-          "the input frees its own buffers; dhir-bufferize leaves "
-          "deallocation to it");
-      return;
-    }
+    if (failed(runPipeline(prepare, module)))
+      return signalPassFailure();
 
-    if (failed(runPipeline(deallocPipeline, module)))
+    // ownership-based-buffer-deallocation rejects memref.dealloc, so a
+    // function that already frees buffers is left to free its own.
+    SymbolTableCollection symbolTables;
+    WalkResult failedFunc = module.walk([&](func::FuncOp func) {
+      if (func.isExternal())
+        return WalkResult::advance();
+      memref::DeallocOp existing;
+      func.walk([&](memref::DeallocOp dealloc) {
+        existing = dealloc;
+        return WalkResult::interrupt();
+      });
+      if (existing) {
+        existing.emitWarning()
+            << "'" << func.getName()
+            << "' frees its own buffers; dhir-bufferize leaves deallocation in "
+               "it to the function";
+        return WalkResult::advance();
+      }
+      if (failed(bufferization::deallocateBuffersOwnershipBased(
+              func, bufferization::DeallocationOptions(), symbolTables)))
+        return WalkResult::interrupt();
+      return WalkResult::advance();
+    });
+    if (failedFunc.wasInterrupted())
+      return signalPassFailure();
+
+    if (failed(runPipeline(finish, module)))
       signalPassFailure();
   }
 
-  OpPassManager deallocPipeline;
+  OpPassManager prepare, finish;
 };
 
 /// Bufferizes a tensor-level module for DHIR: function results become
