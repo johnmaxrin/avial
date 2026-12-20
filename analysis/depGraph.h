@@ -292,7 +292,6 @@ inline mlir::scf::ForOp findTaskLoop(mlir::dhir::ScheduleOp schedule) {
 
 struct DependencyGraph {
   std::vector<TaskOpInfo> tasks;
-  std::vector<mlir::memref::AllocaOp> allocs;
   // The levels schedule() makes, each the indices into `tasks` of the tasks
   // that run in it, in program order.
   std::vector<std::vector<size_t>> levels;
@@ -379,13 +378,6 @@ struct DependencyGraph {
     if (hasLoop)
       DHIR_DEPGRAPH_LOG(llvm::errs() << "Found tasks inside scf.for loop\n");
 
-    // Collect allocations
-    for (memref::AllocaOp alloc :
-         schedule.getBody().getOps<memref::AllocaOp>()) {
-      if (alloc->getParentOp() == schedule)
-        allocs.push_back(alloc);
-    }
-
     mlir::Block *schedBlock = &schedule.getBody().front();
     if (hasLoop) {
       // dhir-to-mpi emits every task inside the cloned task loop and hoists the
@@ -422,11 +414,6 @@ struct DependencyGraph {
             scheduleEpilogueStart = &o;
         }
       }
-      for (mlir::Value res : taskLoop.getResults())
-        if (!res.use_empty())
-          return taskLoop.emitOpError(
-              "results of the task loop are not supported");
-
       // Inside the loop, non-task ops are cloned ahead of all tasks, except
       // those after the last task from the first one with memory effects on,
       // which run after the tasks.
