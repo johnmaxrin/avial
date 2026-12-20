@@ -14,7 +14,7 @@
 // CHECK:         @assert_message_0("index must be larger or equal to 0\00")
 // CHECK:         llvm.func @__assertfail(
 
-// RUN: %dhir_opt %s %config_1_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm | FileCheck %s --check-prefix=PTX
+// RUN: %dhir_opt %s %config_1_gpu --mpi-impl=mpich --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm | FileCheck %s --check-prefix=PTX
 // PTX: gpu.binary @check_index_kernel {{.*}}__assertfail
 
 #id = affine_map<(d0, d1) -> (d0, d1)>

@@ -388,7 +388,8 @@ llvm::cl::opt<bool> taskParallelLoops(
 llvm::cl::opt<std::string>
     mpiImpl("mpi-impl",
             llvm::cl::desc("MPI implementation for lowering: openmpi or mpich "
-                           "(default: module DLTI value, else MPICH)"),
+                           "(default: the module's \"MPI:Implementation\" "
+                           "DLTI entry, which lowering MPI ops needs)"),
             llvm::cl::cat(legacyCategory));
 
 llvm::cl::opt<GpuBinaryFormat>
