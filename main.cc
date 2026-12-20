@@ -284,7 +284,27 @@ void buildDhirBufferizePipeline(OpPassManager &pm) {
   pm.addPass(std::make_unique<DeallocateBuffersPass>());
 }
 
+/// Warns about options of dhir-pipeline (or of the original interface, which
+/// sets only the ones its command line gives) that only a stage that is not
+/// selected reads, and which would otherwise be ignored silently.
+void warnAboutIgnoredOptions(const DhirPipelineOptions &options) {
+  auto warnUnless = [](bool stage, const llvm::cl::Option &option,
+                       bool hasValue, StringRef stageName) {
+    if (hasValue && !stage)
+      llvm::errs() << "warning: " << option.ArgStr << " has no effect without "
+                   << stageName << "\n";
+  };
+  warnUnless(options.linalgToDhir, options.taskParallelLoops,
+             options.taskParallelLoops.hasValue(), "linalg-to-dhir");
+  warnUnless(options.dhirToMpi, options.emitMpiInit,
+             options.emitMpiInit.hasValue(), "dhir-to-mpi");
+  warnUnless(options.lowerToLlvm, options.gpuBinaryFormat,
+             options.gpuBinaryFormat.hasValue(), "lower-to-llvm");
+}
+
 void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
+  warnAboutIgnoredOptions(options);
+
   if (options.affineToDhir) {
     pm.addPass(dhir::createConvertAffineToDhirPass());
     pm.addPass(createLowerAffinePass());
@@ -462,9 +482,15 @@ void buildLegacyPipeline(OpPassManager &pm, StringRef config) {
   options.lowerConverge = lowerConverge;
   options.dhirToMpi = dhirToMpi;
   options.lowerToLlvm = lowerToLlvm;
-  options.emitMpiInit = emitMpiInit;
-  options.taskParallelLoops = taskParallelLoops;
-  options.gpuBinaryFormat = gpuBinaryFormat;
+  // Only those the command line gives, so that buildDhirPipeline can warn
+  // about the ones whose stage is not selected. --skip-mpi-init asks for the
+  // default, which holds without --dhir-to-mpi too.
+  if (emitMpiInit)
+    options.emitMpiInit = true;
+  if (taskParallelLoops.getNumOccurrences())
+    options.taskParallelLoops = taskParallelLoops;
+  if (gpuBinaryFormat.getNumOccurrences())
+    options.gpuBinaryFormat = gpuBinaryFormat;
   buildDhirPipeline(pm, options);
 }
 
