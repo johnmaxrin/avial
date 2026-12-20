@@ -215,6 +215,11 @@ public:
   virtual Value castComm(const Location loc,
                          ConversionPatternRewriter &rewriter, Value comm) = 0;
 
+  /// The inverse of castComm: converts a communicator of the native type,
+  /// such as one MPI_Comm_split returned, to the i64 carrier.
+  virtual Value uncastComm(const Location loc,
+                           ConversionPatternRewriter &rewriter, Value comm) = 0;
+
   /// Get the MPI_STATUS_IGNORE value (typically a pointer type).
   virtual intptr_t getStatusIgnore() = 0;
 
@@ -278,6 +283,11 @@ public:
   Value castComm(const Location loc, ConversionPatternRewriter &rewriter,
                  Value comm) override {
     return rewriter.create<LLVM::TruncOp>(loc, rewriter.getI32Type(), comm);
+  }
+
+  Value uncastComm(const Location loc, ConversionPatternRewriter &rewriter,
+                   Value comm) override {
+    return rewriter.create<LLVM::SExtOp>(loc, rewriter.getI64Type(), comm);
   }
 
   intptr_t getStatusIgnore() override { return 1; }
@@ -406,6 +416,11 @@ public:
                  Value comm) override {
     return rewriter.create<LLVM::IntToPtrOp>(
         loc, LLVM::LLVMPointerType::get(rewriter.getContext()), comm);
+  }
+
+  Value uncastComm(const Location loc, ConversionPatternRewriter &rewriter,
+                   Value comm) override {
+    return rewriter.create<LLVM::PtrToIntOp>(loc, rewriter.getI64Type(), comm);
   }
 
   intptr_t getStatusIgnore() override { return 0; }
@@ -752,9 +767,11 @@ struct CommSplitOpLowering : public MPIOpLowering<mpi::CommSplitOp> {
         ValueRange{comm, adaptor.getColor(), adaptor.getKey(),
                    outPtr.getRes()});
 
-    // load the communicator into a register
-    Value res = rewriter.create<LLVM::LoadOp>(loc, i32, outPtr.getResult());
-    res = rewriter.create<LLVM::SExtOp>(loc, rewriter.getI64Type(), res);
+    // load the communicator, of the native type (a pointer for Open MPI), into
+    // a register
+    Value res =
+        rewriter.create<LLVM::LoadOp>(loc, comm.getType(), outPtr.getResult());
+    res = mpiTraits->uncastComm(loc, rewriter, res);
 
     // if retval is checked, replace uses of retval with the results from the
     // call op
