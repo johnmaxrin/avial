@@ -192,9 +192,18 @@ static void computeRankNodeMaps(const RuntimeTopology *topology,
   MPI_Comm_rank(MPI_COMM_WORLD, &worldRank);
   MPI_Comm_size(MPI_COMM_WORLD, &worldSize);
 
+  // Every rank sees the mismatch; rank 0 alone reports it and aborts, so the
+  // message is printed once and is not lost to another rank's abort.
   if (worldSize != topology->numNodes) {
-    printf("Number of ranks != number of nodes\n");
-    MPI_Abort(MPI_COMM_WORLD, -1);
+    if (worldRank == 0) {
+      fprintf(stderr,
+              "dhir: %d MPI ranks, but the cluster config has %d nodes: run "
+              "one rank per node\n",
+              worldSize, topology->numNodes);
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    MPI_Barrier(MPI_COMM_WORLD); // until rank 0's abort ends the job
+    MPI_Abort(MPI_COMM_WORLD, 1);
   }
 
   DiscoveredNode node;
@@ -229,7 +238,7 @@ static void computeRankNodeMaps(const RuntimeTopology *topology,
                 "the GPU count honours CUDA_VISIBLE_DEVICES and "
                 "DHIR_FAKE_GPU_COUNT\n",
                 r, info.cpuArch, info.gpuCount);
-        MPI_Abort(MPI_COMM_WORLD, -1);
+        MPI_Abort(MPI_COMM_WORLD, 1);
       }
     }
   }
