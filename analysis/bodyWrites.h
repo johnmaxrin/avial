@@ -3,9 +3,11 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -89,11 +91,14 @@ inline bool collectUnderlyingMemRefs(mlir::Value val,
 // names them (a view taken outside is not traced to its source), each once and
 // in a deterministic order. An op whose effects are unknown, such as a call,
 // may write every memref it takes. A write that cannot be traced may go to any
-// memref `body` uses: one through a memref of unknown source, through a value
-// that is not a memref (an !llvm.ptr), by an op without effects that takes a
-// pointer, or one on no particular value (writes unknown memory), except
-// cf.assert's, which only keeps the assert in place.
-inline llvm::SetVector<mlir::Value> collectBodyWrites(mlir::Region &body) {
+// memref `body` uses, and to memory `body` cannot name (then *writesUnknown is
+// set, e.g. a linalg op's own operands): one through a memref of unknown
+// source, through a value that is not a memref (an !llvm.ptr), by an op without
+// effects that takes a pointer, or one on no particular value (writes unknown
+// memory). cf.assert, vector.print and gpu.printf declare such a write only to
+// stay in place, and write no buffer.
+inline llvm::SetVector<mlir::Value>
+collectBodyWrites(mlir::Region &body, bool *writesUnknown = nullptr) {
   llvm::SetVector<mlir::Value> captured, writes;
   mlir::getUsedValuesDefinedAbove(body, captured);
   captured.remove_if([](mlir::Value v) {
@@ -104,8 +109,11 @@ inline llvm::SetVector<mlir::Value> collectBodyWrites(mlir::Region &body) {
     for (mlir::BlockArgument arg : body.front().getArguments())
       if (!arg.use_empty() && mlir::isa<mlir::BaseMemRefType>(arg.getType()))
         captured.insert(task->getOperand(arg.getArgNumber()));
-  if (captured.empty())
-    return writes;
+  bool anyUnknown = false;
+  auto untraceable = [&]() {
+    anyUnknown = true;
+    writes.insert(captured.begin(), captured.end());
+  };
 
   body.walk([&](mlir::Operation *op) {
     llvm::SmallVector<mlir::Value> written;
@@ -119,7 +127,8 @@ inline llvm::SetVector<mlir::Value> collectBodyWrites(mlir::Region &body) {
         mlir::Value value = effect.getValue();
         if (value && mlir::isa<mlir::BaseMemRefType>(value.getType()))
           written.push_back(value);
-        else if (value || !mlir::isa<mlir::cf::AssertOp>(op))
+        else if (value || !mlir::isa<mlir::cf::AssertOp, mlir::vector::PrintOp,
+                                     mlir::gpu::PrintfOp>(op))
           writesUnknown = true;
       }
     } else if (!op->hasTrait<mlir::OpTrait::HasRecursiveMemoryEffects>()) {
@@ -131,13 +140,13 @@ inline llvm::SetVector<mlir::Value> collectBodyWrites(mlir::Region &body) {
       }
     }
     if (writesUnknown) {
-      writes.insert(captured.begin(), captured.end());
+      untraceable();
       return;
     }
     for (mlir::Value value : written) {
       llvm::SmallVector<mlir::Value> bases;
       if (!collectUnderlyingMemRefs(value, bases, &body)) {
-        writes.insert(captured.begin(), captured.end());
+        untraceable();
         continue;
       }
       // The other bases are buffers of the body itself.
@@ -146,5 +155,7 @@ inline llvm::SetVector<mlir::Value> collectBodyWrites(mlir::Region &body) {
           writes.insert(base);
     }
   });
+  if (writesUnknown)
+    *writesUnknown = anyUnknown;
   return writes;
 }

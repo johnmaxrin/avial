@@ -55,11 +55,21 @@ static LogicalResult lowerLinalgOpToTasks(
           "linalg-to-dhir requires bufferized (memref) linalg ops");
 
   // What the op writes: its outs and the buffers its body stores into. Only a
-  // task's outputs reach the other nodes, so the latter are outputs too.
+  // task's outputs reach the other nodes, so the latter are outputs too. A
+  // body that may write memory it cannot name may write the op's own memref
+  // operands as well.
   SmallVector<Value> bases(op.getDpsInits().begin(), op.getDpsInits().end());
   SmallVector<Value> bodyWrites;
-  for (Value written : collectBodyWrites(raw->getRegion(0))) {
-    if (llvm::is_contained(bases, written))
+  bool writesUnknown = false;
+  SmallVector<Value> writtenByBody =
+      collectBodyWrites(raw->getRegion(0), &writesUnknown).takeVector();
+  if (writesUnknown)
+    for (Value in : op.getDpsInputs())
+      if (isa<BaseMemRefType>(in.getType()))
+        writtenByBody.push_back(in);
+  for (Value written : writtenByBody) {
+    if (llvm::is_contained(bases, written) ||
+        llvm::is_contained(bodyWrites, written))
       continue;
     if (!isa<MemRefType>(written.getType()))
       return op->emitError("linalg-to-dhir: the body writes an unranked "

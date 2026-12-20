@@ -30,7 +30,9 @@ inline int64_t getOperandSliceDim(linalg::LinalgOp op, OpOperand &opd,
 inline int64_t chooseParallelDim(linalg::LinalgOp op) {
   if (op.getNumDpsInits() == 0)
     return -1;
-  if (!collectBodyWrites(op->getRegion(0)).empty())
+  bool writesUnknown = false;
+  if (!collectBodyWrites(op->getRegion(0), &writesUnknown).empty() ||
+      writesUnknown)
     return -1;
   for (Type t : op->getOperandTypes())
     if (mlir::isa<TensorType>(t))
