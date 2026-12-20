@@ -131,6 +131,41 @@ inline bool becomesLinalgTasks(linalg::LinalgOp op) {
   return !isPureInitLinalgOp(op) && !isConstantInputLinalgOp(op);
 }
 
+// Whether a memref value may point into one of `bases`. Values that cannot be
+// traced (e.g. a call result) may point anywhere.
+inline bool mayAliasAnyOf(Value v, ArrayRef<Value> bases) {
+  if (!isa<BaseMemRefType>(v.getType()))
+    return false;
+  SmallVector<Value> vBases;
+  if (!collectUnderlyingMemRefs(v, vBases))
+    return true;
+  return llvm::any_of(vBases,
+                      [&](Value b) { return llvm::is_contained(bases, b); });
+}
+
+// The memrefs `op` takes as operands or that ops nested in it use from outside
+// it.
+inline SmallVector<Value> memrefsUsedBy(Operation *op) {
+  llvm::SetVector<Value> used;
+  for (Value v : op->getOperands())
+    used.insert(v);
+  for (Region &r : op->getRegions())
+    getUsedValuesDefinedAbove(r, used);
+  SmallVector<Value> memrefs;
+  for (Value v : used)
+    if (isa<BaseMemRefType>(v.getType()))
+      memrefs.push_back(v);
+  return memrefs;
+}
+
+// Whether the rows of `out` that `producer` computes on each node must be
+// broadcast after it: an op that runs on every rank (or a task on another
+// node) reads more of it than the node computed. Readers are the ops after
+// `producer` and, in a loop, the ops before it in that loop (next iteration).
+// Aliases are traced through views, arith.select and scf.if; dhir.tasks (the
+// linalg ops linalg-to-dhir has already converted) read their operands and
+// whatever their bodies use; an op with unknown effects reads every buffer used
+// in it.
 inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
   Operation *scope = producer->getParentOfType<func::FuncOp>();
   if (!scope)
@@ -145,12 +180,14 @@ inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
     if (isa<LoopLikeOpInterface>(p))
       loop = p;
 
-  Value baseOut = getUnderlyingMemRef(out);
+  SmallVector<Value> outBases;
+  if (!collectUnderlyingMemRefs(out, outBases))
+    return true;
   bool producerPartitioned = chooseParallelDim(producer) >= 0;
   bool seen = false, need = false;
-  auto touchesBaseOut = [&](ValueRange values) {
-    return llvm::any_of(
-        values, [&](Value v) { return getUnderlyingMemRef(v) == baseOut; });
+  auto touchesOut = [&](ValueRange values) {
+    return llvm::any_of(values,
+                        [&](Value v) { return mayAliasAnyOf(v, outBases); });
   };
   scope->walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
     if (op == scope)
@@ -169,18 +206,16 @@ inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
         int64_t dp = chooseParallelDim(linalgOp);
         // A partitioned consumer whose body captures the buffer reads all of
         // it.
-        bool bodyReads = false;
-        if (dp >= 0)
-          linalgOp->walk([&](Operation *inner) {
-            if (inner != op && touchesBaseOut(inner->getOperands()))
-              bodyReads = true;
-          });
-        if (bodyReads) {
-          need = true;
-          return WalkResult::interrupt();
+        if (dp >= 0) {
+          llvm::SetVector<Value> captured;
+          getUsedValuesDefinedAbove(linalgOp->getRegion(0), captured);
+          if (touchesOut(captured.getArrayRef())) {
+            need = true;
+            return WalkResult::interrupt();
+          }
         }
         for (OpOperand &opd : linalgOp->getOpOperands()) {
-          if (getUnderlyingMemRef(opd.get()) != baseOut || dp < 0)
+          if (dp < 0 || !mayAliasAnyOf(opd.get(), outBases))
             continue;
           if (!producerPartitioned || opd.get() != out ||
               getOperandSliceDim(linalgOp, opd, dp) != 0) {
@@ -192,17 +227,29 @@ inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
       return WalkResult::skip();
     }
 
+    // A task reads its operands and what its body uses: neither has a memory
+    // effect interface.
+    if (isa<dhir::TaskOp>(op)) {
+      if (touchesOut(memrefsUsedBy(op))) {
+        need = true;
+        return WalkResult::interrupt();
+      }
+      return WalkResult::skip();
+    }
+
     if (isa<ViewLikeOpInterface>(op) || op->hasTrait<OpTrait::IsTerminator>())
       return WalkResult::advance();
 
-    if (op->getNumRegions() > 0 && touchesBaseOut(op->getOperands())) {
+    if (op->getNumRegions() > 0 && touchesOut(op->getOperands())) {
       need = true;
       return WalkResult::interrupt();
     }
 
+    // Unknown effects (e.g. a loop that calls a function): any buffer used in
+    // it may be read.
     auto effectsOpt = getEffectsRecursively(op);
     if (!effectsOpt) {
-      if (touchesBaseOut(op->getOperands())) {
+      if (touchesOut(memrefsUsedBy(op))) {
         need = true;
         return WalkResult::interrupt();
       }
@@ -216,8 +263,8 @@ inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
       if (!isa<MemoryEffects::Read>(inst.getEffect()))
         continue;
       Value val = inst.getValue();
-      if ((val && getUnderlyingMemRef(val) == baseOut) ||
-          (!val && touchesBaseOut(op->getOperands()))) {
+      if ((val && mayAliasAnyOf(val, outBases)) ||
+          (!val && touchesOut(op->getOperands()))) {
         need = true;
         return WalkResult::interrupt();
       }
