@@ -194,8 +194,9 @@ def LowerMPIDialectToLLVMPass
                 "MPI lowering";
   let description = [{
     MPI handles are constants of the MPI implementation the module's
-    "MPI:Implementation" DLTI entry names (MPICH, with a warning, if there is
-    none). Applies the finalize-memref-to-llvm patterns too.
+    "MPI:Implementation" DLTI entry names ("OpenMPI" or "MPICH"); MPI ops in a
+    module without one are an error. Applies the finalize-memref-to-llvm
+    patterns too.
   }];
   let dependentDialects = ["mlir::LLVM::LLVMDialect"];
 }
