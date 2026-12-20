@@ -235,9 +235,8 @@ inline MemRefAccess getMemRefAccess(mlir::Value val) {
 }
 
 // Whether two memory accesses may touch the same memory.
-inline bool memoryAccessesConflict(mlir::Value val1, mlir::Value val2) {
-  MemRefAccess access1 = getMemRefAccess(val1);
-  MemRefAccess access2 = getMemRefAccess(val2);
+inline bool accessesConflict(const MemRefAccess &access1,
+                             const MemRefAccess &access2) {
   if (access1.unknownBase || access2.unknownBase)
     return true;
 
@@ -520,99 +519,124 @@ struct DependencyGraph {
     return mlir::success();
   }
 
+  // Makes task j depend on an earlier task i if j uses a result of i, or if
+  // they may touch the same memory and one of them writes it, unless they
+  // come from the same replicate (whose tasks run in parallel).
+  //
+  // Each value's MemRefAccess is computed once, and accesses are bucketed by
+  // the buffers they may touch, so that only tasks sharing a buffer are
+  // compared; a task with unknown effects, or an access to an unknown buffer,
+  // is compared with every task.
   void buildDependencies() {
     DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Analyzing task dependencies\n");
+    size_t n = tasks.size();
 
-    for (size_t i = 0; i < tasks.size(); ++i) {
-      for (size_t j = i + 1; j < tasks.size(); ++j) {
-        int64_t repIdI = tasks[i].repId;
-        int64_t repIdJ = tasks[j].repId;
+    std::vector<MemRefAccess> accesses;
+    llvm::DenseMap<mlir::Value, size_t> accessOf;
+    struct Use {
+      size_t task;
+      size_t access;
+      bool write;
+    };
+    llvm::DenseMap<mlir::Value, llvm::SmallVector<Use>> usesByBase;
+    std::vector<bool> readsUnknown(n), writesUnknown(n), touchesMemory(n),
+        writesMemory(n);
+    for (size_t t = 0; t < n; ++t) {
+      TaskOpInfo &task = tasks[t];
+      auto addUse = [&](mlir::Value value, bool write) {
+        auto [it, inserted] = accessOf.try_emplace(value, accesses.size());
+        if (inserted)
+          accesses.push_back(getMemRefAccess(value));
+        const MemRefAccess &access = accesses[it->second];
+        touchesMemory[t] = true;
+        if (write)
+          writesMemory[t] = true;
+        if (access.unknownBase) {
+          (write ? writesUnknown : readsUnknown)[t] = true;
+          return;
+        }
+        for (mlir::Value base : access.bases)
+          usesByBase[base].push_back({t, it->second, write});
+      };
+      for (mlir::Value value :
+           llvm::concat<mlir::Value>(task.reads, task.capturedReads))
+        addUse(value, false);
+      for (mlir::Value value :
+           llvm::concat<mlir::Value>(task.writes, task.capturedWrites))
+        addUse(value, true);
+    }
 
-        DHIR_DEPGRAPH_LOG(llvm::errs() << "\nChecking dependency: Task " << i
-                                       << " (repId=" << repIdI << ") -> Task "
-                                       << j << " (repId=" << repIdJ << ")\n");
-
-        // Same repId means the same replicate: those tasks run in parallel.
-        bool sameReplicate = !tasks[i].isMemoryOp && !tasks[j].isMemoryOp &&
-                             repIdI >= 0 && repIdI == repIdJ;
-
-        bool depends = usesResultsOf(tasks[i], tasks[j]);
-        if (depends) {
-          DHIR_DEPGRAPH_LOG(llvm::errs() << "  SSA def-use dependency\n");
-        } else if (sameReplicate) {
-          DHIR_DEPGRAPH_LOG(llvm::errs() << "  Same repId - no dependency\n");
+    // Memory conflicts, as candidates[j] = the earlier tasks j conflicts with.
+    std::vector<llvm::SmallVector<size_t>> candidates(n);
+    auto addConflict = [&](size_t a, size_t b) {
+      if (a != b)
+        candidates[std::max(a, b)].push_back(std::min(a, b));
+    };
+    for (size_t t = 0; t < n; ++t) {
+      if (!tasks[t].touchesUnknownMemory && !writesUnknown[t] &&
+          !readsUnknown[t])
+        continue;
+      for (size_t u = 0; u < n; ++u)
+        if (tasks[t].touchesUnknownMemory || tasks[u].touchesUnknownMemory ||
+            (writesUnknown[t] && touchesMemory[u]) ||
+            (readsUnknown[t] && writesMemory[u]))
+          addConflict(t, u);
+    }
+    for (auto &entry : usesByBase) {
+      llvm::ArrayRef<Use> uses = entry.second;
+      for (const Use &w : uses) {
+        if (!w.write)
           continue;
-        } else {
-          depends = checkMemoryDependency(tasks[i], tasks[j]);
-          if (depends)
-            DHIR_DEPGRAPH_LOG(llvm::errs()
-                              << (hasLoop ? "  Loop-carried" : "  Sequential")
-                              << " dependency detected\n");
-        }
-
-        if (depends) {
-          tasks[j].deps.push_back(i);
-
-          auto nameAttrI = tasks[i].op->getAttrOfType<mlir::StringAttr>("name");
-          auto nameAttrJ = tasks[j].op->getAttrOfType<mlir::StringAttr>("name");
-          std::string nameI =
-              nameAttrI ? nameAttrI.getValue().str() : "unnamed";
-          std::string nameJ =
-              nameAttrJ ? nameAttrJ.getValue().str() : "unnamed";
-
-          DHIR_DEPGRAPH_LOG(llvm::errs()
-                            << "  ✓ Dependency: " << nameI
-                            << " (repId=" << repIdI << ") -> " << nameJ
-                            << " (repId=" << repIdJ << ")\n");
-        }
+        for (const Use &other : uses)
+          if (other.task != w.task &&
+              accessesConflict(accesses[w.access], accesses[other.access]))
+            addConflict(w.task, other.task);
       }
     }
-  }
 
-  // True if `consumer` (or an op nested in it) uses a result of `producer`.
-  static bool usesResultsOf(const TaskOpInfo &producer,
-                            const TaskOpInfo &consumer) {
-    for (mlir::Value res : producer.op->getResults())
-      for (mlir::Operation *user : res.getUsers())
-        if (consumer.op->isAncestor(user))
-          return true;
-    return false;
-  }
+    // SSA uses: the task that contains a user of i's result.
+    llvm::DenseMap<mlir::Operation *, size_t> taskOf;
+    for (size_t t = 0; t < n; ++t)
+      taskOf[tasks[t].op] = t;
+    std::vector<llvm::SmallVector<size_t>> ssaDeps(n);
+    for (size_t i = 0; i < n; ++i)
+      for (mlir::Value res : tasks[i].op->getResults())
+        for (mlir::Operation *user : res.getUsers())
+          for (mlir::Operation *o = user; o; o = o->getParentOp())
+            if (auto it = taskOf.find(o); it != taskOf.end()) {
+              if (it->second > i)
+                ssaDeps[it->second].push_back(i);
+              break;
+            }
 
-  bool checkMemoryDependency(TaskOpInfo &taskI, TaskOpInfo &taskJ) {
-    if (taskI.touchesUnknownMemory || taskJ.touchesUnknownMemory)
-      return true;
+    for (size_t j = 0; j < n; ++j) {
+      llvm::SmallVector<size_t> &deps = tasks[j].deps;
+      deps = ssaDeps[j];
+      for (size_t i : candidates[j]) {
+        // Same repId means the same replicate: those tasks run in parallel.
+        bool sameReplicate = !tasks[i].isMemoryOp && !tasks[j].isMemoryOp &&
+                             tasks[i].repId >= 0 &&
+                             tasks[i].repId == tasks[j].repId;
+        if (!sameReplicate)
+          deps.push_back(i);
+      }
+      llvm::sort(deps);
+      deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
 
-    auto conflict = [](auto first, auto second) {
-      for (mlir::Value a : first)
-        for (mlir::Value b : second)
-          if (memoryAccessesConflict(a, b))
-            return true;
-      return false;
-    };
-    auto readsI = llvm::concat<mlir::Value>(taskI.reads, taskI.capturedReads);
-    auto writesI =
-        llvm::concat<mlir::Value>(taskI.writes, taskI.capturedWrites);
-    auto readsJ = llvm::concat<mlir::Value>(taskJ.reads, taskJ.capturedReads);
-    auto writesJ =
-        llvm::concat<mlir::Value>(taskJ.writes, taskJ.capturedWrites);
-
-    // Read-after-write: task j reads what task i writes
-    if (conflict(writesI, readsJ)) {
-      DHIR_DEPGRAPH_LOG(llvm::errs() << "    RAW dependency detected\n");
-      return true;
+      if (depGraphDebugEnabled())
+        for (size_t i : deps) {
+          auto nameAttrI = tasks[i].op->getAttrOfType<mlir::StringAttr>("name");
+          auto nameAttrJ = tasks[j].op->getAttrOfType<mlir::StringAttr>("name");
+          llvm::errs() << "  Dependency ("
+                       << (llvm::is_contained(ssaDeps[j], i) ? "SSA def-use"
+                                                             : "memory")
+                       << "): Task " << i << " "
+                       << (nameAttrI ? nameAttrI.getValue() : "unnamed")
+                       << " (repId=" << tasks[i].repId << ") -> Task " << j
+                       << " " << (nameAttrJ ? nameAttrJ.getValue() : "unnamed")
+                       << " (repId=" << tasks[j].repId << ")\n";
+        }
     }
-    // Write-after-write: both tasks write to the same or overlapping memory
-    if (conflict(writesI, writesJ)) {
-      DHIR_DEPGRAPH_LOG(llvm::errs() << "    WAW dependency detected\n");
-      return true;
-    }
-    // Write-after-read: task j writes what task i reads
-    if (conflict(readsI, writesJ)) {
-      DHIR_DEPGRAPH_LOG(llvm::errs() << "    WAR dependency detected\n");
-      return true;
-    }
-    return false;
   }
 
   void printDiGraph() {
@@ -687,33 +711,24 @@ struct DependencyGraph {
     DHIR_DEPGRAPH_LOG(llvm::errs()
                       << "-- Scheduling tasks using topological sort\n");
 
-    std::vector<size_t> inDegree(tasks.size());
-    std::vector<bool> scheduled(tasks.size(), false);
+    // Kahn's algorithm, a level at a time: a level is the tasks whose
+    // dependences are all in earlier levels, in program order.
+    size_t n = tasks.size();
+    std::vector<size_t> inDegree(n);
+    std::vector<llvm::SmallVector<size_t>> successors(n);
+    for (size_t j = 0; j < n; ++j) {
+      inDegree[j] = tasks[j].deps.size();
+      for (size_t i : tasks[j].deps)
+        successors[i].push_back(j);
+    }
+    std::vector<size_t> currentLevel;
+    for (size_t i = 0; i < n; ++i)
+      if (inDegree[i] == 0)
+        currentLevel.push_back(i);
+
     size_t numScheduled = 0;
-    for (size_t i = 0; i < tasks.size(); ++i)
-      inDegree[i] = tasks[i].deps.size();
-
-    // Topological sort with level-by-level scheduling
     int level = 0;
-    while (numScheduled < tasks.size()) {
-      std::vector<size_t> currentLevel;
-
-      // Find all tasks with in-degree 0 (ready to execute)
-      for (size_t i = 0; i < tasks.size(); ++i)
-        if (inDegree[i] == 0 && !scheduled[i])
-          currentLevel.push_back(i);
-
-      if (currentLevel.empty()) {
-        mlir::InFlightDiagnostic diag =
-            scheduleOp.emitError()
-            << "dependence cycle: " << tasks.size() - numScheduled
-            << " tasks cannot be scheduled";
-        for (size_t i = 0; i < tasks.size(); ++i)
-          if (!scheduled[i])
-            diag.attachNote(tasks[i].op->getLoc()) << "not scheduled";
-        return diag;
-      }
-
+    while (!currentLevel.empty()) {
       if (depGraphDebugEnabled()) {
         llvm::errs() << "Level " << level << ": " << currentLevel.size()
                      << " tasks\n";
@@ -727,18 +742,26 @@ struct DependencyGraph {
         }
       }
 
-      // Mark tasks as scheduled and update in-degrees
-      for (size_t t : currentLevel) {
-        scheduled[t] = true;
-        ++numScheduled;
-
-        // Decrease in-degree of dependent tasks
-        for (TaskOpInfo &task : tasks)
-          inDegree[&task - tasks.data()] -= llvm::count(task.deps, t);
-      }
-
+      numScheduled += currentLevel.size();
+      std::vector<size_t> nextLevel;
+      for (size_t t : currentLevel)
+        for (size_t s : successors[t])
+          if (--inDegree[s] == 0)
+            nextLevel.push_back(s);
+      llvm::sort(nextLevel);
       levels.push_back(std::move(currentLevel));
+      currentLevel = std::move(nextLevel);
       level++;
+    }
+
+    if (numScheduled < n) {
+      mlir::InFlightDiagnostic diag =
+          scheduleOp.emitError() << "dependence cycle: " << n - numScheduled
+                                 << " tasks cannot be scheduled";
+      for (size_t i = 0; i < n; ++i)
+        if (inDegree[i] > 0)
+          diag.attachNote(tasks[i].op->getLoc()) << "not scheduled";
+      return diag;
     }
 
     DHIR_DEPGRAPH_LOG(llvm::errs()
