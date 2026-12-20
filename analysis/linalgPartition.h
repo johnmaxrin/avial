@@ -159,10 +159,8 @@ inline Operation *linalgBroadcastScope(Operation *producer) {
 // node) reads more of it than the node computed. Readers are the ops after the
 // producer and, in a loop, the ops before it in that loop (next iteration).
 // Aliases are traced through views, arith.select and scf.if; a dhir.task reads
-// its operands and whatever its body uses, and so does a linalg op before the
-// producer in its loop that becomes tasks (it has become them by the time the
-// producer is converted); an op with unknown effects reads every buffer used
-// in it.
+// its operands and whatever its body uses; an op with unknown effects reads
+// every buffer used in it.
 //
 // One walk of the scope, before any of its linalg ops is converted, records
 // the readers by the buffers they read and the partitioning dim of every
@@ -210,10 +208,6 @@ public:
         return false;
       if (!reader.isLinalg)
         return true; // It was indexed under one of outBases.
-      if (!after)
-        return reader.becomesTasks;
-      if (reader.parallelDim < 0)
-        return false; // It runs on the root, which has every row.
       // A partitioned consumer reads what its body captures in full, and its
       // operands by slices, which match the producer's only for the same view
       // sliced on its first dim.
@@ -244,15 +238,13 @@ private:
     int64_t sliceDim;
     Access access;
   };
-  // An op that reads buffers: a linalg op, whose operands and body are told
-  // apart, or any other reader, which needs the broadcast whenever it reads
-  // the output at all.
+  // An op that reads buffers: a partitioned linalg op, whose operands and body
+  // are told apart, or any other reader, which needs the broadcast whenever
+  // it reads the output at all.
   struct Reader {
     unsigned position; // Preorder index of the op
     bool isLinalg = false;
-    bool becomesTasks = false; // Linalg: whether linalg-to-dhir converts it
-    int64_t parallelDim = -1;  // Linalg: its partitioning dim, or -1
-    Access body;               // Linalg: what its body captures
+    Access body;                         // Linalg: what its body captures
     SmallVector<LinalgOperand> operands; // Linalg: its operands
   };
   struct Producer {
@@ -302,8 +294,6 @@ private:
     unsigned r = readers.size();
     Reader reader{position};
     reader.isLinalg = true;
-    reader.becomesTasks = becomesLinalgTasks(op);
-    reader.parallelDim = dp;
     llvm::SetVector<Value> captured;
     getUsedValuesDefinedAbove(op->getRegion(0), captured);
     for (Value v : captured) {
@@ -331,8 +321,9 @@ private:
     if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op)) {
       int64_t dp = chooseParallelDim(linalgOp);
       producers[op] = {position, dp, outerLoop};
-      // Pure initializers read nothing.
-      if (!isPureInitLinalgOp(linalgOp))
+      // An unpartitioned op runs on the root, which has every row; pure
+      // initializers read nothing.
+      if (dp >= 0 && !isPureInitLinalgOp(linalgOp))
         addLinalgReader(position, linalgOp, dp);
       descend = false;
     } else if (isa<dhir::TaskOp>(op)) {
