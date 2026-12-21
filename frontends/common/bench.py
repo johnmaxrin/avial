@@ -158,6 +158,18 @@ def fnum(x, digits=3):
         return str(x)
 
 
+def summary_row(model, frontend, np, t, status, batch="", per_call="", first="", share=None, bind="", notes=""):
+    """One row of summary.csv. Times keep their full precision (the driver prints them to 0.1 us): bench_variance.py
+    computes its statistics from them, and per-call times of small models are a few microseconds. Only the
+    Markdown rounds them."""
+    def full(x):
+        return repr(float(x)) if isinstance(x, (int, float)) else str(x)
+
+    return dict(model=model, frontend=frontend, ranks=np, threads=t, status=status, per_call_ms=full(per_call),
+                first_call_ms=full(first), per_call_raw=per_call, speedup="",
+                mpi_share="" if share is None else f"{share:.3f}", binding=bind, batch=batch, notes=notes)
+
+
 def rank_rows(prof, bench):
     rows = []
     for r in sorted(prof):
@@ -233,11 +245,8 @@ def main():
                notes=""):
         nonlocal failed
         failed |= status != "PASS"
-        summary.append(dict(model=model, frontend=args.frontend, ranks=np, threads=t,
-                            status=status, per_call_ms=fnum(per_call),
-                            first_call_ms=fnum(first), per_call_raw=per_call,
-                            speedup="", mpi_share="" if share is None else f"{share:.3f}",
-                            binding=bind, batch=batch, notes=notes))
+        summary.append(summary_row(model, args.frontend, np, t, status, batch, per_call, first, share, bind,
+                                   notes))
         print(f"| {model} | {args.frontend} | {np} | {t} | {status} | {fnum(per_call)} | "
               f"{bind} |",
               flush=True)
@@ -342,9 +351,9 @@ def main():
                "speedup vs 1x1 | MPI share | binding | notes |", "|---" * 8 + "|"]
         for r in summary:
             if r["model"] == model:
-                per_call = r["per_call_ms"] if r["status"] == "PASS" else r["status"]
+                per_call = fnum(r["per_call_ms"]) if r["status"] == "PASS" else r["status"]
                 md.append(f"| {r['ranks']} | {r['threads']} | {per_call} | "
-                          f"{r['first_call_ms']} | {r['speedup'] or '-'} | "
+                          f"{fnum(r['first_call_ms'])} | {r['speedup'] or '-'} | "
                           f"{r['mpi_share'] or '-'} | {r['binding']} | {r['notes']} |")
         md.append("")
     (args.out / "summary.md").write_text("\n".join(md))

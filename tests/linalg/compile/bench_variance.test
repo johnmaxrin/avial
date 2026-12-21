@@ -14,12 +14,12 @@
 # CHECK:      Runs: 3.
 # CHECK:      | model | frontend | ranks | threads | runs | per call mean (ms) | min (ms) | max (ms) | CV (%) | first call mean (ms) | MPI share mean | failed |
 # CHECK-NEXT: |---|---|---|---|---|---|---|---|---|---|---|---|
-# CHECK-NEXT: | mlp | torch | 1 | 1 | 3 | 2.000 | 1.000 | 3.000 | 50.0 | 12.000 | 0.200 | 0 |
-# CHECK-NEXT: | mlp | torch | 2 | 1 | 1 | 2.000 | 2.000 | 2.000 | - | 20.000 | 0.200 | 1 |
+# CHECK-NEXT: | mlp | torch | 1 | 1 | 3 | 2.0000 | 1.0000 | 3.0000 | 50.0 | 12.000 | 0.200 | 0 |
+# CHECK-NEXT: | mlp | torch | 2 | 1 | 1 | 2.0000 | 2.0000 | 2.0000 | - | 20.000 | 0.200 | 1 |
 
 # CSV:      model,frontend,ranks,threads,runs,per_call_mean_ms,per_call_min_ms,per_call_max_ms,cv_percent,first_call_mean_ms,mpi_share_mean,failed
-# CSV-NEXT: mlp,torch,1,1,3,2.000,1.000,3.000,50.0,12.000,0.200,0
-# CSV-NEXT: mlp,torch,2,1,1,2.000,2.000,2.000,,20.000,0.200,1
+# CSV-NEXT: mlp,torch,1,1,3,2.0000,1.0000,3.0000,50.0,12.000,0.200,0
+# CSV-NEXT: mlp,torch,2,1,1,2.0000,2.0000,2.0000,,20.000,0.200,1
 
 # WARN: bench_variance.py: warning: no summary.csv in {{.*}}missing
 # NONE: bench_variance.py: error: no summary.csv in any of the directories given
