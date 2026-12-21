@@ -10,6 +10,7 @@
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
+#include "analysis/bodyWrites.h"
 #include "linalgPartition.h"
 
 #include "includes/dhirOps.h"
@@ -82,9 +83,19 @@ inline Value getRowIndex(Operation *op, Value memref) {
   return nullptr;
 }
 
-inline bool usesBuffer(Operation *op, Value base) {
+// Whether `v` may point into one of `bases`. A value whose source cannot be
+// traced (a call result, a loop's iter_arg) may point into any buffer.
+inline bool mayAlias(Value v, ArrayRef<Value> bases) {
+  SmallVector<Value> vBases;
+  if (!collectUnderlyingMemRefs(v, vBases))
+    return true;
+  return llvm::any_of(vBases,
+                      [&](Value b) { return llvm::is_contained(bases, b); });
+}
+
+inline bool usesBuffer(Operation *op, ArrayRef<Value> bases) {
   return llvm::any_of(op->getOperands(), [&](Value v) {
-    return isa<BaseMemRefType>(v.getType()) && getUnderlyingMemRef(v) == base;
+    return isa<BaseMemRefType>(v.getType()) && mayAlias(v, bases);
   });
 }
 
@@ -92,15 +103,15 @@ inline bool usesBuffer(Operation *op, Value base) {
 // that it computed itself in `producer`. Stores count as well as loads: the
 // node sends whole rows to node 0 afterwards, including the elements the loop
 // did not write.
-inline bool usesOnlyOwnRows(ReplicateOp user, ReplicateOp producer, Value out) {
-  Value base = getUnderlyingMemRef(out);
+inline bool usesOnlyOwnRows(ReplicateOp user, ReplicateOp producer, Value out,
+                            ArrayRef<Value> bases) {
   auto loop = getReplicatedLoop(user);
   auto producerLoop = getReplicatedLoop(producer);
   bool sameShares = loop && producerLoop && loop->lb == producerLoop->lb &&
                     loop->ub == producerLoop->ub;
   return !user.getRegion()
               .walk([&](Operation *op) {
-                if (!usesBuffer(op, base) ||
+                if (!usesBuffer(op, bases) ||
                     (sameShares && getRowIndex(op, out) == loop->iv))
                   return WalkResult::advance();
                 return WalkResult::interrupt();
@@ -122,19 +133,22 @@ inline bool replicateOutputNeedsBroadcast(ReplicateOp producer, Value out) {
     if (isa<LoopLikeOpInterface>(p))
       loop = p;
 
-  Value base = getUnderlyingMemRef(out);
+  // The buffers `out` may be, and that later ops may reach it through.
+  SmallVector<Value> bases;
+  if (!collectUnderlyingMemRefs(out, bases))
+    return true;
   bool seen = false;
   auto needsAllRows = [&](Operation *op) -> WalkResult {
     bool runsLater = seen || (loop && loop->isAncestor(op));
     if (op == producer)
       seen = true;
     if (auto replicate = dyn_cast<ReplicateOp>(op)) {
-      if (runsLater && !usesOnlyOwnRows(replicate, producer, out))
+      if (runsLater && !usesOnlyOwnRows(replicate, producer, out, bases))
         return WalkResult::interrupt();
       return WalkResult::skip();
     }
     // A dhir.converge lists the buffers its body uses; look at the body.
-    if (!runsLater || isa<ConvergeOp>(op) || !usesBuffer(op, base) ||
+    if (!runsLater || isa<ConvergeOp>(op) || !usesBuffer(op, bases) ||
         isa<ViewLikeOpInterface>(op))
       return WalkResult::advance();
 
@@ -145,8 +159,7 @@ inline bool replicateOutputNeedsBroadcast(ReplicateOp producer, Value out) {
       return WalkResult::interrupt();
     for (const MemoryEffects::EffectInstance &effect : *effects)
       if (isa<MemoryEffects::Read>(effect.getEffect()) &&
-          (!effect.getValue() ||
-           getUnderlyingMemRef(effect.getValue()) == base))
+          (!effect.getValue() || mayAlias(effect.getValue(), bases)))
         return WalkResult::interrupt();
     return WalkResult::advance();
   };

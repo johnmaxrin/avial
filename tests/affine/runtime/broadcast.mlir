@@ -1,8 +1,8 @@
 // REQUIRES: tier1, mpi
 // DHIR-CATEGORY: gather, then broadcast
 // After a parallel loop each node has only its own rows. Here something later needs rows another node computed, each
-// time for a different reason, so rank 0 must send them out. Without that, three of them go wrong on 2 ranks and all
-// of them on 3 or 4 (on fewer, the rows happen to be on rank 0, which has them all).
+// time for a different reason, so rank 0 must send them out. Without that, most of them go wrong on 2, 3 or 4 ranks
+// (on 1, the rows happen to be on rank 0, which has them all).
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 1 --config %configs/system_config_1_cpu.json
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 2 --config %configs/system_config_2_cpu.json
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 3 --config %configs/system_config_3_cpu.json
@@ -144,6 +144,72 @@ func.func @next_iteration(%a: memref<?xf32>, %c: memref<?xf32>, %d: memref<?xf32
       %y = arith.addf %x, %x : f32
       affine.store %y, %d[%i] : memref<?xf32>
     }
+  }
+  return
+}
+
+// The next three read b[0], which only the first node computed, through another value: arith.select, an scf.if result
+// and a loop's iter_arg. Every node then uses it in the last loop. Without the broadcast the first two go wrong on 2 or
+// more ranks; the third still came out right in our runs, so for it only compile/broadcast.mlir shows the difference.
+func.func @through_select(%a: memref<?xf32>, %b: memref<?xf32>, %c: memref<?xf32>, %flag: i32) {
+  affine.for %i = 0 to 13 {
+    %x = affine.load %a[%i] : memref<?xf32>
+    %y = arith.addf %x, %x : f32
+    affine.store %y, %b[%i] : memref<?xf32>
+  }
+  %c0 = arith.constant 0 : index
+  %zero = arith.constant 0 : i32
+  %cond = arith.cmpi ne, %flag, %zero : i32
+  %m = arith.select %cond, %b, %a : memref<?xf32>
+  %first = memref.load %m[%c0] : memref<?xf32>
+  affine.for %i = 0 to 13 {
+    %x = affine.load %a[%i] : memref<?xf32>
+    %y = arith.addf %x, %first : f32
+    affine.store %y, %c[%i] : memref<?xf32>
+  }
+  return
+}
+
+func.func @through_if(%a: memref<?xf32>, %b: memref<?xf32>, %c: memref<?xf32>, %flag: i32) {
+  affine.for %i = 0 to 13 {
+    %x = affine.load %a[%i] : memref<?xf32>
+    %y = arith.addf %x, %x : f32
+    affine.store %y, %b[%i] : memref<?xf32>
+  }
+  %c0 = arith.constant 0 : index
+  %zero = arith.constant 0 : i32
+  %cond = arith.cmpi ne, %flag, %zero : i32
+  %m = scf.if %cond -> memref<?xf32> {
+    scf.yield %b : memref<?xf32>
+  } else {
+    scf.yield %a : memref<?xf32>
+  }
+  %first = memref.load %m[%c0] : memref<?xf32>
+  affine.for %i = 0 to 13 {
+    %x = affine.load %a[%i] : memref<?xf32>
+    %y = arith.addf %x, %first : f32
+    affine.store %y, %c[%i] : memref<?xf32>
+  }
+  return
+}
+
+func.func @through_iter_arg(%a: memref<?xf32>, %b: memref<?xf32>, %c: memref<?xf32>) {
+  affine.for %i = 0 to 13 {
+    %x = affine.load %a[%i] : memref<?xf32>
+    %y = arith.addf %x, %x : f32
+    affine.store %y, %b[%i] : memref<?xf32>
+  }
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %init = arith.constant 0.000000e+00 : f32
+  %r:2 = scf.for %k = %c0 to %c1 step %c1 iter_args(%m = %b, %s = %init) -> (memref<?xf32>, f32) {
+    %v = memref.load %m[%c0] : memref<?xf32>
+    scf.yield %m, %v : memref<?xf32>, f32
+  }
+  affine.for %i = 0 to 13 {
+    %x = affine.load %a[%i] : memref<?xf32>
+    %y = arith.addf %x, %r#1 : f32
+    affine.store %y, %c[%i] : memref<?xf32>
   }
   return
 }

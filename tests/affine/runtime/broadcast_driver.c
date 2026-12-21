@@ -7,6 +7,9 @@ void in_place(MR1_T, MR1_T);
 void part_of_row(MR2_T, MR2_T);
 void next_row(MR2_T, MR2_T, MR2_T);
 void next_iteration(MR1_T, MR1_T, MR1_T);
+void through_select(MR1_T, MR1_T, MR1_T, int32_t);
+void through_if(MR1_T, MR1_T, MR1_T, int32_t);
+void through_iter_arg(MR1_T, MR1_T, MR1_T);
 
 static int rank, bad;
 
@@ -96,6 +99,20 @@ int main(int argc, char **argv) {
     next_iteration(MR1(b, N + 2), MR1(c, N + 2), MR1(d, N + 2));
     check("next_iteration, c", c, want_c, N + 2);
     check("next_iteration, d", d, want_d, N + 2);
+  }
+  {
+    float want[N];
+    for (int i = 0; i < N; i++)
+      want[i] = a[i] + 2 * a[0];
+    float b[N] = {0}, c[N] = {0};
+    through_select(MR1(a, N), MR1(b, N), MR1(c, N), 1);
+    check("through_select", c, want, N);
+    float b2[N] = {0}, c2[N] = {0};
+    through_if(MR1(a, N), MR1(b2, N), MR1(c2, N), 1);
+    check("through_if", c2, want, N);
+    float b3[N] = {0}, c3[N] = {0};
+    through_iter_arg(MR1(a, N), MR1(b3, N), MR1(c3, N));
+    check("through_iter_arg", c3, want, N);
   }
   return dh_finish(rank, bad);
 }
