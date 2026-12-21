@@ -56,7 +56,8 @@ def check_golden(name, j, y, rtol=emit_driver.RTOL, atol=emit_driver.ATOL):
     close would accept row 0 copied to every row. Float outputs must therefore
     spread over more than 100 tolerances, and each batch row must differ from row 0
     by more than 10 somewhere. Integer and bool outputs, compared exactly, must
-    only not be constant and have distinct rows."""
+    not be constant, and each batch row must differ from row 0 somewhere (two other
+    rows may be equal)."""
     import numpy as np
 
     if y.dtype.kind == "f":

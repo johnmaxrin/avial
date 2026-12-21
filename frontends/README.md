@@ -88,8 +88,9 @@ $py frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --threa
   calls. The per-call time of a run is the slowest rank's mean.
 - `--out` gets `summary.md`/`summary.csv` (per model: ranks x threads -> per-call ms, first call, speedup
   over 1 rank x 1 thread, MPI's share of the time; and the environment: git SHA, host, CPU, cores, MPI,
-  OpenMP settings, binding) and per run `<model>_<frontend>_np<N>_t<T>.md/.csv` (per-rank table) and
-  `.log` (raw output, with one `DHIR_PROF,` line per rank).
+  OpenMP settings, binding) and per run `<model>_<frontend>_np<N>_t<T>.log` (raw output, with one
+  `DHIR_PROF,` line per rank), plus `.md/.csv` (per-rank table) for each run that passed. `summary.csv`
+  keeps the times as the driver printed them; `summary.md` rounds them.
 - Ranks are bound when ranks x threads fit the physical cores (Open MPI `--map-by slot:PE=<threads>
   --bind-to core`, MPICH `-bind-to core:<threads>`), else the hardware threads; otherwise the run is
   unbound and marked oversubscribed. `DHIR_MPIRUN_FLAGS`, if set, goes to mpirun ahead of these
