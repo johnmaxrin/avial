@@ -1,6 +1,5 @@
 // REQUIRES: tier0
-// DHIR-CATEGORY: compile-time (linalg-to-dhir and the dependency graph must stay linear in the number of ops;
-// AN-17, AN-25)
+// DHIR-CATEGORY: compile-time (linalg-to-dhir and the dependency graph must stay linear in the number of ops)
 // A chain of 1,000 linalg.add, 4,000 tasks on 4 nodes, through linalg-to-dhir and dhir-to-mpi. When the broadcast
 // analysis walked the function per output and the dependency graph compared every pair of tasks, this took 16-19 s
 // on a 4-core machine (66 s for 2,000 ops); it now takes under 2 s. The timeout leaves room for slow machines.

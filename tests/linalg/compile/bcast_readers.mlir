@@ -1,5 +1,5 @@
 // REQUIRES: tier0
-// DHIR-CATEGORY: broadcast-analysis (which readers make a partitioned output need a broadcast; AN-24)
+// DHIR-CATEGORY: broadcast-analysis (which readers make a partitioned output need a broadcast)
 // A partitioned output is broadcast when something reads more of it than each node computed. Readers hidden in the
 // body of an earlier op of the loop, behind an arith.select, in a loop with unknown effects, or in a dhir.task's body
 // count; each case has a twin whose reader does not touch the output, which must stay without broadcast.

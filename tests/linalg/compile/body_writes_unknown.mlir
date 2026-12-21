@@ -1,5 +1,5 @@
 // REQUIRES: tier0
-// DHIR-CATEGORY: linalg-partitioning (writes in an op's body to unknown memory; AN-27)
+// DHIR-CATEGORY: linalg-partitioning (writes in an op's body to unknown memory)
 // A write effect on no particular value writes unknown memory; a write through an !llvm.ptr, or by a call that takes
 // one, cannot be traced to a memref. Each may go to any buffer the body uses and to the op's own operands, which
 // then are outputs of the op's task (so that dhir-to-mpi communicates them), and the op is not distributed.
