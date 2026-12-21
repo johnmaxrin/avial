@@ -7,6 +7,8 @@ name: heavier ML models (lit tiers 4 and 5)
 # What the compiler cannot do yet is listed in the README, each with a test that is marked XFAIL or checks that the
 # failing step fails with the known diagnostic.
 
+# Pull requests and pushes to main run it when they change the compiler, the frontends or the tests, not when they
+# change only Markdown files (the READMEs, GPU_PERFORMANCE.md).
 on:
   pull_request:
     paths:
@@ -20,8 +22,21 @@ on:
       - "frontends/**"
       - "tests/**"
       - ".github/workflows/linalg-heavy-tests.yml"
+      - "!**/*.md"
   push:
     branches: [main]
+    paths:
+      - "conversions/**"
+      - "analysis/**"
+      - "dialect/**"
+      - "libs/**"
+      - "includes/**"
+      - "main.cc"
+      - "CMakeLists.txt"
+      - "frontends/**"
+      - "tests/**"
+      - ".github/workflows/linalg-heavy-tests.yml"
+      - "!**/*.md"
   schedule:
     - cron: "0 3 * * 1"  # Mondays, 03:00 UTC
   workflow_dispatch:
