@@ -32,6 +32,7 @@
 #include "mlir/Support/FileUtilities.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 #include "mlir/Transforms/Passes.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -252,22 +253,22 @@ struct DeallocateBuffersPass
       return signalPassFailure();
 
     // ownership-based-buffer-deallocation rejects memref.dealloc, so a
-    // function that already frees buffers is left to free its own. Of those,
-    // the ones that free an argument, by the first such memref.dealloc.
-    SmallVector<func::FuncOp> processed;
-    DenseMap<Operation *, memref::DeallocOp> freesArgument;
+    // function that already frees buffers is left to free its own. For each
+    // of those, the arguments it frees, each with what frees it: a
+    // memref.dealloc, or a call that passes it to a function that frees it.
+    SmallVector<func::FuncOp> processed, skipped;
+    DenseMap<Operation *, llvm::MapVector<unsigned, Operation *>> freedArgs;
     module.walk([&](func::FuncOp func) {
       if (func.isExternal())
         return;
-      memref::DeallocOp existing, ofArgument;
+      memref::DeallocOp existing;
+      llvm::MapVector<unsigned, Operation *> freed;
       func.walk([&](memref::DeallocOp dealloc) {
         if (!existing)
           existing = dealloc;
-        if (getFunctionArgumentRoot(dealloc.getMemref(), func)) {
-          ofArgument = dealloc;
-          return WalkResult::interrupt();
-        }
-        return WalkResult::advance();
+        if (BlockArgument arg =
+                getFunctionArgumentRoot(dealloc.getMemref(), func))
+          freed.insert({arg.getArgNumber(), dealloc});
       });
       if (!existing) {
         processed.push_back(func);
@@ -277,32 +278,68 @@ struct DeallocateBuffersPass
           << "'" << func.getName()
           << "' frees its own buffers; dhir-bufferize leaves deallocation in "
              "it to the function";
-      if (ofArgument)
-        freesArgument[func] = ofArgument;
+      skipped.push_back(func);
+      freedArgs[func] = std::move(freed);
     });
 
+    // The arguments a call frees: those that `callee`, if it is a function
+    // left alone, frees, and which the call passes as `operand`s.
+    auto forEachFreedOperand =
+        [&](func::CallOp call,
+            function_ref<void(unsigned, Value, Operation *)> fn) {
+          auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
+              call, call.getCalleeAttr());
+          auto it = callee ? freedArgs.find(callee) : freedArgs.end();
+          if (it == freedArgs.end())
+            return;
+          // A copy: `fn` may add to the callee's own list (recursion).
+          SmallVector<std::pair<unsigned, Operation *>> freed(
+              it->second.begin(), it->second.end());
+          for (auto [index, freer] : freed)
+            if (index < call.getNumOperands())
+              fn(index, call.getOperand(index), freer);
+        };
+
+    // A function left alone that passes an argument to one that frees it
+    // frees it too, through any number of calls.
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (func::FuncOp func : skipped) {
+        func.walk([&](func::CallOp call) {
+          forEachFreedOperand(call, [&](unsigned, Value operand, Operation *) {
+            if (BlockArgument arg = getFunctionArgumentRoot(operand, func))
+              changed |=
+                  freedArgs[func].insert({arg.getArgNumber(), call}).second;
+          });
+        });
+      }
+    }
+
     // A processed function frees a buffer it owns after its last use, a call
-    // included, since a callee never owns its arguments.
+    // included, since a callee never owns its arguments. It owns none of its
+    // own arguments, so passing one of those on is fine.
     bool doubleFree = false;
     for (func::FuncOp func : processed) {
       func.walk([&](func::CallOp call) {
-        auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
-            call, call.getCalleeAttr());
-        memref::DeallocOp dealloc =
-            callee ? freesArgument.lookup(callee) : memref::DeallocOp();
-        if (!dealloc)
-          return;
-        BlockArgument arg =
-            getFunctionArgumentRoot(dealloc.getMemref(), callee);
-        InFlightDiagnostic diag = call.emitOpError();
-        diag << "passes a buffer to '" << callee.getName()
-             << "', which frees its argument #" << arg.getArgNumber()
-             << " itself, but dhir-bufferize frees the buffers of '"
-             << func.getName()
-             << "' after their last use, a call included, so the buffer "
-                "would be freed twice: free it in one of the two functions";
-        diag.attachNote(dealloc.getLoc()) << "freed here";
-        doubleFree = true;
+        bool reported = false;
+        forEachFreedOperand(call, [&](unsigned index, Value operand,
+                                      Operation *freer) {
+          if (reported || getFunctionArgumentRoot(operand, func))
+            return;
+          InFlightDiagnostic diag = call.emitOpError();
+          diag << "passes a buffer to '" << call.getCallee()
+               << "', which frees its argument #" << index
+               << ", but dhir-bufferize frees the buffers of '"
+               << func.getName()
+               << "' after their last use, a call included, so the buffer "
+                  "would be freed twice: free it in one of the two functions";
+          if (auto through = dyn_cast<func::CallOp>(freer))
+            diag.attachNote(freer->getLoc())
+                << "freed by its call to '" << through.getCallee() << "'";
+          else
+            diag.attachNote(freer->getLoc()) << "freed here";
+          reported = doubleFree = true;
+        });
       });
     }
     if (doubleFree)

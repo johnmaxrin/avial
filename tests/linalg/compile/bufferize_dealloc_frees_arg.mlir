@@ -4,8 +4,10 @@
 // included, since a callee never owns its arguments; a function that frees its
 // own buffers (memref.dealloc) is left alone. So a call from the first kind to
 // one of the second that frees its argument would free the buffer twice: that
-// is an error, naming both functions. Before per-function deallocation, such a
-// module was skipped whole (a leak at worst).
+// is an error, naming both functions, unless the caller passes one of its own
+// arguments, which it does not own and so never frees. A function left alone
+// that passes its argument to one that frees it frees it too. Before
+// per-function deallocation, such a module was skipped whole (a leak at worst).
 // RUN: %dhir_opt %s --dhir-bufferize --split-input-file --verify-diagnostics | FileCheck %s
 
 func.func @consume(%m: memref<4xf32>) {
@@ -16,7 +18,7 @@ func.func @consume(%m: memref<4xf32>) {
 }
 func.func @produce() {
   %m = memref.alloc() : memref<4xf32>
-  // expected-error @below {{'func.call' op passes a buffer to 'consume', which frees its argument #0 itself, but dhir-bufferize frees the buffers of 'produce' after their last use, a call included, so the buffer would be freed twice: free it in one of the two functions}}
+  // expected-error @below {{'func.call' op passes a buffer to 'consume', which frees its argument #0, but dhir-bufferize frees the buffers of 'produce' after their last use, a call included, so the buffer would be freed twice: free it in one of the two functions}}
   func.call @consume(%m) : (memref<4xf32>) -> ()
   return
 }
@@ -35,8 +37,87 @@ func.func @consume_view(%n: i32, %m: memref<8xf32>) {
 }
 func.func @produce_view(%n: i32) {
   %m = memref.alloc() : memref<8xf32>
-  // expected-error @below {{passes a buffer to 'consume_view', which frees its argument #1 itself}}
+  // expected-error @below {{passes a buffer to 'consume_view', which frees its argument #1, but}}
   func.call @consume_view(%n, %m) : (i32, memref<8xf32>) -> ()
+  return
+}
+
+// -----
+
+// The caller passes its own argument, whose buffer it does not free: fine.
+// CHECK-LABEL: func.func @consume_own(
+// CHECK:         memref.dealloc %arg0
+// CHECK-LABEL: func.func @p(
+// CHECK-NEXT:    call @consume_own(%arg0)
+// CHECK-NEXT:    %[[V:.*]] = memref.subview %arg1
+// CHECK-NEXT:    %[[C:.*]] = memref.cast %[[V]]
+// CHECK-NEXT:    call @consume_own(%[[C]])
+// CHECK-NEXT:    return
+func.func @consume_own(%m: memref<4xf32, strided<[1], offset: ?>>) {
+  // expected-warning @below {{'consume_own' frees its own buffers}}
+  memref.dealloc %m : memref<4xf32, strided<[1], offset: ?>>
+  return
+}
+func.func @p(%x: memref<4xf32, strided<[1], offset: ?>>, %y: memref<8xf32>) {
+  func.call @consume_own(%x) : (memref<4xf32, strided<[1], offset: ?>>) -> ()
+  %v = memref.subview %y[4] [4] [1] : memref<8xf32> to memref<4xf32, strided<[1], offset: 4>>
+  %c = memref.cast %v : memref<4xf32, strided<[1], offset: 4>> to memref<4xf32, strided<[1], offset: ?>>
+  func.call @consume_own(%c) : (memref<4xf32, strided<[1], offset: ?>>) -> ()
+  return
+}
+
+// -----
+
+// @mid frees a buffer of its own, so it is left alone, and frees its argument
+// through @consume.
+func.func @consume(%m: memref<4xf32>) {
+  // expected-warning @below {{'consume' frees its own buffers}}
+  memref.dealloc %m : memref<4xf32>
+  return
+}
+func.func @mid(%m: memref<4xf32>) {
+  %b = memref.alloc() : memref<4xf32>
+  memref.copy %m, %b : memref<4xf32> to memref<4xf32>
+  // expected-warning @below {{'mid' frees its own buffers}}
+  memref.dealloc %b : memref<4xf32>
+  // expected-note @below {{freed by its call to 'consume'}}
+  func.call @consume(%m) : (memref<4xf32>) -> ()
+  return
+}
+func.func @top() {
+  %m = memref.alloc() : memref<4xf32>
+  // expected-error @below {{'func.call' op passes a buffer to 'mid', which frees its argument #0, but dhir-bufferize frees the buffers of 'top'}}
+  func.call @mid(%m) : (memref<4xf32>) -> ()
+  return
+}
+
+// -----
+
+// The same through two functions left alone, each defined before its callee.
+func.func @chain_top() {
+  %m = memref.alloc() : memref<4xf32>
+  // expected-error @below {{passes a buffer to 'chain_outer', which frees its argument #1, but}}
+  func.call @chain_outer(%m, %m) : (memref<4xf32>, memref<4xf32>) -> ()
+  return
+}
+func.func @chain_outer(%unused: memref<4xf32>, %m: memref<4xf32>) {
+  %b = memref.alloc() : memref<4xf32>
+  // expected-warning @below {{'chain_outer' frees its own buffers}}
+  memref.dealloc %b : memref<4xf32>
+  // expected-note @below {{freed by its call to 'chain_mid'}}
+  func.call @chain_mid(%m) : (memref<4xf32>) -> ()
+  return
+}
+func.func @chain_mid(%m: memref<4xf32>) {
+  %b = memref.alloc() : memref<4xf32>
+  // expected-warning @below {{'chain_mid' frees its own buffers}}
+  memref.dealloc %b : memref<4xf32>
+  func.call @chain_consume(%m) : (memref<4xf32>) -> ()
+  return
+}
+func.func @chain_consume(%m: memref<4xf32>) {
+  // expected-warning @below {{'chain_consume' frees its own buffers}}
+  memref.dealloc %m : memref<4xf32>
   return
 }
 
