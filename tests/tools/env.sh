@@ -5,6 +5,39 @@ REPO_DIR=$(cd "$TESTS_DIR/.." && pwd)
 BUILD_DIR=${DHIR_BUILD_DIR:-$REPO_DIR/build}
 
 DHIR_OPT=${DHIR_OPT:-$BUILD_DIR/bin/dhir-opt}
+# The LLVM tools come from the LLVM and MLIR that dhir-opt was built against (MLIR_DIR and LLVM_DIR in the build's
+# CMake cache, <prefix>/lib/cmake/{mlir,llvm}), and only then from PATH: mlir-translate must read the LLVM dialect
+# this dhir-opt writes, clang must read the LLVM IR that mlir-translate writes, and libmlir_c_runner_utils must be
+# of the same release. DHIR_LLVM_BIN_DIRS (a colon-separated list) overrides the directories searched first.
+if [[ -z ${DHIR_LLVM_BIN_DIRS+set} ]]; then
+  DHIR_LLVM_BIN_DIRS=""
+  if [[ -f $BUILD_DIR/CMakeCache.txt ]]; then
+    for var in MLIR_DIR LLVM_DIR; do
+      cmake_dir=$(sed -n "s/^$var:[A-Z]*=//p" "$BUILD_DIR/CMakeCache.txt" | head -1)
+      if [[ -n $cmake_dir && -d $cmake_dir/../../../bin ]]; then
+        DHIR_LLVM_BIN_DIRS+="${DHIR_LLVM_BIN_DIRS:+:}$(cd -P "$cmake_dir/../../../bin" && pwd)"
+      fi
+    done
+  fi
+fi
+# The first of the names given found in DHIR_LLVM_BIN_DIRS, else on PATH; prints nothing if none is found.
+dh_llvm_tool() {
+  local dir name dirs
+  IFS=: read -ra dirs <<< "$DHIR_LLVM_BIN_DIRS"
+  for dir in "${dirs[@]}"; do
+    for name in "$@"; do
+      if [[ -n $dir && -x $dir/$name ]]; then
+        echo "$dir/$name"
+        return 0
+      fi
+    done
+  done
+  for name in "$@"; do
+    command -v "$name" && return 0
+  done
+  return 0
+}
+MLIR_TRANSLATE=${MLIR_TRANSLATE:-$(dh_llvm_tool mlir-translate mlir-translate-23)}
 MLIR_TRANSLATE=${MLIR_TRANSLATE:-mlir-translate}
 MPICC=${MPICC:-mpicc}
 MPICXX=${MPICXX:-mpicxx}
@@ -14,8 +47,10 @@ MPIRUN=${MPIRUN:-mpirun}
 # (detection may launch an MPI process).
 export DHIR_MPI_IMPL=${DHIR_MPI_IMPL:-$(MPIRUN=$MPIRUN bash "$TESTS_DIR/tools/mpi_impl.sh" || echo openmpi)}
 # The compiler wrappers must use clang: the lowered kernel is linked in as LLVM IR.
-DHIR_CLANG=$(command -v clang || command -v clang-23 || echo clang)
-DHIR_CLANGXX=$(command -v clang++ || command -v clang++-23 || echo clang++)
+DHIR_CLANG=$(dh_llvm_tool clang clang-23)
+DHIR_CLANG=${DHIR_CLANG:-clang}
+DHIR_CLANGXX=$(dh_llvm_tool clang++ clang++-23)
+DHIR_CLANGXX=${DHIR_CLANGXX:-clang++}
 export OMPI_CC=${OMPI_CC:-$DHIR_CLANG} OMPI_CXX=${OMPI_CXX:-$DHIR_CLANGXX}
 export MPICH_CC=${MPICH_CC:-$DHIR_CLANG} MPICH_CXX=${MPICH_CXX:-$DHIR_CLANGXX}
 # Tests run several ranks, each with these threads, on a few cores: threads that
@@ -23,10 +58,20 @@ export MPICH_CC=${MPICH_CC:-$DHIR_CLANG} MPICH_CXX=${MPICH_CXX:-$DHIR_CLANGXX}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
 export OMP_WAIT_POLICY=${OMP_WAIT_POLICY:-passive}
 
-LLVM_CONFIG=${LLVM_CONFIG:-$(command -v llvm-config || command -v llvm-config-23 || true)}
+LLVM_CONFIG=${LLVM_CONFIG:-$(dh_llvm_tool llvm-config llvm-config-23)}
 LLVM_LIB_DIR=""
 if [[ -n $LLVM_CONFIG ]]; then
   LLVM_LIB_DIR=$("$LLVM_CONFIG" --libdir)
+fi
+# A clang of another release than the build's LLVM cannot read the kernel's LLVM IR, and says only that a line of
+# kernel.ll is wrong. Check, when clang does not come from the build's LLVM (its install may have no clang).
+if [[ -n $DHIR_LLVM_BIN_DIRS && -n $LLVM_CONFIG && ":$DHIR_LLVM_BIN_DIRS:" != *":$(dirname "$DHIR_CLANG"):"* ]]; then
+  llvm_major=$("$LLVM_CONFIG" --version 2> /dev/null | cut -d. -f1)
+  clang_major=$("$DHIR_CLANG" --version 2> /dev/null | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
+  if [[ -n $llvm_major && -n $clang_major && $llvm_major != "$clang_major" ]]; then
+    echo "warning: $DHIR_CLANG is clang $clang_major, but dhir-opt was built against LLVM $llvm_major" \
+      "($LLVM_CONFIG): it may not read the kernel's LLVM IR. Put LLVM $llvm_major's clang first on PATH." >&2
+  fi
 fi
 
 # Step 1: dhir-opt bufferization: trailing memref out-params for C drivers, buffers freed.
