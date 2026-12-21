@@ -253,10 +253,11 @@ struct DeallocateBuffersPass
       return signalPassFailure();
 
     // ownership-based-buffer-deallocation rejects memref.dealloc, so a
-    // function that already frees buffers is left to free its own. For each
-    // of those, the arguments it frees, each with what frees it: a
-    // memref.dealloc, or a call that passes it to a function that frees it.
-    SmallVector<func::FuncOp> processed, skipped;
+    // function that already frees buffers is left to free its own. For every
+    // function, the arguments it frees, each with what frees it: a
+    // memref.dealloc (only in a function left alone), or a call that passes it
+    // to a function that frees it.
+    SmallVector<func::FuncOp> functions, processed;
     DenseMap<Operation *, llvm::MapVector<unsigned, Operation *>> freedArgs;
     module.walk([&](func::FuncOp func) {
       if (func.isExternal())
@@ -270,6 +271,8 @@ struct DeallocateBuffersPass
                 getFunctionArgumentRoot(dealloc.getMemref(), func))
           freed.insert({arg.getArgNumber(), dealloc});
       });
+      functions.push_back(func);
+      freedArgs[func] = std::move(freed);
       if (!existing) {
         processed.push_back(func);
         return;
@@ -278,12 +281,10 @@ struct DeallocateBuffersPass
           << "'" << func.getName()
           << "' frees its own buffers; dhir-bufferize leaves deallocation in "
              "it to the function";
-      skipped.push_back(func);
-      freedArgs[func] = std::move(freed);
     });
 
-    // The arguments a call frees: those that `callee`, if it is a function
-    // left alone, frees, and which the call passes as `operand`s.
+    // The arguments a call frees: those that its callee frees, which the call
+    // passes as `operand`s.
     auto forEachFreedOperand =
         [&](func::CallOp call,
             function_ref<void(unsigned, Value, Operation *)> fn) {
@@ -300,11 +301,12 @@ struct DeallocateBuffersPass
               fn(index, call.getOperand(index), freer);
         };
 
-    // A function left alone that passes an argument to one that frees it
-    // frees it too, through any number of calls.
+    // A function that passes an argument to one that frees it frees it too,
+    // through any number of calls. That holds for a processed function as
+    // well: ownership-based deallocation leaves its arguments to the callee.
     for (bool changed = true; changed;) {
       changed = false;
-      for (func::FuncOp func : skipped) {
+      for (func::FuncOp func : functions) {
         func.walk([&](func::CallOp call) {
           forEachFreedOperand(call, [&](unsigned, Value operand, Operation *) {
             if (BlockArgument arg = getFunctionArgumentRoot(operand, func))
