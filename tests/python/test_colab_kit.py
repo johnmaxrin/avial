@@ -1,8 +1,10 @@
 """Tests of the Colab kit's scripts (tools/colab) that need no GPU, no MPI and no model."""
+import json
 import os
 import pathlib
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -92,6 +94,60 @@ class GpuChecksOnly(unittest.TestCase):
         self.assertIn("--only '(' is not a regular expression", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
         self.assertTrue((old / "previous.log").exists(), "the previous results were deleted")
+
+
+@unittest.skipUnless(shutil.which("git"), "no git")
+class MakeBundle(unittest.TestCase):
+    """make_bundle.sh in a throwaway repository, with a model cache made by hand (--no-export)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = pathlib.Path(self.tmp.name)
+        self.repo, self.caller, cache = tmp / "repo", tmp / "caller", tmp / "cache"
+        (self.repo / "tools" / "colab").mkdir(parents=True)
+        shutil.copy(REPO / "tools" / "colab" / "make_bundle.sh", self.repo / "tools" / "colab")
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "init"], check=True)
+        self.caller.mkdir()
+        # mlp: one input and one output, and an input left by an older export with two; transformer_block: no input.
+        for model, n_in in (("mlp", 1), ("resnet18", 1), ("transformer_block", 0)):
+            d = cache / model
+            d.mkdir(parents=True)
+            (d / f"{model}.mlir").write_text("// mlir\n")
+            meta = {"function": model, "inputs": [{"shape": [2], "dtype": "float32"}] * n_in,
+                    "outputs": [{"shape": [2], "dtype": "float32"}]}
+            (d / f"{model}.json").write_text(json.dumps(meta))
+            for f in [f"{model}.in{i}.bin" for i in range(n_in)] + [f"{model}.expected0.bin"]:
+                (d / f).write_bytes(b"12345678")
+        (cache / "mlp" / "mlp.in1.bin").write_bytes(b"stale")
+        self.env = dict(os.environ, DHIR_MODEL_CACHE=str(cache))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_script(self, *args):
+        return subprocess.run(["bash", str(self.repo / "tools" / "colab" / "make_bundle.sh"), *args],
+                              cwd=self.caller, env=self.env, capture_output=True, text=True, timeout=120)
+
+    def test_help_is_the_comment(self):
+        r = self.run_script("-h")
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(all(line.startswith("#") for line in r.stdout.splitlines()), r.stdout)
+
+    def test_bundle(self):
+        r = self.run_script("--no-export", "-o", "out")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        bundles = list((self.caller / "out").glob("dhir-bundle-*.tar.gz"))
+        self.assertEqual(len(bundles), 1, "the bundle is not in the caller's out/")
+        self.assertFalse((self.repo / "out").exists())
+        with tarfile.open(bundles[0]) as tar:
+            names = tar.getnames()
+        self.assertEqual(sorted(n for n in names if n.startswith("models/mlp/")),
+                         ["models/mlp/mlp.expected0.bin", "models/mlp/mlp.in0.bin", "models/mlp/mlp.json",
+                          "models/mlp/mlp.mlir"])
+        self.assertIn("models/transformer_block/transformer_block.expected0.bin", names)
 
 
 if __name__ == "__main__":
