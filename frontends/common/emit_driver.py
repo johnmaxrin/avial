@@ -279,8 +279,10 @@ def emit(name, inputs, results, compare_on, rtol, atol, bench=None, warmup=0):
 
 
 def c_literal(x, ctype):
-    """C literal of type ctype (float or double) for x. repr always has a '.' or an
-    exponent ("0.0", "1e-05"), which C needs before the f suffix: "0f" does not compile."""
+    """C literal of type ctype (float or double) for x, an int or a float. The repr of a
+    float always has a '.' or an exponent ("0.0", "1e-05"), which C needs before the f
+    suffix: "0f" does not compile. A tolerance read from NAME.json may be an int."""
+    x = float(x)
     return f"{x!r}f" if ctype == "float" else repr(x)
 
 
