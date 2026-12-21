@@ -188,18 +188,23 @@ venv_python = os.path.join(repo, ".venv-linalg-tests", "bin", "python3")
 python_exe = os.environ.get("DHIR_PYTHON") or (
     venv_python if os.access(venv_python, os.X_OK) else sys.executable
 )
-# The ONNX frontend (tiers 2-5) needs onnx and onnxscript (tests/linalg/requirements.txt). Only probe
-# when those tiers run: the import takes a while, and a bad DHIR_PYTHON must not stop tier 0.
+# The model exports (tiers 2-5) need torch and torch-mlir (feature `torch`), and the ONNX frontend also onnx and
+# onnxscript (feature `onnx`); tests/linalg/requirements.txt has them. Without them those tests are UNSUPPORTED (in
+# CI, an error). Only probe when those tiers run: the imports take a while, and a bad DHIR_PYTHON must not stop
+# tier 0.
 if set(tiers) & {"2", "3", "4", "5"}:
-    try:
-        have_onnx = subprocess.run([python_exe, "-c", "import onnx, onnxscript"],
-                                   capture_output=True, timeout=120).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        have_onnx = False
-    if have_onnx:
-        config.available_features.add("onnx")
-    elif os.environ.get("CI"):
-        lit_config.fatal(f"onnx/onnxscript not importable by {python_exe} in CI")
+    for feature, modules in (("torch", "torch, torch_mlir"), ("onnx", "onnx, onnxscript")):
+        try:
+            importable = subprocess.run([python_exe, "-c", f"import {modules}"],
+                                        capture_output=True, timeout=120).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            importable = False
+        if importable:
+            config.available_features.add(feature)
+        elif os.environ.get("CI"):
+            lit_config.fatal(f"{modules} not importable by {python_exe} in CI")
+        else:
+            lit_config.note(f"{modules} not importable by {python_exe}: tests that need them are UNSUPPORTED")
 
 config.substitutions += [
     ("%lower_to_llvmir", "bash " + os.path.join(tools, "lower_linalg_to_llvmir.sh")),
@@ -208,6 +213,7 @@ config.substitutions += [
     ("%frontends", os.path.join(repo, "frontends")),
     ("%driver_utils_dir", tools),
     ("%mpicc", os.environ.get("MPICC", "mpicc")),
+    ("%cc", os.environ.get("CC", "cc")),
     # mpirun with the flags env.sh gives it (Open MPI: --oversubscribe), for tests that launch a program themselves.
     ("%mpirun", " ".join([mpirun, os.environ.get("DHIR_MPIRUN_FLAGS",
                                                  "--oversubscribe" if mpi_impl == "openmpi" else "")]).strip()),

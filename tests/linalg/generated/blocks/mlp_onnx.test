@@ -1,4 +1,4 @@
-# REQUIRES: tier2, mpi, onnx
+# REQUIRES: tier2, torch, mpi, onnx
 # DHIR-CATEGORY: frontend (the mlp through torch.onnx.export and torch-mlir's ONNX importer, checked against PyTorch).
 # RUN: rm -rf %t && %python %frontends/onnx/export.py --model mlp --out %t
 # RUN: %python %frontends/common/emit_driver.py %t/mlp.mlir --function mlp -o %t/mlp_driver.c

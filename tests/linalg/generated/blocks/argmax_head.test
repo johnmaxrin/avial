@@ -1,4 +1,4 @@
-# REQUIRES: tier2, mpi
+# REQUIRES: tier2, torch, mpi
 # DHIR-CATEGORY: multi-output (MLP logits, then argmax over each row: an f32 and an i64 output)
 # Exported from PyTorch into %t on every run; the driver is generated from the signature.
 # RUN: rm -rf %t && %python %frontends/torch/export.py --model argmax_head --out %t

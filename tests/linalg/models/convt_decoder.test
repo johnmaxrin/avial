@@ -1,4 +1,4 @@
-# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# REQUIRES: tier4, torch, mpi, libdevice || config-kind-cpu
 # DHIR-CATEGORY: model (a small U-Net, 6 x 3 x 128 x 128: transposed convolutions, skip connections concatenated over
 # channels).
 # RUN: %python %frontends/torch/export.py --model convt_decoder --out %model_cache/convt_decoder

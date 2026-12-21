@@ -1,4 +1,4 @@
-# REQUIRES: tier4, mpi
+# REQUIRES: tier4, torch, mpi
 # DHIR-CATEGORY: matrix (a vision transformer with 12 images on 6 ranks; a test of its own, since compile time
 # grows quickly with the ranks).
 # On CPU nodes whatever DHIR_CONFIG_KIND is. The rows are split by cost, so only the results are checked.

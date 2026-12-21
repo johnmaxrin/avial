@@ -1,4 +1,4 @@
-# REQUIRES: tier5, mpi
+# REQUIRES: tier5, torch, mpi
 # DHIR-CATEGORY: many ranks (ResNet-18, 32 x 3 x 224 x 224, on 16 CPU ranks with 2 rows each).
 # On CPU nodes whatever DHIR_CONFIG_KIND is.
 # RUN: %python %frontends/torch/export.py --model resnet18_224_b32 --out %model_cache/resnet18_224_b32

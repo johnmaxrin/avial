@@ -1,4 +1,4 @@
-# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# REQUIRES: tier4, torch, mpi, libdevice || config-kind-cpu
 # DHIR-CATEGORY: model (a wide MLP, 1024 -> 4096 -> 1024, batch 96, 8.4 M parameters: large matrix products).
 # RUN: %python %frontends/torch/export.py --model mlp_wide --out %model_cache/mlp_wide
 # RUN: %python %frontends/common/emit_driver.py %model_cache/mlp_wide/mlp_wide.mlir --function mlp_wide -o %t.driver.c

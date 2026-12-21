@@ -1,4 +1,4 @@
-# REQUIRES: tier2, mpi
+# REQUIRES: tier2, torch, mpi
 # DHIR-CATEGORY: harness (benchmark script)
 # bench.py exports, compiles once per rank count, runs with the profiler and
 # writes the per-run and summary tables. Only the structure is checked, never

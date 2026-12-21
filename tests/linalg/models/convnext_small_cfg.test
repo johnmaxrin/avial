@@ -1,4 +1,4 @@
-# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# REQUIRES: tier4, torch, mpi, libdevice || config-kind-cpu
 # DHIR-CATEGORY: model (a small ConvNeXt, 6 x 3 x 64 x 64, 0.9 M parameters: 7 x 7 depthwise convolutions, LayerNorm
 # over channels, GELU).
 # RUN: %python %frontends/torch/export.py --model convnext_small_cfg --out %model_cache/convnext_small_cfg

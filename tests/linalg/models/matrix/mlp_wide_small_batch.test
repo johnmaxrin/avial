@@ -1,4 +1,4 @@
-# REQUIRES: tier4, mpi
+# REQUIRES: tier4, torch, mpi
 # DHIR-CATEGORY: matrix (4 ranks with 2 rows, so two ranks are idle, and with 1 row: a leading dimension of 1 is not
 # split, so every task runs on node 0).
 # On CPU nodes whatever DHIR_CONFIG_KIND is. The rows are split by cost, so only the results are checked.

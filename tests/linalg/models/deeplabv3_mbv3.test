@@ -1,4 +1,4 @@
-# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# REQUIRES: tier4, torch, mpi, libdevice || config-kind-cpu
 # DHIR-CATEGORY: model (DeepLabV3 segmentation on MobileNetV3-Large, 6 x 3 x 128 x 128, 11 M parameters: atrous spatial
 # pyramid pooling, concatenation over channels, bilinear upsampling, an output per pixel).
 # RUN: %python %frontends/torch/export.py --model deeplabv3_mbv3 --out %model_cache/deeplabv3_mbv3

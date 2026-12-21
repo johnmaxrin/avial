@@ -1,4 +1,4 @@
-# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# REQUIRES: tier4, torch, mpi, libdevice || config-kind-cpu
 # DHIR-CATEGORY: model (LR-ASPP segmentation on MobileNetV3-Large, 6 x 3 x 128 x 128, 3.2 M parameters: dilated
 # depthwise convolutions, bilinear upsampling, an output per pixel).
 # RUN: %python %frontends/torch/export.py --model lraspp_mbv3 --out %model_cache/lraspp_mbv3

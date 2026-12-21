@@ -1,4 +1,4 @@
-# REQUIRES: tier4, mpi, libdevice || config-kind-cpu
+# REQUIRES: tier4, torch, mpi, libdevice || config-kind-cpu
 # DHIR-CATEGORY: model (a small CNN with BatchNorm, GroupNorm, InstanceNorm, LayerNorm and RMSNorm, 6 x 3 x 32 x 32).
 # RUN: %python %frontends/torch/export.py --model norm_zoo --out %model_cache/norm_zoo
 # RUN: %python %frontends/common/emit_driver.py %model_cache/norm_zoo/norm_zoo.mlir --function norm_zoo -o %t.driver.c
