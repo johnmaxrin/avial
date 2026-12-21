@@ -1,0 +1,72 @@
+"""Tests of the Colab kit's scripts (tools/colab) that need no GPU, no MPI and no model."""
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+class KitCopy:
+    """A copy of the parts of the checkout the kit uses, as a clone named `mycheckout` in HOME/, next to an
+    unrelated HOME/results directory, with an mpirun that fails at once (the MPMD probe then takes no time)."""
+
+    def __init__(self, tmp):
+        self.home = pathlib.Path(tmp) / "home"
+        self.checkout = self.home / "mycheckout"
+        for part in ("tools/colab", "tests/tools", "tests/configs", "frontends/common"):
+            shutil.copytree(REPO / part, self.checkout / part, ignore=shutil.ignore_patterns("__pycache__"))
+        (self.home / "results").mkdir()
+        self.precious = self.home / "results" / "precious.txt"
+        self.precious.write_text("a week of benchmark results\n")
+        bin_dir = pathlib.Path(tmp) / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "mpirun").write_text("#!/bin/sh\nexit 1\n")
+        (bin_dir / "mpirun").chmod(0o755)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("DHIR_")}
+        self.env.update(PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", DHIR_MPI_IMPL="openmpi")
+
+    def run(self, *cmd):
+        return subprocess.run(cmd, cwd=self.home, env=self.env, capture_output=True, text=True, timeout=300)
+
+    def run_gpu_checks(self, *args):
+        return self.run("bash", str(self.checkout / "tools/colab/run_gpu_checks.sh"), *args)
+
+
+class RunGpuChecksOutsideColab(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.kit = KitCopy(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_mock_run_stays_in_the_checkout(self):
+        for _ in range(2):  # the second run empties the first one's results
+            r = self.kit.run_gpu_checks("--mock", "--only", r"^d/mlp\.cpu1$")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.kit.precious.exists(), "deleted a results directory next to the checkout")
+        self.assertEqual(sorted(p.name for p in self.kit.home.iterdir()), ["mycheckout", "results"])
+        out = self.kit.checkout / "build" / "colab-checks"
+        self.assertTrue((out / "gpu_report.txt").is_file())
+        self.assertTrue((out / "gpu_logs.zip").is_file())
+        self.assertIn("SKIP d/mlp.cpu1", (out / "gpu_report.txt").read_text())
+
+    def test_real_run_needs_setup(self):
+        r = self.kit.run_gpu_checks("--only", "^a/")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("run setup.sh first", r.stderr)
+        self.assertTrue(self.kit.precious.exists())
+
+    def test_foreign_results_directory_is_kept(self):
+        r = self.kit.run("python3", str(self.kit.checkout / "tools/colab/gpu_checks.py"), "--root", str(self.kit.home),
+                         "--mock", "--only", r"^d/mlp\.cpu1$")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("was not made by this script; not deleting it", r.stderr)
+        self.assertTrue(self.kit.precious.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

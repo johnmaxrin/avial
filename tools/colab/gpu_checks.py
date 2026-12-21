@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The GPU checks of the Colab kit; run_gpu_checks.sh sets up the environment and runs this.
 
-  gpu_checks.py --root DIR [--only REGEX] [--iters N] [--mock] [--gpu-arch sm_NN]
+  gpu_checks.py --root DIR [--repo CHECKOUT] [--only REGEX] [--iters N] [--mock] [--gpu-arch sm_NN]
 
-DIR is setup.sh's directory: DIR/avial (source and build), DIR/models (the exported models). Each program is built
+DIR is setup.sh's directory (DIR/models: the exported models), or any directory for the kit's files. CHECKOUT (source
+and build) defaults to the checkout this script is in (setup.sh's DIR/avial). Each program is built
 once (tests/tools/build_and_run_mpi.sh --build-only) and run with mpirun directly, so that the heterogeneous checks
 can use the MPMD launch a real cluster would (Open MPI's syntax; with MPICH, -env CUDA_VISIBLE_DEVICES 0 etc.):
   mpirun -np 1 -x CUDA_VISIBLE_DEVICES=0 prog : -np 2 -x CUDA_VISIBLE_DEVICES= prog
@@ -23,7 +24,8 @@ Checks:
                    --iters timed calls): their profiler tables close the report
 A failing GPU run is run again under compute-sanitizer for the report.
 
-Writes DIR/gpu_report.txt (short enough to paste), DIR/results/<check>.log, and DIR/gpu_logs.zip.
+Writes DIR/gpu_report.txt (short enough to paste), DIR/results/<check>.log, and DIR/gpu_logs.zip. DIR/results is
+emptied first, but only if this script made it (it leaves a marker file there) or DIR is setup.sh's.
 --mock (for testing the kit and the GPU path without a GPU, as CI does) links the mock GPU runtime instead: kernels
 do not run, so results are not checked and there is no sanitizer, but a run fails if the host touches device memory,
 a GPU call is wrong, or a device buffer is never freed.
@@ -53,6 +55,8 @@ CONFIGS = {
 }
 TAIL = 60
 REPORT_LIMIT = 300
+# Left in DIR/results, so that a later run knows it may delete the directory.
+RESULTS_MARKER = ".made-by-gpu-checks"
 
 
 class Check:
@@ -115,10 +119,11 @@ class Runner:
     def __init__(self, args):
         self.args = args
         self.root = args.root.resolve()
-        self.repo = self.root / "avial"
+        self.repo = args.repo.resolve()
         self.models = self.root / "models"
         self.results = self.root / "results"
         self.progs = self.results / "progs"
+        self.prepare_results()
         self.build_script = self.repo / "tests" / "tools" / "build_and_run_mpi.sh"
         self.handwritten = self.repo / "tests" / "linalg" / "handwritten"
         self.configs = self.repo / "tests" / "configs"
@@ -131,9 +136,6 @@ class Runner:
         self.gpus = self.count_gpus()
         self.sanitizer = shutil.which("compute-sanitizer")
         self.checks, self.profiles = [], []
-        if self.results.exists():
-            shutil.rmtree(self.results)
-        self.progs.mkdir(parents=True)
         # Kept work dirs of failed builds land here, so they go into the zip.
         os.environ["DHIR_TEST_OUTPUT"] = str(self.results)
         self.config_paths = {name: self.configs / file for name, (file, _, _) in CONFIGS.items()}
@@ -152,6 +154,18 @@ class Runner:
                 self.config_paths[name] = arch_dir / file
                 self.config_paths[name].write_text(json.dumps(cfg, indent=2))
                 self.retargeted = True
+
+    def prepare_results(self):
+        """Empties DIR/results, if this script made it or DIR is setup.sh's, and leaves the marker in it."""
+        if not (self.repo / "tests" / "tools" / "build_and_run_mpi.sh").is_file():
+            sys.exit(f"gpu_checks.py: {self.repo} is not a DHIR checkout (pass --repo)")
+        if self.results.exists():
+            if not (self.results / RESULTS_MARKER).exists() and not (self.root / "colab_env.sh").exists():
+                sys.exit(f"gpu_checks.py: {self.results} was not made by this script; not deleting it "
+                         "(pass another --root)")
+            shutil.rmtree(self.results)
+        self.progs.mkdir(parents=True)
+        (self.results / RESULTS_MARKER).write_text("made by tools/colab/gpu_checks.py, which empties this directory\n")
 
     def selected(self, name):
         return not self.args.only or re.search(self.args.only, name)
@@ -446,7 +460,7 @@ class Runner:
         with zipfile.ZipFile(self.root / "gpu_logs.zip", "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("gpu_report.txt", text)
             for p in sorted(self.results.rglob("*")):
-                if p.is_file() and p.parent != self.progs:
+                if p.is_file() and p.parent != self.progs and p.name != RESULTS_MARKER:
                     z.write(p, p.relative_to(self.root))
             for p in sorted((self.root / "setup_logs").glob("*.log")):
                 z.write(p, p.relative_to(self.root))
@@ -456,6 +470,8 @@ class Runner:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", type=pathlib.Path, default=pathlib.Path(os.environ.get("DHIR_COLAB", "/content/dhir")))
+    ap.add_argument("--repo", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[2],
+                    help="the DHIR checkout (source and build); default: the one this script is in")
     ap.add_argument("--only", help="run only the checks whose name matches this regex (e.g. '^a/' or 'mlp')")
     ap.add_argument("--iters", type=int, default=5, help="timed calls per model run (default 5)")
     ap.add_argument("--mock", action="store_true", help="link the mock GPU runtime (testing the kit)")

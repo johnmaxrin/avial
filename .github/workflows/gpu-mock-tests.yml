@@ -150,12 +150,11 @@ jobs:
             python frontends/torch/export.py --model "$m" --out "$DHIR_MODEL_CACHE/$m"
           done
 
-      # The kit expects DIR/avial (the source) and DIR/models/<model> (the exports). It builds its own configs.
+      # The kit takes the source from this checkout and the exports from DIR/models/<model>. It builds its own configs.
       - name: Colab kit checks under the mock GPU runtime (${{ matrix.toolchain.gpu_arch }}, CUDA ${{ matrix.toolchain.cuda }})
         if: matrix.kind == 'gpu'
         run: |
           mkdir -p "$DHIR_COLAB/models"
-          ln -sfn "$GITHUB_WORKSPACE" "$DHIR_COLAB/avial"
           for m in mlp resnet18 transformer_block; do ln -sfn "$DHIR_MODEL_CACHE/$m" "$DHIR_COLAB/models/$m"; done
           bash tools/colab/run_gpu_checks.sh --mock --gpu-arch "$DHIR_GPU_ARCH"
 
