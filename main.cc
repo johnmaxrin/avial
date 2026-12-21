@@ -171,21 +171,38 @@ void buildDhirLowerToLLVMPipeline(OpPassManager &pm,
   pm.addPass(dhir::createStripMPIImplementationPass());
 }
 
+/// The function argument whose buffer `value` is, or a view of; null if it is
+/// none (a buffer the function allocates, or a block argument of a region in
+/// it).
+static BlockArgument getFunctionArgumentRoot(Value value, func::FuncOp func) {
+  while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
+    value = view.getViewSource();
+  auto arg = dyn_cast<BlockArgument>(value);
+  if (!arg || arg.getOwner() != &func.getBody().front())
+    return nullptr;
+  return arg;
+}
+
 /// dhir-bufferize's last step: frees every buffer the module allocates after
 /// its last use, once it has checked that the module's buffers can all be given
 /// an owner. It is buffer-deallocation-pipeline, run function by function: a
 /// function that frees buffers itself (memref.dealloc, which the pipeline
 /// rejects) is left to do so, and the module's other functions are still
-/// processed.
+/// processed. Such a function may not free an argument if a processed function
+/// calls it: the caller would free the buffer again after the call.
 struct DeallocateBuffersPass
     : public PassWrapper<DeallocateBuffersPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(DeallocateBuffersPass)
 
   // The passes of bufferization::buildBufferDeallocationPipeline before and
-  // after its ownership-based-buffer-deallocation, which runOnOperation runs
-  // on each function that has no memref.dealloc.
+  // after its ownership-based-buffer-deallocation, as of LLVM 23.1
+  // (BufferizationPipelines.cpp): re-sync when bumping LLVM. runOnOperation
+  // runs `prepare` and ownership-based deallocation on each function that has
+  // no memref.dealloc, and `finish` on the module. `prepare` is kept off the
+  // other functions: its expand-realloc, which emits no dealloc, would leak the
+  // buffer a memref.realloc replaces in a function that frees its own buffers.
   DeallocateBuffersPass()
-      : prepare(ModuleOp::getOperationName()),
+      : prepare(func::FuncOp::getOperationName()),
         finish(ModuleOp::getOperationName()) {
     memref::ExpandReallocPassOptions expandReallocOptions;
     expandReallocOptions.emitDeallocs = false;
@@ -234,34 +251,70 @@ struct DeallocateBuffersPass
     if (external.wasInterrupted())
       return signalPassFailure();
 
-    if (failed(runPipeline(prepare, module)))
+    // ownership-based-buffer-deallocation rejects memref.dealloc, so a
+    // function that already frees buffers is left to free its own. Of those,
+    // the ones that free an argument, by the first such memref.dealloc.
+    SmallVector<func::FuncOp> processed;
+    DenseMap<Operation *, memref::DeallocOp> freesArgument;
+    module.walk([&](func::FuncOp func) {
+      if (func.isExternal())
+        return;
+      memref::DeallocOp existing, ofArgument;
+      func.walk([&](memref::DeallocOp dealloc) {
+        if (!existing)
+          existing = dealloc;
+        if (getFunctionArgumentRoot(dealloc.getMemref(), func)) {
+          ofArgument = dealloc;
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      });
+      if (!existing) {
+        processed.push_back(func);
+        return;
+      }
+      existing.emitWarning()
+          << "'" << func.getName()
+          << "' frees its own buffers; dhir-bufferize leaves deallocation in "
+             "it to the function";
+      if (ofArgument)
+        freesArgument[func] = ofArgument;
+    });
+
+    // A processed function frees a buffer it owns after its last use, a call
+    // included, since a callee never owns its arguments.
+    bool doubleFree = false;
+    for (func::FuncOp func : processed) {
+      func.walk([&](func::CallOp call) {
+        auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
+            call, call.getCalleeAttr());
+        memref::DeallocOp dealloc =
+            callee ? freesArgument.lookup(callee) : memref::DeallocOp();
+        if (!dealloc)
+          return;
+        BlockArgument arg =
+            getFunctionArgumentRoot(dealloc.getMemref(), callee);
+        InFlightDiagnostic diag = call.emitOpError();
+        diag << "passes a buffer to '" << callee.getName()
+             << "', which frees its argument #" << arg.getArgNumber()
+             << " itself, but dhir-bufferize frees the buffers of '"
+             << func.getName()
+             << "' after their last use, a call included, so the buffer "
+                "would be freed twice: free it in one of the two functions";
+        diag.attachNote(dealloc.getLoc()) << "freed here";
+        doubleFree = true;
+      });
+    }
+    if (doubleFree)
       return signalPassFailure();
 
-    // ownership-based-buffer-deallocation rejects memref.dealloc, so a
-    // function that already frees buffers is left to free its own.
     SymbolTableCollection symbolTables;
-    WalkResult failedFunc = module.walk([&](func::FuncOp func) {
-      if (func.isExternal())
-        return WalkResult::advance();
-      memref::DeallocOp existing;
-      func.walk([&](memref::DeallocOp dealloc) {
-        existing = dealloc;
-        return WalkResult::interrupt();
-      });
-      if (existing) {
-        existing.emitWarning()
-            << "'" << func.getName()
-            << "' frees its own buffers; dhir-bufferize leaves deallocation in "
-               "it to the function";
-        return WalkResult::advance();
-      }
-      if (failed(bufferization::deallocateBuffersOwnershipBased(
+    for (func::FuncOp func : processed) {
+      if (failed(runPipeline(prepare, func)) ||
+          failed(bufferization::deallocateBuffersOwnershipBased(
               func, bufferization::DeallocationOptions(), symbolTables)))
-        return WalkResult::interrupt();
-      return WalkResult::advance();
-    });
-    if (failedFunc.wasInterrupted())
-      return signalPassFailure();
+        return signalPassFailure();
+    }
 
     if (failed(runPipeline(finish, module)))
       signalPassFailure();
