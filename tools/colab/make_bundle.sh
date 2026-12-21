@@ -15,18 +15,19 @@
 # Layout of the bundle: avial/ (the source, with avial/BUNDLE_INFO: commit, branch, date) and models/<model>/.
 set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-cd "$repo"
 out=$repo/build/colab; export_models=1; since=""
 MODELS=(mlp resnet18 transformer_block)
+# Before the cd below: a relative -o DIR is the caller's.
 while [[ $# -gt 0 ]]; do
   case $1 in
-    -o) out=$2; shift 2;;
+    -o) case $2 in /*) out=$2 ;; *) out=$PWD/$2 ;; esac; shift 2;;
     --no-export) export_models=0; shift;;
     --diff-since) since=$2; shift 2;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0;;
     *) echo "make_bundle.sh: unknown argument $1" >&2; exit 2;;
   esac
 done
+cd "$repo"
 mkdir -p "$out"
 head=$(git rev-parse --short=10 HEAD)
 if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
@@ -52,12 +53,19 @@ for m in "${MODELS[@]}"; do
     "$python" frontends/torch/export.py --model "$m" --out "$cache/$m" ||
       { echo "make_bundle.sh: exporting $m failed (DHIR_PYTHON=$python; or pass --no-export)" >&2; exit 1; }
   fi
-  for f in "$m.mlir" "$m.json" "$m.in0.bin" "$m.expected0.bin"; do
-    [[ -f $cache/$m/$f ]] || { echo "make_bundle.sh: no $cache/$m/$f: export the model first" >&2; exit 1; }
-  done
-  # Only the current export's files (an older layout may have left others).
+  [[ -f $cache/$m/$m.json ]] || { echo "make_bundle.sh: no $cache/$m/$m.json: export the model first" >&2; exit 1; }
+  # Only the current export's files, as NAME.json counts them: an older export may have left more inputs or outputs.
+  counts=$(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(len(m["inputs"]), len(m["outputs"]))' \
+    "$cache/$m/$m.json") || { echo "make_bundle.sh: $cache/$m/$m.json is not an export's description" >&2; exit 1; }
+  read -r n_in n_out <<< "$counts"
+  files=("$m.mlir" "$m.json")
+  for ((i = 0; i < n_in; i++)); do files+=("$m.in$i.bin"); done
+  for ((j = 0; j < n_out; j++)); do files+=("$m.expected$j.bin"); done
   mkdir -p "$stage/models/$m"
-  cp "$cache/$m/$m".{mlir,json} "$cache/$m/$m".in[0-9]*.bin "$cache/$m/$m".expected[0-9]*.bin "$stage/models/$m/"
+  for f in "${files[@]}"; do
+    [[ -f $cache/$m/$f ]] || { echo "make_bundle.sh: no $cache/$m/$f: export the model first" >&2; exit 1; }
+    cp "$cache/$m/$f" "$stage/models/$m/"
+  done
 done
 
 git archive --format=tar --prefix=avial/ HEAD | tar -x -C "$stage"
