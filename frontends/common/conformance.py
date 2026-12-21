@@ -8,7 +8,10 @@ so the frontends can share a work dir without overwriting each other's exports),
 its driver (emit_driver.py), then for each rank count compile it with DHIR's test
 pipeline (tests/tools/build_and_run_mpi.sh, which uses the cluster config for that
 count unless --config is given) and run it under mpirun. Prints one table row per
-run and exits non-zero unless every run passes.
+run and exits non-zero unless every run passes or is UNCHECKED. A run is UNCHECKED
+when the cluster has GPU nodes under the mock GPU runtime (DHIR_CONFIG_KIND): its
+kernels did not run, so nothing was compared, and the exit status says nothing
+about its results.
 """
 import argparse
 import json
