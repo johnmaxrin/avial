@@ -47,7 +47,8 @@ int main(int argc, char **argv) {
   int bad = 0;
   for (int i = 0; i < 3; i++)
     bad += call_and_check(A, B, want, rank);
-  dhir_prof_report();
+  if (dhir_prof_report) // null without the profiler (--profile)
+    dhir_prof_report();
 
   // A topology unlike the kernel's (cost 2.5), an equal copy at another
   // address, one that differs only in a cost, then the first again.
@@ -65,6 +66,7 @@ int main(int argc, char **argv) {
   bad += maps(&tb);                        // computed: a cost differs
   bad += maps(&ta);                        // cached
   bad += call_and_check(A, B, want, rank); // the kernel's: still cached
-  dhir_prof_report();
+  if (dhir_prof_report)
+    dhir_prof_report();
   return dh_finish(rank, bad);
 }
