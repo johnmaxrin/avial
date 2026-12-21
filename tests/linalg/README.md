@@ -8,17 +8,54 @@ under `mpirun -np 4`. Compile-only tests run just the dhir-opt passes they check
 
 | Tier | Where | What it covers |
 |------|-------|----------------|
-| 0 | `compile/` | FileCheck on dhir-opt output: partitioning, broadcast flags, depgraph and MPI lowering, plus negative checks; and on the C drivers `frontends/common/emit_driver.py` generates, which `emit_driver_compiles.test` also compiles with `mpicc`. No MPI run. |
+| 0 | `compile/` | FileCheck on dhir-opt output: partitioning, broadcast flags, depgraph and MPI lowering, plus negative checks. No MPI run. |
 | 1 | `handwritten/` | One lowering feature per kernel (odd sizes, idle ranks, cost weights, broadcast, views, padding, …), checked numerically against a C reference. |
-| 2 | `generated/blocks/`, `handwritten/matmul_relu` | Small composed blocks. `mlp` is exported from PyTorch into the lit output dir on every run; `conformance.test` runs it again through `frontends/common/conformance.py`, at 8 ranks. |
+| 2 | `generated/blocks/`, `handwritten/matmul_relu` | Small composed blocks. `mlp` is exported from PyTorch into the lit output dir on every run; `tests/python/conformance.test` runs it again through `frontends/common/conformance.py`, at 8 ranks. |
 | 3 | `models/` | Whole models: PyTorch → torch-mlir → DHIR → executable (ResNet-18, batch 5; a transformer block, batch 2 x 16 tokens). |
 | 4 | `models/`, `models/matrix/` | Many kinds of model at moderate size, each for the ML lowering paths it adds, and a batch-by-rank matrix. What the compiler cannot do yet has known-limit tests ("Known limits" below). `.github/workflows/linalg-heavy-tests.yml` runs it, apart from tiers 0-3. |
 | 5 | `models/` | Real-size models (ResNet-50, ViT-B/16, ConvNeXt-Tiny, Swin-T at 224 x 224) and runs on 16 ranks. Started by hand only (that workflow's `workflow_dispatch`), apart from the time budget of tier 4. |
 
-Tiers are lit features (`// REQUIRES: tierN`), so a test's directory is about where it came from, not its tier.
+Tiers are lit features (`// REQUIRES: tierN`), so a test's directory says what it tests, not its tier; the tiers
+also have tests outside `tests/linalg` (below).
 Tests of tiers 4 and 5 are left out of a run that does not select their tier, not reported as unsupported; so are
 tests of tiers 0-3 when only tier 4 or 5 is selected. lit leaves tests out by file name, so a file name must not be
 used in two tiers (lit stops with an error if it is).
+
+## The test directories
+
+lit runs every test under `tests/` but those of the directories `tests/lit.cfg.py` leaves out (`config.excludes`):
+the legacy suites `polybench`, `dhir`, `mixed` and `manual`, which have no RUN lines, and `configs` and `tools`, which
+hold the cluster configs and the test tools.
+- `linalg/`: this suite, the linalg path and the passes and runtime it shares with the affine path (the table above).
+- `affine/compile/` and `affine/runtime/`: the affine path (`--affine-to-dhir`, `--lower-replicate`,
+  `--lower-converge`): FileCheck tests (tier 0) and small Polybench kernels run under MPI (tier 1).
+- `harness/`: the tests of the test tools in `tests/tools`: `env.sh`, `driver_utils.h` and the mock GPU runtime.
+- `python/`: the tests of the Python tools (below).
+
+## The Python tools' tests (`tests/python`)
+
+`tests/python` tests the Python tools themselves: `emit_driver.py`, `artifacts.py`, `bench.py`, `bench_variance.py` and
+`conformance.py` in `frontends/common`, and the Colab kit in `tools/colab`. A test that uses a tool to test the
+compiler on a model (`generated/blocks/mlp.test`, `models/`) is a compiler test and stays with them.
+- `test_<tool>.py`: unittest tests (standard library only), run by a `.test` file each (`emit_driver_unit.test`,
+  `bench.test`, `colab_kit.test`, ...). `test_artifacts.py` also needs numpy, so `artifacts.test` is tier 2 and needs
+  the `torch` feature.
+- `bench_variance.test`, `emit_driver.mlir` and `emit_driver_compiles.test` (tier 0), and `bench_smoke.test` and
+  `conformance.test` (tier 2), check what a tool prints or writes with FileCheck. `emit_driver_compiles.test` also
+  needs `mpicc`, and the tier-2 ones torch, MPI and the build.
+
+To run them alone:
+
+```sh
+lit -sv tests/python                               # tiers 0-2, with the tools the rest of the suite needs
+lit -sv tests/python -Dtiers=0 -Dpython_tools=1    # what CI's python-tools job runs: lit alone, no build
+```
+
+In CI (`CI` set), lit stops when there is no `mpirun` or no `FileCheck`; `-Dpython_tools=1` lets it run without them,
+and the tests that need them (features `mpi` and `filecheck`) are then UNSUPPORTED. The CI job "Python tool tests (no
+compiler build)" (`.github/workflows/python-tools.yml`) runs that command with only lit installed, on pull requests
+that change the Python tools, their tests, `tests/tools`, `tests/configs`, `lit.cfg.py` or the requirements.
+`linalg-tests.yml` and `gpu-mock-tests.yml` run all of `tests/python` with the rest of the suite.
 
 ## Running
 
@@ -75,7 +112,7 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
   sees a GPU, the others do not), or with one GPU on every node, of architecture `DHIR_GPU_ARCH`. Every workload
   (the handwritten kernels, the generated blocks, the models) then also runs on heterogeneous and GPU-only
   clusters. Tests whose expected output belongs to one cluster (exact MPI counts, node types, a CPU-side abort, the
-  match against PyTorch in `conformance.test`) name their config and run on it whatever the kind.
+  match against PyTorch in `tests/python/conformance.test`) name their config and run on it whatever the kind.
 - `DHIR_GPU_RUNTIME`: what the GPU kinds link: `mock` (default; see below) or `cuda`, MLIR's CUDA runtime wrappers
   (`DHIR_GPU_LDFLAGS`), on a machine with a GPU. With `cuda`, the drivers check every result:
   `DHIR_CONFIG_KIND=gpu DHIR_GPU_RUNTIME=cuda lit -sv tests -Dtiers=0,1,2,3` on a GPU node of the cluster runs
@@ -97,7 +134,7 @@ checks under the mock (`tools/colab/run_gpu_checks.sh --mock`; outside Colab its
 `build/colab-checks`).
 
 For timings and per-rank MPI tables (not part of the suite), see "Benchmarking" in `frontends/README.md`
-(`frontends/common/bench.py`; `bench_smoke.test` checks its output format).
+(`frontends/common/bench.py`; `tests/python/bench_smoke.test` checks its output format).
 
 ## Regenerating
 

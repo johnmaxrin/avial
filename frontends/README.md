@@ -127,7 +127,7 @@ ran the model. The import upgrades a model below opset 20 (`--opset`) and needs 
 
 | Model | Status |
 |-------|--------|
-| `mlp` | passes; tier 2 (`mlp.test` at 4 ranks, `conformance.test` at 8) |
+| `mlp` | passes; tier 2 (`mlp.test` at 4 ranks, `tests/python/conformance.test` at 8) |
 | `argmax_head` | passes; tier 2 (`argmax_head.test`, 4 ranks): `mlp`, then `torch.argmax(logits, dim=1)`, an int64 output |
 | `max_dim` | passes; tier 2 (`max_dim.test`, 4 ranks): `torch.max(x, dim=1)`, values and int64 indices |
 | `resnet18` | passes; tier 3 (`resnet18.test`, 4 ranks) |

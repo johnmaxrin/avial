@@ -1,0 +1,54 @@
+name: Python tools
+
+# The tests of the Python tools (frontends/common, tools/colab) in tests/python, through lit, without LLVM, MPI,
+# torch or a build of the compiler. -Dpython_tools=1 lets lit.cfg.py run in CI without mpirun and FileCheck; the
+# tests that need them, torch (tier 2) or a build come out UNSUPPORTED here and run in linalg-tests.yml and
+# gpu-mock-tests.yml, which run the whole suite.
+
+on:
+  # A pull request that changes only Markdown files runs no tests.
+  pull_request:
+    paths:
+      - "frontends/**"
+      - "tools/colab/**"
+      - "tests/python/**"
+      - "tests/tools/**"
+      - "tests/lit.cfg.py"
+      - "tests/linalg/requirements*.txt"
+      - "tests/configs/**"
+      - ".github/workflows/python-tools.yml"
+      - "!**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-tools-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tool-tests:
+    name: Python tool tests (no compiler build)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash  # bash -eo pipefail
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.14"
+
+      # lit alone, at the version the other jobs install from tests/linalg/requirements.txt.
+      - name: Install lit
+        run: |
+          lit_req=$(grep -E '^lit==' tests/linalg/requirements.txt)
+          python -m pip install "$lit_req"
+          lit --version
+
+      - name: lit tests/python
+        run: lit -sv tests/python -Dtiers=0 -Dpython_tools=1

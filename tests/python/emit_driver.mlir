@@ -1,5 +1,5 @@
-// REQUIRES: tier0
-// DHIR-CATEGORY: harness
+// REQUIRES: tier0, filecheck
+// DHIR-CATEGORY: Python tools (emit_driver.py)
 // emit_driver.py derives the bufferized calling convention from the tensor
 // signature: inputs, then results as trailing out-params, each a memref
 // descriptor (two pointers, offset, sizes, row-major strides).

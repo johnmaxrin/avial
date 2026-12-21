@@ -1,5 +1,5 @@
-# REQUIRES: tier0
-# DHIR-CATEGORY: harness
+# REQUIRES: tier0, filecheck
+# DHIR-CATEGORY: Python tools (bench_variance.py)
 # bench_variance.py summarises repeated bench.py runs (the CI benchmark job): per model x ranks x threads, the
 # spread of the per-call time over the runs that passed, and how many runs failed. A directory without a
 # summary.csv is skipped with a warning; none at all is an error.

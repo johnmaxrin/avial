@@ -1,5 +1,5 @@
-# REQUIRES: tier0, mpi
-# DHIR-CATEGORY: harness
+# REQUIRES: tier0, mpi, filecheck
+# DHIR-CATEGORY: Python tools (emit_driver.py)
 # The drivers emit_driver.py generates compile against driver_utils.h: every
 # element type, several and 0-d results, whole-number tolerances (from the command
 # line, and as JSON integers in the NAME.json an exporter writes), and --bench.
