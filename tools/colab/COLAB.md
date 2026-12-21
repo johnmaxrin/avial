@@ -45,8 +45,10 @@ Open a new notebook, choose **Runtime > Change runtime type > T4 GPU**, then run
 3. Set up (about 5 minutes on a fresh runtime: apt, then the build). It must end with `SETUP OK`:
 
    ```
-   !tar -xzf /content/dhir-bundle-*.tar.gz -C /tmp avial/tools/colab/setup.sh && bash /tmp/avial/tools/colab/setup.sh
+   !tar -xzf "$(ls -t /content/dhir-bundle-*.tar.gz | head -1)" -C /tmp avial/tools/colab/setup.sh && bash /tmp/avial/tools/colab/setup.sh
    ```
+
+   Both take the newest bundle in `/content`, so an older one may stay there.
 
 4. Run the checks (about 10 minutes):
 
