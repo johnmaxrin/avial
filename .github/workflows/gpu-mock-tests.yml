@@ -81,7 +81,7 @@ jobs:
           echo "DHIR_CUDA_PATH=$RUNNER_TEMP/cuda-${{ matrix.toolchain.cuda }}" >> "$GITHUB_ENV"
           echo "CUDA_HOME=$RUNNER_TEMP/cuda-${{ matrix.toolchain.cuda }}" >> "$GITHUB_ENV"
 
-      - name: Install MLIR 23 (apt.llvm.org) and MPICH
+      - name: Add apt.llvm.org and choose the packages
         run: |
           . /etc/os-release
           sudo install -d -m 0755 /etc/apt/keyrings
@@ -89,10 +89,28 @@ jobs:
           echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-${LLVM_VER} main" \
             | sudo tee /etc/apt/sources.list.d/llvm-${LLVM_VER}.list
           sudo apt-get update
-          sudo apt-get install -y \
-            cmake ninja-build pkg-config mpich libmpich-dev libhwloc-dev \
-            llvm-${LLVM_VER}-dev llvm-${LLVM_VER}-tools \
-            libmlir-${LLVM_VER}-dev mlir-${LLVM_VER}-tools clang-${LLVM_VER} libomp-${LLVM_VER}-dev
+          pkgs="cmake ninja-build pkg-config mpich libmpich-dev libhwloc-dev llvm-${LLVM_VER}-dev llvm-${LLVM_VER}-tools libmlir-${LLVM_VER}-dev mlir-${LLVM_VER}-tools clang-${LLVM_VER} libomp-${LLVM_VER}-dev"
+          echo "APT_PACKAGES=$pkgs" >> "$GITHUB_ENV"
+          echo "APT_KEY=$(apt-cache policy $(printf '%s\n' $pkgs | sort) | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+
+      # The packages apt downloads (about a gigabyte) are cached, keyed on their versions: a run installs them
+      # without downloading, and a new build of LLVM 23 on apt.llvm.org makes a new entry.
+      - name: Cache the apt packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/apt-archives
+          key: apt-${{ runner.os }}-llvm${{ env.LLVM_VER }}-${{ env.APT_KEY }}
+          restore-keys: apt-${{ runner.os }}-llvm${{ env.LLVM_VER }}-
+
+      - name: Install MLIR 23 (apt.llvm.org) and MPICH
+        run: |
+          archives=$RUNNER_TEMP/apt-archives
+          mkdir -p "$archives/partial"
+          sudo apt-get install -y -o Dir::Cache::Archives="$archives" $APT_PACKAGES
+          # Older builds, which apt can no longer download, leave the cache; the cache step must read the rest.
+          sudo apt-get autoclean -o Dir::Cache::Archives="$archives"
+          sudo rm -rf "$archives/partial" "$archives/lock"
+          sudo chown -R "$(id -u):$(id -g)" "$archives"
           echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=/usr/lib/llvm-${LLVM_VER}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
