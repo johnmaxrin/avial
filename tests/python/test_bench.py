@@ -1,12 +1,15 @@
 """frontends/common/bench.py and bench_variance.py, without running a model."""
 import csv
 import io
+import os
 import pathlib
+import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 COMMON = REPO / "frontends" / "common"
@@ -43,6 +46,45 @@ class SummaryPrecision(unittest.TestCase):
         cv = 100 * statistics.stdev(self.TIMES) / statistics.fmean(self.TIMES)
         self.assertEqual(f"{cv:.1f}", "45.1")
         self.assertIn("| mlp | torch | 1 | 1 | 3 | 0.0008 | 0.0004 | 0.0011 | 45.1 |", out)
+
+
+class GitSha(unittest.TestCase):
+    """bench.py calls git_sha() for the summary's environment block, once every run is done."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_outside_a_work_tree(self):
+        # Keep git from finding a work tree above the temporary directory (TMPDIR inside a checkout).
+        ceiling = {"GIT_CEILING_DIRECTORIES": str(self.dir.parent)}
+        with mock.patch.object(bench, "REPO", self.dir), mock.patch.dict(os.environ, ceiling):
+            self.assertEqual(bench.git_sha(), "unknown")
+
+    def test_without_git(self):
+        with mock.patch.dict(os.environ, {"PATH": str(self.dir)}):
+            self.assertEqual(bench.git_sha(), "unknown")
+
+    @unittest.skipUnless(shutil.which("git"), "no git")
+    def test_dirty_means_a_changed_tracked_file(self):
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.dir), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                           check=True, capture_output=True)
+
+        git("init", "-q")
+        (self.dir / "f").write_text("1\n")
+        git("add", "f")
+        git("commit", "-qm", "c")
+        with mock.patch.object(bench, "REPO", self.dir):
+            sha = bench.git_sha()
+            self.assertRegex(sha, r"^[0-9a-f]{4,}$")
+            (self.dir / "untracked").write_text("x\n")
+            self.assertEqual(bench.git_sha(), sha)
+            (self.dir / "f").write_text("2\n")
+            self.assertEqual(bench.git_sha(), sha + "-dirty")
 
 
 if __name__ == "__main__":
