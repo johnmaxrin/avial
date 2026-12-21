@@ -12,7 +12,7 @@ under `mpirun -np 4`. Compile-only tests run just the dhir-opt passes they check
 | 1 | `handwritten/` | One lowering feature per kernel (odd sizes, idle ranks, cost weights, broadcast, views, padding, …), checked numerically against a C reference. |
 | 2 | `generated/blocks/`, `handwritten/matmul_relu` | Small composed blocks. `mlp` is exported from PyTorch into the lit output dir on every run; `conformance.test` runs it again through `frontends/common/conformance.py`, at 8 ranks. |
 | 3 | `models/` | Whole models: PyTorch → torch-mlir → DHIR → executable (ResNet-18, batch 5; a transformer block, batch 2 x 16 tokens). |
-| 4 | `models/`, `models/matrix/` | Many kinds of model at moderate size, each for the ML lowering paths it adds, and a batch-by-rank matrix. What the compiler cannot do yet is kept as `XFAIL` ("Known limits" below). `.github/workflows/linalg-heavy-tests.yml` runs it, apart from tiers 0-3. |
+| 4 | `models/`, `models/matrix/` | Many kinds of model at moderate size, each for the ML lowering paths it adds, and a batch-by-rank matrix. What the compiler cannot do yet has known-limit tests ("Known limits" below). `.github/workflows/linalg-heavy-tests.yml` runs it, apart from tiers 0-3. |
 | 5 | `models/` | Real-size models (ResNet-50, ViT-B/16, ConvNeXt-Tiny, Swin-T at 224 x 224) and runs on 16 ranks. Started by hand only (that workflow's `workflow_dispatch`), apart from the time budget of tier 4. |
 
 Tiers are lit features (`// REQUIRES: tierN`), so a test's directory is about where it came from, not its tier.
@@ -28,7 +28,8 @@ python3 -m venv .venv-linalg-tests && .venv-linalg-tests/bin/pip install -r test
 lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 ```
 
-Tiers 2 and 3 need torch, torchvision and torch-mlir from `requirements.txt`; tiers 0 and 1 only need `lit`.
+Tiers 2 and 3 need torch, torchvision and torch-mlir from `requirements.txt` (lit feature `torch`: without them,
+those tests are UNSUPPORTED); tiers 0 and 1 only need `lit`.
 
 The heavier tiers are selected on their own, and need `requirements-heavy.txt`:
 
@@ -83,14 +84,16 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 GPU programs are tested without a GPU under a mock of MLIR's CUDA runtime wrappers (`tests/tools/mock_gpu`,
 `build_and_run_mpi.sh --mock-gpu`): device memory is inaccessible to the host, every GPU call is logged, and kernels
 do not run (what they would have computed reads as zeros), so those tests check the log of GPU calls, never the results: a driver prints `MOCK-GPU-DONE` instead
-of comparing, and a run fails if a rank touches device memory from the host or leaves it allocated. `--gpu` links the real runtime
+of comparing (checks that do not depend on what the kernels computed, which a driver passes to
+`dh_finish_host`, such as memory growth, still fail the run), and a run fails if a rank touches device memory from the host or leaves it allocated. `--gpu` links the real runtime
 (`DHIR_GPU_LDFLAGS`) instead. The models have run on a real GPU (Colab's T4, through `tools/colab`):
 `GPU_PERFORMANCE.md` has their results and timings. The CI workflow `.github/workflows/gpu-mock-tests.yml` runs
 the whole suite under the mock, with MPICH (Ubuntu 26.04's Open MPI crashes on MPMD launches), in six jobs: on `hetero` and on `gpu` clusters, each with three CUDA toolkits:
 the cluster's (sm_61, CUDA 9.0), sm_61 with CUDA 12.9, and Colab's (sm_75, CUDA 13.0). The toolkits' `ptxas`,
 `fatbinary` and libdevice come from NVIDIA's package repositories (`tests/tools/fetch_cuda_toolkit.sh VERSION DIR`,
 pinned by SHA-256, nothing installed), and no test may be unsupported. The `gpu` jobs also run the Colab kit's
-checks under the mock (`tools/colab/run_gpu_checks.sh --mock`).
+checks under the mock (`tools/colab/run_gpu_checks.sh --mock`; outside Colab its report and logs go to
+`build/colab-checks`).
 
 For timings and per-rank MPI tables (not part of the suite), see "Benchmarking" in `frontends/README.md`
 (`frontends/common/bench.py`; `bench_smoke.test` checks its output format).
@@ -106,9 +109,12 @@ their C drivers are generated from the entry function's signature by `frontends/
 
 ## Known limits found by the model tests
 
-What the compiler (or torch-mlir) cannot do yet with a model of tiers 4-5. Each has a test marked `XFAIL`, with the same
-reason in its `KNOWN-LIMIT` line. Stages: export, dhir-bufferize, linalg-to-dhir, std-to-dhir, dhir-to-mpi,
-lower-to-llvm, clang, run, compare (wrong numbers), mock GPU.
+What the compiler (or torch-mlir) cannot do yet with a model of tiers 4-5. Each has a test with the reason in its
+`KNOWN-LIMIT` line. The test is either marked `XFAIL`, or runs the failing step under `not` and checks its diagnostic
+with FileCheck (its `LIMIT:` lines), as `swin_t.test` and `efficientnet_b0_b24.test` do: such a test passes while the
+limit stands, and fails if the step fails in another way, an earlier step fails, or the step starts to work.
+Stages: export, dhir-bufferize, linalg-to-dhir, std-to-dhir, dhir-to-mpi, lower-to-llvm, clang, run, compare (wrong
+numbers), mock GPU.
 
 | Model | Frontend | Failing stage | Op / pattern | Diagnostic | Test |
 |-------|----------|---------------|--------------|------------|------|
@@ -155,5 +161,5 @@ higher elsewhere.
 | `vit_b16_224` | 86.57 M | 4 | 693 | 19 | 32 | 363 | 104 | 5.5 GB | 133 | PASS, 5.0e-06 |
 | `convnext_tiny` | 28.59 M | 4 | 229 | 13 | 18 | 131 | 47 | 3.6 GB | 20 | PASS, 2.1e-06 |
 | `resnet18_224_b32` | 11.69 M | 16 | 94 | 11 | 19 | 101 | 55 | 3.6 GB | 61 | PASS, 3.2e-06 |
-| `swin_t` | 28.29 M | 4 | - | - | - | - | - | - | - | XFAIL: export |
-| `efficientnet_b0_b24` | 5.29 M | 16 | 43 | 14 | out of memory (> 12 GB) | - | - | - | - | XFAIL: lower-to-llvm |
+| `swin_t` | 28.29 M | 4 | - | - | - | - | - | - | - | known limit: export |
+| `efficientnet_b0_b24` | 5.29 M | 16 | 43 | 14 | out of memory (> 12 GB) | - | - | - | - | known limit: lower-to-llvm |
