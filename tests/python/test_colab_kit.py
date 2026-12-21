@@ -68,5 +68,31 @@ class RunGpuChecksOutsideColab(unittest.TestCase):
         self.assertTrue(self.kit.precious.exists())
 
 
+class GpuChecksOnly(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.kit = KitCopy(self.tmp.name)
+        self.kit.env["DHIR_COLAB"] = str(self.kit.home / "kit")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_regex_that_selects_nothing_fails(self):
+        r = self.kit.run_gpu_checks("--mock", "--only", "d/mpl")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("--only 'd/mpl' selects no check", r.stderr)
+
+    def test_bad_regex_fails_before_anything_runs(self):
+        old = self.kit.home / "kit" / "results"
+        old.mkdir(parents=True)
+        (old / ".made-by-gpu-checks").touch()
+        (old / "previous.log").write_text("the previous run\n")
+        r = self.kit.run_gpu_checks("--mock", "--only", "(")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--only '(' is not a regular expression", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertTrue((old / "previous.log").exists(), "the previous results were deleted")
+
+
 if __name__ == "__main__":
     unittest.main()
