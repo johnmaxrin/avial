@@ -63,9 +63,10 @@ def main():
         cv = ""
         if len(pc) >= 2 and statistics.fmean(pc) > 0:
             cv = f"{100 * statistics.stdev(pc) / statistics.fmean(pc):.1f}"
+        # Per-call times to 0.1 us, as the driver prints them: small models take a few microseconds.
         rows.append(dict(zip(FIELDS, [
-            *map(str, key), str(len(pc)), mean_or_blank(pc, "{:.3f}"),
-            f"{min(pc):.3f}" if pc else "", f"{max(pc):.3f}" if pc else "", cv,
+            *map(str, key), str(len(pc)), mean_or_blank(pc, "{:.4f}"),
+            f"{min(pc):.4f}" if pc else "", f"{max(pc):.4f}" if pc else "", cv,
             mean_or_blank(g["first"], "{:.3f}"), mean_or_blank(g["share"], "{:.3f}"), str(g["failed"])])))
 
     print(f"## {args.title}\n")
