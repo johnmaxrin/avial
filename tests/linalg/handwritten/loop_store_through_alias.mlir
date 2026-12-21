@@ -1,5 +1,5 @@
 // REQUIRES: tier1, mpi
-// DHIR-CATEGORY: depgraph-regression (a loop's stores through a buffer value defined inside it; AN-16).
+// DHIR-CATEGORY: depgraph-regression (a loop's stores through a buffer value defined inside it).
 // Each function stores 7 into %a between two tasks, through a value defined inside the loop that is not a view: an
 // arith.select, an scf.if result. dhir-to-mpi took such a store for one into the loop's own buffer, judged the loop
 // pure and hoisted it ahead of the tasks, so the first task overwrote the 7s: y = 2 * (x + x) instead of 14, on any

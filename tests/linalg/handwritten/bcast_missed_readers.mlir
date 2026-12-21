@@ -1,5 +1,5 @@
 // REQUIRES: tier1, mpi
-// DHIR-CATEGORY: broadcast-analysis (readers of a partitioned output that linalg-to-dhir used to miss; AN-24).
+// DHIR-CATEGORY: broadcast-analysis (readers of a partitioned output that linalg-to-dhir used to miss).
 // Each producer below is partitioned, so its rows must be broadcast before something reads more of the buffer than
 // a node computed. The readers are:
 //   @loop_reader:   an earlier op of the same loop, whose body reads all of %buf (next iteration);

@@ -1,5 +1,5 @@
 // REQUIRES: tier0
-// DHIR-CATEGORY: depgraph-regression (a loop's stores through a buffer value defined inside it; AN-16)
+// DHIR-CATEGORY: depgraph-regression (a loop's stores through a buffer value defined inside it)
 // A top-level loop stores into %a (or the global @g) through a value defined inside it that is not a view. It must
 // run between the task that writes %a and the one that reads it, not be hoisted into the prologue as a pure op.
 // tests/linalg/handwritten/loop_store_through_alias.mlir runs the first two end to end (dhir-bufferize would CSE the

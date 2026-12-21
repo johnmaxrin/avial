@@ -1,5 +1,5 @@
 // REQUIRES: tier1, mpi
-// DHIR-CATEGORY: linalg-partitioning (a body that writes through a pointer; AN-27).
+// DHIR-CATEGORY: linalg-partitioning (a body that writes through a pointer).
 // The op's body doubles a[i] through a pointer to %a taken outside it, so its body captures no buffer at all; a
 // loop then copies %a on every rank. The op must not be distributed (which rows each node writes is unknown) and
 // %a, its own input, must be an output of its task, so that dhir-to-mpi broadcasts it. When the body's writes
