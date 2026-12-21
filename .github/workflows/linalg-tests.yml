@@ -1,7 +1,10 @@
 name: linalg-to-dhir tests
 
 on:
+  # A pull request that changes only Markdown files runs no tests.
   pull_request:
+    paths-ignore:
+      - "**/*.md"
   workflow_dispatch:
     inputs:
       tiers:
