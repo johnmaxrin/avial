@@ -18,6 +18,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -35,19 +36,27 @@ def first_reason(text):
 
 
 def run(cmd, timeout, env=None):
-    """Returns (exit code or None on timeout, output, seconds). On a timeout the
-    whole process group is killed, so mpirun and its ranks do not outlive the step.
-    env, if given, is the command's whole environment."""
+    """Returns (exit code or None on timeout, output, seconds). env, if given, is the command's whole environment.
+    The output goes to a temporary file, not a pipe, and bytes that are not UTF-8 are replaced. On a timeout the
+    whole process group is killed, so mpirun and its ranks do not outlive the step; a descendant that left the
+    group (setsid) cannot keep this function waiting, as it could on a pipe."""
     start = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         start_new_session=True, env=env)
-    try:
-        out, _ = p.communicate(timeout=timeout)
-        return p.returncode, out, time.monotonic() - start
-    except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
-        out, _ = p.communicate()
-        return None, f"timed out after {timeout}s\n{out}", time.monotonic() - start
+    with tempfile.TemporaryFile() as f:
+        p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        try:
+            rc = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+            rc = None
+        f.seek(0)
+        out = f.read().decode("utf-8", errors="replace")
+    if rc is None:
+        out = f"timed out after {timeout}s\n{out}"
+    return rc, out, time.monotonic() - start
 
 
 def main():

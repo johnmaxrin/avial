@@ -40,6 +40,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 
@@ -66,18 +67,25 @@ class Check:
 
 
 def run(cmd, log, timeout, env=None):
-    """Runs cmd with its output appended to log; returns (exit code or None on timeout, output)."""
+    """Runs cmd with its output appended to log; returns (exit code or None on timeout, output). The output goes to
+    a temporary file, not a pipe: on a timeout the process group is killed, and a descendant that left it (setsid)
+    cannot keep this function waiting, as it could on a pipe."""
     start = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                         start_new_session=True, env=env)
-    try:
-        out, _ = p.communicate(timeout=timeout)
-        rc = p.returncode
-    except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
-        out, _ = p.communicate()
+    with tempfile.TemporaryFile() as f:
+        p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        try:
+            rc = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+            rc = None
+        f.seek(0)
+        out = f.read().decode("utf-8", errors="replace")
+    if rc is None:
         out += f"\n[timed out after {timeout}s]\n"
-        rc = None
     with open(log, "a") as f:
         f.write(f"$ {' '.join(map(str, cmd))}\n{out}\n[exit {rc}, {time.monotonic() - start:.1f}s]\n\n")
     return rc, out
