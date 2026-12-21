@@ -212,6 +212,7 @@ config.substitutions += [
     ("%model_cache", cache),
     ("%frontends", os.path.join(repo, "frontends")),
     ("%driver_utils_dir", tools),
+    ("%test_tools", tools),
     ("%mpicc", os.environ.get("MPICC", "mpicc")),
     ("%cc", os.environ.get("CC", "cc")),
     # mpirun with the flags env.sh gives it (Open MPI: --oversubscribe), for tests that launch a program themselves.
