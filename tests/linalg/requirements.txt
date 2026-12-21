@@ -4,8 +4,8 @@
 # lit.cfg.py picks up .venv-linalg-tests automatically (override with DHIR_PYTHON).
 --extra-index-url https://download.pytorch.org/whl/cpu
 --find-links https://github.com/llvm/torch-mlir-release/releases/expanded_assets/dev-wheels
-lit
-psutil
+lit==23.1.8
+psutil==7.2.2
 torch==2.14.1+cpu
 torchvision==0.29.1+cpu
 torch-mlir==20261001
