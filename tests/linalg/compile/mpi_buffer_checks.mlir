@@ -5,8 +5,10 @@
 // - a dynamic shape: its i64 element count must fit MPI's int count; it was
 //   truncated to an i32 unchecked, and the allreduce count check compared the
 //   truncated counts;
-// - dynamic strides of a non-identity layout: the strides of the descriptor
-//   must be row-major contiguous; only dhir-to-mpi checked them.
+// - a non-identity layout that its static strides and sizes do not show to be
+//   contiguous (a dynamic stride, or static strides with a dynamic inner
+//   size): the strides of the descriptor must be row-major contiguous; only
+//   dhir-to-mpi checked dynamic strides, and nothing checked dynamic sizes.
 // A static shape with an identity layout needs no check.
 // RUN: %dhir_opt %s --dhir-convert-mpi-to-llvm | FileCheck %s
 
@@ -71,6 +73,36 @@ func.func @dynamic_stride(%m: memref<8x8xf32>, %j: index, %dest: i32) {
   %comm = mpi.comm_world : !mpi.comm
   %tag = arith.constant 0 : i32
   mpi.send(%cast, %tag, %dest, %comm) : memref<8xf32, strided<[?], offset: ?>>, i32, i32
+  return
+}
+
+// Static strides do not make the first %n columns of a 4x16 matrix contiguous:
+// only %n = 16 is. The flag is computed from the descriptor, not a constant.
+// CHECK-LABEL: func.func @dynamic_size_static_strides(
+// CHECK: %[[STRIDE:.*]] = llvm.extractvalue %[[D:.*]][4, 0]
+// CHECK: llvm.icmp "eq" %[[STRIDE]],
+// CHECK-NOT: llvm.mlir.constant(true)
+// CHECK: llvm.call @__dhir_mpi_check_buffer(
+// CHECK: llvm.call @MPI_Send(
+func.func @dynamic_size_static_strides(%m: memref<4x16xf32>, %n: index, %dest: i32) {
+  %v = memref.subview %m[0, 0] [4, %n] [1, 1] : memref<4x16xf32> to memref<4x?xf32, strided<[16, 1]>>
+  %comm = mpi.comm_world : !mpi.comm
+  %tag = arith.constant 0 : i32
+  mpi.send(%v, %tag, %dest, %comm) : memref<4x?xf32, strided<[16, 1]>>, i32, i32
+  return
+}
+
+// Whole rows are contiguous however many there are: only the count is checked.
+// CHECK-LABEL: func.func @row_block(
+// CHECK-NOT: llvm.extractvalue %{{.*}}[4,
+// CHECK: %[[TRUE:.*]] = llvm.mlir.constant(true) : i1
+// CHECK: llvm.call @__dhir_mpi_check_buffer(%{{.*}}, %{{.*}}, %{{.*}}, %[[TRUE]])
+// CHECK: llvm.call @MPI_Send(
+func.func @row_block(%m: memref<8x16xf32>, %i: index, %n: index, %dest: i32) {
+  %v = memref.subview %m[%i, 0] [%n, 16] [1, 1] : memref<8x16xf32> to memref<?x16xf32, strided<[16, 1], offset: ?>>
+  %comm = mpi.comm_world : !mpi.comm
+  %tag = arith.constant 0 : i32
+  mpi.send(%v, %tag, %dest, %comm) : memref<?x16xf32, strided<[16, 1], offset: ?>>, i32, i32
   return
 }
 

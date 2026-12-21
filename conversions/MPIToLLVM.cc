@@ -79,8 +79,9 @@ std::pair<Value, Value> getRawPtrAndSize(const Location loc,
   return {resPtr, total};
 }
 
-// True only for layouts provably non-contiguous from static strides. Dynamic
-// strides pass here; getMPIBuffer checks them when the program runs.
+// True only for layouts provably non-contiguous from static strides and
+// sizes. A layout they do not decide passes here; getMPIBuffer checks it when
+// the program runs (see isProvablyContiguous).
 static bool hasNonContiguousStaticLayout(MemRefType type) {
   if (type.getRank() == 0)
     return false;
@@ -117,16 +118,34 @@ static LogicalResult checkContiguousMemRef(Operation *op, MemRefType type) {
   return success();
 }
 
-/// Whether a memref of type `type`, which passed checkContiguousMemRef, may
-/// still be non-contiguous: only its run-time strides tell. An identity layout
-/// is contiguous whatever its shape.
-static bool hasDynamicStrides(MemRefType type) {
+/// Whether the type of a memref, which passed checkContiguousMemRef, shows it
+/// to be row-major contiguous. An identity layout is contiguous whatever its
+/// shape. Otherwise each dimension of size other than 1 must have, statically,
+/// the stride of the elements after it, which a dynamic stride, or a dynamic
+/// size of an inner dimension, leaves undecided: memref<4x?xf32,
+/// strided<[16, 1]>> (4 rows of the first n columns of a 4x16 matrix) is
+/// contiguous only if n is 16, so getMPIBuffer checks it when the program
+/// runs. memref<?x16xf32, strided<[16, 1]>> needs no check.
+static bool isProvablyContiguous(MemRefType type) {
   if (type.getRank() == 0 || type.getLayout().isIdentity())
-    return false;
+    return true;
   SmallVector<int64_t> strides;
   int64_t offset;
-  return succeeded(type.getStridesAndOffset(strides, offset)) &&
-         llvm::any_of(strides, ShapedType::isDynamic);
+  if (failed(type.getStridesAndOffset(strides, offset)))
+    return false;
+  ArrayRef<int64_t> shape = type.getShape();
+  if (llvm::is_contained(shape, 0))
+    return true;
+  int64_t expectedStride = 1;
+  for (int64_t d = type.getRank() - 1; d >= 0; --d) {
+    if (shape[d] != 1 &&
+        (ShapedType::isDynamic(expectedStride) || strides[d] != expectedStride))
+      return false;
+    expectedStride = ShapedType::isDynamic(shape[d])
+                         ? ShapedType::kDynamic
+                         : expectedStride * shape[d];
+  }
+  return true;
 }
 
 /// Returns the type whose MPI datatype is used to transfer elements of
@@ -1210,8 +1229,9 @@ struct MPIBuffer {
 /// Returns the data pointer and element count of the memref `ref`, whose
 /// lowered descriptor is `adaptedRef`. Check `ref` with checkMPIBuffer first;
 /// what its type cannot show is checked when the program runs: a dynamic shape
-/// must have a count that fits MPI's int count, and dynamic strides must be
-/// contiguous, else the job aborts with an error naming the buffer `what`.
+/// must have a count that fits MPI's int count, and a layout the type does not
+/// show to be contiguous (isProvablyContiguous) must be, else the job aborts
+/// with an error naming the buffer `what`.
 /// `comm` (of the native communicator type) is the communicator to abort.
 static MPIBuffer getMPIBuffer(Location loc, ConversionPatternRewriter &rewriter,
                               const LLVMTypeConverter &converter,
@@ -1223,7 +1243,7 @@ static MPIBuffer getMPIBuffer(Location loc, ConversionPatternRewriter &rewriter,
   Type llvmElemType = converter.convertType(type.getElementType());
   auto [ptr, count64] =
       getRawPtrAndSize(loc, rewriter, adaptedRef, llvmElemType);
-  bool checkLayout = hasDynamicStrides(type);
+  bool checkLayout = !isProvablyContiguous(type);
   if (!type.hasStaticShape() || checkLayout) {
     LLVM::LLVMFuncOp check =
         getOrDefineBufferCheck(moduleOp, loc, rewriter, comm.getType());
