@@ -145,12 +145,23 @@ elif [[ $rebuild == 0 ]]; then
     bundle=$(ls -t /content/dhir-bundle-*.tar.gz 2>/dev/null | head -1 || true)
     [[ -n $bundle ]] || fail "no bundle: upload dhir-bundle-<sha>.tar.gz to /content or pass --bundle FILE"
   fi
+  # Replace the source tree but keep its build directory: ninja rebuilds what changed. The build directory waits in
+  # $ROOT/build.keep while the trees are swapped; an unpack interrupted then (a runtime disconnect) left it there,
+  # and it goes back first. An interrupted unpack's unpack.tmp is never reused: it may hold files of another bundle.
+  if [[ -d $ROOT/build.keep && ! -d $ROOT/avial/build ]]; then
+    mkdir -p "$ROOT/avial"
+    mv "$ROOT/build.keep" "$ROOT/avial/build"
+  fi
+  rm -rf "$ROOT/unpack.tmp" "$ROOT/build.keep"
   mkdir -p "$ROOT/unpack.tmp"
   logged tar -xzf "$bundle" -C "$ROOT/unpack.tmp"
-  # Replace the source tree but keep its build directory: ninja rebuilds what changed.
-  if [[ -d $ROOT/avial/build ]]; then mv "$ROOT/avial/build" "$ROOT/unpack.tmp/avial/build"; fi
+  if [[ -d $ROOT/avial/build ]]; then mv "$ROOT/avial/build" "$ROOT/build.keep"; fi
   rm -rf "$ROOT/avial" "$ROOT/models"
   mv "$ROOT/unpack.tmp/avial" "$ROOT/unpack.tmp/models" "$ROOT/"
+  if [[ -d $ROOT/build.keep ]]; then
+    rm -rf "$ROOT/avial/build"
+    mv -T "$ROOT/build.keep" "$ROOT/avial/build"
+  fi
   rm -rf "$ROOT/unpack.tmp"
   echo "$(basename "$bundle"): $(grep -E '^(commit|branch)=' "$ROOT/avial/BUNDLE_INFO" | tr '\n' ' ')"
 else

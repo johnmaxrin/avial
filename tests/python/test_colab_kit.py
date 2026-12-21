@@ -150,5 +150,62 @@ class MakeBundle(unittest.TestCase):
         self.assertIn("models/transformer_block/transformer_block.expected0.bin", names)
 
 
+class SetupUnpack(unittest.TestCase):
+    """setup.sh's unpack step, run alone (from `step unpack` to the line that reports the bundle) on a bundle with
+    one source file, in a directory left by an earlier unpack that was interrupted."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = pathlib.Path(self.tmp.name)
+        self.root, src = tmp / "dhir", tmp / "bundle"
+        (src / "avial" / "src").mkdir(parents=True)
+        (src / "models").mkdir()
+        (src / "avial" / "src" / "file.txt").write_text("new\n")
+        self.bundle = tmp / "dhir-bundle-new.tar.gz"
+        with tarfile.open(self.bundle, "w:gz") as tar:
+            tar.add(src / "avial", "avial")
+            tar.add(src / "models", "models")
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def unpack(self):
+        lines = (REPO / "tools" / "colab" / "setup.sh").read_text().splitlines()
+        start = next(i for i, line in enumerate(lines) if line.strip().startswith("step unpack"))
+        end = next(i for i in range(start, len(lines)) if lines[i].strip().startswith('echo "$(basename'))
+        script = "\n".join(["set -euo pipefail", 'ROOT=$1 bundle=$2 LOGS=$ROOT', 'logged() { "$@"; }',
+                            'fail() { echo "fail: $*"; exit 1; }', *lines[start + 1:end]])
+        r = subprocess.run(["bash", "-c", script, "unpack", str(self.root), str(self.bundle)], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def files(self):
+        return sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file())
+
+    def build(self, where):
+        (self.root / where).mkdir(parents=True)
+        (self.root / where / "build.ninja").write_text("ninja state\n")
+
+    def test_stale_unpack_dir(self):
+        self.build("avial/build")
+        (self.root / "unpack.tmp" / "avial" / "build").mkdir(parents=True)
+        (self.root / "unpack.tmp" / "avial" / "stale_from_old_bundle.txt").write_text("old\n")
+        self.unpack()
+        self.assertEqual(self.files(), ["avial/build/build.ninja", "avial/src/file.txt"])
+
+    def test_build_left_aside_by_an_interrupted_unpack(self):
+        self.build("build.keep")  # interrupted after the old tree was removed
+        self.unpack()
+        self.assertEqual(self.files(), ["avial/build/build.ninja", "avial/src/file.txt"])
+
+    def test_first_unpack(self):
+        self.unpack()
+        self.assertEqual(self.files(), ["avial/src/file.txt"])
+        self.build("avial/build")
+        self.unpack()  # a second bundle keeps the build
+        self.assertEqual(self.files(), ["avial/build/build.ninja", "avial/src/file.txt"])
+
+
 if __name__ == "__main__":
     unittest.main()
