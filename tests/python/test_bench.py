@@ -87,5 +87,21 @@ class GitSha(unittest.TestCase):
             self.assertEqual(bench.git_sha(), sha + "-dirty")
 
 
+@unittest.skipUnless(hasattr(os, "sched_setaffinity"), "no CPU affinity on this platform")
+class CpuInfo(unittest.TestCase):
+    """cpu_info() and binding() must go by the CPUs the process may use, not by the host's."""
+
+    def test_one_usable_cpu(self):
+        cpu = min(os.sched_getaffinity(0))
+        code = (f"import os, sys; os.sched_setaffinity(0, {{{cpu}}}); sys.path.insert(0, {str(COMMON)!r}); "
+                "import bench; m, cores, hw = bench.cpu_info(); print(cores, hw); "
+                "print(bench.binding('openmpi', 2, 2, cores, hw, 'auto')[1])")
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out.splitlines(), ["1 1", "unbound, oversubscribed"])
+
+    def test_cpu_list(self):
+        self.assertEqual(bench.cpu_list({0, 1, 2, 3, 8, 10, 11}), "0-3,8,10-11")
+
+
 if __name__ == "__main__":
     unittest.main()
