@@ -168,7 +168,7 @@ class Runner:
         (self.results / RESULTS_MARKER).write_text("made by tools/colab/gpu_checks.py, which empties this directory\n")
 
     def selected(self, name):
-        return not self.args.only or re.search(self.args.only, name)
+        return not self.args.only or self.args.only.search(name)
 
     def env(self, **extra):
         env = dict(os.environ)
@@ -484,6 +484,11 @@ def main():
     args = ap.parse_args()
     if args.gpu_arch and not re.fullmatch(r"sm_\d+", args.gpu_arch):
         ap.error(f"--gpu-arch must be an NVIDIA architecture such as sm_61, not {args.gpu_arch!r}")
+    if args.only:
+        try:
+            args.only = re.compile(args.only)
+        except re.error as e:
+            ap.error(f"--only {args.only!r} is not a regular expression: {e}")
     runner = Runner(args)
     try:
         runner.run_all()
@@ -491,6 +496,9 @@ def main():
         text = runner.report()
     print("\n" + text, end="")
     print(f"report: {runner.root / 'gpu_report.txt'}; logs: {runner.root / 'gpu_logs.zip'}")
+    if not runner.checks:
+        print(f"error: --only {args.only.pattern!r} selects no check", file=sys.stderr)
+        sys.exit(1)
     sys.exit(0 if all(c.status in ("PASS", "SKIP") for c in runner.checks) else 1)
 
 
