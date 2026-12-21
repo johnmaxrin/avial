@@ -1,11 +1,16 @@
 # REQUIRES: tier5, mpi
-# XFAIL: *
 # DHIR-CATEGORY: many ranks (EfficientNet-B0, 24 x 3 x 224 x 224, on 16 CPU ranks, which do not divide the rows).
 # On CPU nodes whatever DHIR_CONFIG_KIND is.
 # KNOWN-LIMIT: lower-to-llvm: 611 linalg ops x 16 ranks: dhir-opt needs more than 12 GB
 # Memory grows much faster than the ranks: 2.2 GB on 4 ranks, over 5.6 GB on 8. The run is limited to 8 GB (in KB,
 # and not with lit's ulimit, which does not reach commands run through env), so that dhir-opt fails before it takes
 # all the memory of a CI runner.
+# The export and the driver must work. The build must then fail in the lowering script's dhir-opt run of the
+# pipeline (one process, linalg-to-dhir to lower-to-llvm), out of memory: the test fails if anything else fails, or
+# if the program builds and runs. Once it does, drop the `not`, the FileCheck and the LIMIT lines.
 # RUN: %python %frontends/torch/export.py --model efficientnet_b0_b24 --out %model_cache/efficientnet_b0_b24
 # RUN: %python %frontends/common/emit_driver.py %model_cache/efficientnet_b0_b24/efficientnet_b0_b24.mlir --function efficientnet_b0_b24 -o %t.driver.c
-# RUN: env "DHIR_KERNEL_OPT=%tier5_kernel_opt" OMP_NUM_THREADS=1 bash -c 'ulimit -c 0 -v 8388608 && exec "$@"' limited %run_mpi %model_cache/efficientnet_b0_b24/efficientnet_b0_b24.mlir --driver %t.driver.c --np 16 --config %configs/system_config_16_cpu.json -- %model_cache/efficientnet_b0_b24/efficientnet_b0_b24
+# RUN: not env "DHIR_KERNEL_OPT=%tier5_kernel_opt" OMP_NUM_THREADS=1 bash -c 'ulimit -c 0 -v 8388608 && exec "$@"' limited %run_mpi %model_cache/efficientnet_b0_b24/efficientnet_b0_b24.mlir --driver %t.driver.c --np 16 --config %configs/system_config_16_cpu.json -- %model_cache/efficientnet_b0_b24/efficientnet_b0_b24 2>&1 | FileCheck %s --check-prefix=LIMIT
+# LIMIT: LLVM ERROR: out of memory
+# LIMIT: Program arguments: {{.*}}dhir-opt {{.*}}/bufferized.mlir {{.*}}--lower-to-llvm
+# LIMIT: kept work dir: {{.*}}/lower_efficientnet_b0_b24.

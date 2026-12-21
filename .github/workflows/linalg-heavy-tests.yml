@@ -4,7 +4,8 @@ name: heavier ML models (lit tiers 4 and 5)
 #   tier4           many kinds of model at moderate size and a batch-by-rank matrix, on CPU nodes, with both MPIs
 #   tier4-gpu-mock  the same models on clusters with GPU nodes, under the mock GPU runtime (as gpu-mock-tests.yml)
 #   tier5           real-size models, only when started by hand (which runs the tier-4 jobs only if asked)
-# What the compiler cannot do yet is marked XFAIL in the tests and listed in the README; those do not fail a job.
+# What the compiler cannot do yet is listed in the README, each with a test that is marked XFAIL or checks that the
+# failing step fails with the known diagnostic.
 
 on:
   pull_request:
