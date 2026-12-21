@@ -1,4 +1,4 @@
-# REQUIRES: tier4, mpi
+# REQUIRES: tier4, torch, mpi
 # DHIR-CATEGORY: matrix (12 rows on 3, 4, 6 and 8 ranks; only 8 does not divide them).
 # On CPU nodes whatever DHIR_CONFIG_KIND is. The rows are split by cost, so only the results are checked.
 # RUN: %python %frontends/common/conformance.py --models mlp_wide_b12 --np 3 --config %configs/system_config_3_cpu.json --work %model_cache/matrix --report %t.mlp_wide_b12.np3.md

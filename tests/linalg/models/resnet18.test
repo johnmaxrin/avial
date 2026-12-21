@@ -1,4 +1,4 @@
-# REQUIRES: tier3, mpi, libdevice || config-kind-cpu
+# REQUIRES: tier3, torch, mpi, libdevice || config-kind-cpu
 # DHIR-CATEGORY: model (ResNet-18, batch 5).
 # The export is cached in %model_cache while the frontend scripts and package versions are unchanged.
 # RUN: %python %frontends/torch/export.py --model resnet18 --out %model_cache/resnet18

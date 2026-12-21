@@ -1,4 +1,4 @@
-# REQUIRES: tier2
+# REQUIRES: tier2, torch
 # DHIR-CATEGORY: harness (the tolerances and argmax margins a model of frontends/torch/models.py declares).
 # RUN: rm -rf %t && mkdir -p %t && %python %s %frontends %t | FileCheck %s
 # RUN: %python %frontends/common/emit_driver.py %t/loose.mlir | FileCheck %s --check-prefix=DECLARED

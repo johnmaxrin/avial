@@ -1,4 +1,4 @@
-# REQUIRES: tier5, mpi
+# REQUIRES: tier5, torch, mpi
 # DHIR-CATEGORY: many ranks (EfficientNet-B0, 24 x 3 x 224 x 224, on 16 CPU ranks, which do not divide the rows).
 # On CPU nodes whatever DHIR_CONFIG_KIND is.
 # KNOWN-LIMIT: lower-to-llvm: 611 linalg ops x 16 ranks: dhir-opt needs more than 12 GB

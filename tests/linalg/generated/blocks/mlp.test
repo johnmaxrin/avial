@@ -1,4 +1,4 @@
-# REQUIRES: tier2, mpi
+# REQUIRES: tier2, torch, mpi
 # DHIR-CATEGORY: composed (matmul + bias + relu + matmul)
 # Exported from PyTorch into %t on every run; the driver is generated from the signature.
 # RUN: rm -rf %t && %python %frontends/torch/export.py --model mlp --out %t

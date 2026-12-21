@@ -1,4 +1,4 @@
-# REQUIRES: tier5, mpi, libdevice || config-kind-cpu
+# REQUIRES: tier5, torch, mpi, libdevice || config-kind-cpu
 # DHIR-CATEGORY: real-size model (ConvNeXt-Tiny, 4 x 3 x 224 x 224, 28.6 M parameters).
 # RUN: %python %frontends/torch/export.py --model convnext_tiny --out %model_cache/convnext_tiny
 # RUN: %python %frontends/common/emit_driver.py %model_cache/convnext_tiny/convnext_tiny.mlir --function convnext_tiny -o %t.driver.c

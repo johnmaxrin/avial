@@ -1,4 +1,4 @@
-# REQUIRES: tier5, mpi, libdevice || config-kind-cpu
+# REQUIRES: tier5, torch
 # DHIR-CATEGORY: real-size model (Swin-T, 4 x 3 x 224 x 224, 28.3 M parameters: attention in shifted windows).
 # KNOWN-LIMIT: export: aten.index.Tensor by a module buffer: "Heterogeneous lists are not supported"
 # The buffer is Swin's table of relative positions. torch-mlir's importer stops, before DHIR sees the model. Through

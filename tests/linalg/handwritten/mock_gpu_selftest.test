@@ -3,7 +3,7 @@
 # The mock GPU runtime logs each call, names device buffers d1, d2, ..., and
 # stops with status 3 when the host touches device memory or misuses the API.
 # RUN: rm -rf %t && mkdir -p %t
-# RUN: %mpicc %S/mock_gpu_selftest.c %dhir_build/libdhir_mock_gpu.a -o %t/selftest
+# RUN: %cc %S/mock_gpu_selftest.c %dhir_build/libdhir_mock_gpu.a -o %t/selftest
 # RUN: %t/selftest 2>&1 | FileCheck %s
 # CHECK:      alloc d1 bytes=64
 # CHECK-NEXT: alloc d2 bytes=4

@@ -1,4 +1,4 @@
-# REQUIRES: tier4, mpi
+# REQUIRES: tier4, torch, mpi
 # DHIR-CATEGORY: matrix (a vision transformer with 12 images on 3 and 4 ranks).
 # On CPU nodes whatever DHIR_CONFIG_KIND is. The rows are split by cost, so only the results are checked.
 # RUN: %python %frontends/common/conformance.py --models vit_tiny --np 3 --config %configs/system_config_3_cpu.json --work %model_cache/matrix --report %t.vit_tiny.np3.md

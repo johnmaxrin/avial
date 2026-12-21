@@ -1,4 +1,4 @@
-# REQUIRES: tier5, mpi, libdevice || config-kind-cpu
+# REQUIRES: tier5, torch, mpi, libdevice || config-kind-cpu
 # DHIR-CATEGORY: real-size model (ViT-B/16, 4 x 3 x 224 x 224, 86.6 M parameters: 12 layers of self-attention over 197
 # tokens).
 # RUN: %python %frontends/torch/export.py --model vit_b16_224 --out %model_cache/vit_b16_224
