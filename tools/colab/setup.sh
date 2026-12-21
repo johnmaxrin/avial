@@ -219,7 +219,7 @@ echo "hwloc: $gpus NVIDIA display device(s)"
 sed "s/\"sm_[0-9]*\"/\"$DHIR_GPU_ARCH\"/" "$ROOT/avial/tests/configs/system_config_1_gpu.json" \
   > "$LOGS/smoke_config.json"
 logged "$B/bin/dhir-opt" "$ROOT/avial/tests/linalg/compile/gpu_math_libdevice.mlir" \
-  "$LOGS/smoke_config.json" --linalg-to-dhir --std-to-dhir \
+  "$LOGS/smoke_config.json" --mpi-impl="$DHIR_MPI_IMPL" --linalg-to-dhir --std-to-dhir \
   --dhir-to-mpi --lower-to-llvm -o "$LOGS/smoke_kernel.mlir"
 python3 "$ROOT/avial/tests/linalg/compile/Inputs/extract_ptx.py" "$LOGS/smoke_kernel.mlir" act_kernel \
   > "$LOGS/smoke_kernel.ptx"
