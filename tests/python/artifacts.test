@@ -1,4 +1,4 @@
 # REQUIRES: tier2, torch
-# DHIR-CATEGORY: Python tools (the frontends' export cache)
+# DHIR-CATEGORY: Python tools (artifacts.py: the files of an export and the checks of its goldens)
 # Needs numpy, which the frontends' requirements (torch) bring.
 # RUN: %python -B -m unittest discover -s %S -p test_artifacts.py -v

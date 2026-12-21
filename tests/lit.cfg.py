@@ -4,6 +4,10 @@
 #   lit -sv tests -Dtiers=4          # many kinds of model at moderate size (linalg-heavy-tests.yml, also per PR
 #                                    # when it changes the compiler, the frontends or the tests)
 #   lit -sv tests -Dtiers=5          # real-size models and real-GPU runs, started by hand
+#   lit -sv tests/python -Dtiers=0 -Dpython_tools=1
+#                                    # the Python tools' tests alone, without the compiler's tools (python-tools.yml):
+#                                    # in CI, a missing mpirun or FileCheck is then no error, and the tests that need
+#                                    # them are UNSUPPORTED (features `mpi`, `filecheck`). Nothing else changes.
 # Tiers 2-5 export from PyTorch; pip deps are in tests/linalg/requirements.txt (tiers 4-5: requirements-heavy.txt).
 # Tests may carry a `DHIR-CATEGORY: <tag>` comment; it is informational only (nothing reads it).
 import json, os, re, shutil, subprocess, sys
@@ -28,6 +32,10 @@ if not tiers or any(t not in ("0", "1", "2", "3", "4", "5") for t in tiers):
     lit_config.fatal(f"bad tiers={tiers_param!r}: expected a comma-separated subset of 0,1,2,3,4,5")
 for t in tiers:
     config.available_features.add("tier" + t)
+python_tools = lit_config.params.get("python_tools", "0")
+if python_tools not in ("0", "1"):
+    lit_config.fatal(f"bad python_tools={python_tools!r}: expected 0 or 1")
+python_tools = python_tools == "1"
 
 
 def tests_to_leave_out():
@@ -70,13 +78,16 @@ if mpi_impl and shutil.which(mpirun):
 elif tiers != ["0"]:
     lit_config.warning("no usable mpirun: runtime tests (tiers 1-5) will be UNSUPPORTED")
 
+if shutil.which("FileCheck"):
+    config.available_features.add("filecheck")
+
 if os.environ.get("CI"):
-    if "mpi" not in config.available_features:
+    if "mpi" not in config.available_features and not python_tools:
         lit_config.fatal("no usable mpirun in CI")
     expected = os.environ.get("DHIR_EXPECT_MPI_IMPL")
     if expected and expected != mpi_impl:
         lit_config.fatal(f"CI expects MPI {expected!r} but found {mpi_impl!r}")
-    if not shutil.which("FileCheck"):
+    if "filecheck" not in config.available_features and not python_tools:
         lit_config.fatal("FileCheck not found in CI")
 
 # lit wipes the environment; pass through what the scripts / MPI need.

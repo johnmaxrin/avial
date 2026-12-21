@@ -1,5 +1,5 @@
-# REQUIRES: tier2, torch, mpi
-# DHIR-CATEGORY: harness (frontends/common/conformance.py runs export, driver generation, DHIR and mpirun).
+# REQUIRES: tier2, torch, mpi, filecheck
+# DHIR-CATEGORY: Python tools (conformance.py)
 # mlp.test covers 4 ranks; this runs 8, more ranks than mlp's batch of 6 rows.
 # On 8 CPU nodes whatever DHIR_CONFIG_KIND is.
 # RUN: rm -rf %t && %python %frontends/common/conformance.py --models mlp --np 8 --config %configs/system_config_8_cpu.json --work %t --report %t/report.md | FileCheck %s
