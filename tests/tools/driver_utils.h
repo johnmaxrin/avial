@@ -11,10 +11,11 @@
 #define MR1(p, n) (p), (p), (int64_t)0, (int64_t)(n), (int64_t)1
 #define MR2(p, r, c)                                                           \
   (p), (p), (int64_t)0, (int64_t)(r), (int64_t)(c), (int64_t)(c), (int64_t)1
+// The strides are computed in int64_t: a product of int sizes can overflow int.
 #define MR4(p, a, b, c, d)                                                     \
   (p), (p), (int64_t)0, (int64_t)(a), (int64_t)(b), (int64_t)(c),              \
-      (int64_t)(d), (int64_t)((b) * (c) * (d)), (int64_t)((c) * (d)),          \
-      (int64_t)(d), (int64_t)1
+      (int64_t)(d), (int64_t)(b) * (int64_t)(c) * (int64_t)(d),                \
+      (int64_t)(c) * (int64_t)(d), (int64_t)(d), (int64_t)1
 // Matching C parameter lists for lowered MLIR memref arguments.
 #define MR1_T float *, float *, int64_t, int64_t, int64_t
 #define MR2_T float *, float *, int64_t, int64_t, int64_t, int64_t, int64_t
@@ -22,12 +23,14 @@
   float *, float *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,      \
       int64_t, int64_t, int64_t
 
-// Deterministic quarter-integer data in [-(mod/2), mod/2]/4: sums stay exact in
-// f32, so results don't depend on summation order and drivers can compare with
-// zero tolerance.
+// Deterministic quarter-integer data in [-(mod/2), (mod-1)/2]/4 (mod > 0): sums
+// stay exact in f32, so results don't depend on summation order and drivers can
+// compare with zero tolerance. The index arithmetic is unsigned and wraps the
+// same way for every n, so the values stay in that range.
 static void dh_pattern(float *buf, size_t n, int mul, int mod) {
   for (size_t i = 0; i < n; i++)
-    buf[i] = (float)((int)(i * mul) % mod - mod / 2) / 4.0f;
+    buf[i] =
+        (float)((long long)((i * (size_t)mul) % (size_t)mod) - mod / 2) / 4.0f;
 }
 
 // Row-major reference: c[m x n] = a[m x k] * b[k x n].
@@ -42,22 +45,44 @@ static void dh_matmul_ref(const float *a, const float *b, float *c, int m,
     }
 }
 
-// Reads n elements of elem_size bytes from <prefix><suffix>.
+// Reads n elements of elem_size bytes from <prefix><suffix>, which must hold
+// exactly that many bytes: a file of another size means that the export and
+// the driver disagree about a shape.
 static void *dh_read_raw(const char *prefix, const char *suffix,
                          size_t elem_size, size_t n) {
-  char path[1024];
-  snprintf(path, sizeof path, "%s%s", prefix, suffix);
+  char path[4096];
+  int len = snprintf(path, sizeof path, "%s%s", prefix, suffix);
+  if (len < 0 || (size_t)len >= sizeof path) {
+    fprintf(stderr, "path too long: %s%s\n", prefix, suffix);
+    MPI_Abort(MPI_COMM_WORLD, 2);
+  }
+  if (elem_size && n > SIZE_MAX / elem_size) {
+    fprintf(stderr, "%s: %zu elements of %zu bytes do not fit in memory\n",
+            path, n, elem_size);
+    MPI_Abort(MPI_COMM_WORLD, 2);
+  }
+  size_t bytes = n * elem_size;
   FILE *f = fopen(path, "rb");
   if (!f) {
     fprintf(stderr, "cannot open %s\n", path);
     MPI_Abort(MPI_COMM_WORLD, 2);
   }
-  void *buf = malloc(n * elem_size);
+  long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+  if (size < 0 || fseek(f, 0, SEEK_SET) != 0) {
+    fprintf(stderr, "cannot tell the size of %s\n", path);
+    MPI_Abort(MPI_COMM_WORLD, 2);
+  }
+  if ((unsigned long)size != bytes) {
+    fprintf(stderr, "%s holds %ld bytes, expected %zu (%zu x %zu)\n", path,
+            size, bytes, n, elem_size);
+    MPI_Abort(MPI_COMM_WORLD, 2);
+  }
+  void *buf = malloc(bytes ? bytes : 1); // malloc(0) may return NULL
   if (!buf) {
     fprintf(stderr, "oom reading %s\n", path);
     MPI_Abort(MPI_COMM_WORLD, 2);
   }
-  if (fread(buf, elem_size, n, f) != n) {
+  if (fread(buf, 1, bytes, f) != bytes) {
     fprintf(stderr, "short read %s\n", path);
     MPI_Abort(MPI_COMM_WORLD, 2);
   }
@@ -69,13 +94,18 @@ static float *dh_read(const char *prefix, const char *suffix, size_t n) {
   return (float *)dh_read_raw(prefix, suffix, sizeof(float), n);
 }
 
-// returns number of mismatching elements (NaN counts as a mismatch)
+// returns number of mismatching elements (NaN counts as a mismatch). Equal
+// values, infinities included, match; an infinity matches nothing else (its
+// relative tolerance would be infinite).
 static int dh_compare(const float *got, const float *want, size_t n, float rtol,
                       float atol) {
   int bad = 0;
   for (size_t i = 0; i < n; i++) {
+    if (got[i] == want[i]) // inf - inf would be NaN
+      continue;
     float d = fabsf(got[i] - want[i]);
-    if (!(d <= atol + rtol * fabsf(want[i]))) {
+    if (isinf(got[i]) || isinf(want[i]) ||
+        !(d <= atol + rtol * fabsf(want[i]))) {
       if (bad < 5)
         fprintf(stderr, "mismatch[%zu]: got %g want %g\n", i, got[i], want[i]);
       bad++;
@@ -88,8 +118,11 @@ static int dh_compare_f64(const double *got, const double *want, size_t n,
                           double rtol, double atol) {
   int bad = 0;
   for (size_t i = 0; i < n; i++) {
+    if (got[i] == want[i])
+      continue;
     double d = fabs(got[i] - want[i]);
-    if (!(d <= atol + rtol * fabs(want[i]))) {
+    if (isinf(got[i]) || isinf(want[i]) ||
+        !(d <= atol + rtol * fabs(want[i]))) {
       if (bad < 5)
         fprintf(stderr, "mismatch[%zu]: got %g want %g\n", i, got[i], want[i]);
       bad++;
@@ -122,6 +155,8 @@ static void dh_report_max_diff(int index, const void *got, const void *want,
                                            : ((const float *)got)[i];
     double w = elem_size == sizeof(double) ? ((const double *)want)[i]
                                            : ((const float *)want)[i];
+    if (g == w) // equal infinities differ by 0, not by inf - inf = NaN
+      continue;
     double d = fabs(g - w);
     if (isnan(d)) { // a NaN anywhere is the result
       max_diff = d;
