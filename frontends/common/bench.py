@@ -93,29 +93,57 @@ def command_output(cmd):
         return ""
 
 
+def usable_cpus():
+    """The CPUs this process may run on (taskset, cgroup cpusets, docker --cpuset-cpus, Slurm), or None where the
+    platform cannot tell."""
+    try:
+        return os.sched_getaffinity(0)
+    except (AttributeError, OSError):
+        return None
+
+
 def cpu_info():
-    """(model name, physical cores, hardware threads)."""
+    """(model name, physical cores, hardware threads) of the CPUs this process may run on, not of the whole host.
+    Without core ids in /proc/cpuinfo (most ARM hosts), the cores are counted as hardware threads."""
+    usable = usable_cpus()
     model, cores = "unknown", set()
     try:
-        phys = core = None
+        proc = phys = core = None
+
+        def end_processor():
+            if core is not None and (usable is None or proc in usable):
+                cores.add((phys, core))
+
         for line in open("/proc/cpuinfo"):
             k, _, v = line.partition(":")
             k, v = k.strip(), v.strip()
-            if k == "model name":
+            if k == "processor":
+                proc = int(v) if v.isdigit() else None
+            elif k == "model name":
                 model = v
             elif k == "physical id":
                 phys = v
             elif k == "core id":
                 core = v
-            elif not k and core is not None:  # blank line ends a processor
-                cores.add((phys, core))
-                phys = core = None
-        if core is not None:
-            cores.add((phys, core))
+            elif not k:  # a blank line ends a processor
+                end_processor()
+                proc = phys = core = None
+        end_processor()
     except OSError:
         pass
-    threads = os.cpu_count() or 1
+    threads = len(usable) if usable else (os.cpu_count() or 1)
     return model, len(cores) or threads, threads
+
+
+def cpu_list(cpus):
+    """'0-3,8' for {0, 1, 2, 3, 8}."""
+    ranges, cpus = [], sorted(cpus)
+    for c in cpus:
+        if ranges and c == ranges[-1][1] + 1:
+            ranges[-1][1] = c
+        else:
+            ranges.append([c, c])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
 
 
 def mpi_info():
@@ -238,6 +266,7 @@ def main():
 
     sha = git_sha()  # now: the checkout may change while the runs take their time
     cpu_model, cores, hwthreads = cpu_info()
+    usable = usable_cpus()
     impl, mpirun, mpi_version = mpi_info()
     user_flags = shlex.split(os.environ.get("DHIR_MPIRUN_FLAGS", ""))
     exporter = REPO / "frontends" / args.frontend / "export.py"
@@ -338,7 +367,8 @@ def main():
         f"- git: {sha}",
         f"- host: {platform.node()} ({platform.system()} {platform.release()}); all ranks "
         "on this host",
-        f"- CPU: {cpu_model}; {cores} physical cores, {hwthreads} hardware threads",
+        f"- CPU: {cpu_model}; {cores} physical cores, {hwthreads} hardware threads usable "
+        f"(affinity: {cpu_list(usable) if usable else 'unknown'}; the host has {os.cpu_count()} hardware threads)",
         f"- MPI: {impl}, {mpi_version} ({mpirun})",
         f"- OpenMP threads per rank: {args.threads} (OMP_NUM_THREADS per run); " +
         ", ".join(f"{k}={os.environ.get(k, 'unset')}" for k in OMP_ENV),
