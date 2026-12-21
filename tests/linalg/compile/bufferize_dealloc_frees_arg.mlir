@@ -5,9 +5,10 @@
 // own buffers (memref.dealloc) is left alone. So a call from the first kind to
 // one of the second that frees its argument would free the buffer twice: that
 // is an error, naming both functions, unless the caller passes one of its own
-// arguments, which it does not own and so never frees. A function left alone
-// that passes its argument to one that frees it frees it too. Before
-// per-function deallocation, such a module was skipped whole (a leak at worst).
+// arguments, which it does not own and so never frees. A function that passes
+// its argument to one that frees it frees it too, whether it is left alone or
+// processed. Before per-function deallocation, such a module was skipped whole
+// (a leak at worst).
 // RUN: %dhir_opt %s --dhir-bufferize --split-input-file --verify-diagnostics | FileCheck %s
 
 func.func @consume(%m: memref<4xf32>) {
@@ -88,6 +89,28 @@ func.func @top() {
   %m = memref.alloc() : memref<4xf32>
   // expected-error @below {{'func.call' op passes a buffer to 'mid', which frees its argument #0, but dhir-bufferize frees the buffers of 'top'}}
   func.call @mid(%m) : (memref<4xf32>) -> ()
+  return
+}
+
+// -----
+
+// @fwd is processed, and may pass its own argument to @consume, but it then
+// frees that argument through the call, so @top may not pass it a buffer of
+// its own.
+func.func @consume(%m: memref<4xf32>) {
+  // expected-warning @below {{'consume' frees its own buffers}}
+  memref.dealloc %m : memref<4xf32>
+  return
+}
+func.func @fwd(%m: memref<4xf32>) {
+  // expected-note @below {{freed by its call to 'consume'}}
+  func.call @consume(%m) : (memref<4xf32>) -> ()
+  return
+}
+func.func @top() {
+  %m = memref.alloc() : memref<4xf32>
+  // expected-error @below {{'func.call' op passes a buffer to 'fwd', which frees its argument #0, but dhir-bufferize frees the buffers of 'top'}}
+  func.call @fwd(%m) : (memref<4xf32>) -> ()
   return
 }
 
