@@ -7,9 +7,9 @@
 // were). The driver passes descriptors of its own: a row of a matrix and small
 // dynamic shapes pass; a column, and a 65537 x 65536 byte buffer (2^32 + 65536
 // elements, truncated to 65536), must abort with the check's message.
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_buffer_checks_driver.c --np 2 | FileCheck %s
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_buffer_checks_driver.c --np 2 --expect-fail -- column 2>&1 | FileCheck %s --check-prefix=COLUMN
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_buffer_checks_driver.c --np 2 --expect-fail -- huge 2>&1 | FileCheck %s --check-prefix=HUGE
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_buffer_checks_driver.c  --np 2 --config %configs/system_config_2_cpu.json | FileCheck %s
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_buffer_checks_driver.c  --np 2 --config %configs/system_config_2_cpu.json --expect-fail -- column 2>&1 | FileCheck %s --check-prefix=COLUMN
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_buffer_checks_driver.c  --np 2 --config %configs/system_config_2_cpu.json --expect-fail -- huge 2>&1 | FileCheck %s --check-prefix=HUGE
 
 // CHECK: PASS
 // COLUMN: error: mpi.send buffer is not contiguous in memory, as MPI needs
