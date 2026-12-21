@@ -1,10 +1,13 @@
 """The files a frontend writes for a model, shared by the frontends' exporters.
 
 For a model NAME, in one directory: NAME.mlir, NAME.in<i>.bin, NAME.expected<j>.bin,
-NAME.json, and NAME.cache_key, which lets an unchanged export be skipped.
+NAME.json, and NAME.cache_key, which lets an unchanged export be skipped (and NAME.lock,
+which serialises writers).
 """
+import fcntl
 import hashlib
 import json
+import os
 import pathlib
 
 import emit_driver  # same directory; standard library only
@@ -98,23 +101,44 @@ def check_margin(name, j, y, scores, margin, dim=-1, largest=True):
                              f"within {gaps[row].min():g} of each other, needs a margin of more than {margin:g}")
 
 
+def _replace(path, write_to):
+    """Writes a file with write_to(temporary path) and moves it into place, so that path holds the old or the new
+    contents, never part of them."""
+    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
+    try:
+        write_to(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def write(out, name, mlir, inputs, outputs, key, rtol=emit_driver.RTOL, atol=emit_driver.ATOL, margins=None, **meta):
     """Writes a model's files. inputs and outputs are numpy arrays. rtol and atol are the model's tolerances: the
     goldens are checked against them, and emit_driver.py reads them from NAME.json. margins maps the index of an
-    output to the keyword arguments of its check_margin."""
+    output to the keyword arguments of its check_margin.
+
+    The stamp NAME.cache_key is removed first and written last, so that an export that dies part-way (killed, timed
+    out, disk full) is not taken for the previous one; each file is replaced whole. Writers of the same directory
+    (bench.py and lit share the model cache) take turns on NAME.lock."""
     for j, y in enumerate(outputs):
         check_golden(name, j, y, rtol, atol)
     for j, kwargs in (margins or {}).items():
         check_margin(name, j, outputs[j], **kwargs)
-    (out / f"{name}.mlir").write_text(mlir)
-    for i, x in enumerate(inputs):
-        x.tofile(out / f"{name}.in{i}.bin")
-    for j, y in enumerate(outputs):
-        y.tofile(out / f"{name}.expected{j}.bin")
+
     def describe(a):
         return {"shape": list(a.shape), "dtype": str(a.dtype)}
 
     meta.update(function=name, inputs=[describe(x) for x in inputs],
                 outputs=[describe(y) for y in outputs], rtol=rtol, atol=atol)
-    (out / f"{name}.json").write_text(json.dumps(meta, indent=2) + "\n")
-    (out / f"{name}.cache_key").write_text(key + "\n")
+    with open(out / f"{name}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stamp = out / f"{name}.cache_key"
+        stamp.unlink(missing_ok=True)
+        _replace(out / f"{name}.mlir", lambda p: p.write_text(mlir))
+        for i, x in enumerate(inputs):
+            _replace(out / f"{name}.in{i}.bin", x.tofile)
+        for j, y in enumerate(outputs):
+            _replace(out / f"{name}.expected{j}.bin", y.tofile)
+        _replace(out / f"{name}.json", lambda p: p.write_text(json.dumps(meta, indent=2) + "\n"))
+        _replace(stamp, lambda p: p.write_text(key + "\n"))
