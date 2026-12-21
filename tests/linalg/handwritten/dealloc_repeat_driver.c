@@ -37,10 +37,11 @@ int main(int argc, char **argv) {
   long growth_kb = max_rss_kb() - before;
 
   int bad = rank == 0 ? dh_compare(out, want, NN, 0.0f, 0.0f) : 0;
-  if (growth_kb > 2048) {
+  // Memory growth does not depend on what the kernel computed: it is checked
+  // under the mock GPU runtime too.
+  int leaked = growth_kb > 2048;
+  if (leaked)
     fprintf(stderr, "rank %d: max RSS grew by %ld KiB over %d calls\n", rank,
             growth_kb, CALLS - WARMUP);
-    bad++;
-  }
-  return dh_finish(rank, bad);
+  return dh_finish_host(rank, bad, leaked);
 }
