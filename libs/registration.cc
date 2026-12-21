@@ -65,8 +65,10 @@ void dhir::registerDialectsAndExtensions(DialectRegistry &registry) {
   // lower-to-llvm pipeline runs gpu-to-llvm before dhir-convert-mpi-to-llvm,
   // and with MPI's interface registered gpu-to-llvm would lower the MPI ops
   // there, before the memref and control-flow lowering that
-  // dhir-convert-mpi-to-llvm expects, and without its warning when the module
-  // does not say which MPI implementation to use.
+  // dhir-convert-mpi-to-llvm expects, and without its error when the module
+  // does not say which MPI implementation to use. convert-to-llvm would also
+  // keep the MPI patterns, whose MPIImplResolver must not outlive one
+  // conversion, across runs.
   arith::registerConvertArithToLLVMInterface(registry);
   cf::registerConvertControlFlowToLLVMInterface(registry);
   registerConvertFuncToLLVMInterface(registry);
