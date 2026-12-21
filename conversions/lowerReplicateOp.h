@@ -50,7 +50,10 @@ static LogicalResult getStaticLoopBounds(Operation *loop, int64_t &lb,
 
 struct ConvertReplicateOp
     : public OpConversionPattern<mlir::dhir::ReplicateOp> {
-  using OpConversionPattern::OpConversionPattern;
+  // `broadcast` holds the replicates whose outputs every node needs.
+  ConvertReplicateOp(MLIRContext *context,
+                     const llvm::DenseSet<Operation *> &broadcast)
+      : OpConversionPattern(context), broadcast(broadcast) {}
 
   LogicalResult
   matchAndRewrite(mlir::dhir::ReplicateOp op, OpAdaptor adaptor,
@@ -95,10 +98,7 @@ struct ConvertReplicateOp
       outInfo.push_back(analysis.analyzeArray(m));
     }
 
-    bool needBroadcast = false;
-    for (Value out : outsVec)
-      if (mlir::dhir::doesOutputNeedBroadcast(op, out))
-        needBroadcast = true;
+    bool needBroadcast = broadcast.contains(op);
 
     // Becomes the tasks' repId, which dhir.task verifies the same way.
     IntegerAttr repIdAttr = rewriter.getI32IntegerAttr(0);
@@ -200,6 +200,9 @@ struct ConvertReplicateOp
     rewriter.eraseOp(op);
     return success();
   }
+
+private:
+  const llvm::DenseSet<Operation *> &broadcast;
 };
 
 namespace mlir {
@@ -223,6 +226,16 @@ struct LowerReplicateOpPass
     if (hasReplicate && failed(getTargetDevices(module)))
       return signalPassFailure();
 
+    // Decide this for all of them before lowering any: it depends on what the
+    // other replicates access, including earlier ones in the same loop.
+    llvm::DenseSet<Operation *> broadcast;
+    module.walk([&](dhir::ReplicateOp op) {
+      if (llvm::any_of(op.getWrites(), [&](Value out) {
+            return dhir::doesOutputNeedBroadcast(op, out);
+          }))
+        broadcast.insert(op);
+    });
+
     ConversionTarget target(getContext());
 
     target.addLegalDialect<mlir::arith::ArithDialect>();
@@ -234,7 +247,7 @@ struct LowerReplicateOpPass
     target.addLegalDialect<mlir::memref::MemRefDialect>();
 
     RewritePatternSet patterns(context);
-    patterns.add<ConvertReplicateOp>(context);
+    patterns.add<ConvertReplicateOp>(context, broadcast);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();
