@@ -6,6 +6,11 @@
 # MPI calls. The profiler counts since MPI_Init (the driver never resets it).
 # On 4 CPU nodes, whatever DHIR_CONFIG_KIND is.
 # RUN: %run_mpi %S/matmul_odd.mlir --driver %S/runtime_init_once_driver.c --np 4 --config %config_4_cpu --profile | FileCheck %s
+# Without the profiler (its functions are weak symbols, null then) the driver
+# still checks the maps and the results.
+# RUN: env DHIR_PROFILE=0 %run_mpi %S/matmul_odd.mlir --driver %S/runtime_init_once_driver.c --np 4 --config %config_4_cpu | FileCheck %s --check-prefix=NOPROF
+# NOPROF-NOT: DHIR_PROF
+# NOPROF: PASS
 
 # After 3 calls of the kernel: one set of collectives; Node and Type come from
 # the cached maps.
