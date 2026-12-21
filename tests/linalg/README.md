@@ -85,7 +85,8 @@ GPU programs are tested without a GPU under a mock of MLIR's CUDA runtime wrappe
 `build_and_run_mpi.sh --mock-gpu`): device memory is inaccessible to the host, every GPU call is logged, and kernels
 do not run (what they would have computed reads as zeros), so those tests check the log of GPU calls, never the results: a driver prints `MOCK-GPU-DONE` instead
 of comparing (checks that do not depend on what the kernels computed, which a driver passes to
-`dh_finish_host`, such as memory growth, still fail the run), and a run fails if a rank touches device memory from the host or leaves it allocated. `--gpu` links the real runtime
+`dh_finish_host`, such as memory growth, still fail the run; a test whose program launches no GPU kernel names a CPU
+config, so its results are checked on every cluster kind), and a run fails if a rank touches device memory from the host or leaves it allocated. `--gpu` links the real runtime
 (`DHIR_GPU_LDFLAGS`) instead. The models have run on a real GPU (Colab's T4, through `tools/colab`):
 `GPU_PERFORMANCE.md` has their results and timings. The CI workflow `.github/workflows/gpu-mock-tests.yml` runs
 the whole suite under the mock, with MPICH (Ubuntu 26.04's Open MPI crashes on MPMD launches), in six jobs: on `hetero` and on `gpu` clusters, each with three CUDA toolkits:
