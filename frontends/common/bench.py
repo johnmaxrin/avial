@@ -127,9 +127,13 @@ def mpi_info():
 
 
 def git_sha():
-    sha = command_output(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"]) or "unknown"
-    dirty = subprocess.run(["git", "-C", str(REPO), "diff", "--quiet", "HEAD"]).returncode
-    return sha + ("-dirty" if dirty else "")
+    """The checkout's short commit, with -dirty if a tracked file has changed; "unknown" outside a git work tree
+    (a source tarball, the Colab bundle) or without git."""
+    sha = command_output(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"])
+    if not sha:
+        return "unknown"
+    changed = command_output(["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no"])
+    return sha + ("-dirty" if changed else "")
 
 
 def binding(impl, ranks, threads, cores, hwthreads, mode):
@@ -232,6 +236,7 @@ def main():
             sys.exit(f"bench.py: error: no tests/configs/system_config_{np}_cpu.json for --np {np}")
     args.out.mkdir(parents=True, exist_ok=True)
 
+    sha = git_sha()  # now: the checkout may change while the runs take their time
     cpu_model, cores, hwthreads = cpu_info()
     impl, mpirun, mpi_version = mpi_info()
     user_flags = shlex.split(os.environ.get("DHIR_MPIRUN_FLAGS", ""))
@@ -330,7 +335,7 @@ def main():
     env = [
         "## Environment", "",
         f"- date: {datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}",
-        f"- git: {git_sha()}",
+        f"- git: {sha}",
         f"- host: {platform.node()} ({platform.system()} {platform.release()}); all ranks "
         "on this host",
         f"- CPU: {cpu_model}; {cores} physical cores, {hwthreads} hardware threads",
