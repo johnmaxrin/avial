@@ -208,6 +208,9 @@ config.substitutions += [
     ("%frontends", os.path.join(repo, "frontends")),
     ("%driver_utils_dir", tools),
     ("%mpicc", os.environ.get("MPICC", "mpicc")),
+    # mpirun with the flags env.sh gives it (Open MPI: --oversubscribe), for tests that launch a program themselves.
+    ("%mpirun", " ".join([mpirun, os.environ.get("DHIR_MPIRUN_FLAGS",
+                                                 "--oversubscribe" if mpi_impl == "openmpi" else "")]).strip()),
     ("%dhir_opt", dhir_opt),
     ("%dhir_build", build_dir),
     ("%config_4_cpu", config_4_cpu),

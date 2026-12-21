@@ -205,19 +205,27 @@ static void dh_bench_end(int rank, const dh_bench_t *b) {
 // run: results are then not checked.
 int dhir_mock_gpu_active(void) __attribute__((weak));
 
-// Every rank contributes its error count; fail if any rank found a mismatch.
-static int dh_finish(int rank, int bad) {
-  int any_bad = 0;
-  MPI_Allreduce(&bad, &any_bad, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+// Every rank contributes two error counts: `bad` counts mismatches of what the
+// kernels computed, and `host_bad` counts failed checks that do not depend on
+// it (memory growth, runtime queries, ...). The job fails if any rank has
+// either. Under the mock GPU runtime, kernels do not run, so `bad` is ignored,
+// but `host_bad` still fails the job.
+static int dh_finish_host(int rank, int bad, int host_bad) {
+  int mine[2] = {bad, host_bad}, any[2] = {0, 0};
+  MPI_Allreduce(mine, any, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  int failed = any[0] || any[1];
   if (dhir_mock_gpu_active && dhir_mock_gpu_active()) {
+    failed = any[1] != 0;
     if (rank == 0)
-      puts("MOCK-GPU-DONE (results not checked: kernels do not run under the "
-           "mock GPU runtime)");
-    MPI_Finalize();
-    return 0;
+      puts(failed ? "FAIL (a host-side check failed under the mock GPU runtime)"
+                  : "MOCK-GPU-DONE (results not checked: kernels do not run "
+                    "under the mock GPU runtime)");
+  } else if (rank == 0) {
+    puts(failed ? "FAIL" : "PASS");
   }
-  if (rank == 0)
-    puts(any_bad ? "FAIL" : "PASS");
   MPI_Finalize();
-  return any_bad ? 1 : 0;
+  return failed ? 1 : 0;
 }
+
+// For drivers whose checks all depend on what the kernels computed.
+static int dh_finish(int rank, int bad) { return dh_finish_host(rank, bad, 0); }
