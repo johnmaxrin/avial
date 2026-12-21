@@ -4,7 +4,7 @@
 // dhir-bufferize skip buffer-deallocation-pipeline for the whole module, so @mm_relu_add leaked its three
 // 16 KiB buffers on every call (max RSS grew by about 16 MiB over the driver's calls). dhir-bufferize now
 // decides per function.
-// RUN: %run_mpi %s --driver %S/dealloc_repeat_driver.c  --np 4 --config %config_4_cpu 2>&1 | FileCheck %s
+// RUN: %run_mpi %s --driver %S/dealloc_repeat_driver.c --np 4 --config %config_4_cpu 2>&1 | FileCheck %s
 // CHECK: warning: 'frees_itself' frees its own buffers; dhir-bufferize leaves deallocation in it to the function
 // CHECK: PASS
 

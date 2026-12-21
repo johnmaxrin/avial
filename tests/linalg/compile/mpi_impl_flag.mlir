@@ -26,7 +26,7 @@
 // MPICH-NOT: MPI:Implementation
 // MPICH: 1140850688
 
-// MISSING: error: the module has MPI ops but no "MPI:Implementation" in DLTI to say which MPI to lower them for: set it to "OpenMPI" or "MPICH" (mpi-impl on dhir-attach-topology, or --mpi-impl with the original interface)
+// MISSING: error: the module has MPI ops but no "MPI:Implementation" in DLTI to say which MPI to lower them for: set it to "OpenMPI" or "MPICH" (dhir-attach-topology's mpi-impl=openmpi|mpich, or --mpi-impl=openmpi|mpich with the original interface)
 
 module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<"test.key", 42 : i32>>} {
   func.func @mpi_abi(%a: memref<4xf32>, %b: memref<4xf32>) {

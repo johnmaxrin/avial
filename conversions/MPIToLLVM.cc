@@ -558,9 +558,16 @@ public:
 
 /// Resolves the "MPI:Implementation" DLTI entry once per module for all the
 /// patterns of one conversion, which share it, so that a missing or unknown
-/// entry is one error rather than one per MPI op. The entry must be "OpenMPI"
-/// or "MPICH": a module lowered for the wrong ABI crashes at its first MPI
-/// call, so there is no default.
+/// entry gives one error about the implementation rather than one per MPI op
+/// (partial conversion then adds its own error about the first MPI op left
+/// unconverted). The entry must be "OpenMPI" or "MPICH": a module lowered for
+/// the wrong ABI crashes at its first MPI call, so there is no default.
+///
+/// The patterns that share a resolver must not outlive one conversion: its
+/// cache is keyed by the module's address, which a later module may reuse, and
+/// is not thread-safe. dhir-convert-mpi-to-llvm builds its patterns for each
+/// run. DHIR does not register MPI's ConvertToLLVM interface, which would let
+/// convert-to-llvm keep the patterns across runs (libs/registration.cc).
 class MPIImplResolver {
   DenseMap<Operation *, std::unique_ptr<MPIImplTraits>> traits;
 
@@ -573,8 +580,8 @@ class MPIImplResolver {
       emitError(moduleOp.getLoc())
           << "the module has MPI ops but no \"MPI:Implementation\" in DLTI "
              "to say which MPI to lower them for: set it to \"OpenMPI\" or "
-             "\"MPICH\" (mpi-impl on dhir-attach-topology, or --mpi-impl with "
-             "the original interface)";
+             "\"MPICH\" (dhir-attach-topology's mpi-impl=openmpi|mpich, or "
+             "--mpi-impl=openmpi|mpich with the original interface)";
       return nullptr;
     }
     auto name = dyn_cast<StringAttr>(*attr);

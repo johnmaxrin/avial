@@ -6,7 +6,7 @@
 // crashed at its first use (here mpi.comm_rank). The driver splits 4 ranks by
 // parity, in reverse rank order, and checks the new ranks and an allreduce over
 // the new communicator.
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_comm_split_driver.c  --np 4 --config %config_4_cpu | FileCheck %s
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_comm_split_driver.c --np 4 --config %config_4_cpu | FileCheck %s
 // CHECK: PASS
 
 func.func @split_rank(%color: i32, %key: i32, %in: memref<1xi32>, %out: memref<1xi32>) -> i32 {
