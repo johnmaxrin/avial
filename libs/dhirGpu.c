@@ -9,6 +9,7 @@
 // (CUDA_VISIBLE_DEVICES= on a GPU host, or a host without a GPU) must not call
 // into CUDA at all, so the wrappers below only record the module and load it
 // when a kernel is first looked up, which only ranks that run GPU tasks do.
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,8 +31,9 @@ typedef struct {
   void *data;
   size_t size;
   int optLevel;
-  int jit;      // PTX, which mgpuModuleLoadJIT compiles
-  void *module; // the loaded module, once a kernel was looked up
+  int jit;              // PTX, which mgpuModuleLoadJIT compiles
+  void *module;         // the loaded module, once a kernel was looked up
+  pthread_mutex_t lock; // guards `module`
 } LazyModule;
 
 static void *record(void *data, size_t size, int optLevel, int jit) {
@@ -44,6 +46,7 @@ static void *record(void *data, size_t size, int optLevel, int jit) {
   m->size = size;
   m->optLevel = optLevel;
   m->jit = jit;
+  pthread_mutex_init(&m->lock, NULL);
   return m;
 }
 
@@ -55,18 +58,34 @@ void *__wrap_mgpuModuleLoadJIT(void *data, int optLevel, size_t assemblySize) {
   return record(data, assemblySize, optLevel, 1);
 }
 
+// Loads the module the first time. If that fails, the program ends: a rank
+// whose tasks need the GPU cannot go on, and the CUDA wrappers only print the
+// error. The module has no name of its own, so the message gives the kernel
+// asked for. The lock is still held then, so no other thread tries again.
 void *__wrap_mgpuModuleGetFunction(void *handle, const char *name) {
   LazyModule *m = handle;
-  if (!m->module)
+  pthread_mutex_lock(&m->lock);
+  if (!m->module) {
     m->module = m->jit ? __real_mgpuModuleLoadJIT(m->data, m->optLevel, m->size)
                        : __real_mgpuModuleLoad(m->data, m->size);
-  return __real_mgpuModuleGetFunction(m->module, name);
+    if (!m->module) {
+      fprintf(stderr,
+              "dhir_gpu: cannot load the GPU module with kernel '%s' (%zu "
+              "bytes of %s)\n",
+              name, m->size, m->jit ? "PTX" : "GPU binary");
+      abort();
+    }
+  }
+  void *module = m->module;
+  pthread_mutex_unlock(&m->lock);
+  return __real_mgpuModuleGetFunction(module, name);
 }
 
 void __wrap_mgpuModuleUnload(void *handle) {
   LazyModule *m = handle;
   if (m->module)
     __real_mgpuModuleUnload(m->module);
+  pthread_mutex_destroy(&m->lock);
   free(m);
 }
 

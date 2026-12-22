@@ -60,8 +60,12 @@ module attributes {dhir.target_devices = [
 }
 
 //--- lower.mlir
-module attributes {dhir.target_devices = [#dlti.target_device_spec<"arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "a", "gpu_count" = 5 : index>]} {
+#a = #dlti.target_device_spec<"arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "a", "gpu_count" = 5 : index>
+module attributes {dhir.target_devices = [#a]} {
   func.func @f() {
+    %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #a}> ({
+      "dhir.yield"() : () -> ()
+    }) : () -> !dhir.taskref
     return
   }
 }

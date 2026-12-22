@@ -30,7 +30,8 @@ hold the cluster configs and the test tools.
 - `affine/compile/` and `affine/runtime/`: the affine path (`--affine-to-dhir`, `--lower-replicate`,
   `--lower-converge`): FileCheck tests (tier 0) and small Polybench kernels run under MPI (tier 1).
 - `harness/`: the tests of the test tools in `tests/tools`: `env.sh`, `driver_utils.h` and the mock GPU runtime, and of
-  how `lit.cfg.py` reads `DHIR_KERNEL_OPT`.
+  how `lit.cfg.py` reads `DHIR_KERNEL_OPT`; and C tests of the runtime libraries (`runtime_hwloc.test`,
+  `gpu_module_load.test`).
 - `python/`: the tests of the Python tools (below).
 
 ## The Python tools' tests (`tests/python`)

@@ -6,18 +6,18 @@
 // RUN: %dhir_opt %s %config_4_costs --linalg-to-dhir | FileCheck %s
 
 // CHECK-LABEL: func.func @matmul_cost
-// CHECK: outRanges = array<i64: 0, 5>
-// CHECK-SAME: "node_id" = "node0"
 // CHECK: name = "0"
-// CHECK: outRanges = array<i64: 5, 7>
-// CHECK-SAME: "node_id" = "node1"
+// CHECK-SAME: outRanges = array<i64: 0, 5>
+// CHECK-SAME: "node_id" = "node0"
 // CHECK: name = "1"
-// CHECK: outRanges = array<i64: 7, 8>
-// CHECK-SAME: "node_id" = "node2"
+// CHECK-SAME: outRanges = array<i64: 5, 7>
+// CHECK-SAME: "node_id" = "node1"
 // CHECK: name = "2"
-// CHECK: outRanges = array<i64: 8, 10>
-// CHECK-SAME: "node_id" = "node3"
+// CHECK-SAME: outRanges = array<i64: 7, 8>
+// CHECK-SAME: "node_id" = "node2"
 // CHECK: name = "3"
+// CHECK-SAME: outRanges = array<i64: 8, 10>
+// CHECK-SAME: "node_id" = "node3"
 // CHECK-NOT: "dhir.task"
 func.func @matmul_cost(%a: memref<10x3xf32>, %b: memref<3x4xf32>, %c: memref<10x4xf32>) {
   linalg.matmul ins(%a, %b : memref<10x3xf32>, memref<3x4xf32>) outs(%c : memref<10x4xf32>)

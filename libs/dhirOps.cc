@@ -115,6 +115,18 @@ LogicalResult mlir::dhir::TaskOp::verify() {
                << operand.getType();
   }
 
+  ArrayRef<int64_t> dead;
+  if (Attribute attr = getDeadOutputsAttr())
+    dead = cast<DenseI64ArrayAttr>(attr).asArrayRef();
+  for (auto [i, index] : llvm::enumerate(dead)) {
+    if (index < 0 || index >= static_cast<int64_t>(getOutputs().size()))
+      return emitOpError() << "'deadOutputs' entry " << index
+                           << " is not the index of one of its "
+                           << getOutputs().size() << " outputs";
+    if (llvm::is_contained(dead.take_front(i), index))
+      return emitOpError() << "'deadOutputs' has output " << index << " twice";
+  }
+
   // Read with getSignlessIntValue by the passes.
   if (Attribute repId = (*this)->getAttr("repId"))
     if (!getSignlessIntValue(repId))

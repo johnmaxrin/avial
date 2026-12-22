@@ -16,8 +16,22 @@
 
 // The converge body is inlined, and the last replicate's tasks broadcast.
 // INLINED-NOT: "dhir.converge"
-// INLINED-COUNT-4: needBroadcast = false, repId = 1
-// INLINED-COUNT-4: needBroadcast = true, repId = 2
+// INLINED: needBroadcast = false
+// INLINED: }) {repId = 1 : i64}
+// INLINED: needBroadcast = false
+// INLINED: }) {repId = 1 : i64}
+// INLINED: needBroadcast = false
+// INLINED: }) {repId = 1 : i64}
+// INLINED: needBroadcast = false
+// INLINED: }) {repId = 1 : i64}
+// INLINED: needBroadcast = true
+// INLINED: }) {repId = 2 : i64}
+// INLINED: needBroadcast = true
+// INLINED: }) {repId = 2 : i64}
+// INLINED: needBroadcast = true
+// INLINED: }) {repId = 2 : i64}
+// INLINED: needBroadcast = true
+// INLINED: }) {repId = 2 : i64}
 // INLINED-NOT: "dhir.converge"
 
 func.func @twice(%a: memref<8xf32>) {

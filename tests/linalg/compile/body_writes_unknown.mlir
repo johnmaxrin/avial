@@ -16,8 +16,8 @@
 // CHECK-SAME:    %[[A:[^:]*]]: memref<8xf32>, %[[O:[^:]*]]: memref<8xf32>, %[[S:[^:]*]]: memref<8xf32>
 // CHECK:         "dhir.task"(%[[A]], %[[O]], %[[S]], %[[A]], %[[O]], %[[S]], %[[A]])
 // CHECK-SAME:      operandSegmentSizes = array<i32: 1, 3, 3>
+// CHECK-SAME:      partitioned = false
 // CHECK:           mpi.barrier
-// CHECK:         partitioned = false
 // CHECK-NOT:     partitioned = true
 // MPI-LABEL:   func.func @valueless_write(
 func.func @valueless_write(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>) {
@@ -39,8 +39,8 @@ func.func @valueless_write(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf3
 // CHECK-SAME:    %[[A:[^:]*]]: memref<8xf32>, %[[O:[^:]*]]: memref<8xf32>, %[[S:[^:]*]]: memref<8xf32>
 // CHECK:         "dhir.task"(%[[A]], %[[O]], %[[S]], %[[A]], %[[O]], %[[S]], %[[A]])
 // CHECK-SAME:      operandSegmentSizes = array<i32: 1, 3, 3>
+// CHECK-SAME:      partitioned = false
 // CHECK:           llvm.store
-// CHECK:         partitioned = false
 // CHECK-NOT:     partitioned = true
 // MPI-LABEL:   func.func @pointer_write(
 func.func @pointer_write(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>) {
@@ -63,8 +63,8 @@ llvm.func @use(!llvm.ptr)
 // CHECK-SAME:    %[[A:[^:]*]]: memref<8xf32>, %[[O:[^:]*]]: memref<8xf32>, %[[S:[^:]*]]: memref<8xf32>
 // CHECK:         "dhir.task"(%[[A]], %[[O]], %[[S]], %[[A]], %[[O]], %[[S]], %[[A]])
 // CHECK-SAME:      operandSegmentSizes = array<i32: 1, 3, 3>
+// CHECK-SAME:      partitioned = false
 // CHECK:           llvm.call @use
-// CHECK:         partitioned = false
 // CHECK-NOT:     partitioned = true
 // MPI-LABEL:   func.func @pointer_call(
 func.func @pointer_call(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>) {

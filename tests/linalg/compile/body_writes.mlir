@@ -13,9 +13,9 @@ func.func private @scalar(f32) -> f32
 // CHECK-LABEL: func.func @store(
 // CHECK-SAME:    %[[A:[^:]*]]: memref<8xf32>, %[[O:[^:]*]]: memref<8xf32>, %[[SIDE:[^:]*]]: memref<8xf32>
 // CHECK:         "dhir.task"(%[[A]], %[[O]], %[[SIDE]], %[[O]], %[[SIDE]])
-// CHECK-SAME:      operandSegmentSizes = array<i32: 1, 2, 2>
+// CHECK-SAME:      <{name = "unpartitioned", needBroadcast = true, operandSegmentSizes = array<i32: 1, 2, 2>
+// CHECK-SAME:      partitioned = false
 // CHECK:           memref.store
-// CHECK:         {name = "unpartitioned", needBroadcast = true, partitioned = false
 // CHECK-COUNT-4: partitioned = true
 func.func @store(%a: memref<8xf32>, %o: memref<8xf32>, %side: memref<8xf32>, %p: memref<8xf32>) {
   linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
@@ -38,7 +38,7 @@ func.func @store(%a: memref<8xf32>, %o: memref<8xf32>, %side: memref<8xf32>, %p:
 // CHECK-SAME:    %[[A:[^:]*]]: memref<8xf32>, %[[O:[^:]*]]: memref<8xf32>, %[[S:[^:]*]]: memref<8xf32>, %[[T:[^:]*]]: memref<8xf32>, %[[U:[^:]*]]: memref<8xf32>
 // CHECK:         "dhir.task"(%[[A]], %[[O]], %[[T]], %[[S]], %[[U]], %[[O]], %[[T]], %[[S]], %[[U]])
 // CHECK-SAME:      operandSegmentSizes = array<i32: 1, 4, 4>
-// CHECK:         partitioned = false
+// CHECK-SAME:      partitioned = false
 func.func @traced(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>, %t: memref<8xf32>, %u: memref<8xf32>,
                   %c: i1) {
   %c0 = arith.constant 0 : index

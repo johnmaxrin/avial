@@ -41,6 +41,7 @@
 
 #include "includes/registration.h"
 
+#include "analysis/bodyWrites.h"
 #include "conversions/affinetodhir.h"
 #include "conversions/checkDeviceAccess.h"
 #include "conversions/dhirtompi.h"
@@ -172,16 +173,24 @@ void buildDhirLowerToLLVMPipeline(OpPassManager &pm,
   pm.addPass(dhir::createStripMPIImplementationPass());
 }
 
-/// The function argument whose buffer `value` is, or a view of; null if it is
-/// none (a buffer the function allocates, or a block argument of a region in
-/// it).
-static BlockArgument getFunctionArgumentRoot(Value value, func::FuncOp func) {
-  while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
-    value = view.getViewSource();
-  auto arg = dyn_cast<BlockArgument>(value);
-  if (!arg || arg.getOwner() != &func.getBody().front())
-    return nullptr;
-  return arg;
+/// The arguments of `func` whose buffers `value` may be, or a view of: an
+/// arith.select or scf.if picks one of several. `*nothingElse`, if given, says
+/// whether it can only be one of them: false if it may be a buffer the function
+/// allocates, a global, or a value that cannot be traced (a call or loop
+/// result), which may be any buffer.
+static SmallVector<BlockArgument>
+getFunctionArgumentRoots(Value value, func::FuncOp func,
+                         bool *nothingElse = nullptr) {
+  SmallVector<Value> bases;
+  bool traced = collectUnderlyingMemRefs(value, bases);
+  SmallVector<BlockArgument> args;
+  for (Value base : bases)
+    if (auto arg = dyn_cast<BlockArgument>(base);
+        arg && arg.getOwner() == &func.getBody().front())
+      args.push_back(arg);
+  if (nothingElse)
+    *nothingElse = traced && args.size() == bases.size();
+  return args;
 }
 
 /// dhir-bufferize's last step: frees every buffer the module allocates after
@@ -256,7 +265,10 @@ struct DeallocateBuffersPass
     // function that already frees buffers is left to free its own. For every
     // function, the arguments it frees, each with what frees it: a
     // memref.dealloc (only in a function left alone), or a call that passes it
-    // to a function that frees it.
+    // to a function that frees it. What may free any of several buffers counts
+    // as freeing each argument among them; one that cannot be traced (a call or
+    // loop result) counts only for the arguments it visibly may be, as taking
+    // it for every argument would reject functions that free none.
     SmallVector<func::FuncOp> functions, processed;
     DenseMap<Operation *, llvm::MapVector<unsigned, Operation *>> freedArgs;
     module.walk([&](func::FuncOp func) {
@@ -267,8 +279,8 @@ struct DeallocateBuffersPass
       func.walk([&](memref::DeallocOp dealloc) {
         if (!existing)
           existing = dealloc;
-        if (BlockArgument arg =
-                getFunctionArgumentRoot(dealloc.getMemref(), func))
+        for (BlockArgument arg :
+             getFunctionArgumentRoots(dealloc.getMemref(), func))
           freed.insert({arg.getArgNumber(), dealloc});
       });
       functions.push_back(func);
@@ -309,7 +321,7 @@ struct DeallocateBuffersPass
       for (func::FuncOp func : functions) {
         func.walk([&](func::CallOp call) {
           forEachFreedOperand(call, [&](unsigned, Value operand, Operation *) {
-            if (BlockArgument arg = getFunctionArgumentRoot(operand, func))
+            for (BlockArgument arg : getFunctionArgumentRoots(operand, func))
               changed |=
                   freedArgs[func].insert({arg.getArgNumber(), call}).second;
           });
@@ -318,15 +330,20 @@ struct DeallocateBuffersPass
     }
 
     // A processed function frees a buffer it owns after its last use, a call
-    // included, since a callee never owns its arguments. It owns none of its
-    // own arguments, so passing one of those on is fine.
+    // included, since a callee never owns its arguments. It owns the buffers it
+    // allocates or gets from a call, and none of its own arguments, so passing
+    // on what can only be arguments is fine. An operand that may also be
+    // another buffer (one side of an arith.select, or a value that cannot be
+    // traced) is an error: when it is that buffer, it is freed twice.
     bool doubleFree = false;
     for (func::FuncOp func : processed) {
       func.walk([&](func::CallOp call) {
         bool reported = false;
         forEachFreedOperand(call, [&](unsigned index, Value operand,
                                       Operation *freer) {
-          if (reported || getFunctionArgumentRoot(operand, func))
+          bool onlyArguments;
+          getFunctionArgumentRoots(operand, func, &onlyArguments);
+          if (reported || onlyArguments)
             return;
           InFlightDiagnostic diag = call.emitOpError();
           diag << "passes a buffer to '" << call.getCallee()

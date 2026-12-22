@@ -105,17 +105,6 @@ struct TaskSpec {
 mlir::dhir::TaskOp createTaskShell(mlir::RewriterBase &rw, mlir::Location loc,
                                    const TaskSpec &spec);
 
-// Unwrap view-like ops down to the underlying memref buffer.
-inline mlir::Value getUnderlyingMemRef(mlir::Value val) {
-  while (mlir::Operation *defOp = val.getDefiningOp()) {
-    auto view = mlir::dyn_cast<mlir::ViewLikeOpInterface>(defOp);
-    if (!view)
-      break;
-    val = view.getViewSource();
-  }
-  return val;
-}
-
 mlir::FailureOr<mlir::Value>
 getTaskOutputRegion(mlir::OpBuilder &b, mlir::Location loc, mlir::Value written,
                     llvm::ArrayRef<int64_t> outRanges);
