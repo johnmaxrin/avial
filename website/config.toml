@@ -1,0 +1,13 @@
+base_url = "https://johnmaxrin.github.io/avial"
+title = "DHIR"
+description = "An MLIR dialect for distributed heterogeneous computing."
+default_language = "en"
+compile_sass = false
+build_search_index = false
+generate_feeds = false
+
+[markdown]
+highlight_code = false
+
+[extra]
+repo = "https://github.com/johnmaxrin/avial"

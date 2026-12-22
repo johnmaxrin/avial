@@ -1,0 +1,35 @@
+# DHIR website
+
+This is the Zola source for [DHIR](https://johnmaxrin.github.io/avial/).
+The walkthrough uses the compiler's [matrix multiplication test](https://github.com/johnmaxrin/avial/blob/main/tests/linalg/handwritten/matmul_odd.mlir) and [mixed cluster configuration](https://github.com/johnmaxrin/avial/blob/main/tests/configs/system_config_3_hetero.json).
+The example's expected output comes from its C driver.
+
+## Preview
+
+Install [Zola](https://www.getzola.org/documentation/getting-started/installation/) (tested with 0.21.0) and Python 3.
+From this directory, run the following commands.
+
+```sh
+python3 scripts/package-source.py
+zola serve
+```
+
+## Publish
+
+The repository's `gh-pages` branch contains the editable `website/` source and the generated site at its root.
+In a checkout of that branch, edit the files under `website/`, then run these commands from the branch root.
+
+```sh
+bash website/scripts/build.sh
+git status --short
+```
+
+Check the generated changes, commit them and push to `gh-pages`. GitHub Pages serves the root of that branch.
+The script builds into `website/public/` and copies only the site's output files. The source ZIP excludes build artifacts.
+
+## Files
+
+- `content/_index.md` contains the introduction.
+- `templates/index.html` defines the page, walkthrough and diagrams.
+- `data/` holds the configuration, MLIR and commands.
+- `static/` contains the stylesheet and JavaScript.

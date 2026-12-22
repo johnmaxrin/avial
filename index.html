@@ -1,0 +1,191 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="An MLIR dialect for distributed heterogeneous computing.">
+  <title>DHIR | Distributed heterogeneous computing with MLIR</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="site.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="header">
+    <div class="wrap nav">
+      <a class="wordmark" href="#top" aria-label="DHIR home"><span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span> DHIR</a>
+      <nav aria-label="Main navigation">
+        <a href="#example">Example</a>
+        <a href="#contribute">Contribute</a>
+        <a class="repo-link" href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .75a11.25 11.25 0 0 0-3.56 21.92c.56.1.77-.24.77-.54v-2.1c-3.13.68-3.8-1.33-3.8-1.33-.51-1.3-1.25-1.65-1.25-1.65-1.03-.7.08-.7.08-.7 1.14.08 1.74 1.17 1.74 1.17 1.01 1.73 2.66 1.23 3.3.94.1-.73.39-1.23.71-1.51-2.5-.28-5.13-1.25-5.13-5.57 0-1.23.44-2.24 1.16-3.03-.12-.29-.5-1.43.1-2.98 0 0 .95-.3 3.09 1.16a10.8 10.8 0 0 1 5.62 0c2.15-1.46 3.1-1.16 3.1-1.16.6 1.55.22 2.69.1 2.98a4.37 4.37 0 0 1 1.16 3.03c0 4.33-2.64 5.28-5.15 5.56.4.35.76 1.03.76 2.08v3.11c0 .3.2.65.78.54A11.25 11.25 0 0 0 12 .75Z"/></svg> GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero wrap" id="top">
+      <div class="hero-copy">
+        <p class="kicker">An MLIR compiler infrastructure</p>
+        <h1>One IR.<br>Many devices.</h1>
+        <p class="hero-definition">Distributed Heterogeneous Intermediate Representation</p>
+        <p>DHIR is an MLIR dialect and compiler infrastructure for expressing and lowering parallel computation on clusters of CPUs and GPUs. It represents computation as tasks with explicit inputs, outputs and device placement, then generates the communication and device-specific code needed to execute them.</p>
+
+        <div class="hero-actions"><a class="primary-link" href="#example">See an example</a><a class="secondary-link" href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial">View the source</a></div>
+      </div>
+      <div class="pipeline-card" aria-label="MLIR and system topology feed DHIR, which produces MPI-coordinated CPU and GPU code">
+        <div class="pipeline-inputs">
+          <div class="pipeline-input"><span class="node-title">Program</span><code>MLIR</code><span class="node-note">Affine · Linalg</span></div>
+          <div class="pipeline-input"><span class="node-title">System</span><code>JSON</code><span class="node-note">Nodes · devices</span></div>
+        </div>
+        <div class="join" aria-hidden="true"><span></span></div>
+        <div class="compiler"><span class="compiler-name">DHIR</span><span>Partition · Schedule · Lower</span></div>
+        <div class="stem" aria-hidden="true"></div>
+        <div class="mpi-bar">MPI <span>distributed coordination</span></div>
+        <div class="branch" aria-hidden="true"></div>
+        <div class="pipeline-output">
+          <div class="target cpu"><span class="chip-icon" aria-hidden="true">▦</span><strong>CPU</strong><code>OpenMP</code></div>
+          <div class="target cpu"><span class="chip-icon" aria-hidden="true">▦</span><strong>CPU</strong><code>OpenMP</code></div>
+          <div class="target gpu"><span class="chip-icon" aria-hidden="true">▦</span><strong>GPU</strong><code>CUDA</code></div>
+        </div>
+        <div class="pipeline-caption"><span></span> A single executable, specialized for the configured system</div>
+      </div>
+    </section>
+    <section class="walkthrough wrap" id="example" aria-labelledby="example-title">
+      <div class="section-heading example-heading">
+        <div><p class="kicker">Walkthrough</p><h2 id="example-title">Matrix multiplication on a mixed cluster</h2></div>
+        <p>A small, runnable example from the DHIR test suite: multiply a 7 × 5 matrix by a 5 × 6 matrix across one GPU node and two CPU nodes.</p>
+      </div>
+
+      <article class="step">
+        <div class="step-info"><h3><span>1.</span> Describe the system</h3><p>The cluster config specifies three nodes. One has a Pascal-class NVIDIA GPU (<code>sm_61</code>); the other two have no GPUs.</p><a class="text-link" href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial/blob/main/tests/configs/system_config_3_hetero.json">View the configuration</a></div>
+        <div class="step-body">
+          <div class="cluster-diagram" aria-label="One x86-64 GPU node and two x86-64 CPU nodes connected by MPI">
+            <div class="cluster-node gpu-node"><div class="cluster-label"><strong>node0</strong><span>GPU node</span></div><div class="device gpu-device">GPU <code>sm_61</code></div><div class="device">CPU <code>x86_64</code></div></div>
+            <div class="cluster-node"><div class="cluster-label"><strong>node1</strong><span>CPU node</span></div><div class="device">CPU <code>x86_64</code></div></div>
+            <div class="cluster-node"><div class="cluster-label"><strong>node2</strong><span>CPU node</span></div><div class="device">CPU <code>x86_64</code></div></div>
+          </div>
+          <div class="network-line"><span>MPI network</span></div>
+          
+
+<div class="code-box">
+  <div class="code-bar"><span>system_config_3_hetero.json</span><button class="copy-btn" type="button" aria-label="Copy system_config_3_hetero.json">Copy</button></div>
+  <pre><code class="language-json">{
+  &quot;cluster&quot;: {
+    &quot;world_size&quot;: 3,
+    &quot;node_ids&quot;: [&quot;node0&quot;, &quot;node1&quot;, &quot;node2&quot;]
+  },
+  &quot;nodes&quot;: {
+    &quot;node0&quot;: {
+      &quot;cpu_arch&quot;: &quot;x86_64&quot;,
+      &quot;gpus&quot;: [{&quot;id&quot;: 0, &quot;arch&quot;: &quot;sm_61&quot;}]
+    },
+    &quot;node1&quot;: {&quot;cpu_arch&quot;: &quot;x86_64&quot;, &quot;gpus&quot;: []},
+    &quot;node2&quot;: {&quot;cpu_arch&quot;: &quot;x86_64&quot;, &quot;gpus&quot;: []}
+  }
+}</code></pre>
+</div>
+
+        </div>
+      </article>
+      <article class="step">
+        <div class="step-info"><h3><span>2.</span> Express the computation</h3><p>The original input is ordinary MLIR. No MPI rank logic, CUDA launch configuration or explicit data distribution is needed in this function.</p><p>The supplied C driver initializes the buffers and owns the MPI lifecycle.</p><a class="text-link" href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial/blob/main/tests/linalg/handwritten/matmul_odd.mlir">View the kernel</a> <a class="text-link" href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial/blob/main/tests/linalg/handwritten/matmul_odd_driver.c">View the driver</a></div>
+        <div class="step-body">
+          
+
+<div class="code-box">
+  <div class="code-bar"><span>matmul_odd.mlir</span><button class="copy-btn" type="button" aria-label="Copy matmul_odd.mlir">Copy</button></div>
+  <pre><code class="language-mlir">func.func @matmul_odd(%A: memref&lt;7x5xf32&gt;,
+                      %B: memref&lt;5x6xf32&gt;,
+                      %C: memref&lt;7x6xf32&gt;) {
+  linalg.matmul
+    ins(%A, %B : memref&lt;7x5xf32&gt;, memref&lt;5x6xf32&gt;)
+    outs(%C : memref&lt;7x6xf32&gt;)
+  return
+}</code></pre>
+</div>
+
+          <div class="equation" aria-label="Matrix A, 7 by 5, multiplied by matrix B, 5 by 6, equals matrix C, 7 by 6">
+            <div class="matrix-wrap"><div class="matrix a" style="--cols:5;--rows:7"></div><span><b>A</b> 7 × 5</span></div><span class="operator">×</span>
+            <div class="matrix-wrap"><div class="matrix b" style="--cols:6;--rows:5"></div><span><b>B</b> 5 × 6</span></div><span class="operator">=</span>
+            <div class="matrix-wrap"><div class="matrix result" style="--cols:6;--rows:7"></div><span><b>C</b> 7 × 6</span></div>
+          </div>
+        </div>
+      </article>
+      <article class="step">
+        <div class="step-info"><h3><span>3.</span> Lower to DHIR tasks</h3><p>DHIR divides the outer parallel dimension into three non-overlapping partitions. With equal costs, the seven output rows are assigned in chunks of 3, 2 and 2.</p><p>The GPU partition is lowered to a GPU kernel; CPU partitions use OpenMP. DHIR inserts MPI coordination and device copies.</p><a class="text-link" href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial/blob/main/tests/linalg/handwritten/mock_gpu_hetero.test">See the partition test</a></div>
+        <div class="step-body">
+          <div class="partition-figure">
+            <div class="figure-title"><strong>Output C</strong><span>7 rows × 6 columns</span></div>
+            <div class="partition-grid">
+              <div class="row-numbers"><span>0</span><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span></div>
+              <div class="colored-matrix"><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-gpu"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu1"></i><i class="group-cpu2"></i><i class="group-cpu2"></i><i class="group-cpu2"></i><i class="group-cpu2"></i><i class="group-cpu2"></i><i class="group-cpu2"></i><i class="group-cpu2"></i><i class="group-cpu2"></i><i class="group-cpu2"></i><i class="group-cpu2"></i><i class="group-cpu2"></i><i class="group-cpu2"></i></div>
+              <div class="partition-labels"><div class="part part-gpu"><strong>node0 / GPU</strong><span>Rows 0–2 · 3 × 6</span></div><div class="part part-cpu1"><strong>node1 / CPU</strong><span>Rows 3–4 · 2 × 6</span></div><div class="part part-cpu2"><strong>node2 / CPU</strong><span>Rows 5–6 · 2 × 6</span></div></div>
+            </div>
+            <p class="figure-note">Each task computes its slice of C using the corresponding rows of A and all of B. The complete result is gathered on rank 0.</p>
+          </div>
+          
+
+<div class="code-box">
+  <div class="code-bar"><span>Inspect intermediate DHIR</span><button class="copy-btn" type="button" aria-label="Copy Inspect intermediate DHIR">Copy</button></div>
+  <pre><code class="language-bash">build&#x2F;bin&#x2F;dhir-opt \
+  tests&#x2F;linalg&#x2F;handwritten&#x2F;matmul_odd.mlir \
+  tests&#x2F;configs&#x2F;system_config_3_hetero.json \
+  --linalg-to-dhir</code></pre>
+</div>
+
+        </div>
+      </article>
+      <article class="step last-step">
+        <div class="step-info"><h3><span>4.</span> Build and run</h3><p>The repository's harness runs the full lowering pipeline, translates to LLVM IR, compiles the C driver, then links the DHIR, MPI, OpenMP and CUDA runtimes.</p><p>Commands assume you have built DHIR and have compatible LLVM/MLIR, Open MPI, hwloc and CUDA runtime support.</p><a class="text-link" href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial/blob/main/tests/linalg/README.md#running">Build instructions</a></div>
+        <div class="step-body">
+          <div class="lowering-strip"><span>MLIR</span><b>›</b><span class="active">DHIR</span><b>›</b><span>MPI + GPU + OpenMP</span><b>›</b><span>LLVM IR</span><b>›</b><span>Binary</span></div>
+          
+
+<div class="code-box">
+  <div class="code-bar"><span>Compile and link (from repository root)</span><button class="copy-btn" type="button" aria-label="Copy Compile and link (from repository root)">Copy</button></div>
+  <pre><code class="language-bash">bash tests&#x2F;tools&#x2F;build_and_run_mpi.sh \
+  tests&#x2F;linalg&#x2F;handwritten&#x2F;matmul_odd.mlir \
+  --driver tests&#x2F;linalg&#x2F;handwritten&#x2F;matmul_odd_driver.c \
+  --config tests&#x2F;configs&#x2F;system_config_3_hetero.json \
+  --np 3 --gpu --build-only .&#x2F;matmul-demo</code></pre>
+</div>
+
+          <p class="run-context">Launch on the configured three-node system. Replace the example hostnames and ensure the same binary and runtime libraries are available on every host.</p>
+          
+
+<div class="code-box">
+  <div class="code-bar"><span>Run the binary</span><button class="copy-btn" type="button" aria-label="Copy Run the binary">Copy</button></div>
+  <pre><code class="language-bash">mpirun -np 3 --host gpu-host,cpu-host-1,cpu-host-2 \
+  .&#x2F;matmul-demo</code></pre>
+</div>
+
+          <div class="expected"><span class="expected-label">Expected output</span><code>PASS</code><span>The driver compares rank 0's gathered matrix against a C reference.</span></div>
+          <details><summary>Try the topology on one host with a matching GPU</summary><p>Under Open MPI, expose the GPU to rank 0 and hide it from the remaining ranks. This demonstrates logical placement, not multi-node network performance.</p>
+
+<div class="code-box">
+  <div class="code-bar"><span>Single-host launch</span><button class="copy-btn" type="button" aria-label="Copy Single-host launch">Copy</button></div>
+  <pre><code class="language-bash">mpirun -np 3 bash -c &#x27;
+  if (( OMPI_COMM_WORLD_RANK == 0 )); then
+    export CUDA_VISIBLE_DEVICES=0
+  else
+    export CUDA_VISIBLE_DEVICES=
+  fi
+  exec &quot;$@&quot;
+&#x27; bash .&#x2F;matmul-demo</code></pre>
+</div>
+</details>
+        </div>
+      </article>
+    </section>
+    <section class="further wrap" aria-labelledby="further-title">
+      <div><h2 id="further-title">Explore DHIR</h2><p>The repository includes affine and linalg kernels, model-conformance tests, and GPU evaluation instructions. GPU transfers currently occur per task; heterogeneous execution is not a guarantee of speedup.</p></div>
+      <ul><li><a href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial/tree/main/tests">Test suite</a></li><li><a href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial/blob/main/frontends/README.md">Model frontends</a></li><li><a href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial/blob/main/tools/colab/COLAB.md">Run on Colab or Kaggle</a></li><li><a href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial/blob/main/tests/linalg/GPU_PERFORMANCE.md">GPU evaluation results</a></li></ul>
+    </section>
+    <section class="contribute wrap" id="contribute" aria-labelledby="contribute-title">
+      <div><h2 id="contribute-title">Interested to Contribute?</h2>
+      <p>We welcome contributions and collaboration on DHIR. If you are interested in compiler research, distributed computing, or extending the dialect, please contact <a href="https://www.cse.iitm.ac.in/~rupesh/">Prof. Rupesh Nasre</a> at IIT Madras.</p></div>
+      <a class="primary-link" href="https://www.cse.iitm.ac.in/~rupesh/">Contact Rupesh Nasre</a>
+    </section>
+  </main>
+  <footer class="wrap footer"><a class="wordmark" href="#top">DHIR</a><a href="https:&#x2F;&#x2F;github.com&#x2F;johnmaxrin&#x2F;avial">GitHub repository</a><a href="dhir-zola-source.zip" download>Download Zola source</a></footer>
+</body>
+</html>
