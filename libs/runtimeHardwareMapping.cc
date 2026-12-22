@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -91,6 +93,16 @@ static int visibleGpuCount(int hostGpus) {
   return count;
 }
 
+// Ends the job if a call to hwloc failed: without the topology, the rank would
+// count no GPUs, and a rank on a GPU host would silently match a CPU node.
+static void checkHwloc(int result, const char *call) {
+  if (result == 0)
+    return;
+  fprintf(stderr, "dhir: cannot count this host's GPUs: %s failed: %s\n", call,
+          strerror(errno));
+  MPI_Abort(MPI_COMM_WORLD, 1);
+}
+
 static void discoverNode(DiscoveredNode *node) {
   struct utsname sysinfo;
   uname(&sysinfo);
@@ -99,10 +111,11 @@ static void discoverNode(DiscoveredNode *node) {
   node->cpuArch[sizeof(node->cpuArch) - 1] = '\0';
 
   hwloc_topology_t topology;
-  hwloc_topology_init(&topology);
-  hwloc_topology_set_io_types_filter(topology,
-                                     HWLOC_TYPE_FILTER_KEEP_IMPORTANT);
-  hwloc_topology_load(topology);
+  checkHwloc(hwloc_topology_init(&topology), "hwloc_topology_init");
+  checkHwloc(hwloc_topology_set_io_types_filter(
+                 topology, HWLOC_TYPE_FILTER_KEEP_IMPORTANT),
+             "hwloc_topology_set_io_types_filter");
+  checkHwloc(hwloc_topology_load(topology), "hwloc_topology_load");
 
   int gpuCount = 0;
   hwloc_obj_t obj = nullptr;
@@ -181,8 +194,10 @@ struct RankMaps {
 };
 
 // Maps computed so far in this process, one per distinct topology, and the
-// one served last (for dhir_runtime_rank_node).
-static std::vector<RankMaps> cachedMaps;
+// one served last (for dhir_runtime_rank_node). A deque, so that adding one
+// leaves the others where they are. cacheMutex guards both.
+static std::mutex cacheMutex;
+static std::deque<RankMaps> cachedMaps;
 static int lastMaps = -1;
 
 static void computeRankNodeMaps(const RuntimeTopology *topology,
@@ -256,8 +271,16 @@ static void computeRankNodeMaps(const RuntimeTopology *topology,
 // without any MPI call. Whether to compute is collective, so it depends only on
 // the topology's contents and the calls before it, which every rank of an SPMD
 // program sees alike, never on addresses or timing.
+//
+// The mutex, held over those collectives, keeps the cache whole and has two
+// threads that ask for one topology compute it once. It does not make a
+// generated function safe to run on two threads at a time: these collectives
+// and the function's own messages and barriers all use MPI_COMM_WORLD, and MPI
+// matches them by the order each rank makes them in. A program must run its
+// generated functions one after another, in the same order on every rank.
 extern "C" void buildRankNodeMaps(const RuntimeTopology *topology,
                                   int *rankToNodeMap, int *nodeToRankMap) {
+  std::lock_guard<std::mutex> lock(cacheMutex);
   int found = -1;
   for (size_t i = 0; i < cachedMaps.size() && found < 0; i++)
     if (sameContents(cachedMaps[i].key, topology))
@@ -281,9 +304,10 @@ extern "C" void buildRankNodeMaps(const RuntimeTopology *topology,
 // For the profiler (libs/dhirProfile.c): the node `rank` runs on in the maps
 // served last, as an index into the topology's nodes, with its id and GPU
 // count; -1 if no maps were built yet or `rank` is out of range. *nodeId points
-// into the cache: it is valid until the next buildRankNodeMaps call.
+// into the cache, which only grows: it stays valid.
 extern "C" int dhir_runtime_rank_node(int rank, const char **nodeId,
                                       int *gpuCount) {
+  std::lock_guard<std::mutex> lock(cacheMutex);
   if (lastMaps < 0)
     return -1;
   const RankMaps &maps = cachedMaps[lastMaps];

@@ -18,11 +18,20 @@
 // LLVM-DAG: llvm.func @g(
 // LLVM-DAG: llvm.func @_mlir_ciface_g(%arg0: !llvm.ptr {llvm.noalias}, %arg1: !llvm.ptr)
 // LLVM-NOT: @_mlir_ciface_h
+
+// The empty tasks make std-to-dhir turn both functions into schedules.
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
 func.func private @g(%a: memref<4xf32> {llvm.noalias}, %b: memref<4xf32>) attributes {llvm.emit_c_interface} {
+  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+    "dhir.yield"() : () -> ()
+  }) : () -> !dhir.taskref
   memref.copy %a, %b : memref<4xf32> to memref<4xf32>
   return
 }
 
 func.func @h(%a: memref<4xf32>) {
+  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+    "dhir.yield"() : () -> ()
+  }) : () -> !dhir.taskref
   return
 }

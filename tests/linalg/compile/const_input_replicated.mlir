@@ -34,18 +34,21 @@ memref.global "private" @w_mutable : memref<4x6xf32> = dense<1.0>
 // TASKS-LABEL: func.func @mutable_weight(
 // TASKS-NOT:     memref.store
 // TASKS:         "dhir.task"(
+// TASKS-SAME:      name = "unpartitioned"
+// TASKS-NOT:     "dhir.task"(
 // TASKS:         memref.store %{{.*}} : memref<6x4xf32>
-// TASKS:         name = "unpartitioned"
 // TASKS-LABEL: func.func @arg_weight(
 // TASKS-NOT:     memref.store
 // TASKS:         "dhir.task"(
+// TASKS-SAME:      name = "unpartitioned"
+// TASKS-NOT:     "dhir.task"(
 // TASKS:         memref.store %{{.*}} : memref<6x4xf32>
-// TASKS:         name = "unpartitioned"
 // TASKS-LABEL: func.func @reads_output(
 // TASKS-NOT:     memref.store
 // TASKS:         "dhir.task"(
-// TASKS:         arith.addf
 // TASKS:         name = "unpartitioned"
+// TASKS-NOT:     "dhir.task"(
+// TASKS:         arith.addf
 
 // The only messages are the rows of %out going to rank 0.
 // COMM-LABEL: func.func @const_weight(

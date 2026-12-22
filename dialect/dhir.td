@@ -45,6 +45,15 @@ def TaskRef : DhirDialectType<"TaskRef", "taskref"> {
 // Ops
 //===----------------------------------------------------------------------===//
 
+// `attr`, stored as whatever attribute the IR gives. With the storage type of
+// `attr` itself, MLIR drops a value of another type that is written in the op's
+// attribute dictionary, without an error, and an optional attribute then reads
+// as absent. This way the value is kept and the verifier rejects it.
+class VerifiedAttr<Attr attr> : Attr<attr.predicate, attr.summary> {
+  let returnType = "::mlir::Attribute";
+  let convertFromStorage = "$_self";
+}
+
 def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImplicitTerminator<"YieldOp">]>
 {
   let summary = "Work that runs on one device of the cluster";
@@ -52,27 +61,37 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
     The body runs on the node `target` names (a `#dlti.target_device_spec`
     from `dhir.target_devices`), on its GPU if the node has one. `inputs` are
     the values the body reads and `outputs` the memrefs it writes; the other
-    nodes receive the region `outRanges` = [start, end) of each output (rows
-    of dimension 0 of the buffer, unless the output is a memref.subview,
-    which is then the region). `actualBuffer` lists the memrefs the outputs
-    are views of; the lowering does not read them.
+    nodes receive the region `outRanges` = [start, end) of them, one range
+    that all the outputs share: rows of dimension 0 of the buffer, unless the
+    output is a memref.subview, which is then the region. `actualBuffer` lists
+    the memrefs the outputs are views of; the lowering does not read them.
 
     The body may have no arguments, using the values defined above it, or one
     argument per input and output, in that order and of the same types, which
     stand for them.
 
-    Discardable attributes: `name` (a label for diagnostics), `repId` (the
-    replication the task came from), `needBroadcast` (every node needs the
-    outputs, not only node 0), `partitioned` (false: the task writes all of
-    each output) and `deadOutputs` (indices of outputs nothing reads after
-    the task, which are not communicated).
+    Optional attributes:
+    - `name`: a label for diagnostics.
+    - `needBroadcast`: true if every node needs the outputs; false, the
+      default, if only node 0 does.
+    - `partitioned`: false if the task writes all of each output, and
+      `outRanges` is not read; true, the default, if it writes only the region
+      `outRanges` gives.
+    - `deadOutputs`: the outputs that nothing reads after the task, each once,
+      as indices into `outputs`. They are not communicated.
+    The discardable attribute `repId`, a signless integer, numbers the
+    replication the task came from: tasks that share it run in parallel.
   }];
   let arguments = (
                    ins AnyAttr : $target,  
                    Variadic<AnyType>: $inputs,
                    Variadic<AnyType>: $outputs,
                    DenseI64ArrayAttr:$outRanges,
-                   Variadic<AnyType>: $actualBuffer
+                   Variadic<AnyType>: $actualBuffer,
+                   OptionalAttr<VerifiedAttr<StrAttr>>:$name,
+                   OptionalAttr<VerifiedAttr<BoolAttr>>:$needBroadcast,
+                   OptionalAttr<VerifiedAttr<BoolAttr>>:$partitioned,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$deadOutputs
                    );
   let hasVerifier = 1;
 

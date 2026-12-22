@@ -168,8 +168,6 @@ inline bool replicateOutputNeedsBroadcast(ReplicateOp producer, Value out) {
 
 // Whether every node needs all of what `producer` writes to `outputMemref`.
 inline bool doesOutputNeedBroadcast(Operation *producer, Value outputMemref) {
-  if (auto linalgOp = dyn_cast<linalg::LinalgOp>(producer))
-    return linalgOutputNeedsBroadcast(linalgOp, outputMemref);
   if (auto replicate = dyn_cast<ReplicateOp>(producer))
     return replicateOutputNeedsBroadcast(replicate, outputMemref);
   return false;

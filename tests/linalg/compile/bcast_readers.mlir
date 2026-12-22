@@ -15,8 +15,22 @@ func.func private @tick()
 // On the next iteration the first op reads all of %buf in its body, where each node has computed only its own rows,
 // so the second op's output is broadcast.
 // CHECK-LABEL: func.func @loop_reader(
-// CHECK-COUNT-4: needBroadcast = false, partitioned = true, repId = 1
-// CHECK-COUNT-4: needBroadcast = true, partitioned = true, repId = 2
+// CHECK:         needBroadcast = false,{{.*}} partitioned = true
+// CHECK:           }) {repId = 1 : i64}
+// CHECK:         needBroadcast = false,{{.*}} partitioned = true
+// CHECK:           }) {repId = 1 : i64}
+// CHECK:         needBroadcast = false,{{.*}} partitioned = true
+// CHECK:           }) {repId = 1 : i64}
+// CHECK:         needBroadcast = false,{{.*}} partitioned = true
+// CHECK:           }) {repId = 1 : i64}
+// CHECK:         needBroadcast = true,{{.*}} partitioned = true
+// CHECK:           }) {repId = 2 : i64}
+// CHECK:         needBroadcast = true,{{.*}} partitioned = true
+// CHECK:           }) {repId = 2 : i64}
+// CHECK:         needBroadcast = true,{{.*}} partitioned = true
+// CHECK:           }) {repId = 2 : i64}
+// CHECK:         needBroadcast = true,{{.*}} partitioned = true
+// CHECK:           }) {repId = 2 : i64}
 func.func @loop_reader(%buf: memref<16xf32>, %out: memref<16xf32>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index

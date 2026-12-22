@@ -1,0 +1,11 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: runtime (hardware discovery)
+# A rank whose hardware hwloc cannot read stops with the reason. Before, it
+# counted no GPUs, so a rank on a GPU host silently matched a CPU node. And
+# threads that ask for the maps of one topology at once compute them once.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %mpicc -pthread %S/runtime_hwloc.c %dhir_build/libdhir_runtime.a -lhwloc -lstdc++ -o %t/hwloc
+# RUN: env DHIR_FAKE_GPU_COUNT=0 not %mpirun -np 1 %t/hwloc fail 2>&1 | FileCheck %s --check-prefix=FAIL --implicit-check-not=matched
+# FAIL: dhir: cannot count this host's GPUs: hwloc_topology_load failed: Function not implemented
+# RUN: env DHIR_FAKE_GPU_COUNT=0 %mpirun -np 1 %t/hwloc threads | FileCheck %s
+# CHECK: 1 discoveries, 0 wrong maps

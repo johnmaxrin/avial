@@ -46,7 +46,9 @@ struct AttachGpuTargetPass
     if (failed(devices))
       return signalPassFailure();
 
-    // The one architecture of the GPU nodes, and where it was first seen.
+    // The one architecture of the GPU nodes, and where it was first seen. The
+    // errors are at the module's location, not on the module, which would print
+    // all of it after them.
     StringRef chip, chipNode;
     for (TargetDeviceSpecAttr device : *devices) {
       if (!deviceHasGpus(device))
@@ -59,19 +61,21 @@ struct AttachGpuTargetPass
         continue;
       for (auto arch : archs.getAsValueRange<StringAttr>()) {
         if (!isNvidiaArch(arch)) {
-          module.emitError() << "GPU architecture '" << arch << "' of node '"
-                             << node << "' is not an NVIDIA one (sm_<number>)";
+          emitError(module.getLoc())
+              << "GPU architecture '" << arch << "' of node '" << node
+              << "' is not an NVIDIA one (sm_<number>)";
           return signalPassFailure();
         }
         if (chip.empty()) {
           chip = arch;
           chipNode = node;
         } else if (arch != chip) {
-          module.emitError() << "the GPUs of the cluster config have different "
-                                "architectures ("
-                             << chip << " on node '" << chipNode << "', "
-                             << arch << " on node '" << node
-                             << "'), but a program embeds one GPU binary";
+          emitError(module.getLoc())
+              << "the GPUs of the cluster config have different "
+                 "architectures ("
+              << chip << " on node '" << chipNode << "', " << arch
+              << " on node '" << node
+              << "'), but a program embeds one GPU binary";
           return signalPassFailure();
         }
       }

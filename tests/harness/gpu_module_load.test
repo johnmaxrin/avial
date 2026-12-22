@@ -1,0 +1,15 @@
+# REQUIRES: tier1
+# DHIR-CATEGORY: GPU runtime (lazy module loading)
+# libdhir_gpu loads a GPU module when one of its kernels is first looked up:
+# once, also when several threads look one up at the same time. If that fails,
+# the program stops with a message that names a kernel of the module. Before,
+# every thread loaded the module, and every lookup after a failed load tried
+# again, printed the CUDA error again and went on with a null module.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %cc -pthread %S/gpu_module_load.c %dhir_build/libdhir_gpu.a -o %t/load
+# RUN: %t/load | FileCheck %s
+# CHECK: {{^}}1 load(s) for 11 lookups
+
+# RUN: not --crash %t/load fail 2>&1 | FileCheck %s --check-prefix=FAILED --implicit-check-not=load --implicit-check-not=lookup
+# FAILED:      {{^}}load{{$}}
+# FAILED-NEXT: dhir_gpu: cannot load the GPU module with kernel 'main_kernel' (4 bytes of PTX)

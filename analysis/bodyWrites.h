@@ -8,6 +8,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -16,20 +17,46 @@
 
 #include "includes/dhirOps.h"
 
+// The value that stands for the buffer of `get`'s global, so that two
+// memref.get_global ops of one global give the same buffer: the first
+// get_global of that global in the enclosing function or schedule. Nothing
+// writes a constant global, so no dependence comes from one and `get` stands
+// for itself: only mutable globals, which are rare, pay for the search.
+inline mlir::Value getGlobalBase(mlir::memref::GetGlobalOp get) {
+  auto global =
+      mlir::SymbolTable::lookupNearestSymbolFrom<mlir::memref::GlobalOp>(
+          get, get.getNameAttr());
+  mlir::Operation *scope =
+      get->getParentWithTrait<mlir::OpTrait::IsIsolatedFromAbove>();
+  if (!scope || (global && global.getConstant()))
+    return get;
+  mlir::Value first = get;
+  scope->walk<mlir::WalkOrder::PreOrder>([&](mlir::memref::GetGlobalOp other) {
+    if (other.getNameAttr() != get.getNameAttr())
+      return mlir::WalkResult::advance();
+    first = other;
+    return mlir::WalkResult::interrupt();
+  });
+  return first;
+}
+
 // The buffers a memref value may point into. Views are traced to their
 // source, and arith.select, scf.if results and the base buffer of
-// memref.extract_strided_metadata to every value they may forward. With
-// `within`, values defined outside that region are not traced further. Returns
+// memref.extract_strided_metadata to every value they may forward; a global is
+// named by getGlobalBase. With `within`, values defined outside that region are
+// not traced further, and a memref.get_global in it stands for itself. Returns
 // false if a source cannot be traced (e.g. a call or loop result), which it
-// stores in *untraced if given: the value may then alias any buffer.
+// stores in *untraced if given: the value may then alias any buffer, and
+// `bases` holds the sources that could be traced.
 inline bool collectUnderlyingMemRefs(mlir::Value val,
                                      llvm::SmallVectorImpl<mlir::Value> &bases,
                                      mlir::Region *within = nullptr,
                                      mlir::Value *untraced = nullptr) {
+  bool traced = true;
   auto fail = [&](mlir::Value v) {
-    if (untraced)
+    if (untraced && traced)
       *untraced = v;
-    return false;
+    traced = false;
   };
   llvm::SmallVector<mlir::Value> worklist{val};
   llvm::DenseSet<mlir::Value> visited;
@@ -44,18 +71,21 @@ inline bool collectUnderlyingMemRefs(mlir::Value val,
     mlir::Operation *defOp = v.getDefiningOp();
     if (!defOp) {
       // A schedule or function argument; region arguments (loop iter_args)
-      // may carry any buffer. A dhir.task body's argument stands for the
-      // task's input or output of its index.
+      // and those of a function's later blocks may carry any buffer. A
+      // dhir.task body's argument stands for the task's input or output of its
+      // index.
       mlir::Operation *owner = v.getParentRegion()->getParentOp();
       auto task = mlir::dyn_cast<mlir::dhir::TaskOp>(owner);
-      unsigned index = mlir::cast<mlir::BlockArgument>(v).getArgNumber();
-      if (mlir::isa<mlir::dhir::ScheduleOp, mlir::func::FuncOp>(owner))
+      auto arg = mlir::cast<mlir::BlockArgument>(v);
+      unsigned index = arg.getArgNumber();
+      if (mlir::isa<mlir::dhir::ScheduleOp, mlir::func::FuncOp>(owner) &&
+          arg.getOwner()->isEntryBlock())
         bases.push_back(v);
       else if (task &&
                index < task.getInputs().size() + task.getOutputs().size())
         worklist.push_back(task->getOperand(index));
       else
-        return fail(v);
+        fail(v);
       continue;
     }
     if (auto view = mlir::dyn_cast<mlir::ViewLikeOpInterface>(defOp)) {
@@ -74,23 +104,29 @@ inline bool collectUnderlyingMemRefs(mlir::Value val,
     }
     if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(defOp)) {
       unsigned idx = mlir::cast<mlir::OpResult>(v).getResultNumber();
-      if (ifOp.getElseRegion().empty())
-        return fail(v);
+      if (ifOp.getElseRegion().empty()) {
+        fail(v);
+        continue;
+      }
       worklist.push_back(ifOp.thenYield().getOperand(idx));
       worklist.push_back(ifOp.elseYield().getOperand(idx));
       continue;
     }
-    // A fresh buffer (alloc, alloca) or a global is its own base.
+    if (auto get = mlir::dyn_cast<mlir::memref::GetGlobalOp>(defOp)) {
+      mlir::Value base = within ? v : getGlobalBase(get);
+      if (!llvm::is_contained(bases, base))
+        bases.push_back(base);
+      continue;
+    }
+    // A fresh buffer (alloc, alloca) is its own base.
     auto effects = mlir::dyn_cast<mlir::MemoryEffectOpInterface>(defOp);
-    if (mlir::isa<mlir::memref::GetGlobalOp>(defOp) ||
-        (effects &&
-         effects.getEffectOnValue<mlir::MemoryEffects::Allocate>(v))) {
+    if (effects && effects.getEffectOnValue<mlir::MemoryEffects::Allocate>(v)) {
       bases.push_back(v);
       continue;
     }
-    return fail(v);
+    fail(v);
   }
-  return true;
+  return traced;
 }
 
 // The memrefs defined outside `body` that the ops in it may write, as `body`

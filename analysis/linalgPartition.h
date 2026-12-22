@@ -98,6 +98,16 @@ inline bool isPureInitLinalgOp(linalg::LinalgOp op) {
   return bodyIgnoresOutputsAndIsPure(op);
 }
 
+// Whether `v` can only point into buffers the enclosing function allocates,
+// which are appended to `bases`.
+inline bool collectOwnAllocations(Value v, SmallVectorImpl<Value> &bases) {
+  return collectUnderlyingMemRefs(v, bases) &&
+         llvm::all_of(bases, [](Value base) {
+           return base.getDefiningOp<memref::AllocOp>() ||
+                  base.getDefiningOp<memref::AllocaOp>();
+         });
+}
+
 // Ops that read only constant globals (through views) are not turned into
 // tasks either, so that their result is neither gathered nor broadcast: every
 // rank computes it, as for a pure initializer. That is torch-mlir's transpose
@@ -109,19 +119,24 @@ inline bool isConstantInputLinalgOp(linalg::LinalgOp op) {
   for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
     if (isa<LoopLikeOpInterface>(p))
       return false;
-  for (Value in : op.getDpsInputs()) {
-    auto get = getUnderlyingMemRef(in).getDefiningOp<memref::GetGlobalOp>();
+  auto isConstantGlobal = [](Value base) {
+    auto get = base.getDefiningOp<memref::GetGlobalOp>();
     if (!get)
       return false;
     auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
         get, get.getNameAttr());
-    if (!global || !global.getConstant())
+    return global && global.getConstant();
+  };
+  for (Value in : op.getDpsInputs()) {
+    SmallVector<Value> bases;
+    if (!isa<BaseMemRefType>(in.getType()) ||
+        !collectUnderlyingMemRefs(in, bases) ||
+        !llvm::all_of(bases, isConstantGlobal))
       return false;
   }
   for (Value out : op.getDpsInits()) {
-    Value base = getUnderlyingMemRef(out);
-    if (!base.getDefiningOp<memref::AllocOp>() &&
-        !base.getDefiningOp<memref::AllocaOp>())
+    SmallVector<Value> bases;
+    if (!collectOwnAllocations(out, bases))
       return false;
   }
   return bodyIgnoresOutputsAndIsPure(op);
@@ -367,27 +382,16 @@ private:
   }
 };
 
-// For a single query; linalg-to-dhir builds one LinalgBroadcastAnalysis per
-// function instead. Its only caller is doesOutputNeedBroadcast
-// (broadcastAnalysis.h), for a linalg producer, but lower-replicate calls that
-// only with a dhir.replicate, so nothing reaches it today.
-inline bool linalgOutputNeedsBroadcast(linalg::LinalgOp producer, Value out) {
-  Operation *scope = linalgBroadcastScope(producer);
-  if (!scope)
-    return false;
-  return LinalgBroadcastAnalysis(scope).outputNeedsBroadcast(producer, out);
-}
-
 // True if nothing reads `out` after `producer` writes it, so the rows each
 // node computes need not be gathered or broadcast: it is a buffer the
-// function allocates, and its other users are views, deallocs, and ops before
+// function allocates (or one of several, picked by an arith.select or scf.if),
+// and its other users are views, such picks, deallocs, and ops before
 // `producer` in its block that write it and read nothing of it (its
 // initializers). Anything else (a function argument, a producer in a loop, an
 // op that lets the buffer escape, any other user) keeps it.
 inline bool linalgOutputIsDead(linalg::LinalgOp producer, Value out) {
-  Value base = getUnderlyingMemRef(out);
-  if (!base.getDefiningOp<memref::AllocOp>() &&
-      !base.getDefiningOp<memref::AllocaOp>())
+  SmallVector<Value> aliases;
+  if (!collectOwnAllocations(out, aliases))
     return false;
   Operation *prod = producer.getOperation();
   Block *block = prod->getBlock();
@@ -395,15 +399,32 @@ inline bool linalgOutputIsDead(linalg::LinalgOp producer, Value out) {
     if (isa<LoopLikeOpInterface>(p))
       return false;
 
-  SmallVector<Value> aliases{base};
+  llvm::DenseSet<Value> visited;
   while (!aliases.empty()) {
     Value v = aliases.pop_back_val();
-    for (Operation *user : v.getUsers()) {
+    if (!visited.insert(v).second)
+      continue;
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
       if (user == prod || isa<memref::DeallocOp>(user))
         continue;
       if (auto view = dyn_cast<ViewLikeOpInterface>(user);
           view && view.getViewSource() == v) {
         aliases.append(user->result_begin(), user->result_end());
+        continue;
+      }
+      // What collectUnderlyingMemRefs looks through besides views.
+      if (auto select = dyn_cast<arith::SelectOp>(user)) {
+        aliases.push_back(select.getResult());
+        continue;
+      }
+      if (auto ifOp = dyn_cast<scf::IfOp>(user->getParentOp());
+          ifOp && isa<scf::YieldOp>(user)) {
+        aliases.push_back(ifOp.getResult(use.getOperandNumber()));
+        continue;
+      }
+      if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(user)) {
+        aliases.push_back(meta.getBaseBuffer());
         continue;
       }
       Operation *ancestor = block->findAncestorOpInBlock(*user);

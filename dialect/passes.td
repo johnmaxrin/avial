@@ -69,8 +69,10 @@ def ConvertDhirToMPIPass : Pass<"convert-dhir-to-mpi", "::mlir::ModuleOp"> {
 def ConvertStdToDhirPass : Pass<"convert-std-to-dhir", "::mlir::ModuleOp"> {
   let summary = "Convert func.func to dhir.schedule";
   let description = [{
-    Functions must not return values: return them through memref arguments.
-    Declarations are left as they are.
+    Only functions that hold DHIR ops are converted, and those must not return
+    values: return them through memref arguments. dhir-to-mpi makes a schedule
+    a collective function, which every rank must call; the others, and
+    declarations, are left as they are.
   }];
 
   let dependentDialects = ["mlir::dhir::DhirDialect", 
