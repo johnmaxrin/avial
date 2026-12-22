@@ -1,4 +1,4 @@
-{% macro logo() %}<span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>{% endmacro logo %}
+{% macro logo() %}<img class="logo" src="favicon.png?v=2" alt="" width="28" height="28" aria-hidden="true">{% endmacro logo %}
 {% macro code(file, label, language) %}
 {% set source = load_data(path=file, format="plain") %}
 <div class="code-box">
@@ -15,8 +15,8 @@
   <title>DHIR | Distributed heterogeneous computing with MLIR</title>
   <link rel="preload" href="fonts/poppins-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/poppins-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="icon" href="favicon.ico" sizes="any">
-  <link rel="icon" href="favicon.png" type="image/png" sizes="64x64">
+  <link rel="icon" href="favicon.ico?v=2" sizes="any">
+  <link rel="icon" href="favicon.png?v=2" type="image/png" sizes="64x64">
   <link rel="stylesheet" href="style.css">
   <script defer src="site.js"></script>
 </head>

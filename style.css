@@ -60,9 +60,7 @@ h3 { letter-spacing: -.025em; }
 .header { border-bottom: 1px solid var(--line); }
 .nav { height: 70px; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
 .wordmark { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; font-size: 20px; font-weight: 700; letter-spacing: -.035em; color: var(--ink); }
-.logo { width: 25px; height: 25px; display: grid; grid-template-columns: repeat(2, 1fr); grid-template-rows: repeat(2, 1fr); gap: 2px; transform: rotate(-6deg); }
-.logo i { display: block; background: var(--red); border-radius: 2px; }
-.logo i:nth-child(2) { background: #ef9a9a; }
+.logo { display: block; flex: none; width: 28px; height: 28px; object-fit: contain; }
 .nav nav { display: flex; align-items: center; gap: clamp(16px, 3vw, 32px); }
 .nav nav a { font-size: 14px; font-weight: 600; text-decoration: none; color: var(--body); }
 .nav nav a:hover { color: var(--red); }
