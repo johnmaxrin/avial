@@ -1,11 +1,12 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: mpi-lowering
-// dhir-to-mpi asks MPI for the number of ranks, and loads the broadcast
-// root's rank, only for a schedule that broadcasts. Before, every schedule
-// called MPI_Comm_size, and every level loaded the root rank, used or not.
+// dhir-to-mpi does not ask MPI for the number of ranks: the runtime has checked
+// that there is one per node. And it loads no rank from the map for a schedule
+// that does not communicate. Before, a schedule that broadcasts called
+// MPI_Comm_size on every call.
 // RUN: split-file %s %t
 // RUN: %dhir_opt %t/no_bcast.mlir %configs/system_config_1_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=NONE --implicit-check-not=mpi.comm_size
-// RUN: %dhir_opt %t/bcast.mlir %configs/system_config_4_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=BCAST
+// RUN: %dhir_opt %t/bcast.mlir %configs/system_config_4_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=BCAST --implicit-check-not=mpi.comm_size
 
 // One load of the rank-node maps (memref<1xi32>): the rank's node.
 // NONE-LABEL: func.func @add(
@@ -17,8 +18,7 @@
 
 // BCAST-LABEL: func.func @chain(
 // BCAST:         mpi.comm_rank
-// BCAST-NEXT:    mpi.comm_size
-// BCAST-NOT:     mpi.comm_size
+// BCAST:         call @dhir_comm_allgather(
 // BCAST:         mpi.barrier
 
 //--- no_bcast.mlir

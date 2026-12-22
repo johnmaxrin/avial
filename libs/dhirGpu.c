@@ -100,8 +100,9 @@ static double nowMs(void) {
 
 // Copies are asynchronous on their stream. When profiling, each copy is timed
 // until its stream is synchronized, so the GPU memcpy column holds the copy's
-// time; the generated code's own synchronization right after it then waits
-// for nothing.
+// time, and for a copy that follows a kernel launch on the stream, as a task's
+// copy back does, the kernel's too. The generated code's own synchronization at
+// the end of the task then has little left to wait for.
 void __wrap_mgpuMemcpy(void *dst, void *src, size_t sizeBytes, void *stream) {
   if (!dhir_prof_gpu_memcpy) {
     __real_mgpuMemcpy(dst, src, sizeBytes, stream);

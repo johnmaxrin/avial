@@ -145,9 +145,10 @@ compile for the T4; the report header then says "GPU configs retargeted to sm_75
 sm_NN` overrides it.
 
 The weights are copied to the GPU on every call: device-resident weights are out of scope. The profiler's GPU
-memcpy column measures what that costs.
+memcpy column has the time of all copies, and of the kernels, since a task's copy back also waits for its kernel.
 
-`tests/linalg/GPU_PERFORMANCE.md` has the numbers of the runs of 2026-12-17.
+`tests/linalg/GPU_PERFORMANCE.md` has the numbers of the runs of 2026-12-22 on Colab and Kaggle, and compares them with
+the earlier ones.
 
 Optionally, to keep a free runtime from disconnecting during a long run, run this cell first: a background thread
 that queries the GPU every 30 seconds (run it again after the runtime restarts).

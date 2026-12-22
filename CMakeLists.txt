@@ -61,6 +61,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(HWLOC REQUIRED IMPORTED_TARGET hwloc)
 
 add_library(dhir_runtime STATIC
+  libs/regionExchange.cc
   libs/runtimeHardwareMapping.cc
 )
 

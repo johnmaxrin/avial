@@ -135,7 +135,7 @@ do not run (what they would have computed reads as zeros), so those tests check 
 of comparing (checks that do not depend on what the kernels computed, which a driver passes to
 `dh_finish_host`, such as memory growth, still fail the run; a test whose program launches no GPU kernel names a CPU
 config, so its results are checked on every cluster kind), and a run fails if a rank touches device memory from the host or leaves it allocated. `--gpu` links the real runtime
-(`DHIR_GPU_LDFLAGS`) instead. The models have run on a real GPU (Colab's T4, through `tools/colab`):
+(`DHIR_GPU_LDFLAGS`) instead. The models have run on real GPUs (T4s on Colab and Kaggle, through `tools/colab`):
 `GPU_PERFORMANCE.md` has their results and timings. The CI workflow `.github/workflows/gpu-mock-tests.yml` runs
 the whole suite under the mock, with MPICH (Ubuntu 26.04's Open MPI crashes on MPMD launches), in six jobs: on `hetero` and on `gpu` clusters, each with three CUDA toolkits:
 the cluster's (sm_61, CUDA 9.0), sm_61 with CUDA 12.9, and Colab's (sm_75, CUDA 13.0). The toolkits' `ptxas`,

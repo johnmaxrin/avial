@@ -60,8 +60,8 @@
 // RUN: not %dhir_opt %s --dhir-pipeline "linalg-to-dhir" 2>&1 | FileCheck %s --check-prefix=POSITIONAL
 // POSITIONAL: error: no cluster config 'linalg-to-dhir' (the second positional argument is read as one; give pass options as --name=value)
 
-// LLVM-DAG: llvm.func @MPI_Send(
-// LLVM-DAG: llvm.func @MPI_Recv(
+// LLVM-DAG: llvm.func @MPI_Barrier(
+// LLVM-DAG: llvm.func @dhir_comm_allgather(
 // LLVM: llvm.func @mm(
 
 // TENSOR: dhir.target_devices

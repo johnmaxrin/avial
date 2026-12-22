@@ -21,23 +21,11 @@
 
 // Only the values' rows go to rank 0.
 // CHECK-LABEL: func.func @dead_indices(
-// CHECK-DAG:     %[[V1:.*]] = memref.subview %arg1[2] [2] [1]
-// CHECK-DAG:     %[[V2:.*]] = memref.subview %arg1[4] [1] [1]
-// CHECK-DAG:     %[[V3:.*]] = memref.subview %arg1[5] [1] [1]
-// CHECK:         mpi.barrier
-// CHECK:         mpi.recv(%[[V1]],
-// CHECK-NEXT:    } else {
-// CHECK-NEXT:      scf.if
-// CHECK-NEXT:        mpi.send(%[[V1]],
-// CHECK-NEXT:      }
-// CHECK:         mpi.recv(%[[V2]],
-// CHECK-NEXT:    } else {
-// CHECK:         mpi.recv(%[[V3]],
-// CHECK-NEXT:    } else {
-// CHECK-NEXT:      scf.if
-// CHECK-NEXT:        mpi.send(%[[V3]],
-// CHECK-NEXT:      }
-// CHECK-NOT:     mpi.{{send|recv}}
+// CHECK-NOT:     call @dhir_comm
+// CHECK:         %[[V:.*]] = memref.subview %arg1[0] [6] [1]
+// CHECK-NEXT:    memref.extract_aligned_pointer_as_index %[[V]]
+// CHECK:         call @dhir_comm_gather(
+// CHECK-NOT:     {{call|mpi\.(send|recv)}}
 // CHECK:         memref.dealloc
 // CHECK:         return
 func.func @dead_indices(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
@@ -61,9 +49,11 @@ func.func @dead_indices(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
 // The indices are copied out afterwards, so they are gathered (and broadcast,
 // as the copy reads them whole on every rank).
 // CHECK-LABEL: func.func @read_later(
-// CHECK:         mpi.barrier
-// CHECK-COUNT-6: mpi.recv
-// CHECK:         mpi.send({{.*}} : memref<6xi64,
+// CHECK:         memref.extract_aligned_pointer_as_index %{{.*}} : memref<6xf32,
+// CHECK:         call @dhir_comm_allgather(
+// CHECK:         memref.extract_aligned_pointer_as_index %{{.*}} : memref<6xi64,
+// CHECK:         call @dhir_comm_allgather(
+// CHECK:         memref.copy
 func.func @read_later(%x: memref<6x8xf32>, %vals: memref<6xf32>, %out: memref<6xi64>) {
   %idx = memref.alloc() : memref<6xi64>
   linalg.generic {indexing_maps = [#in, #row, #row], iterator_types = ["parallel", "reduction"]}
@@ -83,9 +73,10 @@ func.func @read_later(%x: memref<6x8xf32>, %vals: memref<6xf32>, %out: memref<6x
 // The values are read whole by the next op, so they are broadcast; the dead
 // indices are not.
 // CHECK-LABEL: func.func @dead_indices_bcast(
-// CHECK-NOT:     mpi.{{send|recv}}({{.*}}xi64
-// CHECK:         mpi.send({{.*}} : memref<6xf32,
-// CHECK-NOT:     mpi.{{send|recv}}({{.*}}xi64
+// CHECK-NOT:     {{(extract_aligned_pointer_as_index|mpi\.(send|recv)).*xi64}}
+// CHECK:         memref.extract_aligned_pointer_as_index %{{.*}} : memref<6xf32,
+// CHECK:         call @dhir_comm_allgather(
+// CHECK-NOT:     {{(extract_aligned_pointer_as_index|mpi\.(send|recv)).*xi64}}
 // CHECK:         return
 func.func @dead_indices_bcast(%x: memref<6x8xf32>, %vals: memref<6xf32>, %out: memref<4x6xf32>) {
   %idx = memref.alloc() : memref<6xi64>

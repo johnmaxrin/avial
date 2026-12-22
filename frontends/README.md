@@ -66,10 +66,10 @@ no other one.
 counts and times, other MPI calls, bytes, GPU memcpy count and time, GPU sync time, wall time). It
 needs the profiler library: `ninja -C build dhir-opt dhir_runtime dhir_profile`. The GPU columns come
 from `libdhir_gpu`, which programs with GPU tasks link: each copy is timed until its stream is
-synchronized (the profiler adds that synchronization), and GPU sync is the time spent waiting in
-`mgpuStreamSynchronize`, mostly for kernels. The `gpu_sync_n` field of the `DHIR_PROF` lines counts every
-such call, including the one the generated code makes after each copy, which then waits for nothing. For
-CPU-only programs they are `n/a`.
+synchronized (the profiler adds that synchronization), so a task's copy back also has the time of its
+kernel, launched just before on the same stream. GPU sync is the time spent in the generated code's own
+calls of `mgpuStreamSynchronize`, which then have little left to wait for; the `gpu_sync_n` field of the
+`DHIR_PROF` lines counts them. For CPU-only programs the GPU columns are `n/a`.
 
 ```sh
 py=.venv-linalg-tests/bin/python

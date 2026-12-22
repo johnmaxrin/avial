@@ -2,14 +2,15 @@
 //
 // Linked ahead of the MPI libraries, it wraps the MPI functions the generated
 // code (conversions/MPIToLLVM.cc) and the runtime
-// (libs/runtimeHardwareMapping.cc) call, plus MPI_Init_thread (counted as
-// MPI_Init), and counts per rank: calls, time (PMPI_Wtime) and bytes sent and
-// received (count x PMPI_Type_size). Nothing links it by default:
-// tests/tools/build_and_run_mpi.sh does with --profile (or DHIR_PROFILE=1).
-// Drivers declare these functions weak (tests/tools/driver_utils.h), so they
-// link with or without it. In programs with GPU tasks, libdhir_gpu reports the
-// GPU runtime's copies and synchronizations to it (the GPU columns); without
-// libdhir_gpu, those columns are n/a.
+// (libs/runtimeHardwareMapping.cc, libs/regionExchange.cc) call, plus
+// MPI_Init_thread (counted as MPI_Init), and counts per rank: calls, time
+// (PMPI_Wtime) and bytes sent and received (count x PMPI_Type_size). Nothing
+// links it by default: tests/tools/build_and_run_mpi.sh does with --profile (or
+// DHIR_PROFILE=1). Drivers declare these functions weak
+// (tests/tools/driver_utils.h), so they link with or without it. In programs
+// with GPU tasks, libdhir_gpu reports the GPU runtime's copies and
+// synchronizations to it (the GPU columns); without libdhir_gpu, those columns
+// are n/a.
 #ifndef DHIR_PROFILE_H
 #define DHIR_PROFILE_H
 

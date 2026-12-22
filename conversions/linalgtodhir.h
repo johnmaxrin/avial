@@ -6,6 +6,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/RegionUtils.h"
 
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
@@ -41,6 +42,33 @@ static void rebaseLinalgIndex(Operation *tiled, int64_t dim, int64_t offset,
     Value add = rw.create<arith::AddIOp>(i.getLoc(), i.getResult(), c);
     i.getResult().replaceAllUsesExcept(add, add.getDefiningOp());
   }
+}
+
+// Whether `op`, or each of its tiles along `parallelDim` (-1 for none), writes
+// every element of its output `init` and reads none of them: the payload does
+// not use the output's value, nor the buffer by itself, and the iterations
+// cover the output.
+static bool overwritesInit(linalg::LinalgOp op, OpOperand &init,
+                           int64_t parallelDim) {
+  if (!isa<MemRefType>(init.get().getType()) ||
+      !op.getMatchingBlockArgument(&init).use_empty())
+    return false;
+  llvm::SetVector<Value> captured;
+  getUsedValuesDefinedAbove(op->getRegion(0), captured);
+  if (captured.contains(init.get()))
+    return false;
+  AffineMap map = op.getMatchingIndexingMap(&init);
+  if (!map.isProjectedPermutation())
+    return false;
+  if (parallelDim >= 0 && getOperandSliceDim(op, init, parallelDim) < 0)
+    return false;
+  // A dimension the output does not have must have an iteration, or nothing is
+  // written.
+  for (auto [dim, extent] : llvm::enumerate(op.getStaticLoopRanges()))
+    if (!map.isFunctionOfDim(dim) &&
+        (ShapedType::isDynamic(extent) || extent == 0))
+      return false;
+  return true;
 }
 
 static LogicalResult lowerLinalgOpToTasks(
@@ -88,13 +116,20 @@ static LogicalResult lowerLinalgOpToTasks(
   for (auto [i, out] : llvm::enumerate(bases))
     if (linalgOutputIsDead(op, out))
       deadOutputs.push_back(i);
-  auto markDeadOutputs = [&](TaskOp task) {
+  int64_t dp = analysis.parallelDim(op);
+  SmallVector<int64_t> overwrittenOutputs;
+  for (auto [i, init] : llvm::enumerate(op.getDpsInitsMutable()))
+    if (overwritesInit(op, init, dp))
+      overwrittenOutputs.push_back(i);
+  auto markOutputs = [&](TaskOp task) {
     if (!deadOutputs.empty())
       task->setAttr("deadOutputs", rw.getDenseI64ArrayAttr(deadOutputs));
+    if (!overwrittenOutputs.empty())
+      task->setAttr("overwrittenOutputs",
+                    rw.getDenseI64ArrayAttr(overwrittenOutputs));
   };
 
   IntegerAttr repIdAttr = rw.getI64IntegerAttr(repId);
-  int64_t dp = analysis.parallelDim(op);
 
   if (dp < 0) {
     rw.setInsertionPoint(raw);
@@ -113,7 +148,7 @@ static LogicalResult lowerLinalgOpToTasks(
     spec.partitioned = false;
 
     auto task = createTaskShell(rw, loc, spec);
-    markDeadOutputs(task);
+    markOutputs(task);
     rw.moveOpBefore(raw, task.getRegion().front().getTerminator());
     return success();
   }
@@ -152,7 +187,7 @@ static LogicalResult lowerLinalgOpToTasks(
     spec.partitioned = true;
 
     auto task = createTaskShell(rw, loc, spec);
-    markDeadOutputs(task);
+    markOutputs(task);
     rw.setInsertionPoint(task.getRegion().front().getTerminator());
 
     // Rewire by operand position: one buffer may appear twice with different

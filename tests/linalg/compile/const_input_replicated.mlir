@@ -6,7 +6,7 @@
 // An op that reads a mutable global, a function argument, or its own output is a task as before.
 // RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir | FileCheck %s --check-prefix=TASKS
 // RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi \
-// RUN:   | grep -E 'func.func|mpi.(send|recv)' | FileCheck %s --check-prefix=COMM
+// RUN:   | grep -E 'func.func @|mpi.(send|recv)|call @dhir_comm|mlir.addressof @__dhir_node_counts|constant 24 : i64' | FileCheck %s --check-prefix=COMM
 
 memref.global "private" constant @w : memref<4x6xf32> = dense<[
   [0.0, 1.0, 2.0, 3.0, 4.0, 5.0], [6.0, 7.0, 8.0, 9.0, 10.0, 11.0],
@@ -50,28 +50,20 @@ memref.global "private" @w_mutable : memref<4x6xf32> = dense<1.0>
 // TASKS-NOT:     "dhir.task"(
 // TASKS:         arith.addf
 
-// The only messages are the rows of %out going to rank 0.
+// The only communication is the gather of the rows of %out (2x4 of each node) to rank 0.
 // COMM-LABEL: func.func @const_weight(
-// COMM-NEXT:    mpi.recv({{.*}} : memref<2x4xf32,
-// COMM-NEXT:    mpi.send({{.*}} : memref<2x4xf32,
-// COMM-NEXT:    mpi.recv({{.*}} : memref<2x4xf32,
-// COMM-NEXT:    mpi.send({{.*}} : memref<2x4xf32,
-// COMM-NEXT:    mpi.recv({{.*}} : memref<2x4xf32,
-// COMM-NEXT:    mpi.send({{.*}} : memref<2x4xf32,
+// COMM-NEXT:    addressof @__dhir_node_counts_8_8_8_8 :
+// COMM-NEXT:    call @dhir_comm_gather(
 // COMM-NEXT:  func.func @const_weight_view(
-// COMM-NEXT:    mpi.recv({{.*}} : memref<2x4xf32,
-// COMM-NEXT:    mpi.send({{.*}} : memref<2x4xf32,
-// COMM-NEXT:    mpi.recv({{.*}} : memref<2x4xf32,
-// COMM-NEXT:    mpi.send({{.*}} : memref<2x4xf32,
-// COMM-NEXT:    mpi.recv({{.*}} : memref<2x4xf32,
-// COMM-NEXT:    mpi.send({{.*}} : memref<2x4xf32,
+// COMM-NEXT:    addressof @__dhir_node_counts_8_8_8_8 :
+// COMM-NEXT:    call @dhir_comm_gather(
 // The transposed mutable or argument weight is computed on rank 0 and sent to the others first.
 // COMM-NEXT:  func.func @mutable_weight(
-// COMM-NEXT:    mpi.send({{.*}} : memref<6x4xf32>,
-// COMM-NEXT:    mpi.recv({{.*}} : memref<6x4xf32>,
+// COMM-NEXT:    %[[ALL:.*]] = arith.constant 24 : i64
+// COMM-NEXT:    call @dhir_comm_bcast(%{{.*}}, %{{.*}}, %[[ALL]], %{{.*}})
 // COMM:       func.func @arg_weight(
-// COMM-NEXT:    mpi.send({{.*}} : memref<6x4xf32>,
-// COMM-NEXT:    mpi.recv({{.*}} : memref<6x4xf32>,
+// COMM-NEXT:    %[[ALL:.*]] = arith.constant 24 : i64
+// COMM-NEXT:    call @dhir_comm_bcast(%{{.*}}, %{{.*}}, %[[ALL]], %{{.*}})
 func.func @const_weight(%x: memref<8x6xf32>, %out: memref<8x4xf32>) {
   %w = memref.get_global @w : memref<4x6xf32>
   %wt = memref.alloc() : memref<6x4xf32>

@@ -1,7 +1,7 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: mpi-lowering
-// Broadcast regions of one buffer are merged only if MPI can send the union
-// as one contiguous block. Before, two broadcast half rows of adjacent rows
+// Regions of one buffer that every node needs move in one all-gather only if
+// their union is one contiguous block. Before, two broadcast half rows of adjacent rows
 // ([0,0] [1,4] and [1,0] [1,4] of a 4x8 buffer) were merged into [0,0] [2,4],
 // which is not contiguous, so the lowering failed ("MPI transfer of a
 // non-contiguous memref region is not supported"), although each half row
@@ -13,17 +13,33 @@
 // RUN: %dhir_opt %t/full_rows.mlir --convert-std-to-dhir --convert-dhir-to-mpi | FileCheck %s --check-prefix=FULL
 
 // Each half row is broadcast on its own.
-// HALF-DAG: mpi.send(%[[S0:.*]], {{.*}} : memref<1x4xf32, strided<[8, 1]>>
-// HALF-DAG: mpi.send(%[[S1:.*]], {{.*}} : memref<1x4xf32, strided<[8, 1], offset: 8>>
+// HALF-NOT: dhir_comm_allgather
+// HALF: memref.extract_aligned_pointer_as_index %{{.*}} : memref<1x4xf32, strided<[8, 1]>>
+// HALF: %[[N0:.*]] = arith.constant 4 : i64
+// HALF: call @dhir_comm_bcast({{.*}}, %[[N0]], %{{.*}})
+// HALF: memref.extract_aligned_pointer_as_index %{{.*}} : memref<1x4xf32, strided<[8, 1], offset: 8>>
+// HALF: %[[N1:.*]] = arith.constant 4 : i64
+// HALF: call @dhir_comm_bcast({{.*}}, %[[N1]], %{{.*}})
+// HALF-NOT: call
 
 // Controls: one broadcast half row, and two that are not adjacent.
-// ONE: mpi.send({{.*}} : memref<1x4xf32, strided<[8, 1]>>
-// NONADJ-DAG: mpi.send({{.*}} : memref<1x4xf32, strided<[8, 1]>>
-// NONADJ-DAG: mpi.send({{.*}} : memref<1x4xf32, strided<[8, 1], offset: 16>>
+// The other node's half row only goes to node 0.
+// ONE: memref.extract_aligned_pointer_as_index %{{.*}} : memref<1x4xf32, strided<[8, 1]>>
+// ONE: call @dhir_comm_bcast(
+// ONE: mpi.send({{.*}} : memref<1x4xf32, strided<[8, 1], offset: 8>>
+// ONE-NOT: call
+// NONADJ: memref.extract_aligned_pointer_as_index %{{.*}} : memref<1x4xf32, strided<[8, 1]>>
+// NONADJ: call @dhir_comm_bcast(
+// NONADJ: memref.extract_aligned_pointer_as_index %{{.*}} : memref<1x4xf32, strided<[8, 1], offset: 16>>
+// NONADJ: call @dhir_comm_bcast(
+// NONADJ-NOT: call
 
-// Two full adjacent rows are still merged into one region.
+// Two full adjacent rows are merged into one region.
 // FULL: %[[M:.*]] = memref.subview %arg0[0, 0] [2, 8] [1, 1] : memref<4x8xf32> to memref<2x8xf32, strided<[8, 1]>>
-// FULL: mpi.send(%[[M]], {{.*}} : memref<2x8xf32, strided<[8, 1]>>
+// FULL: memref.extract_aligned_pointer_as_index %[[M]]
+// FULL: %[[COUNTS:.*]] = llvm.mlir.addressof @__dhir_node_counts_8_8 :
+// FULL: call @dhir_comm_allgather(%{{.*}}, %{{.*}}, %[[COUNTS]], %{{.*}}, %{{.*}})
+// FULL-NOT: call
 
 //--- half_rows.mlir
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>

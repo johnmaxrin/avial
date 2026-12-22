@@ -6,6 +6,7 @@
 
 #include "includes/dhirDialect.h"
 #include "includes/dhirTypes.h"
+#include "includes/memrefLayout.h"
 #include "includes/utils.h"
 #include "conversions/wrapAsserts.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -20,6 +21,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
+#include "mlir/Conversion/LLVMCommon/MemRefBuilder.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -200,13 +202,17 @@ static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
   mlir::gpu::Processor yz[] = {mlir::gpu::Processor::BlockY,
                                mlir::gpu::Processor::BlockZ};
   unsigned next = 0;
-  bool tooBig = counts[xDim] && *counts[xDim] > kMaxGridX;
+  // The first dimension of the grid that is too large, if one is.
+  std::optional<unsigned> tooBig;
+  if (counts[xDim] && *counts[xDim] > kMaxGridX)
+    tooBig = xDim;
   for (unsigned i = 0; i < numLoops; ++i) {
     unsigned dim = numLoops - 1 - i;
     if (dim == xDim)
       continue;
     blocks[dim] = yz[next++];
-    tooBig |= counts[dim] && *counts[dim] > kMaxGridYZ;
+    if (!tooBig && counts[dim] && *counts[dim] > kMaxGridYZ)
+      tooBig = dim;
   }
   if (tooBig) {
     mlir::InFlightDiagnostic diag = tiles.emitError()
@@ -220,7 +226,13 @@ static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
             diag << "?";
         },
         [&] { diag << " x "; });
-    diag << " blocks, but CUDA allows at most " << kMaxGridYZ << " in y and z";
+    bool isX = *tooBig == xDim;
+    diag << " blocks, of which " << *counts[*tooBig] << " in the grid's "
+         << (isX                                               ? "x"
+             : blocks[*tooBig] == mlir::gpu::Processor::BlockY ? "y"
+                                                               : "z")
+         << " dimension, where CUDA allows at most "
+         << (isX ? kMaxGridX : kMaxGridYZ);
     return diag;
   }
   setMapping(tiles, blocks);
@@ -328,34 +340,16 @@ struct LowerMPIDialectToLLVMPass
 } // namespace dhir
 } // namespace mlir
 
-// Returns the constant string global `name` holding `value`, which another
-// schedule of the module may have made already. Any other symbol of that name
-// is an error: DHIR's names start with __dhir_, so a user's symbol does not
-// take its place.
+// Returns the constant string global `name` holding `value`.
 static FailureOr<LLVM::GlobalOp>
 getOrCreateStringGlobal(ModuleOp module, ConversionPatternRewriter &rewriter,
                         Location loc, StringRef name, StringRef value) {
   auto type = LLVM::LLVMArrayType::get(
       IntegerType::get(rewriter.getContext(), 8), value.size());
-  auto valueAttr = rewriter.getStringAttr(value);
-  Operation *existing = SymbolTable::lookupSymbolIn(module, name);
-  if (!existing) {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(module.getBody());
-    return rewriter.create<LLVM::GlobalOp>(loc, type, /*isConstant=*/true,
-                                           LLVM::Linkage::Internal, name,
-                                           valueAttr);
-  }
-  auto global = dyn_cast<LLVM::GlobalOp>(existing);
-  if (global && global.getConstant() && global.getGlobalType() == type &&
-      global.getValueAttr() == valueAttr)
-    return global;
-  InFlightDiagnostic diag = emitError(loc)
-                            << "the module already has a symbol '" << name
-                            << "', which dhir-to-mpi needs for a constant "
-                               "string of the cluster's topology";
-  diag.attachNote(existing->getLoc()) << "the existing symbol";
-  return diag;
+  return getOrCreateConstantGlobal(module, rewriter, loc, name, type,
+                                   rewriter.getStringAttr(value),
+                                   "a constant string of the cluster's "
+                                   "topology");
 }
 
 static FailureOr<Value>
@@ -494,32 +488,215 @@ createRuntimeTopology(ModuleOp module, ConversionPatternRewriter &rewriter,
   return topology;
 }
 
-// The runtime's buildRankNodeMaps (libs/runtimeHardwareMapping.cc), declared
-// once per module; its name is the runtime library's, so any other symbol of
-// that name is an error.
-static FailureOr<func::FuncOp> getOrDeclareBuildRankNodeMaps(
-    ModuleOp module, ConversionPatternRewriter &rewriter, Location loc) {
-  constexpr StringLiteral name = "buildRankNodeMaps";
-  auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext());
-  auto fnType = rewriter.getFunctionType({ptrTy, ptrTy, ptrTy}, {});
-  Operation *existing = SymbolTable::lookupSymbolIn(module, name);
-  if (!existing) {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(module.getBody());
-    auto decl = rewriter.create<func::FuncOp>(loc, name, fnType);
-    decl.setPrivate();
-    return decl;
+// A buffer of a GPU task and its device copy.
+struct StagedBuffer {
+  Value original; // The schedule's buffer
+  Value buffer;   // The same in the generated function
+  // What is copied to and from the device: `buffer`, a view of it, or, if
+  // `isTemporary`, a host copy.
+  Value host;
+  Value device;
+  bool isTemporary = false;
+};
+
+// `buffer` as a memref of identity layout, or null if it has none. gpu.memcpy
+// is lowered to one copy that starts at the aligned pointer, without the
+// memref's offset, so a contiguous view (such as some rows of a buffer) is
+// given a descriptor that points to its first element.
+static Value getIdentityLayoutView(OpBuilder &b, Location loc, Value buffer) {
+  auto type = cast<MemRefType>(buffer.getType());
+  if (type.getLayout().isIdentity())
+    return buffer;
+  if (!type.hasStaticShape() || type.getMemorySpace() ||
+      getContiguity(type) != Contiguity::Contiguous)
+    return nullptr;
+  FailureOr<int64_t> bytes = getElementBytes(
+      b.getInsertionBlock()->getParentOp(), loc, type.getElementType());
+  if (failed(bytes))
+    return nullptr;
+  auto identityType = MemRefType::get(type.getShape(), type.getElementType());
+  LLVMTypeConverter converter(b.getContext());
+  Value descriptor = MemRefDescriptor::fromStaticShape(
+      b, loc, converter, identityType,
+      getFirstElementPtr(b, loc, buffer, *bytes));
+  return b.create<UnrealizedConversionCastOp>(loc, identityType, descriptor)
+      .getResult(0);
+}
+
+// Whether `task` writes every element of its output `value` without reading any
+// first, so that the device copy need not start with the buffer's contents.
+static bool overwritesOutput(const TaskOpInfo &task, Value value) {
+  if (llvm::is_contained(task.reads, value) ||
+      llvm::is_contained(task.capturedReads, value) ||
+      !llvm::is_contained(task.writes, value))
+    return false;
+  auto attr = task.op->getAttrOfType<DenseI64ArrayAttr>("overwrittenOutputs");
+  if (!attr)
+    return false;
+  for (auto [index, write] : llvm::enumerate(task.writes))
+    if (write == value &&
+        !llvm::is_contained(attr.asArrayRef(), static_cast<int64_t>(index)))
+      return false;
+  return true;
+}
+
+// Gives each buffer the GPU task `task` reads or writes a device copy, which
+// `rankMapping`, the mapping of the task's body, then maps it to.
+static SmallVector<StagedBuffer> stageGpuBuffers(OpBuilder &b, Location loc,
+                                                 const TaskOpInfo &task,
+                                                 IRMapping &rankMapping) {
+  // capturedReads: buffers the body uses without taking them as operands, such
+  // as a constant table that torch-mlir's embedding lookup loads from. The
+  // kernel cannot read them on the host.
+  llvm::SetVector<Value> originals;
+  originals.insert(task.writes.begin(), task.writes.end());
+  originals.insert(task.reads.begin(), task.reads.end());
+  originals.insert(task.capturedReads.begin(), task.capturedReads.end());
+
+  SmallVector<StagedBuffer> staged;
+  for (Value original : originals) {
+    StagedBuffer s;
+    s.original = original;
+    s.buffer = rankMapping.lookupOrNull(original);
+    if (!s.buffer)
+      continue;
+
+    auto type = cast<MemRefType>(s.buffer.getType());
+    SmallVector<Value> dynamicSizes;
+    for (int64_t i = 0; i < type.getRank(); ++i)
+      if (type.isDynamicDim(i))
+        dynamicSizes.push_back(b.create<memref::DimOp>(loc, s.buffer, i));
+    auto identityType =
+        MemRefType::get(type.getShape(), type.getElementType(),
+                        MemRefLayoutAttrInterface{}, type.getMemorySpace());
+
+    bool copyIn = !overwritesOutput(task, original);
+    s.host = getIdentityLayoutView(b, loc, s.buffer);
+    if (!s.host) {
+      s.isTemporary = true;
+      s.host = b.create<memref::AllocOp>(loc, identityType, dynamicSizes);
+      if (copyIn)
+        b.create<memref::CopyOp>(loc, s.buffer, s.host);
+    }
+    s.device = b.create<gpu::AllocOp>(loc, TypeRange(identityType),
+                                      ValueRange{}, dynamicSizes, ValueRange{})
+                   .getMemref();
+    if (copyIn)
+      b.create<gpu::MemcpyOp>(loc, TypeRange{}, ValueRange{}, s.device, s.host);
+    rankMapping.map(original, s.device);
+    staged.push_back(s);
   }
-  auto decl = dyn_cast<func::FuncOp>(existing);
-  if (decl && decl.isDeclaration() && decl.getFunctionType() == fnType)
-    return decl;
-  InFlightDiagnostic diag =
-      emitError(loc) << "the module already has a symbol '" << name
-                     << "' that is not a func.func declaration of type "
-                     << fnType << ", the DHIR runtime function the lowered "
-                     << "schedule calls";
-  diag.attachNote(existing->getLoc()) << "the existing symbol";
-  return diag;
+  return staged;
+}
+
+// After the kernel: copies the buffers the task wrote back to the host, and
+// frees what stageGpuBuffers allocated.
+static void unstageGpuBuffers(OpBuilder &b, Location loc,
+                              const TaskOpInfo &task,
+                              ArrayRef<StagedBuffer> staged) {
+  for (const StagedBuffer &s : staged) {
+    // The body may also write buffers that are not outputs (on one node).
+    if (!llvm::is_contained(task.writes, s.original) &&
+        !llvm::is_contained(task.capturedWrites, s.original))
+      continue;
+    b.create<gpu::MemcpyOp>(loc, TypeRange{}, ValueRange{}, s.host, s.device);
+    if (s.isTemporary)
+      b.create<memref::CopyOp>(loc, s.host, s.buffer);
+  }
+  for (const StagedBuffer &s : staged) {
+    b.create<gpu::DeallocOp>(loc, TypeRange{}, ValueRange{}, s.device);
+    if (s.isTemporary)
+      b.create<memref::DeallocOp>(loc, s.host);
+  }
+}
+
+// The memref.alloc ops of a straight-line schedule and the pure ops that use
+// them (views, sizes). Emitted at the top of the function, all of the
+// schedule's intermediate buffers would exist at once; each of these is instead
+// emitted just before the first level that uses it. The deallocations are
+// scheduled in levels already.
+//
+// memref.alloca ops stay at the top: the stack is only released when the
+// function returns, and outside the entry block they would become dynamic
+// allocations.
+class DeferredAllocations {
+public:
+  // Takes `op`, one of the schedule's unscheduled ops, visited in program
+  // order, if it is to be emitted later.
+  bool take(Operation &op) {
+    if (!isa<memref::AllocOp>(op) &&
+        !DependencyGraph::usesScheduledResult(op, pending))
+      return false;
+    pending.insert(&op);
+    return true;
+  }
+
+  // Emits what `user`, or an op nested in it, needs and is not emitted yet.
+  void emitFor(Operation *user, ConversionPatternRewriter &rewriter,
+               IRMapping &mapping) {
+    if (pending.empty())
+      return;
+    user->walk([&](Operation *nested) {
+      for (Value operand : nested->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def || !pending.erase(def))
+          continue;
+        emitFor(def, rewriter, mapping);
+        rewriter.clone(*def, mapping);
+      }
+    });
+  }
+
+private:
+  llvm::DenseSet<Operation *> pending;
+};
+
+// Emits the communication after the tasks of `level`: what they wrote goes to
+// node 0, or to every node if a later task needs it there.
+static LogicalResult emitLevelCommunication(
+    ConversionPatternRewriter &rewriter, Location loc,
+    const ClusterValues &cluster, ArrayRef<TaskOpInfo *> level,
+    const IRMapping &mapping,
+    function_ref<FailureOr<int>(dhir::TaskOp)> resolveNodeIndex) {
+  SmallVector<TaskOutputRegion> regions;
+  for (const TaskOpInfo *task : level) {
+    // Memory ops never communicate.
+    if (task->isMemoryOp)
+      continue;
+
+    auto taskOp = cast<dhir::TaskOp>(task->op);
+    FailureOr<int> node = resolveNodeIndex(taskOp);
+    if (failed(node))
+      return failure();
+
+    auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
+    bool isPartitioned = !partAttr || partAttr.getValue();
+    auto broadcastAttr = taskOp->getAttrOfType<BoolAttr>("needBroadcast");
+    bool toAllNodes = broadcastAttr && broadcastAttr.getValue();
+
+    // The region the task wrote of each of its outputs, in output order. Every
+    // one is communicated, except those linalg-to-dhir found nothing reads
+    // afterwards.
+    ArrayRef<int64_t> deadOutputs;
+    if (auto attr = taskOp->getAttrOfType<DenseI64ArrayAttr>("deadOutputs"))
+      deadOutputs = attr.asArrayRef();
+    for (auto [index, write] : llvm::enumerate(task->writes)) {
+      if (llvm::is_contained(deadOutputs, static_cast<int64_t>(index)))
+        continue;
+      Value buffer = mapping.lookupOrNull(write);
+      if (!buffer)
+        return taskOp.emitError("task output buffer not found in mapping");
+      if (isPartitioned) {
+        FailureOr<Value> region =
+            getTaskOutputRegion(rewriter, loc, buffer, taskOp.getOutRanges());
+        if (failed(region))
+          return failure();
+        buffer = *region;
+      }
+      regions.push_back({buffer, *node, toAllNodes});
+    }
+  }
+  return emitRegionExchange(rewriter, loc, cluster, regions);
 }
 
 struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
@@ -579,22 +756,6 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         loc, mlir::mpi::CommType::get(rewriter.getContext()));
     auto rank = rewriter.create<mpi::CommRankOp>(loc, rewriter.getI32Type(),
                                                  comm->getResult(0));
-    // The number of ranks, which only broadcasts need: made on first use,
-    // next to the rank, so that it dominates every level.
-    Value numRanks;
-    auto getNumRanks = [&]() -> Value {
-      if (!numRanks) {
-        OpBuilder::InsertionGuard guard(rewriter);
-        rewriter.setInsertionPointAfter(rank);
-        numRanks =
-            rewriter
-                .create<mpi::CommSizeOp>(loc, retVal, rewriter.getI32Type(),
-                                         comm->getResult(0))
-                .getResult(1);
-      }
-      return numRanks;
-    };
-
     FailureOr<Value> topologyOr = createRuntimeTopology(module, rewriter, loc);
     if (failed(topologyOr))
       return failure();
@@ -631,8 +792,10 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     Value nodeMapPtr =
         rewriter.create<LLVM::IntToPtrOp>(loc, ptrTy, nodeMapI64);
 
-    FailureOr<func::FuncOp> runtimeFunc =
-        getOrDeclareBuildRankNodeMaps(module, rewriter, loc);
+    // libs/runtimeHardwareMapping.cc
+    FailureOr<func::FuncOp> runtimeFunc = getOrDeclareRuntimeFunction(
+        module, rewriter, loc, "buildRankNodeMaps",
+        rewriter.getFunctionType({ptrTy, ptrTy, ptrTy}, {}));
     if (failed(runtimeFunc))
       return failure();
 
@@ -644,6 +807,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         loc, rewriter.getIndexType(), rank.getResult(0));
     Value rankNode = rewriter.create<memref::LoadOp>(loc, rankToNodeMap,
                                                      ValueRange{rankIndex});
+
+    ClusterValues cluster{module,        comm->getResult(0), rank.getResult(0),
+                          nodeToRankMap, nodeMapPtr,         numNodes};
 
     // we take target device information from the taskOp rather than relying on
     // ordering in the DLTI attributes
@@ -674,12 +840,15 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         memoryOps.insert(info.op);
 
     // Prologue: everything except tasks, the task loop, scheduled memory ops
-    // (emitted per level below) and the epilogue after the task loop. This
-    // includes the schedule's memref.alloca ops, cloned once each, at the top
-    // of the function, before any rank's scf.if: an alloca has no read or
-    // write effects, so the dependence graph schedules one at a level only if
-    // its size comes from a scheduled op, and then it is cloned there, also
-    // outside every scf.if.
+    // (emitted per level below), the epilogue after the task loop and, in a
+    // straight-line schedule, the allocations and what uses them (emitted
+    // before the first level that needs them; a looped schedule allocates once,
+    // before the loop). This includes the schedule's memref.alloca ops, cloned
+    // once each, at the top of the function, before any rank's scf.if: an
+    // alloca has no read or write effects, so the dependence graph schedules
+    // one at a level only if its size comes from a scheduled op, and then it is
+    // cloned there, also outside every scf.if.
+    DeferredAllocations deferred;
     auto &scheduleOps = op.getBodyRegion().front().getOperations();
     for (auto it = scheduleOps.begin(); it != scheduleOps.end(); ++it) {
       if (mlir::isa<mlir::dhir::TaskOp>(*it) ||
@@ -688,6 +857,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           memoryOps.count(&*it) ||
           DependencyGraph::inEpilogue(&*it,
                                       dependencyGraph.scheduleEpilogueStart))
+        continue;
+      if (!outerLoop && deferred.take(*it))
         continue;
 
       rewriter.clone(*it, mapping);
@@ -739,10 +910,24 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     // Lower the tasks (they will be inserted at current insertion point)
     for (const std::vector<size_t> &levelIndices : dependencyGraph.levels) {
       std::vector<TaskOpInfo *> level = dependencyGraph.tasksAt(levelIndices);
-      llvm::DenseMap<Value, Value> gpuBufferMap;
-      llvm::SmallVector<Value> toBroadcast;
+
+      // The ops of a level are independent of each other: free buffers before
+      // allocating the ones this level is the first to use.
+      auto isDealloc = [](TaskOpInfo *task) {
+        return isa<memref::DeallocOp>(task->op);
+      };
+      std::stable_partition(level.begin(), level.end(), isDealloc);
+      for (auto task : level) {
+        // Outside every rank's scf.if, so that later levels can use it.
+        deferred.emitFor(task->op, rewriter, mapping);
+        if (isDealloc(task))
+          rewriter.clone(*task->op, mapping);
+      }
 
       for (auto task : level) {
+        if (isDealloc(task))
+          continue;
+
         // Run non-task memory ops unconditionally on every node in scheduled
         // level order.
         if (task->isMemoryOp) {
@@ -774,62 +959,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
             loc, cond, [&](OpBuilder &ifbuilder, Location loc) {
               Block &taskBlock = task->op->getRegion(0).front();
               IRMapping rankMapping = mapping;
-              // GPU staging buffers (device, host), freed after the task.
-              SmallVector<std::pair<Value, Value>> staging;
-
-              if (task->isGPU()) {
-                // Gives `original` (a buffer the task reads or writes) a
-                // device copy: a fresh host buffer with an identity layout,
-                // then gpu.alloc memory filled from it. The task body uses the
-                // device buffer; both are freed after the task.
-                auto stage = [&](Value original) {
-                  Value buffer = rankMapping.lookupOrNull(original);
-                  // An operand both read and written is staged once.
-                  if (!buffer || gpuBufferMap.count(buffer))
-                    return;
-
-                  auto subviewType = cast<MemRefType>(buffer.getType());
-                  SmallVector<Value> dynamicSizes;
-
-                  for (int64_t i = 0; i < subviewType.getRank(); ++i) {
-                    if (subviewType.isDynamicDim(i)) {
-                      Value dimSize =
-                          ifbuilder.create<memref::DimOp>(loc, buffer, i);
-                      dynamicSizes.push_back(dimSize);
-                    }
-                  }
-
-                  auto cleanType = MemRefType::get(
-                      subviewType.getShape(), subviewType.getElementType(),
-                      MemRefLayoutAttrInterface{},
-                      subviewType.getMemorySpace());
-
-                  Value newBuffer = ifbuilder.create<memref::AllocOp>(
-                      loc, cleanType, dynamicSizes);
-                  ifbuilder.create<memref::CopyOp>(loc, buffer, newBuffer);
-
-                  auto gpuAlloc = ifbuilder.create<gpu::AllocOp>(
-                      loc, TypeRange(newBuffer), ValueRange{}, dynamicSizes,
-                      ValueRange{});
-                  Value gpuBuffer = gpuAlloc.getMemref();
-                  ifbuilder.create<gpu::MemcpyOp>(
-                      loc, TypeRange{}, ValueRange{}, gpuBuffer, newBuffer);
-
-                  gpuBufferMap[gpuBuffer] = newBuffer;
-                  staging.emplace_back(gpuBuffer, newBuffer);
-                  rankMapping.map(original, gpuBuffer);
-                };
-
-                for (Value write : task->writes)
-                  stage(write);
-                for (Value read : task->reads)
-                  stage(read);
-                // Buffers the body uses without taking them as operands, such
-                // as a constant table that torch-mlir's embedding lookup
-                // loads from: the kernel cannot read them on the host.
-                for (Value value : task->capturedReads)
-                  stage(value);
-              }
+              SmallVector<StagedBuffer> staged;
+              if (task->isGPU())
+                staged = stageGpuBuffers(ifbuilder, loc, *task, rankMapping);
 
               // The body's arguments, if it has any, stand for the task's
               // inputs and outputs (on a GPU node, for their device copies).
@@ -845,146 +977,15 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                 ifbuilder.clone(op, rankMapping);
               }
 
-              if (task->isGPU()) {
-                // Process all writes - copy back from GPU to host. The body
-                // may also write buffers that are not outputs (on one node).
-                SmallVector<Value> copyBack(task->writes.begin(),
-                                            task->writes.end());
-                copyBack.append(task->capturedWrites);
-                for (auto writeOp : copyBack) {
-                  Value gpuBuffer = rankMapping.lookupOrNull(writeOp);
-                  if (!gpuBuffer)
-                    continue;
-
-                  ifbuilder.create<gpu::MemcpyOp>(
-                      loc, TypeRange{}, ValueRange{}, gpuBufferMap[gpuBuffer],
-                      gpuBuffer);
-
-                  ifbuilder.create<memref::CopyOp>(
-                      loc, gpuBufferMap[gpuBuffer],
-                      mapping.lookupOrNull(writeOp));
-                }
-              }
-
-              for (auto [gpuBuffer, hostBuffer] : staging) {
-                ifbuilder.create<gpu::DeallocOp>(loc, TypeRange{}, ValueRange{},
-                                                 gpuBuffer);
-                ifbuilder.create<memref::DeallocOp>(loc, hostBuffer);
-              }
+              unstageGpuBuffers(ifbuilder, loc, *task, staged);
 
               ifbuilder.create<mlir::scf::YieldOp>(loc);
             });
       }
 
-      rewriter.create<mpi::Barrier>(loc, retVal, comm->getResult(0));
-
-      // Communication code
-      auto tag = rewriter.create<mlir::arith::ConstantOp>(
-          loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
-
-      for (auto task : level) {
-        // Memory ops never communicate.
-        if (task->isMemoryOp)
-          continue;
-
-        auto taskOp = dyn_cast<mlir::dhir::TaskOp>(task->op);
-        auto nodeIdxOr = resolveNodeIndex(taskOp);
-        if (failed(nodeIdxOr))
-          return failure();
-        int targetNodeIdx = *nodeIdxOr;
-
-        llvm::ArrayRef outRanges = taskOp.getOutRanges();
-
-        auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
-        bool isPartitioned = !partAttr || partAttr.getValue();
-
-        // The region the task wrote of each of its outputs, in output order.
-        // Every one is communicated, in this order on both sides, except
-        // those linalg-to-dhir found nothing reads afterwards.
-        ArrayRef<int64_t> deadOutputs;
-        if (auto attr = taskOp->getAttrOfType<DenseI64ArrayAttr>("deadOutputs"))
-          deadOutputs = attr.asArrayRef();
-        SmallVector<Value> subBuffers;
-        for (auto [index, write] : llvm::enumerate(task->writes)) {
-          if (llvm::is_contained(deadOutputs, static_cast<int64_t>(index)))
-            continue;
-          // Get the base buffer from mapping (now subviews are in mapping!)
-          Value buffer = mapping.lookupOrNull(write);
-
-          if (!buffer)
-            return taskOp.emitError("task output buffer not found in mapping");
-
-          Value subBuffer;
-          if (isPartitioned) {
-            auto region = getTaskOutputRegion(rewriter, loc, buffer, outRanges);
-            if (failed(region))
-              return failure();
-            subBuffer = *region;
-          } else {
-            subBuffer = buffer;
-          }
-          if (failed(checkContiguousForMPI(rewriter, loc, subBuffer)))
-            return failure();
-          subBuffers.push_back(subBuffer);
-        }
-
-        // gather non-root results onto node 0
-        if (targetNodeIdx != 0 && !subBuffers.empty()) {
-          Value rootNodeIndex = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-          Value rootRank = rewriter.create<memref::LoadOp>(
-              loc, nodeToRankMap, ValueRange{rootNodeIndex});
-
-          Value ownerNodeIndex =
-              rewriter.create<arith::ConstantIndexOp>(loc, targetNodeIdx);
-          Value ownerRank = rewriter.create<memref::LoadOp>(
-              loc, nodeToRankMap, ValueRange{ownerNodeIndex});
-
-          auto isRoot = rewriter.create<arith::CmpIOp>(
-              loc, rewriter.getI1Type(), arith::CmpIPredicate::eq,
-              rank.getResult(0), rootRank);
-          auto isOwner = rewriter.create<arith::CmpIOp>(
-              loc, rewriter.getI1Type(), arith::CmpIPredicate::eq,
-              rank.getResult(0), ownerRank);
-
-          auto ifOp = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{},
-                                                       isRoot, true);
-          OpBuilder thenBuilder =
-              ifOp.getThenBodyBuilder(rewriter.getListener());
-          OpBuilder elseBuilder =
-              ifOp.getElseBodyBuilder(rewriter.getListener());
-
-          for (Value subBuffer : subBuffers)
-            thenBuilder.create<mlir::mpi::RecvOp>(loc, retVal, subBuffer,
-                                                  tag.getResult(), ownerRank,
-                                                  comm->getResult(0));
-
-          auto sendIf = elseBuilder.create<mlir::scf::IfOp>(
-              loc, mlir::TypeRange{}, isOwner, false);
-          auto sendBuilder =
-              sendIf.getThenBodyBuilder(elseBuilder.getListener());
-          for (Value subBuffer : subBuffers)
-            sendBuilder.create<mlir::mpi::SendOp>(loc, retVal, subBuffer,
-                                                  tag.getResult(), rootRank,
-                                                  comm->getResult(0));
-        }
-
-        // Broadcast
-        auto needBroadcast = taskOp->getAttrOfType<BoolAttr>("needBroadcast");
-        if (needBroadcast && needBroadcast.getValue())
-          toBroadcast.append(subBuffers.begin(), subBuffers.end());
-      }
-
-      if (!toBroadcast.empty()) {
-        Value broadcastRootNodeIndex =
-            rewriter.create<arith::ConstantIndexOp>(loc, 0);
-        Value broadcastRootRank = rewriter.create<memref::LoadOp>(
-            loc, nodeToRankMap, ValueRange{broadcastRootNodeIndex});
-        if (failed(generateBroadcastCommunication(
-                rewriter, loc, toBroadcast, rank.getResult(0),
-                broadcastRootRank, comm->getResult(0), retVal, tag.getResult(),
-                getNumRanks())))
-          return failure();
-      }
+      if (failed(emitLevelCommunication(rewriter, loc, cluster, level, mapping,
+                                        resolveNodeIndex)))
+        return failure();
     }
 
     // The task loop body's ops after its tasks run at the end of each
@@ -999,7 +1000,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     cloneEpilogue(dependencyGraph.loopEpilogueStart);
 
     // The schedule's ops after the task loop, then the final barrier and
-    // return, go at the end of the function.
+    // return, go at the end of the function. The results do not need the
+    // barrier, but without it a rank that only sends could run any number of
+    // calls ahead of node 0's, which would have to buffer its messages.
     rewriter.setInsertionPointToEnd(block);
     cloneEpilogue(dependencyGraph.scheduleEpilogueStart);
     rewriter.create<mpi::Barrier>(loc, retVal, comm->getResult(0));
@@ -1032,6 +1035,9 @@ struct ConvertDhirToMPIPass
     target.addLegalDialect<mlir::gpu::GPUDialect>();
     target.addLegalDialect<mlir::math::MathDialect>();
     target.addLegalDialect<mlir::cf::ControlFlowDialect>();
+
+    // From an LLVM descriptor (getIdentityLayoutView).
+    target.addLegalOp<UnrealizedConversionCastOp>();
 
     target.addIllegalOp<dhir::ScheduleOp>();
 
