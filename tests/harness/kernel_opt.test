@@ -1,0 +1,42 @@
+# REQUIRES: tier0, filecheck
+# DHIR-CATEGORY: test harness (tests/tools/env.sh, lit.cfg.py)
+# Kernels are compiled with -O2 unless DHIR_KERNEL_OPT says otherwise. For env.sh, a value that is set but empty means
+# no flags. For lit it counts as unset, in every tier: a workflow input left blank must not turn optimization off.
+# This file is also the bash script that prints the flags; it sets up a suite of one test that uses this lit.cfg.py.
+# RUN: rm -rf %t && mkdir -p %t/tests
+# RUN: bash %s %t %test_tools %lit | FileCheck %s
+# CHECK:      env.sh, unset: [-O2]
+# CHECK-NEXT: env.sh, empty: []
+# CHECK-NEXT: env.sh, -O0: [-O0]
+# CHECK-NEXT: env.sh, -O3 -march=native: [-O3 -march=native]
+# CHECK-NEXT: lit, unset: tier 5 [-O2], the others [-O2]
+# CHECK-NEXT: lit, empty: tier 5 [-O2], the others [-O2]
+# CHECK-NEXT: lit, blank: tier 5 [-O2], the others [-O2]
+# CHECK-NEXT: lit, -O0: tier 5 [-O0], the others [-O0]
+set -eu
+t=$1 tools=$2; shift 2  # the rest is the command that runs lit
+export DHIR_MPI_IMPL=openmpi DHIR_BUILD_DIR="$t/nobuild" DHIR_TEST_OUTPUT="$t/out"
+unset DHIR_KERNEL_OPT
+
+show_env() { # name [DHIR_KERNEL_OPT=value]
+  env "${@:2}" bash -c 'source "$1/env.sh"; echo "env.sh, $2: [$DHIR_KERNEL_OPT]"' _ "$tools" "$1"
+}
+show_env unset
+show_env empty DHIR_KERNEL_OPT=
+show_env -O0 DHIR_KERNEL_OPT=-O0
+show_env "-O3 -march=native" DHIR_KERNEL_OPT="-O3 -march=native"
+
+ln -s "$tools/../lit.cfg.py" "$tools/../configs" "$tools" "$t/tests"
+# "RUN" is an argument so that lit does not take this line for a RUN line of this file.
+printf "# %s: bash -c 'source %%test_tools/env.sh; echo \"tier 5 [\$1], the others [\$DHIR_KERNEL_OPT]\"' _ \"%%tier5_kernel_opt\" > $t/flags\n" \
+  RUN > "$t/tests/show.test"
+show_lit() { # name [DHIR_KERNEL_OPT=value]
+  rm -f "$t/flags"
+  env "${@:2}" "${lit[@]}" -q "$t/tests" -Dtiers=0 >&2
+  echo "lit, $1: $(cat "$t/flags")"
+}
+lit=("$@")
+show_lit unset
+show_lit empty DHIR_KERNEL_OPT=
+show_lit blank DHIR_KERNEL_OPT=" "
+show_lit -O0 DHIR_KERNEL_OPT=-O0

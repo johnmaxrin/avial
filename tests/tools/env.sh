@@ -86,11 +86,19 @@ fi
 DHIR_PIPELINE=${DHIR_PIPELINE:-"--mpi-impl=$DHIR_MPI_IMPL --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm"}
 DHIR_CONFIG=${DHIR_CONFIG:-$TESTS_DIR/configs/system_config_4_cpu.json}
 
+# The sanitizers the build's libraries were compiled with (DHIR_SANITIZERS in its CMake cache), for the programs that
+# link them.
+DHIR_SANITIZER_FLAGS=""
+if [[ -f $BUILD_DIR/CMakeCache.txt ]]; then
+  DHIR_SANITIZER_FLAGS=$(sed -n 's/^DHIR_SANITIZERS:[A-Z]*=\(..*\)/-fsanitize=\1/p' "$BUILD_DIR/CMakeCache.txt" | tr ';' ',')
+fi
+
 # Link flags for driver + runtime + MLIR memrefCopy runtime support.
-DHIR_LDFLAGS=${DHIR_LDFLAGS:-"-fopenmp -L$BUILD_DIR ${LLVM_LIB_DIR:+-L$LLVM_LIB_DIR} -ldhir_runtime -lmlir_c_runner_utils -lhwloc -lm"}
-# Optimization flags for the kernel, e.g. -O2: build_and_run_mpi.sh passes them to the mpicxx command that compiles
-# kernel.ll and links the program. Empty by default: the kernel is compiled without optimization.
-DHIR_KERNEL_OPT=${DHIR_KERNEL_OPT:-}
+DHIR_LDFLAGS=${DHIR_LDFLAGS:-"$DHIR_SANITIZER_FLAGS -fopenmp -L$BUILD_DIR ${LLVM_LIB_DIR:+-L$LLVM_LIB_DIR} -ldhir_runtime -lmlir_c_runner_utils -lhwloc -lm"}
+# Compiler flags for the kernel: build_and_run_mpi.sh passes them to the mpicxx command that compiles kernel.ll and
+# links the program. For an unoptimized kernel, set -O0. A value that is set but empty means no flags, which for clang
+# is -O0 too (lit.cfg.py takes an empty value as unset).
+DHIR_KERNEL_OPT=${DHIR_KERNEL_OPT--O2}
 # Added by build_and_run_mpi.sh --gpu: MLIR's CUDA runtime wrappers and the CUDA driver library (set it to where
 # they are, e.g. "-L/opt/mgpu -Wl,-rpath,/opt/mgpu -lmlir_cuda_runtime -L/usr/lib64-nvidia -lcuda").
 DHIR_GPU_LDFLAGS=${DHIR_GPU_LDFLAGS:-"-lmlir_cuda_runtime -lcuda"}

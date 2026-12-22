@@ -3,8 +3,16 @@
 enum { N = 64, NN = N * N, WARMUP = 20, CALLS = 400 };
 void mm_relu_add(MR2_T, MR2_T, MR2_T);
 
-// Peak resident set size; ru_maxrss is in KiB on Linux.
-static long max_rss_kb(void) {
+// AddressSanitizer's count of the heap bytes in use, when the program is linked
+// with it (NULL otherwise).
+size_t __sanitizer_get_current_allocated_bytes(void) __attribute__((weak));
+
+// The memory in use, in KiB: the peak resident set size (ru_maxrss is in KiB on
+// Linux). AddressSanitizer keeps freed memory for a while instead of reusing
+// it, so the resident set grows without a leak: there, its own count.
+static long memory_kb(void) {
+  if (__sanitizer_get_current_allocated_bytes)
+    return (long)(__sanitizer_get_current_allocated_bytes() / 1024);
   struct rusage usage;
   if (getrusage(RUSAGE_SELF, &usage) != 0) {
     perror("getrusage");
@@ -31,17 +39,17 @@ int main(int argc, char **argv) {
   long before = 0;
   for (int call = 0; call < CALLS; call++) {
     if (call == WARMUP)
-      before = max_rss_kb();
+      before = memory_kb();
     mm_relu_add(MR2(a, N, N), MR2(b, N, N), MR2(out, N, N));
   }
-  long growth_kb = max_rss_kb() - before;
+  long growth_kb = memory_kb() - before;
 
   int bad = rank == 0 ? dh_compare(out, want, NN, 0.0f, 0.0f) : 0;
   // Memory growth does not depend on what the kernel computed: it is checked
   // under the mock GPU runtime too.
   int leaked = growth_kb > 2048;
   if (leaked)
-    fprintf(stderr, "rank %d: max RSS grew by %ld KiB over %d calls\n", rank,
+    fprintf(stderr, "rank %d: memory grew by %ld KiB over %d calls\n", rank,
             growth_kb, CALLS - WARMUP);
   return dh_finish_host(rank, bad, leaked);
 }

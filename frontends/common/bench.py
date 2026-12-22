@@ -21,6 +21,11 @@ threads -> per-call time (the slowest rank's mean), first call, speedup over
 Ranks are bound when ranks x threads fit the physical cores (else the
 hardware threads); otherwise the run is oversubscribed and unbound, and the
 summary says so. All ranks run on this host.
+
+Kernels are compiled with --kernel-opt, else $DHIR_KERNEL_OPT, else the default of
+tests/tools/env.sh. Idle OpenMP threads spin (OMP_WAIT_POLICY=active) when ranks x
+threads fit the CPUs this process may use, and sleep (passive) when they do not,
+unless OMP_WAIT_POLICY is set. The summary names both.
 """
 import argparse
 import csv
@@ -49,7 +54,7 @@ RANK_FIELDS = ["rank", "node", "type", "send_n", "send_ms", "recv_n", "recv_ms",
                "gpu_memcpy_n", "gpu_memcpy_ms", "gpu_sync_ms", "wall_ms", "first_ms", "mean_ms",
                "min_ms", "max_ms"]
 SUMMARY_FIELDS = ["model", "frontend", "ranks", "threads", "status", "per_call_ms",
-                  "first_call_ms", "speedup", "mpi_share", "binding", "batch", "notes"]
+                  "first_call_ms", "speedup", "mpi_share", "binding", "wait_policy", "batch", "notes"]
 OMP_ENV = ("OMP_WAIT_POLICY", "OMP_PROC_BIND", "OMP_PLACES", "KMP_BLOCKTIME", "KMP_AFFINITY")
 # The driver prints PASS or FAIL on a line of its own once every rank has checked.
 PASS_LINE = re.compile(r"^PASS\r?$", re.MULTILINE)
@@ -181,6 +186,23 @@ def binding(impl, ranks, threads, cores, hwthreads, mode):
     return flags, "unbound" + (", oversubscribed" if over else ""), over
 
 
+def wait_policy(ranks, threads, cpus, env):
+    """OMP_WAIT_POLICY for a run: env's, if it has one; else active when every thread can have a CPU of its own, so that
+    a parallel region does not wait for sleeping threads to wake up, and passive when threads share CPUs, where a
+    spinning thread would take the CPU another one needs."""
+    return env.get("OMP_WAIT_POLICY") or ("active" if ranks * threads <= cpus else "passive")
+
+
+def kernel_flags(flag=None):
+    """The compiler flags of the kernels: flag (--kernel-opt) if given, else what tests/tools/env.sh makes of
+    $DHIR_KERNEL_OPT, which has the default."""
+    if flag is not None:
+        return flag
+    return subprocess.run(["bash", "-c", 'source "$1" && printf %s "$DHIR_KERNEL_OPT"', "bench.py",
+                           str(REPO / "tests" / "tools" / "env.sh")],
+                          stdout=subprocess.PIPE, text=True, check=True, timeout=60).stdout
+
+
 # --- tables ------------------------------------------------------------------
 
 def fnum(x, digits=3):
@@ -190,7 +212,8 @@ def fnum(x, digits=3):
         return str(x)
 
 
-def summary_row(model, frontend, np, t, status, batch="", per_call="", first="", share=None, bind="", notes=""):
+def summary_row(model, frontend, np, t, status, batch="", per_call="", first="", share=None, bind="", notes="",
+                policy=""):
     """One row of summary.csv. Times keep their full precision (the driver prints them to 0.1 us): bench_variance.py
     computes its statistics from them, and per-call times of small models are a few microseconds. Only the
     Markdown rounds them."""
@@ -199,7 +222,8 @@ def summary_row(model, frontend, np, t, status, batch="", per_call="", first="",
 
     return dict(model=model, frontend=frontend, ranks=np, threads=t, status=status, per_call_ms=full(per_call),
                 first_call_ms=full(first), per_call_raw=per_call, speedup="",
-                mpi_share="" if share is None else f"{share:.3f}", binding=bind, batch=batch, notes=notes)
+                mpi_share="" if share is None else f"{share:.3f}", binding=bind, wait_policy=policy, batch=batch,
+                notes=notes)
 
 
 def rank_rows(prof, bench):
@@ -237,6 +261,36 @@ def mpi_share(prof):
     return sum(shares) / len(shares) if shares else None
 
 
+def environment(args, sha, cpus, mpi, kernel_opt, env):
+    """The lines of the summary's environment block. cpus: (model name, physical cores, hardware threads, the usable
+    CPUs or None); mpi: (implementation, mpirun, version); kernel_opt: the kernels' compiler flags; env: the environment
+    variables bench.py started with."""
+    cpu_model, cores, hwthreads, usable = cpus
+    impl, mpirun, mpi_version = mpi
+    policy = "from the environment" if env.get("OMP_WAIT_POLICY") else \
+        f"active where ranks x threads <= the {hwthreads} usable hardware threads, else passive"
+    return [
+        "## Environment", "",
+        f"- date: {datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}",
+        f"- git: {sha}",
+        f"- host: {platform.node()} ({platform.system()} {platform.release()}); all ranks "
+        "on this host",
+        f"- CPU: {cpu_model}; {cores} physical cores, {hwthreads} hardware threads usable "
+        f"(affinity: {cpu_list(usable) if usable else 'unknown'}; the host has {os.cpu_count()} hardware threads)",
+        f"- MPI: {impl}, {mpi_version} ({mpirun})",
+        f"- kernel flags: {kernel_opt.strip() or 'none (unoptimized)'}",
+        f"- OpenMP threads per rank: {args.threads} (OMP_NUM_THREADS per run); environment: " +
+        ", ".join(f"{k}={env.get(k, 'unset')}" for k in OMP_ENV),
+        f"- OpenMP wait policy: {policy}; per run below",
+        f"- binding: {args.bind} (auto: ranks x threads <= physical cores -> cores, else <= "
+        "hardware threads -> hardware threads, else unbound; per run below)",
+        f"- calls: first call timed alone, then {args.warmup} warm-up, then {args.iters} "
+        "timed; per call = the slowest rank's mean; MPI share = mean over ranks of MPI "
+        "time / wall time",
+        "",
+    ]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -254,6 +308,9 @@ def main():
                     help="exported models (default: $DHIR_MODEL_CACHE or ~/.cache/dhir-models)")
     ap.add_argument("--bind", choices=("auto", "none"), default="auto",
                     help="auto: bind ranks when they fit the cores (default); none: never")
+    ap.add_argument("--kernel-opt", metavar="FLAGS",
+                    help="compiler flags for the kernels, e.g. --kernel-opt=-O0 (with the '='; default: "
+                    "$DHIR_KERNEL_OPT, else that of tests/tools/env.sh, -O2)")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per step")
     args = ap.parse_args()
     nps, threads = csv_list(args.np, "np"), csv_list(args.threads, "threads")
@@ -268,6 +325,10 @@ def main():
     cpu_model, cores, hwthreads = cpu_info()
     usable = usable_cpus()
     impl, mpirun, mpi_version = mpi_info()
+    try:
+        kernel_opt = kernel_flags(args.kernel_opt)
+    except (OSError, subprocess.SubprocessError) as e:
+        sys.exit(f"bench.py: error: cannot read the kernel flags from tests/tools/env.sh: {e}")
     user_flags = shlex.split(os.environ.get("DHIR_MPIRUN_FLAGS", ""))
     exporter = REPO / "frontends" / args.frontend / "export.py"
     summary, failed = [], False
@@ -276,11 +337,11 @@ def main():
     print("|---|---|---|---|---|---|---|", flush=True)
 
     def record(model, np, t, status, batch="", per_call="", first="", share=None, bind="",
-               notes=""):
+               notes="", policy=""):
         nonlocal failed
         failed |= status != "PASS"
         summary.append(summary_row(model, args.frontend, np, t, status, batch, per_call, first, share, bind,
-                                   notes))
+                                   notes, policy))
         print(f"| {model} | {args.frontend} | {np} | {t} | {status} | {fnum(per_call)} | "
               f"{bind} |",
               flush=True)
@@ -319,18 +380,20 @@ def main():
             rc, log, _ = run(["bash", str(RUN_MPI), str(export_dir / f"{model}.mlir"),
                               "--driver", str(driver), "--np", str(np), "--profile",
                               "--build-only", str(prog)], args.timeout,
-                             env={**os.environ, "DHIR_CONFIG_KIND": "cpu"})
+                             env={**os.environ, "DHIR_CONFIG_KIND": "cpu", "DHIR_KERNEL_OPT": kernel_opt})
             if rc != 0:
                 for t in threads:
                     record(model, np, t, "COMPILE FAILED", batch, notes=first_reason(log))
                 continue
             for t in threads:
                 flags, bind, over = binding(impl, np, t, cores, hwthreads, args.bind)
-                env_flags = ["-x", "OMP_NUM_THREADS"] if impl == "openmpi" else \
-                    ["-genv", "OMP_NUM_THREADS", str(t)]
+                policy = wait_policy(np, t, hwthreads, os.environ)
+                omp = {"OMP_NUM_THREADS": str(t), "OMP_WAIT_POLICY": policy}
+                env_flags = [f for k, v in omp.items()
+                             for f in (("-x", k) if impl == "openmpi" else ("-genv", k, v))]
                 rc, log, _ = run([mpirun, *user_flags, *flags, *env_flags, "-np", str(np),
                                   str(prog), str(export_dir / model)], args.timeout,
-                                 env={**os.environ, "OMP_NUM_THREADS": str(t)})
+                                 env={**os.environ, **omp})
                 name = args.out / f"{model}_{args.frontend}_np{np}_t{t}"
                 name.with_suffix(".log").write_text(log)
                 prof, bench, top = parse_output(log)
@@ -342,7 +405,7 @@ def main():
                 if rc != 0 or not PASS_LINE.search(log) or len(prof) != np or not top:
                     status = "TIMEOUT" if rc is None else "FAIL"
                     record(model, np, t, status, batch, bind=bind,
-                           notes="; ".join(notes + [first_reason(log)]))
+                           notes="; ".join(notes + [first_reason(log)]), policy=policy)
                     continue
                 rows = rank_rows(prof, bench)
                 write_run_tables(
@@ -350,9 +413,10 @@ def main():
                     f"{args.iters} timed calls after {args.warmup} warm-up calls. MPI "
                     "columns are totals over the timed calls; Wall is the time from the "
                     "profiler's reset to its report; Per call is the rank's mean. Binding: "
-                    f"{bind}. One host.", rows)
+                    f"{bind}. OMP_WAIT_POLICY: {policy}. Kernel flags: {kernel_opt.strip() or 'none'}. One host.",
+                    rows)
                 record(model, np, t, "PASS", batch, float(top["mean_ms"]),
-                       float(top["first_ms"]), mpi_share(prof), bind, "; ".join(notes))
+                       float(top["first_ms"]), mpi_share(prof), bind, "; ".join(notes), policy)
 
     # Speedup over 1 rank x 1 thread of the same model, when that run is here.
     for row in summary:
@@ -361,35 +425,19 @@ def main():
         if base and row["status"] == "PASS" and row["per_call_raw"] > 0:
             row["speedup"] = f"{base[0]['per_call_raw'] / row['per_call_raw']:.2f}"
 
-    env = [
-        "## Environment", "",
-        f"- date: {datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}",
-        f"- git: {sha}",
-        f"- host: {platform.node()} ({platform.system()} {platform.release()}); all ranks "
-        "on this host",
-        f"- CPU: {cpu_model}; {cores} physical cores, {hwthreads} hardware threads usable "
-        f"(affinity: {cpu_list(usable) if usable else 'unknown'}; the host has {os.cpu_count()} hardware threads)",
-        f"- MPI: {impl}, {mpi_version} ({mpirun})",
-        f"- OpenMP threads per rank: {args.threads} (OMP_NUM_THREADS per run); " +
-        ", ".join(f"{k}={os.environ.get(k, 'unset')}" for k in OMP_ENV),
-        f"- binding: {args.bind} (auto: ranks x threads <= physical cores -> cores, else <= "
-        "hardware threads -> hardware threads, else unbound; per run below)",
-        f"- calls: first call timed alone, then {args.warmup} warm-up, then {args.iters} "
-        "timed; per call = the slowest rank's mean; MPI share = mean over ranks of MPI "
-        "time / wall time",
-        "",
-    ]
+    env = environment(args, sha, (cpu_model, cores, hwthreads, usable), (impl, mpirun, mpi_version), kernel_opt,
+                      os.environ)
     md = ["# DHIR benchmark", ""] + env
     for model in dict.fromkeys(r["model"] for r in summary):
         md += [f"## {model} ({args.frontend})", "",
                "| ranks | threads | per call (ms, max over ranks) | first call (ms) | "
-               "speedup vs 1x1 | MPI share | binding | notes |", "|---" * 8 + "|"]
+               "speedup vs 1x1 | MPI share | binding | wait policy | notes |", "|---" * 9 + "|"]
         for r in summary:
             if r["model"] == model:
                 per_call = fnum(r["per_call_ms"]) if r["status"] == "PASS" else r["status"]
                 md.append(f"| {r['ranks']} | {r['threads']} | {per_call} | "
                           f"{fnum(r['first_call_ms'])} | {r['speedup'] or '-'} | "
-                          f"{r['mpi_share'] or '-'} | {r['binding']} | {r['notes']} |")
+                          f"{r['mpi_share'] or '-'} | {r['binding']} | {r['wait_policy'] or '-'} | {r['notes']} |")
         md.append("")
     (args.out / "summary.md").write_text("\n".join(md))
     buf = io.StringIO()

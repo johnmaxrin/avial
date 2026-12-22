@@ -1,10 +1,7 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: cli-dlti
 // The affine-to-dhir and lower-replicate stages, through the original interface
-// and through dhir-pipeline. Task operand lists come from pointer-keyed sets
-// (insoutAnalysis), so their order can vary between runs; each loop nest reads
-// one memref and writes another, so there is only one order and the diffs are
-// stable.
+// and through dhir-pipeline.
 
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir -o %t.replicate.mlir
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline=affine-to-dhir -o %t.replicate.pipeline.mlir

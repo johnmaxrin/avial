@@ -57,8 +57,8 @@ bash tests/tools/build_and_run_mpi.sh /tmp/r18/resnet18.mlir --driver /tmp/r18/d
 $py frontends/common/conformance.py --models mlp,resnet18,transformer_block --np 4,8 --work /tmp/conf --report results.md
 ```
 
-`export.py --output-type tosa|stablehlo` writes the other torch-mlir backends; the DHIR pipeline
-takes `linalg-on-tensors`.
+`export.py` always writes linalg on tensors, torch-mlir's `linalg-on-tensors` output type: the DHIR pipeline takes
+no other one.
 
 ## Benchmarking
 
@@ -88,15 +88,19 @@ $py frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --threa
   calls. The per-call time of a run is the slowest rank's mean.
 - `--out` gets `summary.md`/`summary.csv` (per model: ranks x threads -> per-call ms, first call, speedup
   over 1 rank x 1 thread, MPI's share of the time; and the environment: git SHA, host, CPU, cores, MPI,
-  OpenMP settings, binding) and per run `<model>_<frontend>_np<N>_t<T>.log` (raw output, with one
+  kernel flags, OpenMP settings, binding) and per run `<model>_<frontend>_np<N>_t<T>.log` (raw output, with one
   `DHIR_PROF,` line per rank), plus `.md/.csv` (per-rank table) for each run that passed. `summary.csv`
   keeps the times as the driver printed them; `summary.md` rounds them.
 - Ranks are bound when ranks x threads fit the physical cores (Open MPI `--map-by slot:PE=<threads>
   --bind-to core`, MPICH `-bind-to core:<threads>`), else the hardware threads; otherwise the run is
   unbound and marked oversubscribed. `DHIR_MPIRUN_FLAGS`, if set, goes to mpirun ahead of these
-  flags. On an oversubscribed host set `OMP_WAIT_POLICY=passive`: spinning OpenMP threads take the
-  cores other ranks need. Runs where the batch is smaller than the rank count (ResNet-18: batch 5;
+  flags. Runs where the batch is smaller than the rank count (ResNet-18: batch 5;
   transformer block: batch 2) are marked, since some ranks then sit idle.
+- Kernels are compiled with `-O2`, or the flags in `DHIR_KERNEL_OPT` or `--kernel-opt=FLAGS` (e.g.
+  `--kernel-opt=-O0`).
+- `OMP_WAIT_POLICY` is chosen per run, unless it is set: `active` when ranks x threads fit the hardware threads
+  bench.py may use, so that a small loop does not wait for sleeping threads to wake up, and `passive` when they do
+  not, since spinning threads would then take the CPUs other ranks need. The summary has it for each run.
 - To time one thread per rank against the compiler's own threading, compile with
   `DHIR_PIPELINE="... --task-parallel-loops=false"` (see `tests/tools/env.sh`).
 

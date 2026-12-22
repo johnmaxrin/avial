@@ -29,13 +29,14 @@ hold the cluster configs and the test tools.
 - `linalg/`: this suite, the linalg path and the passes and runtime it shares with the affine path (the table above).
 - `affine/compile/` and `affine/runtime/`: the affine path (`--affine-to-dhir`, `--lower-replicate`,
   `--lower-converge`): FileCheck tests (tier 0) and small Polybench kernels run under MPI (tier 1).
-- `harness/`: the tests of the test tools in `tests/tools`: `env.sh`, `driver_utils.h` and the mock GPU runtime.
+- `harness/`: the tests of the test tools in `tests/tools`: `env.sh`, `driver_utils.h` and the mock GPU runtime, and of
+  how `lit.cfg.py` reads `DHIR_KERNEL_OPT`.
 - `python/`: the tests of the Python tools (below).
 
 ## The Python tools' tests (`tests/python`)
 
 `tests/python` tests the Python tools themselves: `emit_driver.py`, `artifacts.py`, `bench.py`, `bench_variance.py` and
-`conformance.py` in `frontends/common`, and the Colab kit in `tools/colab`. A test that uses a tool to test the
+`conformance.py` in `frontends/common`, the command line of `frontends/torch/export.py`, and the Colab kit in `tools/colab`. A test that uses a tool to test the
 compiler on a model (`generated/blocks/mlp.test`, `models/`) is a compiler test and stays with them.
 - `test_<tool>.py`: unittest tests (standard library only), run by a `.test` file each (`emit_driver_unit.test`,
   `bench.test`, `colab_kit.test`, ...). `test_artifacts.py` also needs numpy, so `artifacts.test` is tier 2 and needs
@@ -77,14 +78,22 @@ lit -sv tests -Dtiers=5 -j1 --filter NAME --time-tests    # by hand
 ```
 
 `-j2` because every test runs 4 ranks (up to 8 in `models/matrix/`) of `OMP_NUM_THREADS` threads each. A tier-4 test
-may take 6 minutes and 4 GB on 4 CPUs; anything bigger belongs to tier 5, whose tests run one at a time. Tier 5
-compiles its kernels with `-O2` unless `DHIR_KERNEL_OPT` is set. On a machine with a GPU,
+may take 6 minutes and 4 GB on 4 CPUs; anything bigger belongs to tier 5, whose tests run one at a time. Kernels
+are compiled with `-O2` unless `DHIR_KERNEL_OPT` says otherwise (below). On a machine with a GPU,
 `DHIR_CONFIG_KIND=gpu DHIR_GPU_RUNTIME=cuda` (below) runs the models of either tier on it; that has not been done yet.
 
 The tests need `FileCheck`; the runtime tests also need `mpirun`, `mpicc`/`mpicxx`, clang, hwloc,
 `mlir-translate` and `libmlir_c_runner_utils`. Open MPI and MPICH (or an MPICH-ABI derivative) both work: lit
 detects which one `mpirun` belongs to (`tools/mpi_impl.sh`) and lowers for it. Build `dhir_runtime` against the
 same MPI. CI runs the suite once with each.
+
+To look for memory errors and undefined behaviour in dhir-opt and the run-time libraries, configure a build with
+`-DDHIR_SANITIZERS="address;undefined"`, best with clang (`CC=clang CXX=clang++`, also set for lit, and `OMPI_CC=clang`
+or `MPICH_CC=clang`), and run tiers 0 and 1 on it (`DHIR_BUILD_DIR`) with
+`ASAN_OPTIONS=allow_user_poisoning=0:detect_leaks=0` and, for Open MPI, `OMPI_MCA_memory=^patcher`; the tools add the
+link flags. A report fails the test.
+`.github/workflows/sanitizer-tests.yml` does this, and `mlir-assertions.yml` runs the same tiers with an MLIR built with
+assertions, which the packages CI otherwise uses do not have.
 
 Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` for all of them):
 - `DHIR_BUILD_DIR`: build tree holding `bin/dhir-opt` and `libdhir_runtime.a` (default `build/`).
@@ -93,8 +102,9 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_MODEL_CACHE`: export cache of tiers 3-5 (default `~/.cache/dhir-models`). It is regenerated when the scripts in
   `frontends/torch/` or the torch packages change.
 - `DHIR_PYTHON`: Python for tiers 2-5 (default `.venv-linalg-tests` if present, else lit's Python).
-- `DHIR_KERNEL_OPT`: compiler flags for the lowered kernel, e.g. `-O2` (default none: it is compiled without
-  optimization, which keeps compile times low but makes the models run slowly).
+- `DHIR_KERNEL_OPT`: compiler flags for the lowered kernel (default `-O2`). `-O0` compiles it without optimization. For
+  the scripts in `tests/tools`, a value that is set but empty means no flags, which is also `-O0`; lit takes an empty
+  value as unset, so a workflow input left blank gives the default.
 - `DHIR_MPI_IMPL`: `openmpi` or `mpich`, to override the detection. Tests can require it as a lit feature.
 - `DHIR_CUDA_PATH`: a CUDA toolkit (else the one `ptxas` on `PATH` belongs to). Enables the optional tests that
   need `ptxas`, `fatbinary` or libdevice; without it, GPU tests compile kernels to PTX only. lit asks `ptxas`
@@ -164,7 +174,8 @@ Through ONNX, `swin_t` does export, but with a `tm_tensor.scatter`, a dialect `d
 ## Tier-4 timings
 
 One run each on an Intel Core i3-1115G4 (2 cores, 4 threads, 7.5 GB; a laptop), Open MPI 5.0.11, LLVM 23.1.5, 4 ranks with
-`OMP_NUM_THREADS=2`, kernels compiled without optimization (the default). Compile is everything from the exported MLIR to
+`OMP_NUM_THREADS=2`, kernels compiled without optimization (`DHIR_KERNEL_OPT=-O0`; the default is now `-O2`, which takes
+longer to compile and runs faster). Compile is everything from the exported MLIR to
 the program; run is `mpirun`, including reading the inputs and comparing the outputs. Peak RSS is the largest process of
 export, compile and run.
 

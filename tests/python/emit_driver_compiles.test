@@ -2,16 +2,17 @@
 # DHIR-CATEGORY: Python tools (emit_driver.py)
 # The drivers emit_driver.py generates compile against driver_utils.h: every
 # element type, several and 0-d results, whole-number tolerances (from the command
-# line, and as JSON integers in the NAME.json an exporter writes), and --bench.
+# line, and as JSON integers in the NAME.json an exporter writes), and --bench. With clang, mpicc passes link flags that
+# -fsyntax-only leaves unused, hence -Wno-unused-command-line-argument.
 # RUN: %python %frontends/common/emit_driver.py %S/emit_driver.mlir --function two_io --rtol 0 --atol 1 -o %t.two_io.c
-# RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Werror -I%driver_utils_dir %t.two_io.c
+# RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Wno-unused-command-line-argument -Werror -I%driver_utils_dir %t.two_io.c
 # RUN: %python %frontends/common/emit_driver.py %S/emit_driver.mlir --function wide --compare-on all -o %t.wide.c
-# RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Werror -I%driver_utils_dir %t.wide.c
+# RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Wno-unused-command-line-argument -Werror -I%driver_utils_dir %t.wide.c
 # RUN: %python %frontends/common/emit_driver.py %S/emit_driver.mlir --function wide --bench 3 --warmup 1 -o %t.bench.c
-# RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Werror -I%driver_utils_dir %t.bench.c
+# RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Wno-unused-command-line-argument -Werror -I%driver_utils_dir %t.bench.c
 # RUN: rm -rf %t.json && mkdir -p %t.json && cp %S/emit_driver.mlir %t.json/m.mlir
 # RUN: printf '{"function": "two_io", "rtol": 0, "atol": 1}' > %t.json/m.json
 # RUN: %python %frontends/common/emit_driver.py %t.json/m.mlir --function two_io -o %t.json/drv.c
 # RUN: FileCheck %s --check-prefix=JSON --input-file=%t.json/drv.c
 # JSON: dh_compare({{.*}}, 0.0f, 1.0f);
-# RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Werror -I%driver_utils_dir %t.json/drv.c
+# RUN: %mpicc -fsyntax-only -Wall -Wno-unused-function -Wno-unused-command-line-argument -Werror -I%driver_utils_dir %t.json/drv.c

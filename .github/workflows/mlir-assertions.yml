@@ -1,0 +1,162 @@
+name: linalg-to-dhir tests (MLIR with assertions)
+
+# lit tiers 0 and 1 with an LLVM and MLIR built with assertions. apt.llvm.org's packages, which the other workflows
+# use, are built without them, so there a broken invariant (a cast of a null value, a pass that creates ops of a
+# dialect it did not declare) goes unnoticed or crashes later. With them, dhir-opt's own asserts are on too.
+#
+# Building LLVM takes hours on a hosted runner, so this runs twice a week and by hand, not on pull requests. The
+# installed LLVM is cached: later runs reuse it until LLVM_CMAKE_OPTIONS changes, there is a new release tag, or GitHub
+# evicts it.
+
+on:
+  # Twice a week, not once: GitHub drops a cache entry that has not been used for 7 days, so a weekly run could find the
+  # cached LLVM gone and rebuild it for hours.
+  schedule:
+    - cron: "0 2 * * 3,6"  # Wednesdays and Saturdays, 02:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mlir-assertions-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mlir-assertions:
+    name: lit tiers 0,1 (MLIR with assertions)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360  # the most a hosted runner allows; nearly all of it is the LLVM build, when it is not cached
+    env:
+      LLVM_VER: "23"
+      # Only what dhir-opt and the tests need: mlir, for the host and NVPTX (GPU tasks). FileCheck and not come with
+      # the utils. Without the optional libraries, a cached install does not depend on what the runner image has.
+      LLVM_CMAKE_OPTIONS: >-
+        -DCMAKE_BUILD_TYPE=Release
+        -DLLVM_ENABLE_ASSERTIONS=ON
+        -DLLVM_ENABLE_PROJECTS=mlir
+        -DLLVM_TARGETS_TO_BUILD=host;NVPTX
+        -DLLVM_INSTALL_UTILS=ON
+        -DLLVM_INCLUDE_TESTS=OFF
+        -DLLVM_INCLUDE_BENCHMARKS=OFF
+        -DLLVM_INCLUDE_EXAMPLES=OFF
+        -DLLVM_INCLUDE_DOCS=OFF
+        -DLLVM_ENABLE_ZLIB=OFF
+        -DLLVM_ENABLE_ZSTD=OFF
+        -DLLVM_ENABLE_LIBXML2=OFF
+        -DLLVM_PARALLEL_LINK_JOBS=2
+      OMP_NUM_THREADS: "2"
+      # lit.cfg.py fails if mpirun belongs to a different MPI.
+      DHIR_EXPECT_MPI_IMPL: openmpi
+    defaults:
+      run:
+        shell: bash  # bash -eo pipefail
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      # The runner context is not available in job-level env, so derive these here.
+      - name: Set build and output dirs
+        run: |
+          echo "DHIR_BUILD_DIR=$RUNNER_TEMP/dhir-build" >> "$GITHUB_ENV"
+          echo "DHIR_TEST_OUTPUT=$RUNNER_TEMP/lit-output" >> "$GITHUB_ENV"
+          echo "LLVM_PREFIX=$RUNNER_TEMP/llvm-assertions" >> "$GITHUB_ENV"
+
+      # clang (which compiles the kernels) and libomp come from apt.llvm.org; LLVM and MLIR are built below.
+      - name: Install clang 23 (apt.llvm.org) and MPI
+        run: |
+          . /etc/os-release
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc > /dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-${LLVM_VER} main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-${LLVM_VER}.list
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config openmpi-bin libopenmpi-dev libhwloc-dev \
+            "clang-${LLVM_VER}" "libomp-${LLVM_VER}-dev"
+
+      # The newest release of the major.minor version apt.llvm.org has, e.g. llvmorg-23.1.8.
+      - name: Choose the LLVM release
+        run: |
+          version=$("clang-${LLVM_VER}" -dumpversion | cut -d. -f1,2)
+          tag=$(git ls-remote --tags --refs https://github.com/llvm/llvm-project "refs/tags/llvmorg-$version.*" \
+            | sed 's|.*refs/tags/||' | { grep -E '^llvmorg-[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)
+          if [[ -z $tag ]]; then
+            echo "::error::llvm-project has no release tag llvmorg-$version.*"
+            exit 1
+          fi
+          echo "LLVM_TAG=$tag" >> "$GITHUB_ENV"
+          echo "LLVM_KEY=$tag-$(printf '%s' "$LLVM_CMAKE_OPTIONS" | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+          {
+            bash tests/tools/record_llvm.sh "$LLVM_VER"
+            echo
+            echo "LLVM and MLIR under test: $tag, built with \`$LLVM_CMAKE_OPTIONS\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Restored and saved in separate steps: actions/cache would save nothing when a test fails.
+      - name: Restore the LLVM install
+        id: llvm-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/llvm-assertions
+          key: llvm-assertions-${{ runner.os }}-26.04-${{ env.LLVM_KEY }}
+
+      - name: Build and install LLVM and MLIR with assertions
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$LLVM_TAG" https://github.com/llvm/llvm-project "$RUNNER_TEMP/llvm-project"
+          read -ra options <<< "$LLVM_CMAKE_OPTIONS"
+          cmake -G Ninja -S "$RUNNER_TEMP/llvm-project/llvm" -B "$RUNNER_TEMP/llvm-build" \
+            -DCMAKE_INSTALL_PREFIX="$LLVM_PREFIX" "${options[@]}"
+          ninja -C "$RUNNER_TEMP/llvm-build" install
+          rm -rf "$RUNNER_TEMP/llvm-build" "$RUNNER_TEMP/llvm-project"
+
+      - name: Save the LLVM install
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/llvm-assertions
+          key: llvm-assertions-${{ runner.os }}-26.04-${{ env.LLVM_KEY }}
+
+      # The LLVM built here comes first on PATH, then apt's, for clang.
+      - name: Use the LLVM with assertions
+        run: |
+          [[ $("$LLVM_PREFIX/bin/llvm-config" --assertion-mode) == ON ]]
+          echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
+          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$LLVM_PREFIX/lib:/usr/lib/llvm-${LLVM_VER}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.14"
+
+      # Tiers 0 and 1 need only lit, and lit needs psutil for --timeout: both at the versions the other jobs install from
+      # tests/linalg/requirements.txt.
+      - name: Install lit and psutil
+        run: python -m pip install "$(grep -E '^lit==' tests/linalg/requirements.txt)" "$(grep -E '^psutil==' tests/linalg/requirements.txt)"
+
+      - name: Verify toolchain
+        run: |
+          command -v mlir-translate FileCheck clang
+          mlir-translate --version
+          clang --version
+          lit --version
+          mpirun --version
+
+      - name: Build dhir-opt and the runtimes
+        run: |
+          cmake -G Ninja -B "$DHIR_BUILD_DIR" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR="$LLVM_PREFIX/lib/cmake/llvm" \
+            -DMLIR_DIR="$LLVM_PREFIX/lib/cmake/mlir"
+          ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu
+
+      - name: lit tiers 0,1
+        run: lit -sv tests -Dtiers=0,1 --timeout=300
+
+      - name: Upload lit output on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: lit-output-mlir-assertions
+          path: ${{ runner.temp }}/lit-output
+          if-no-files-found: ignore
