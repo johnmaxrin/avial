@@ -1,4 +1,4 @@
-{% macro logo() %}<img class="logo" src="favicon.png?v=2" alt="" width="28" height="28" aria-hidden="true">{% endmacro logo %}
+{% macro logo() %}<img class="logo" src="favicon.png?v=3" alt="" width="28" height="28" aria-hidden="true">{% endmacro logo %}
 {% macro code(file, label, language) %}
 {% set source = load_data(path=file, format="plain") %}
 <div class="code-box">
@@ -15,9 +15,9 @@
   <title>DHIR | Distributed heterogeneous computing with MLIR</title>
   <link rel="preload" href="fonts/poppins-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/poppins-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="icon" href="favicon.ico?v=2" sizes="any">
-  <link rel="icon" href="favicon.png?v=2" type="image/png" sizes="64x64">
-  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="favicon.ico?v=3" sizes="any">
+  <link rel="icon" href="favicon.png?v=3" type="image/png" sizes="64x64">
+  <link rel="stylesheet" href="style.css?v=3">
   <script defer src="site.js"></script>
 </head>
 <body>
@@ -52,8 +52,8 @@
         <div class="mpi-bar">MPI <span>distributed coordination</span></div>
         <div class="branch" aria-hidden="true"></div>
         <div class="pipeline-output">
-          <div class="target cpu"><span class="chip-icon" aria-hidden="true">▦</span><strong>CPU</strong><code>OpenMP</code></div>
-          <div class="target cpu"><span class="chip-icon" aria-hidden="true">▦</span><strong>CPU</strong><code>OpenMP</code></div>
+          <div class="target cpu cpu1"><span class="chip-icon" aria-hidden="true">▦</span><strong>CPU</strong><code>OpenMP</code></div>
+          <div class="target cpu cpu2"><span class="chip-icon" aria-hidden="true">▦</span><strong>CPU</strong><code>OpenMP</code></div>
           <div class="target gpu"><span class="chip-icon" aria-hidden="true">▦</span><strong>GPU</strong><code>CUDA</code></div>
         </div>
         <div class="pipeline-caption"><span></span> A single executable, specialized for the configured system</div>
@@ -70,8 +70,8 @@
         <div class="step-body">
           <div class="cluster-diagram" aria-label="One x86-64 GPU node and two x86-64 CPU nodes connected by MPI">
             <div class="cluster-node gpu-node"><div class="cluster-label"><strong>node0</strong><span>GPU node</span></div><div class="device gpu-device">GPU <code>sm_61</code></div><div class="device">CPU <code>x86_64</code></div></div>
-            <div class="cluster-node"><div class="cluster-label"><strong>node1</strong><span>CPU node</span></div><div class="device">CPU <code>x86_64</code></div></div>
-            <div class="cluster-node"><div class="cluster-label"><strong>node2</strong><span>CPU node</span></div><div class="device">CPU <code>x86_64</code></div></div>
+            <div class="cluster-node cpu1-node"><div class="cluster-label"><strong>node1</strong><span>CPU node</span></div><div class="device">CPU <code>x86_64</code></div></div>
+            <div class="cluster-node cpu2-node"><div class="cluster-label"><strong>node2</strong><span>CPU node</span></div><div class="device">CPU <code>x86_64</code></div></div>
           </div>
           <div class="network-line"><span>MPI network</span></div>
           {{ self::code(file="data/cluster.json", label="system_config_3_hetero.json", language="json") }}
