@@ -1,0 +1,13 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: runtime (node-to-node communication)
+# The runtime functions that pass on what the tasks of a level wrote
+# (libs/regionExchange.cc), on 3 ranks that run nodes 0-2 in another order:
+# parts of different sizes, one of them empty, of elements of 1 to 16 bytes.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %mpicc %S/region_exchange.c %dhir_build/libdhir_runtime.a -lhwloc -lstdc++ -o %t/exchange
+# RUN: %mpirun -np 3 %t/exchange | FileCheck %s
+# CHECK: 0 wrong bytes
+# RUN: not %mpirun -np 1 %t/exchange strided 2>&1 | FileCheck %s --check-prefix=STRIDED
+# STRIDED: error: a task output's region is not contiguous in memory, as MPI needs
+# RUN: not %mpirun -np 1 %t/exchange huge 2>&1 | FileCheck %s --check-prefix=HUGE
+# HUGE: error: a task output's region has 4294967296 elements, more than an MPI count (int) holds

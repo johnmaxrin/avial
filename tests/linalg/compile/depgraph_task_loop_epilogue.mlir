@@ -12,8 +12,7 @@
 // then the task loop, then the function ends.
 // FILL-LABEL: func.func @fill_after_task(
 // FILL:         scf.for
-// FILL:           mpi.barrier
-// FILL:           mpi.recv
+// FILL:           call @dhir_comm_gather(
 // FILL:           memref.store %cst, %arg2
 // FILL-NEXT:    }
 // FILL-NEXT:    }
@@ -26,8 +25,8 @@
 // CHECK-LABEL: func.func @alloc_in_loop(
 // CHECK:         scf.for
 // CHECK-NEXT:      %[[T:.*]] = memref.alloc()
-// CHECK:           mpi.barrier
-// CHECK:           mpi.barrier
+// CHECK:           call @dhir_comm_gather(
+// CHECK:           call @dhir_comm_gather(
 // CHECK:           memref.dealloc %[[T]]
 // CHECK-NEXT:    }
 // CHECK-NEXT:    mpi.barrier

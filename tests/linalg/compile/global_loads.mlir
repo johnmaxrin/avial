@@ -19,10 +19,9 @@ memref.global "private" @other : memref<8xf32> = dense<0.0>
 // TASKS-COUNT-2: needBroadcast = false
 // CHECK-LABEL: func.func @same(
 // CHECK:         arith.addf
-// CHECK:         mpi.barrier
 // CHECK-NOT:     memref.load {{.*}} : memref<8xf32>
-// CHECK:         mpi.send({{.*}} : memref<{{[48]}}xf32
-// CHECK:         mpi.recv({{.*}} : memref<8xf32
+// CHECK:         memref.extract_aligned_pointer_as_index %{{.*}} : memref<8xf32
+// CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.load {{.*}} : memref<8xf32>
 // CHECK:         mpi.barrier
 // CHECK:         return
@@ -47,7 +46,7 @@ func.func @same(%x: memref<8xf32>, %out: memref<8xf32>) {
 // TASKS-NOT:     needBroadcast = true
 // CHECK-LABEL: func.func @different(
 // CHECK:         arith.addf
-// CHECK-NOT:     mpi.
+// CHECK-NOT:     {{mpi\.|call}}
 // CHECK:         memref.load {{.*}} : memref<8xf32>
 // CHECK:         mpi.barrier
 func.func @different(%x: memref<8xf32>, %out: memref<8xf32>) {

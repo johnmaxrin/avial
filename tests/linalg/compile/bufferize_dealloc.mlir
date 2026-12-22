@@ -21,15 +21,17 @@
 // MPI-COUNT-2: memref.alloca() : memref<4xi32>
 // MPI-NOT:     memref.alloc() : memref<4xi32>
 // MPI:         %[[MM2:[a-z_0-9]+]] = memref.alloc() {{.*}}: memref<16x16xf32>
+// MPI-NOT:     {{memref.alloc\(|memref.dealloc}}
+// MPI:         call @dhir_comm_gather(
+// MPI-NOT:     memref.dealloc
 // MPI:         %[[RELU2:[a-z_0-9]+]] = memref.alloc() {{.*}}: memref<16x16xf32>
 // MPI-NOT:     memref.dealloc
-// MPI:         mpi.recv
-// MPI:         memref.copy %[[RELU2]], %arg2
-// MPI-NOT:     mpi.recv
-// MPI-NOT:     mpi.send
-// MPI-DAG:     memref.dealloc %[[MM2]]
-// MPI-DAG:     memref.dealloc %[[RELU2]]
-// MPI-NOT:     memref.dealloc
+// MPI:         call @dhir_comm_allgather(
+// MPI-NEXT:    memref.dealloc %[[MM2]]
+// MPI-NEXT:    memref.copy %[[RELU2]], %arg2
+// MPI-NEXT:    memref.dealloc %[[RELU2]]
+// MPI-NOT:     {{memref.dealloc|call|mpi\.(send|recv)}}
+// MPI:         mpi.barrier
 
 // LLVM-LABEL:  llvm.func @mm_relu(
 // LLVM-COUNT-2: llvm.call @malloc

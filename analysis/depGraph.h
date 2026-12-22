@@ -48,7 +48,6 @@ struct TaskOpInfo {
   bool touchesUnknownMemory = false; // Conflicts with every other task
 
   bool isGPU() const { return target == TargetType::GPU; }
-  bool isCPU() const { return target == TargetType::CPU; }
 };
 
 inline bool isDefinedInside(mlir::Operation *op, mlir::Value val) {

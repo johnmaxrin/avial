@@ -8,11 +8,10 @@
 #node1 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node1", "gpu_count" = 0 : i32>
 
 // CHECK-LABEL: func.func @no_attr(
-// CHECK:         mpi.barrier
-// Node 1's rows are gathered on rank 0, and not broadcast.
-// CHECK:         mpi.recv
-// CHECK:         mpi.send
-// CHECK-NOT:     scf.for
+// The rows are gathered on rank 0, and not broadcast.
+// CHECK-NOT:     call @dhir_comm
+// CHECK:         call @dhir_comm_gather(
+// CHECK-NOT:     {{mpi\.(send|recv)|call}}
 // CHECK:         mpi.barrier
 // CHECK-NEXT:    return
 module attributes {dhir.target_devices = [#node0, #node1]} {

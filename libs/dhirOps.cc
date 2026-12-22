@@ -115,16 +115,22 @@ LogicalResult mlir::dhir::TaskOp::verify() {
                << operand.getType();
   }
 
-  ArrayRef<int64_t> dead;
-  if (Attribute attr = getDeadOutputsAttr())
-    dead = cast<DenseI64ArrayAttr>(attr).asArrayRef();
-  for (auto [i, index] : llvm::enumerate(dead)) {
-    if (index < 0 || index >= static_cast<int64_t>(getOutputs().size()))
-      return emitOpError() << "'deadOutputs' entry " << index
-                           << " is not the index of one of its "
-                           << getOutputs().size() << " outputs";
-    if (llvm::is_contained(dead.take_front(i), index))
-      return emitOpError() << "'deadOutputs' has output " << index << " twice";
+  // Lists of outputs, each once, by index.
+  for (auto [name, attr] :
+       {std::pair<StringRef, Attribute>{"deadOutputs", getDeadOutputsAttr()},
+        {"overwrittenOutputs", getOverwrittenOutputsAttr()}}) {
+    if (!attr)
+      continue;
+    ArrayRef<int64_t> indices = cast<DenseI64ArrayAttr>(attr).asArrayRef();
+    for (auto [i, index] : llvm::enumerate(indices)) {
+      if (index < 0 || index >= static_cast<int64_t>(getOutputs().size()))
+        return emitOpError() << "'" << name << "' entry " << index
+                             << " is not the index of one of its "
+                             << getOutputs().size() << " outputs";
+      if (llvm::is_contained(indices.take_front(i), index))
+        return emitOpError()
+               << "'" << name << "' has output " << index << " twice";
+    }
   }
 
   // Read with getSignlessIntValue by the passes.

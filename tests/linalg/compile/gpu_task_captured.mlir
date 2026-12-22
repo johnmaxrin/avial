@@ -8,9 +8,8 @@
 // CHECK-LABEL: func.func @lookup(
 // CHECK:         %[[TABLE:.*]] = memref.get_global @table : memref<3x2xf32>
 // CHECK:         scf.if
-// CHECK:           memref.copy %[[TABLE]], %[[HOST:.*]] : memref<3x2xf32> to memref<3x2xf32>
-// CHECK-NEXT:      %[[DEV:.*]] = gpu.alloc () : memref<3x2xf32>
-// CHECK-NEXT:      gpu.memcpy %[[DEV]], %[[HOST]] : memref<3x2xf32>, memref<3x2xf32>
+// CHECK:           %[[DEV:.*]] = gpu.alloc () : memref<3x2xf32>
+// CHECK-NEXT:      gpu.memcpy %[[DEV]], %[[TABLE]] : memref<3x2xf32>, memref<3x2xf32>
 // CHECK:           gpu.launch_func {{.*}} args({{.*}}%[[DEV]] : memref<3x2xf32>
 // CHECK:           gpu.dealloc %[[DEV]] : memref<3x2xf32>
 
@@ -36,11 +35,10 @@ func.func @lookup(%idx: memref<4xi64>, %o: memref<4x2xf32>) {
 // CHECK-LABEL: func.func @side_write(
 // CHECK-SAME:    %[[SIDE:[^:]*]]: memref<5xf32>
 // CHECK:         scf.if
-// CHECK:           memref.copy %[[SIDE]], %[[SHOST:.*]] : memref<5xf32> to memref<5xf32>
-// CHECK-NEXT:      %[[SDEV:.*]] = gpu.alloc () : memref<5xf32>
+// CHECK:           %[[SDEV:.*]] = gpu.alloc () : memref<5xf32>
+// CHECK-NEXT:      gpu.memcpy %[[SDEV]], %[[SIDE]] : memref<5xf32>, memref<5xf32>
 // CHECK:           gpu.launch_func {{.*}}%[[SDEV]] : memref<5xf32>
-// CHECK:           gpu.memcpy %[[SHOST]], %[[SDEV]] : memref<5xf32>, memref<5xf32>
-// CHECK-NEXT:      memref.copy %[[SHOST]], %[[SIDE]] : memref<5xf32> to memref<5xf32>
+// CHECK:           gpu.memcpy %[[SIDE]], %[[SDEV]] : memref<5xf32>, memref<5xf32>
 #id = affine_map<(d0) -> (d0)>
 func.func @side_write(%in: memref<4xf32>, %o: memref<4xf32>, %side: memref<5xf32>) {
   linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}

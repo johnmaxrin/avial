@@ -79,6 +79,9 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
       `outRanges` gives.
     - `deadOutputs`: the outputs that nothing reads after the task, each once,
       as indices into `outputs`. They are not communicated.
+    - `overwrittenOutputs`: the outputs of which the task writes every element
+      and reads none first, each once, as indices into `outputs`. On a GPU,
+      their contents are not copied to the device before the task.
     The discardable attribute `repId`, a signless integer, numbers the
     replication the task came from: tasks that share it run in parallel.
   }];
@@ -91,7 +94,8 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
                    OptionalAttr<VerifiedAttr<StrAttr>>:$name,
                    OptionalAttr<VerifiedAttr<BoolAttr>>:$needBroadcast,
                    OptionalAttr<VerifiedAttr<BoolAttr>>:$partitioned,
-                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$deadOutputs
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$deadOutputs,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$overwrittenOutputs
                    );
   let hasVerifier = 1;
 

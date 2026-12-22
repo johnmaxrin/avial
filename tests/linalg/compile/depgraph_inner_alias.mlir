@@ -9,11 +9,11 @@
 memref.global "private" @g : memref<16xf32> = dense<0.0>
 
 // CHECK-LABEL: func.func @through_select(
-// CHECK:         mpi.barrier
+// CHECK:         call @dhir_comm_gather(
 // CHECK:         scf.for
 // CHECK-NEXT:      arith.select
 // CHECK-NEXT:      memref.store %cst
-// CHECK:         mpi.barrier
+// CHECK:         call @dhir_comm_gather(
 func.func @through_select(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>, %y: memref<16xf32>,
                           %c: i1) {
   %c0 = arith.constant 0 : index
@@ -30,11 +30,11 @@ func.func @through_select(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16x
 }
 
 // CHECK-LABEL: func.func @through_if(
-// CHECK:         mpi.barrier
+// CHECK:         call @dhir_comm_gather(
 // CHECK:         scf.for
 // CHECK-NEXT:      scf.if
 // CHECK:           memref.store %cst
-// CHECK:         mpi.barrier
+// CHECK:         call @dhir_comm_gather(
 func.func @through_if(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>, %y: memref<16xf32>, %c: i1) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
@@ -55,11 +55,11 @@ func.func @through_if(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>
 
 // A global the loop takes itself is not the loop's own buffer.
 // CHECK-LABEL: func.func @through_global(
-// CHECK:         mpi.barrier
+// CHECK:         call @dhir_comm_gather(
 // CHECK:         scf.for
 // CHECK-NEXT:      memref.get_global @g
 // CHECK-NEXT:      memref.store %cst
-// CHECK:         mpi.barrier
+// CHECK:         call @dhir_comm_gather(
 func.func @through_global(%x: memref<16xf32>, %y: memref<16xf32>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
@@ -79,16 +79,17 @@ func.func @through_global(%x: memref<16xf32>, %y: memref<16xf32>) {
 // from outside (only %box), so it may be any buffer. The loop must come after rank 0 has gathered the second op's
 // rows of %a, or they overwrite its stores.
 // CHECK-LABEL: func.func @through_box(
-// CHECK:         mpi.barrier
-// CHECK-COUNT-3: mpi.recv
-// CHECK:         mpi.barrier
-// CHECK-COUNT-3: mpi.recv
+// CHECK:         call @dhir_comm_gather(
+// CHECK-NOT:     scf.for %{{.*}} to %c16
+// CHECK:         call @dhir_comm_gather(
 // CHECK:         scf.for
 // CHECK-NEXT:      memref.load %{{.*}}[%c0] : memref<1xmemref<16xf32>>
 // CHECK-NEXT:      memref.store %cst
 // CHECK-NEXT:    }
-// CHECK-NEXT:    mpi.barrier
-// CHECK-NOT:     mpi.recv
+// CHECK-NOT:     call
+// CHECK:         scf.if
+// CHECK:         call @dhir_comm_gather(
+// CHECK-NOT:     call
 // CHECK:         mpi.barrier
 func.func @through_box(%x: memref<16xf32>, %t: memref<16xf32>, %a: memref<16xf32>, %y: memref<16xf32>,
                        %box: memref<1xmemref<16xf32>>) {

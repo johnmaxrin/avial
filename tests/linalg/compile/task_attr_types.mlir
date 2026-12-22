@@ -1,7 +1,7 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: negative-check
-// The optional attributes of dhir.task have types, and deadOutputs holds
-// distinct indices of outputs. Before, dhir-to-mpi took a value of another type
+// The optional attributes of dhir.task have types, and deadOutputs and
+// overwrittenOutputs hold distinct indices of outputs. Before, dhir-to-mpi took a value of another type
 // as absent, so that `needBroadcast = "true"` (a string) meant no broadcast and
 // wrong results on the other nodes, and ignored an index past the outputs.
 // RUN: split-file %s %t
@@ -117,5 +117,38 @@ func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
   %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
     "dhir.yield"() : () -> ()
   }) {deadOutputs = array<i64: 0, 0>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  return
+}
+
+// -----
+
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
+func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
+  // expected-error @below {{'dhir.task' op attribute 'overwrittenOutputs' failed to satisfy constraint: i64 dense array attribute}}
+  %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    "dhir.yield"() : () -> ()
+  }) {overwrittenOutputs = [0]} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  return
+}
+
+// -----
+
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
+func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
+  // expected-error @below {{'dhir.task' op 'overwrittenOutputs' entry 1 is not the index of one of its 1 outputs}}
+  %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    "dhir.yield"() : () -> ()
+  }) {overwrittenOutputs = array<i64: 0, 1>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  return
+}
+
+// -----
+
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
+func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
+  // expected-error @below {{'dhir.task' op 'overwrittenOutputs' has output 0 twice}}
+  %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    "dhir.yield"() : () -> ()
+  }) {overwrittenOutputs = array<i64: 0, 0>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
   return
 }

@@ -5,8 +5,11 @@
 // - point to point: count x type size (MPI_Recv: the count received, which
 //   can be less than the count requested);
 // - collectives: the bytes of this rank's send buffer (none for MPI_IN_PLACE)
-//   and of its receive buffer (MPI_Gather: at the root only; MPI_Bcast: sent at
-//   the root, received elsewhere).
+//   and of its receive buffer (MPI_Gather and MPI_Gatherv: at the root only;
+//   MPI_Bcast: sent at the root, received elsewhere);
+// - MPI_Allgatherv and MPI_Gatherv with MPI_IN_PLACE, which name no send
+//   buffer: the rank's own block, already in the receive buffer, counts as sent
+//   by MPI_Allgatherv and as received by neither.
 // MPI calls are made outside OpenMP regions, so the counters are not shared
 // between threads.
 #include "dhirProfile.h"
@@ -24,8 +27,10 @@ enum {
   P_BARRIER,
   P_ALLREDUCE,
   P_ALLGATHER,
+  P_ALLGATHERV,
   P_REDUCE_SCATTER_BLOCK,
   P_GATHER,
+  P_GATHERV,
   P_BCAST,
   P_COMM_RANK,
   P_COMM_SIZE,
@@ -36,12 +41,22 @@ enum {
   P_COUNT
 };
 
-static const char *const kNames[P_COUNT] = {
-    "MPI_Send",      "MPI_Recv",       "MPI_Barrier",
-    "MPI_Allreduce", "MPI_Allgather",  "MPI_Reduce_scatter_block",
-    "MPI_Gather",    "MPI_Bcast",      "MPI_Comm_rank",
-    "MPI_Comm_size", "MPI_Comm_split", "MPI_Init",
-    "MPI_Finalize",  "MPI_Abort"};
+static const char *const kNames[P_COUNT] = {"MPI_Send",
+                                            "MPI_Recv",
+                                            "MPI_Barrier",
+                                            "MPI_Allreduce",
+                                            "MPI_Allgather",
+                                            "MPI_Allgatherv",
+                                            "MPI_Reduce_scatter_block",
+                                            "MPI_Gather",
+                                            "MPI_Gatherv",
+                                            "MPI_Bcast",
+                                            "MPI_Comm_rank",
+                                            "MPI_Comm_size",
+                                            "MPI_Comm_split",
+                                            "MPI_Init",
+                                            "MPI_Finalize",
+                                            "MPI_Abort"};
 
 // Doubles throughout, so one MPI_DOUBLE gather carries a rank's counters
 // (exact up to 2^53 calls or bytes).
@@ -203,6 +218,31 @@ int MPI_Allgather(const void *sendbuf, int sendcount, MPI_Datatype sendtype,
   return rc;
 }
 
+// The bytes a v-collective receives into a buffer of one block per rank: all of
+// them, but for the caller's own if it is there already.
+static double blockBytes(const void *sendbuf, const int counts[],
+                         MPI_Datatype type, MPI_Comm comm) {
+  double n = 0;
+  int size = commSize(comm);
+  for (int r = 0; r < size; r++)
+    n += bytes(counts[r], type);
+  return sendbuf == MPI_IN_PLACE ? n - bytes(counts[commRank(comm)], type) : n;
+}
+
+int MPI_Allgatherv(const void *sendbuf, int sendcount, MPI_Datatype sendtype,
+                   void *recvbuf, const int recvcounts[], const int displs[],
+                   MPI_Datatype recvtype, MPI_Comm comm) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Allgatherv(sendbuf, sendcount, sendtype, recvbuf, recvcounts,
+                           displs, recvtype, comm);
+  double sent = sendbuf == MPI_IN_PLACE
+                    ? bytes(recvcounts[commRank(comm)], recvtype)
+                    : bytes(sendcount, sendtype);
+  record(P_ALLGATHERV, t, sent,
+         blockBytes(sendbuf, recvcounts, recvtype, comm));
+  return rc;
+}
+
 int MPI_Reduce_scatter_block(const void *sendbuf, void *recvbuf, int recvcount,
                              MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) {
   double t = PMPI_Wtime();
@@ -224,6 +264,21 @@ int MPI_Gather(const void *sendbuf, int sendcount, MPI_Datatype sendtype,
   double sent = sendbuf == MPI_IN_PLACE ? 0 : bytes(sendcount, sendtype);
   double recv = atRoot ? bytes(recvcount, recvtype) * commSize(comm) : 0;
   record(P_GATHER, t, sent, recv);
+  return rc;
+}
+
+int MPI_Gatherv(const void *sendbuf, int sendcount, MPI_Datatype sendtype,
+                void *recvbuf, const int recvcounts[], const int displs[],
+                MPI_Datatype recvtype, int root, MPI_Comm comm) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Gatherv(sendbuf, sendcount, sendtype, recvbuf, recvcounts,
+                        displs, recvtype, root, comm);
+  double sent = sendbuf == MPI_IN_PLACE ? 0 : bytes(sendcount, sendtype);
+  // The receive arguments mean something at the root only.
+  double recv = commRank(comm) == root
+                    ? blockBytes(sendbuf, recvcounts, recvtype, comm)
+                    : 0;
+  record(P_GATHERV, t, sent, recv);
   return rc;
 }
 
@@ -384,8 +439,9 @@ void dhir_prof_report(void) {
          size);
   if (anyGpu)
     printf("GPU memcpy: each copy timed until its stream is synchronized (the "
-           "profiler synchronizes after every copy); GPU sync: time waiting in "
-           "mgpuStreamSynchronize, mostly for kernels\n");
+           "profiler synchronizes after every copy), so a task's copy back "
+           "includes its kernel; GPU sync: time in the program's own "
+           "mgpuStreamSynchronize calls\n");
   else
     printf("GPU columns n/a: no GPU runtime linked\n");
   printf("| Rank | Node | Type | MPI Send (freq, ms) | MPI Recv (freq, ms) | "

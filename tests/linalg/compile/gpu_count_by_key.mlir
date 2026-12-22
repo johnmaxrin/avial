@@ -18,18 +18,17 @@
 // CHECK:           memref.store {{.*}}, %[[S0]]
 // CHECK-NOT:       gpu.
 // CHECK:         }
-// The GPU node's task writes them through host and device buffers.
+// The GPU node's task writes them through a device buffer.
 // CHECK:         scf.if
-// CHECK-NEXT:      %[[HOST:.*]] = memref.alloc() : memref<2xf32>
-// CHECK-NEXT:      memref.copy %[[S1]], %[[HOST]]
+// CHECK-NEXT:      memref.extract_aligned_pointer_as_index %[[S1]]
+// CHECK:           %[[HOST:.*]] = builtin.unrealized_conversion_cast {{.*}} to memref<2xf32>
 // CHECK-NEXT:      %[[DEV:.*]] = gpu.alloc () : memref<2xf32>
 // CHECK-NEXT:      gpu.memcpy %[[DEV]], %[[HOST]]
 // CHECK:           memref.store {{.*}}, %[[DEV]]
 // CHECK:           gpu.memcpy %[[HOST]], %[[DEV]]
-// CHECK-NEXT:      memref.copy %[[HOST]], %[[S1]]
 // CHECK-NEXT:      gpu.dealloc %[[DEV]]
-// CHECK-NEXT:      memref.dealloc %[[HOST]]
 // CHECK-NEXT:    }
+// CHECK:         call @dhir_comm_gather(
 // CHECK-NEXT:    mpi.barrier
 module attributes {dhir.target_devices = [#cpu_node, #gpu_node]} {
   func.func @two_nodes(%o: memref<4xf32>) {

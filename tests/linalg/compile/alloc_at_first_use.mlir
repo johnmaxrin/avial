@@ -1,0 +1,99 @@
+// REQUIRES: tier0
+// DHIR-CATEGORY: memory
+// dhir-to-mpi allocates each intermediate buffer just before the first level
+// that uses it, on every rank, and after freeing the buffers whose last use
+// came before. Before, it allocated all of them at the start of the function,
+// so they all existed at once.
+// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s
+
+// CHECK-LABEL: func.func @chain(
+// CHECK:         call @buildRankNodeMaps
+// CHECK-NOT:     scf.if
+// CHECK:         %[[T1:.*]] = memref.alloc() : memref<64x64xf32>
+// CHECK-NOT:     memref.alloc()
+// The first add, and its rows to node 0.
+// CHECK-COUNT-2: scf.if
+// CHECK:         call @dhir_comm_gather
+// CHECK-NOT:     scf.if
+// CHECK:         %[[T2:.*]] = memref.alloc() : memref<64x64xf32>
+// CHECK-COUNT-2: scf.if
+// CHECK:         call @dhir_comm_gather
+// CHECK:         memref.dealloc %[[T1]]
+// CHECK-COUNT-2: scf.if
+// CHECK:         memref.dealloc %[[T2]]
+func.func @chain(%a: memref<64x64xf32>, %out: memref<64x64xf32>) {
+  %t1 = memref.alloc() : memref<64x64xf32>
+  linalg.add ins(%a, %a : memref<64x64xf32>, memref<64x64xf32>) outs(%t1 : memref<64x64xf32>)
+  %t2 = memref.alloc() : memref<64x64xf32>
+  linalg.add ins(%t1, %t1 : memref<64x64xf32>, memref<64x64xf32>) outs(%t2 : memref<64x64xf32>)
+  memref.dealloc %t1 : memref<64x64xf32>
+  linalg.add ins(%t2, %t2 : memref<64x64xf32>, memref<64x64xf32>) outs(%out : memref<64x64xf32>)
+  memref.dealloc %t2 : memref<64x64xf32>
+  return
+}
+
+// %t1 is freed in the level that is the first to use %t3: first the free, then
+// the allocation. %t2's first use is a copy, which every rank runs, and %t3's
+// is through a view, which is made after it.
+// CHECK-LABEL: func.func @copy_and_view(
+// CHECK:         %[[T1:.*]] = memref.alloc() : memref<6x4xf32>
+// CHECK-NOT:     memref.alloc()
+// CHECK-COUNT-2: scf.if
+// CHECK:         %[[T2:.*]] = memref.alloc() : memref<6x4xf32>
+// CHECK-NEXT:    memref.copy %[[T1]], %[[T2]]
+// CHECK-NEXT:    memref.dealloc %[[T1]]
+// CHECK-NOT:     scf.if
+// CHECK:         %[[T3:.*]] = memref.alloc() : memref<8x4xf32>
+// CHECK-NEXT:    %[[ROWS:.*]] = memref.subview %[[T3]][2, 0] [6, 4]
+// CHECK:         scf.if
+// CHECK:         memref.dealloc %[[T2]]
+// CHECK:         memref.dealloc %[[T3]]
+func.func @copy_and_view(%a: memref<6x4xf32>, %out: memref<6x4xf32>) {
+  %t1 = memref.alloc() : memref<6x4xf32>
+  linalg.add ins(%a, %a : memref<6x4xf32>, memref<6x4xf32>) outs(%t1 : memref<6x4xf32>)
+  %t2 = memref.alloc() : memref<6x4xf32>
+  memref.copy %t1, %t2 : memref<6x4xf32> to memref<6x4xf32>
+  memref.dealloc %t1 : memref<6x4xf32>
+  %t3 = memref.alloc() : memref<8x4xf32>
+  %rows = memref.subview %t3[2, 0] [6, 4] [1, 1] : memref<8x4xf32> to memref<6x4xf32, strided<[4, 1], offset: 8>>
+  linalg.mul ins(%t2, %a : memref<6x4xf32>, memref<6x4xf32>) outs(%rows : memref<6x4xf32, strided<[4, 1], offset: 8>>)
+  linalg.sub ins(%rows, %t2 : memref<6x4xf32, strided<[4, 1], offset: 8>>, memref<6x4xf32>) outs(%out : memref<6x4xf32>)
+  memref.dealloc %t2 : memref<6x4xf32>
+  memref.dealloc %t3 : memref<8x4xf32>
+  return
+}
+
+// Stack buffers stay in the function's entry block.
+// CHECK-LABEL: func.func @stack(
+// CHECK:         memref.alloca() : memref<8xf32>
+// CHECK:         memref.alloca() : memref<8xf32>
+// CHECK:         scf.if
+// CHECK-NOT:     memref.alloca()
+// CHECK:         return
+func.func @stack(%a: memref<8xf32>, %out: memref<8xf32>) {
+  %t1 = memref.alloca() : memref<8xf32>
+  linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%t1 : memref<8xf32>)
+  %t2 = memref.alloca() : memref<8xf32>
+  linalg.add ins(%t1, %t1 : memref<8xf32>, memref<8xf32>) outs(%t2 : memref<8xf32>)
+  linalg.add ins(%t2, %t2 : memref<8xf32>, memref<8xf32>) outs(%out : memref<8xf32>)
+  return
+}
+
+// Tasks in a loop share one allocation, made before the loop.
+// CHECK-LABEL: func.func @loop(
+// CHECK:         %[[T:.*]] = memref.alloc() : memref<8xf32>
+// CHECK:         scf.for
+// CHECK-NOT:     memref.alloc()
+// CHECK:         memref.dealloc %[[T]]
+func.func @loop(%a: memref<8xf32>, %out: memref<8xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  %t = memref.alloc() : memref<8xf32>
+  scf.for %i = %c0 to %c3 step %c1 {
+    linalg.add ins(%a, %out : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+    linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%out : memref<8xf32>)
+  }
+  memref.dealloc %t : memref<8xf32>
+  return
+}

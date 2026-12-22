@@ -2,13 +2,17 @@
 // DHIR-CATEGORY: depgraph-regression
 // A stride-2 subview overlapping a contiguous one must force two levels.
 // RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --debug-depgraph -o /dev/null 2>&1 | FileCheck %s --check-prefix=LEVELS
 
 #map = affine_map<(d0, d1) -> (d0, d1)>
+
+// LEVELS: Dependency (memory): Task 0 {{.*}} -> Task 1 
+// LEVELS: Level 0: 1 tasks
+// LEVELS: Level 1: 1 tasks
 
 // CHECK-LABEL: func.func @stride_conflict
 // CHECK: scf.if
 // CHECK: memref.store {{.*}} : memref<1x4xf32>
-// CHECK: mpi.barrier
 // CHECK: scf.if
 // CHECK: memref.store {{.*}} : memref<1x3xf32, strided<[8, 1], offset: 5>>
 // CHECK: mpi.barrier
