@@ -36,6 +36,10 @@ jobs:
           sudo apt-get install -y clang-format-${LLVM_VER}
           clang-format-${LLVM_VER} --version
 
+      # apt.llvm.org keeps only its latest build of LLVM 23, so say which one this run tests.
+      - name: Record the LLVM packages
+        run: bash tests/tools/record_llvm.sh "$LLVM_VER" | tee -a "$GITHUB_STEP_SUMMARY"
+
       # .clang-format-ignore (e.g. includes/json.hpp) is honoured automatically.
       - name: Check formatting
         run: |

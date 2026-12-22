@@ -72,6 +72,21 @@ class Splitting(unittest.TestCase):
     def test_first_type(self):
         self.assertEqual(emit_driver.first_type("tensor<2x3xf32> {foo = 1} loc(#l)"), "tensor<2x3xf32>")
         self.assertEqual(emit_driver.first_type("tensor<2xf32>"), "tensor<2xf32>")
+        self.assertEqual(emit_driver.first_type("tensor<2xf32>{"), "tensor<2xf32>")
+
+    def test_arrows_and_comparisons_are_not_brackets(self):
+        attr = "{m = affine_map<(d0) -> (d0)>, s = affine_set<(d0) : (d0 >= 0)>}"
+        self.assertEqual(emit_driver.split_top_level(f"({attr}, x) -> y"), (f"{attr}, x", " -> y"))
+        self.assertEqual(emit_driver.split_list(f"a {attr}, b"), [f"a {attr}", "b"])
+        self.assertEqual(emit_driver.first_type("tuple<() -> f32, i1> {x}"), "tuple<() -> f32, i1>")
+
+    def test_strings_are_skipped(self):
+        for string in ('"a) b"', '"a, b"', r'"a \") b"', '"<"', '"}>])"', r'"\\"'):
+            with self.subTest(string=string):
+                self.assertEqual(emit_driver.split_top_level(f"(a {{n = {string}}}, b) c"),
+                                 (f"a {{n = {string}}}, b", " c"))
+                self.assertEqual(emit_driver.split_list(f"a {string}, b"), [f"a {string}", "b"])
+                self.assertEqual(emit_driver.first_type(f"t<{string}> x"), f"t<{string}>")
 
 
 class ParseSignature(unittest.TestCase):
@@ -88,6 +103,15 @@ class ParseSignature(unittest.TestCase):
     def test_locations_and_result_attributes(self):
         self.assertEqual(signature("func.func @f(%a: tensor<2xf32> loc(#loc1)) -> (tensor<2xf32> {r.x}) {"),
                          (["2xf32"], ["2xf32"]))
+
+    def test_attributes_with_brackets_in_strings_and_arrows(self):
+        self.assertEqual(signature('func.func @f(%x: tensor<2xf32> {my.note = "a) b"}, %y: tensor<3xf32>) -> '
+                                   'tensor<4xf32> {'), (["2xf32", "3xf32"], ["4xf32"]))
+        self.assertEqual(signature('func.func @f(%x: tensor<2xf32> {my.note = "x)"}) -> '
+                                   '(tensor<2xf32> {r.note = "->, ("}, tensor<2xi64>) {'),
+                         (["2xf32"], ["2xf32", "2xi64"]))
+        self.assertEqual(signature("func.func @f(%x: tensor<2xf32> {x = affine_map<(d0) -> (d0)>}, "
+                                   "%y: tensor<3xf32>) -> tensor<4xf32> {"), (["2xf32", "3xf32"], ["4xf32"]))
 
     def test_no_inputs_or_no_results(self):
         self.assertEqual(signature("func.func @f() -> tensor<2xf32> {"), ([], ["2xf32"]))
@@ -144,6 +168,41 @@ class ReadSignature(unittest.TestCase):
         one.write_text("func.func private @h(%x: tensor<4xf64>) -> tensor<4xf64>\n"
                        "func.func @only(%x: tensor<4xf64>) -> tensor<4xf64> {\n}\n")
         self.assertEqual(emit_driver.read_signature(one, None)[0], "only")
+
+    def read(self, text, function=None):
+        path = self.dir / "text.mlir"
+        path.write_text(text)
+        name, inputs, results = emit_driver.read_signature(path, function)
+        return name, texts(inputs), texts(results)
+
+    def test_signature_over_several_lines(self):
+        expected = ("f", ["2xf32", "3xf32"], ["4xf32", "5xi64"])
+        for text in ("func.func @f(%x: tensor<2xf32>,\n %y: tensor<3xf32>) -> (tensor<4xf32>, tensor<5xi64>) {\n}\n",
+                     "func.func @f(%x: tensor<2xf32>, %y: tensor<3xf32>)\n -> (tensor<4xf32>, tensor<5xi64>) {\n}\n",
+                     "func.func @f(%x: tensor<2xf32>, %y: tensor<3xf32>) ->\n (tensor<4xf32>,\n tensor<5xi64>)\n{\n}\n",
+                     "func.func public\n@f\n(\n%x: tensor<2xf32>, %y: tensor<3xf32>\n) -> (tensor<4xf32>, tensor<5xi64>)"
+                     "\nattributes {a} {\n}\n",
+                     "func.func @f(%x: tensor<2xf32>,  // the first, a \"(\"\n  // and\n  %y: tensor<3xf32> {n = \"//\"})"
+                     " -> (tensor<4xf32>, tensor<5xi64>) {\n}\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.read(text), expected)
+
+    def test_functions_after_one_over_several_lines(self):
+        text = ("func.func @f(%x: tensor<2xf32>)\n    -> tensor<2xf32> {\n  return %x : tensor<2xf32>\n}\n"
+                "func.func private @h(%x: tensor<9xf32>)\n    -> tensor<9xf32>\n"
+                "func.func @g(%x: tensor<3xf32>) -> tensor<3xf32> {\n}\n")
+        self.assertEqual(self.read(text, "f"), ("f", ["2xf32"], ["2xf32"]))
+        self.assertEqual(self.read(text, "g"), ("g", ["3xf32"], ["3xf32"]))
+        with self.assertRaisesRegex(ValueError, "no @h found"):
+            self.read(text, "h")
+
+    def test_signature_cut_short(self):
+        with self.assertRaisesRegex(ValueError, "unbalanced function signature"):
+            self.read("func.func @f(%x: tensor<2xf32>,\n")
+
+    def test_a_function_named_in_a_string_is_not_one(self):
+        self.assertEqual(self.read('module attributes {n = "func.func @s("} {\n'
+                                   "func.func @f(%x: tensor<2xf32>) -> tensor<2xf32> {\n}\n}\n")[0], "f")
 
     def test_private_commented_and_missing_functions_are_not_found(self):
         for function in ("helper", "commented", "nope"):

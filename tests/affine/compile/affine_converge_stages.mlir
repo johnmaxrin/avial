@@ -1,9 +1,7 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: cli-dlti
 // The lower-converge stage, through the original interface and through
-// dhir-pipeline. Task operand lists come from pointer-keyed sets
-// (insoutAnalysis), so their order can vary between runs; the loops touch a
-// single memref, so there is only one order and the diffs are stable.
+// dhir-pipeline.
 
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate -o %t.kept.mlir
 // RUN: FileCheck %s --check-prefix=KEPT --input-file=%t.kept.mlir

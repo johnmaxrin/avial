@@ -23,7 +23,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "common"))
 import artifacts  # noqa: E402
 
-OUTPUT_TYPES = ("linalg-on-tensors", "tosa", "stablehlo")
+OUTPUT_TYPES = ("linalg-on-tensors",)  # DHIR takes linalg, not the TOSA or StableHLO torch-mlir can also write
 PACKAGES = ("torch", "torchvision", "torch-mlir")
 
 
@@ -33,7 +33,7 @@ def main():
     ap.add_argument("--model", required=True, help="a name from models.py")
     ap.add_argument("--out", required=True, type=pathlib.Path)
     ap.add_argument("--output-type", default="linalg-on-tensors", choices=OUTPUT_TYPES,
-                    help="torch-mlir backend (default: linalg-on-tensors)")
+                    help="torch-mlir backend: linalg-on-tensors, the only one DHIR can compile")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 

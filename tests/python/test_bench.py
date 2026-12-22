@@ -1,5 +1,7 @@
 """frontends/common/bench.py, without running a model: the driver output it reads, the tables and summary rows it
-writes, the mpirun binding, the environment block (git, CPUs), and the hand-off of times to bench_variance.py."""
+writes, the mpirun binding and OpenMP wait policy, the kernel flags, the environment block (git, CPUs, flags), and the
+hand-off of times to bench_variance.py."""
+import argparse
 import csv
 import io
 import os
@@ -193,6 +195,71 @@ class Binding(unittest.TestCase):
                                                                        True))
 
 
+class WaitPolicy(unittest.TestCase):
+    """wait_policy(ranks, threads, usable hardware threads, environment)."""
+
+    def test_active_when_every_thread_has_a_cpu(self):
+        for ranks, threads in ((1, 1), (1, 2), (2, 2), (4, 1), (1, 4)):
+            with self.subTest(ranks=ranks, threads=threads):
+                self.assertEqual(bench.wait_policy(ranks, threads, 4, {}), "active")
+
+    def test_passive_when_threads_share_cpus(self):
+        for ranks, threads in ((3, 2), (4, 2), (5, 1), (1, 5)):
+            with self.subTest(ranks=ranks, threads=threads):
+                self.assertEqual(bench.wait_policy(ranks, threads, 4, {}), "passive")
+
+    def test_the_environment_wins(self):
+        self.assertEqual(bench.wait_policy(1, 2, 4, {"OMP_WAIT_POLICY": "passive"}), "passive")
+        self.assertEqual(bench.wait_policy(4, 2, 4, {"OMP_WAIT_POLICY": "active"}), "active")
+        self.assertEqual(bench.wait_policy(1, 2, 4, {"OMP_WAIT_POLICY": ""}), "active")
+
+
+class KernelFlags(unittest.TestCase):
+    """What bench.py compiles the kernels with, and records."""
+
+    def flags(self, value, flag=None):
+        env = {k: v for k, v in os.environ.items() if k != "DHIR_KERNEL_OPT"}
+        with mock.patch.dict(os.environ, env if value is None else {**env, "DHIR_KERNEL_OPT": value}, clear=True):
+            return bench.kernel_flags(flag)
+
+    def test_default_comes_from_env_sh(self):
+        self.assertEqual(self.flags(None), "-O2")
+
+    def test_overrides(self):
+        self.assertEqual(self.flags("-O3 -march=native"), "-O3 -march=native")
+        self.assertEqual(self.flags(""), "")
+        self.assertEqual(self.flags("-O3", "-O0"), "-O0")
+        self.assertEqual(self.flags("-O3", ""), "")
+
+
+class Environment(unittest.TestCase):
+    """The summary's environment block."""
+
+    def block(self, kernel_opt="-O2", env=None):
+        args = argparse.Namespace(threads="1,2", bind="auto", warmup=2, iters=10)
+        return bench.environment(args, "abc1234", ("A CPU", 2, 4, {0, 1, 2, 3}), ("openmpi", "mpirun", "5.0"),
+                                 kernel_opt, env or {})
+
+    def test_kernel_flags(self):
+        self.assertIn("- kernel flags: -O2", self.block())
+        self.assertIn("- kernel flags: -O3 -march=native", self.block("-O3 -march=native"))
+        self.assertIn("- kernel flags: none (unoptimized)", self.block(""))
+
+    def test_wait_policy(self):
+        self.assertIn("- OpenMP wait policy: active where ranks x threads <= the 4 usable hardware threads, else "
+                      "passive; per run below", self.block())
+        forced = self.block(env={"OMP_WAIT_POLICY": "passive"})
+        self.assertIn("- OpenMP wait policy: from the environment; per run below", forced)
+        self.assertTrue(any("environment: OMP_WAIT_POLICY=passive, OMP_PROC_BIND=unset" in line for line in forced))
+
+    def test_git_cpu_and_mpi(self):
+        block = self.block()
+        self.assertIn("- git: abc1234", block)
+        self.assertIn("- MPI: openmpi, 5.0 (mpirun)", block)
+        self.assertTrue(any(line.startswith("- CPU: A CPU; 2 physical cores, 4 hardware threads usable (affinity: 0-3;")
+                            for line in block))
+
+
 class Formatting(unittest.TestCase):
     def test_fnum(self):
         self.assertEqual(bench.fnum(1.23456), "1.235")
@@ -203,11 +270,12 @@ class Formatting(unittest.TestCase):
                 self.assertEqual(bench.fnum(x), str(x))
 
     def test_summary_row(self):
-        row = bench.summary_row("mlp", "torch", 2, 1, "PASS", 6, 0.0004, 5, 0.12345, "1 core(s)/rank", "a note")
+        row = bench.summary_row("mlp", "torch", 2, 1, "PASS", 6, 0.0004, 5, 0.12345, "1 core(s)/rank", "a note",
+                                "active")
         self.assertEqual(row, {"model": "mlp", "frontend": "torch", "ranks": 2, "threads": 1, "status": "PASS",
                                "per_call_ms": "0.0004", "first_call_ms": "5.0", "per_call_raw": 0.0004,
-                               "speedup": "", "mpi_share": "0.123", "binding": "1 core(s)/rank", "batch": 6,
-                               "notes": "a note"})
+                               "speedup": "", "mpi_share": "0.123", "binding": "1 core(s)/rank",
+                               "wait_policy": "active", "batch": 6, "notes": "a note"})
         self.assertTrue(set(bench.SUMMARY_FIELDS) <= set(row))
         failed = bench.summary_row("mlp", "torch", 2, 1, "COMPILE FAILED", notes="error: x")
         self.assertEqual((failed["per_call_ms"], failed["mpi_share"], failed["notes"]), ("", "", "error: x"))

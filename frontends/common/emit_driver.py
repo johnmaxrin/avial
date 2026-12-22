@@ -92,28 +92,37 @@ class TensorType:
             [str(s) for s in self.strides()]
 
 
-def split_top_level(text, open_ch="(", close_ch=")"):
-    """Returns (inside, rest) for text starting at open_ch, matching nesting."""
+# What the structure of a signature is made of. A string literal, "->" and the comparisons of an affine set match as a
+# whole, so that a bracket in a string or the '>' of an arrow does not count as a bracket.
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|->|[<>]=|[()<>\[\]{},]|\s')
+OPENING, CLOSING = frozenset("(<[{"), frozenset(")>]}")
+
+
+def tokens(text):
+    """Yields (token, its position, its nesting depth); a bracket and its partner have the same depth."""
     depth = 0
-    for i, ch in enumerate(text):
-        if ch in "(<[{":
-            depth += 1
-        elif ch in ")>]}":
+    for m in TOKEN.finditer(text):
+        token = m.group()
+        if token in CLOSING:
             depth -= 1
-            if depth == 0:
-                return text[1:i], text[i + 1:]
+        yield token, m.start(), depth
+        if token in OPENING:
+            depth += 1
+
+
+def split_top_level(text):
+    """Returns (inside, rest) for text starting at an opening bracket, matching nesting."""
+    for token, i, depth in tokens(text):
+        if token in CLOSING and depth == 0:
+            return text[1:i], text[i + 1:]
     raise ValueError("unbalanced function signature")
 
 
 def split_list(text):
     """Splits text at its top-level commas and returns the stripped, non-empty parts."""
-    parts, depth, start = [], 0, 0
-    for i, ch in enumerate(text):
-        if ch in "(<[{":
-            depth += 1
-        elif ch in ")>]}":
-            depth -= 1
-        elif ch == "," and depth == 0:
+    parts, start = [], 0
+    for token, i, depth in tokens(text):
+        if token == "," and depth == 0:
             parts.append(text[start:i])
             start = i + 1
     parts.append(text[start:])
@@ -121,15 +130,10 @@ def split_list(text):
 
 
 def first_type(text):
-    """The type at the start of text, up to its first top-level space (before any
-    attribute dictionary or location)."""
-    depth = 0
-    for i, ch in enumerate(text):
-        if ch in "(<[{":
-            depth += 1
-        elif ch in ")>]}":
-            depth -= 1
-        elif ch.isspace() and depth == 0:
+    """The type at the start of text, up to its first top-level space or '{' (before any
+    attribute dictionary or location, or the function's body)."""
+    for token, i, depth in tokens(text):
+        if depth == 0 and (token.isspace() or token == "{"):
             return text[:i]
     return text
 
@@ -146,9 +150,9 @@ def tensor_types(items):
     return types
 
 
-def parse_signature(line, start):
-    """Returns (input types, result types) of the signature at line[start:]."""
-    args, rest = split_top_level(line[start:])
+def parse_signature(text, start):
+    """Returns (input types, result types) of the signature at text[start:]."""
+    args, rest = split_top_level(text[start:])
     results = ""
     rest = rest.lstrip()
     if rest.startswith("->"):
@@ -160,18 +164,43 @@ def parse_signature(line, start):
     return tensor_types(args), tensor_types(results)
 
 
+# A string literal, or a public function up to its argument list, or up to the end of a line that breaks off before it.
+FUNCTION = re.compile(r'"(?:[^"\\]|\\.)*"|func\.func(?:\s+public)?(?:\s+@("(?:[^"\\]|\\.)*"|[\w$.]+))?\s*(\(|$)')
+
+
+def find_function(text):
+    """The match of the first public function in text, outside string literals, or None."""
+    return next((m for m in FUNCTION.finditer(text) if not m.group().startswith('"')), None)
+
+
+def strip_comment(line):
+    """line without its newline and its // comment, if it has one outside a string literal."""
+    for m in re.finditer(r'"(?:[^"\\]|\\.)*"|//', line):
+        if m.group() == "//":
+            return line[:m.start()]
+    return line.rstrip("\n")
+
+
 def read_signature(path, function):
     """Returns (name, input types, result types) of the entry function."""
-    pattern = re.compile(r'func\.func\s+(?:public\s+)?@("(?:[^"\\]|\\.)*"|[\w$.]+)\(')
-    public = {}  # name -> (line, offset of its argument list)
+    public = {}  # name -> (text of its signature, offset of its argument list)
     with open(path) as f:
         for line in f:
-            if "func.func" not in line or line.lstrip().startswith("//") or \
-                    "private" in line.split("@")[0]:
+            if "func.func" not in line:
                 continue
-            m = pattern.search(line)
-            if m:
-                public[m.group(1).strip('"')] = (line, m.end() - 1)
+            text = strip_comment(line)
+            m = find_function(text)
+            # A signature may span lines: read on up to the '{' of the function's attributes or body, which follows
+            # its results.
+            while m and not (m.group(2) and any(token == "{" and depth == 0
+                                                for token, _, depth in tokens(text[m.end() - 1:]))):
+                line = next(f, None)
+                if line is None:
+                    break
+                text += " " + strip_comment(line)
+                m = find_function(text)
+            if m and m.group(1) and m.group(2):
+                public[m.group(1).strip('"')] = (text, m.end() - 1)
     if function is None:
         if len(public) > 1:
             raise ValueError("several functions in the module; pass --function")

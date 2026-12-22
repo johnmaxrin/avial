@@ -17,13 +17,15 @@
 # SUMMARY-DAG: git:
 # SUMMARY-DAG: CPU:
 # SUMMARY-DAG: MPI:
+# SUMMARY-DAG: kernel flags: -
+# SUMMARY-DAG: OpenMP wait policy:
 # SUMMARY-DAG: binding:
 # SUMMARY: ## mlp (torch)
-# SUMMARY: | ranks | threads | per call (ms, max over ranks) | first call (ms) | speedup vs 1x1 | MPI share | binding | notes |
+# SUMMARY: | ranks | threads | per call (ms, max over ranks) | first call (ms) | speedup vs 1x1 | MPI share | binding | wait policy | notes |
 # SUMMARY-NEXT: |---
 # SUMMARY-NEXT: | 2 | 1 |
 
-# CSV: model,frontend,ranks,threads,status,per_call_ms,first_call_ms,speedup,mpi_share,binding,batch,notes
+# CSV: model,frontend,ranks,threads,status,per_call_ms,first_call_ms,speedup,mpi_share,binding,wait_policy,batch,notes
 # CSV-NEXT: mlp,torch,2,1,PASS,
 
 # TABLE: | Rank | Node | Type | MPI Send (freq, ms) | MPI Recv (freq, ms) | MPI Barrier (freq, ms) | Other MPI (freq, ms) | MPI Total (ms) | Bytes sent/recv | GPU memcpy (freq, ms) | GPU sync (ms) | Wall (ms) | Per call (ms) |

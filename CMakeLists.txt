@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20.0)
-project(Demo)
+project(DHIR LANGUAGES C CXX)
 
 
 set(CMAKE_CXX_STANDARD 17)
@@ -41,11 +41,20 @@ add_definitions(${LLVM_DEFINITIONS})
 
 get_property(extension_libs GLOBAL PROPERTY MLIR_EXTENSION_LIBS)
 
-# add_compile_options(-fsanitize=address)
-# add_link_options(-fsanitize=address)
-
-# add_compile_options(-fsanitize=undefined)
-# add_link_options(-fsanitize=undefined)
+# Sanitizers for dhir-opt and the run-time libraries, e.g. -DDHIR_SANITIZERS="address;undefined". A report stops the
+# program, so a test fails on it. LLVM and MLIR are not instrumented, and memory they allocate from a pool that
+# instrumented code poisoned looks like an error: with address, set ASAN_OPTIONS=allow_user_poisoning=0.
+set(DHIR_SANITIZERS "" CACHE STRING "Sanitizers for dhir-opt and the run-time libraries (a list, as for -fsanitize=)")
+if(DHIR_SANITIZERS)
+  list(JOIN DHIR_SANITIZERS "," sanitizers)
+  set(sanitizer_flags -fsanitize=${sanitizers} -fno-sanitize-recover=all)
+  if("undefined" IN_LIST DHIR_SANITIZERS)
+    # The vptr check needs the type information of LLVM's classes, which an LLVM without RTTI does not have.
+    list(APPEND sanitizer_flags -fno-sanitize=vptr)
+  endif()
+  add_compile_options(${sanitizer_flags} -fno-omit-frame-pointer -g1)
+  add_link_options(${sanitizer_flags})
+endif()
 
 find_package(MPI REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -87,10 +96,6 @@ add_library(dhir_mock_gpu STATIC
 )
 
 add_subdirectory(dialect)
-
-set(NO_RTTI "-fno-rtti")
-add_definitions(${NO_RTTI})
-
 
 add_mlir_conversion_library(MPIToLLVMConversion
   conversions/MPIToLLVM.cc

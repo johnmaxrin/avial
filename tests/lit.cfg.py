@@ -94,9 +94,14 @@ if os.environ.get("CI"):
 for k, v in os.environ.items():
     if k in ("PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "VIRTUAL_ENV", "CC", "CXX",
              "MPIRUN", "MPICC", "MPICXX") or \
-       k.startswith(("DHIR_", "MLIR_", "OMPI_", "OMP_", "PMIX_", "PRTE_", "MPICH_", "HYDRA_", "I_MPI_", "UCX_")):
+       k.startswith(("DHIR_", "MLIR_", "OMPI_", "OMP_", "PMIX_", "PRTE_", "MPICH_", "HYDRA_", "I_MPI_", "UCX_",
+                    "ASAN_", "LSAN_", "UBSAN_")):
         config.environment[k] = v
 config.environment["DHIR_MPI_IMPL"] = mpi_impl or "openmpi"
+# An empty DHIR_KERNEL_OPT (a workflow input left blank) counts as unset, for every tier: env.sh's default then applies.
+# To test unoptimized kernels, set -O0.
+if not os.environ.get("DHIR_KERNEL_OPT", "").strip():
+    config.environment.pop("DHIR_KERNEL_OPT", None)
 
 # Optional CUDA toolkit: DHIR_CUDA_PATH (else the one ptxas on PATH belongs to). gpu-module-to-binary finds its tools
 # through CUDA_HOME. Features: `ptxas-sm_NN` for each architecture its ptxas assembles, `fatbinary` if it has
@@ -134,6 +139,14 @@ if cuda_path:
 
 cache = os.environ.get("DHIR_MODEL_CACHE", os.path.expanduser("~/.cache/dhir-models"))
 build_dir = os.environ.get("DHIR_BUILD_DIR", os.path.join(repo, "build"))
+# The sanitizers the build's libraries were compiled with (the CMake option DHIR_SANITIZERS): programs that link them
+# need the flag too (%mpicc and %cc have it, and env.sh adds it).
+sanitizer_flags = ""
+if os.path.isfile(os.path.join(build_dir, "CMakeCache.txt")):
+    with open(os.path.join(build_dir, "CMakeCache.txt")) as f:
+        m = re.search(r"^DHIR_SANITIZERS:[A-Z]*=(.+)$", f.read(), re.MULTILINE)
+    if m:
+        sanitizer_flags = " -fsanitize=" + m.group(1).replace(";", ",")
 dhir_opt = os.environ.get("DHIR_OPT", os.path.join(build_dir, "bin", "dhir-opt"))
 config_4_cpu = os.path.join(config.test_source_root, "configs", "system_config_4_cpu.json")
 config_4_costs = os.path.join(config.test_source_root, "configs", "system_config_4_cpu_with_costs.json")
@@ -224,8 +237,8 @@ config.substitutions += [
     ("%frontends", os.path.join(repo, "frontends")),
     ("%driver_utils_dir", tools),
     ("%test_tools", tools),
-    ("%mpicc", os.environ.get("MPICC", "mpicc")),
-    ("%cc", os.environ.get("CC", "cc")),
+    ("%mpicc", os.environ.get("MPICC", "mpicc") + sanitizer_flags),
+    ("%cc", os.environ.get("CC", "cc") + sanitizer_flags),
     # mpirun with the flags env.sh gives it (Open MPI: --oversubscribe), for tests that launch a program themselves.
     ("%mpirun", " ".join([mpirun, os.environ.get("DHIR_MPIRUN_FLAGS",
                                                  "--oversubscribe" if mpi_impl == "openmpi" else "")]).strip()),
@@ -241,7 +254,9 @@ config.substitutions += [
     ("%config_1_t4", config_1_t4),
     ("%gpu_arch", gpu_arch),
     ("%python", python_exe),
+    # lit itself, for tests of this file, which run it on a suite they set up.
+    ("%lit", f"{sys.executable} -c 'from lit.main import main; main()'"),
     # Tier 5 compiles its kernels with -O2 unless DHIR_KERNEL_OPT says otherwise.
-    ("%tier5_kernel_opt", os.environ.get("DHIR_KERNEL_OPT", "-O2")),
+    ("%tier5_kernel_opt", config.environment.get("DHIR_KERNEL_OPT", "-O2")),
     ("%mpi_impl", mpi_impl or "openmpi"),
 ]

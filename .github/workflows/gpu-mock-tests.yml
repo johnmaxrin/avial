@@ -114,6 +114,10 @@ jobs:
           echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=/usr/lib/llvm-${LLVM_VER}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
+      # apt.llvm.org keeps only its latest build of LLVM 23, so say which one this run tests.
+      - name: Record the LLVM packages
+        run: bash tests/tools/record_llvm.sh "$LLVM_VER" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Fetch CUDA ${{ matrix.toolchain.cuda }}'s ptxas, fatbinary and libdevice
         run: bash tests/tools/fetch_cuda_toolkit.sh "${{ matrix.toolchain.cuda }}" "$DHIR_CUDA_PATH"
 
