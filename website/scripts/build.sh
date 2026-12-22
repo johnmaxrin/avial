@@ -7,5 +7,5 @@ for file in index.html 404.html site.js style.css favicon.ico favicon.png robots
   cp "public/$file" "../$file"
 done
 mkdir -p ../fonts
-cp public/fonts/*.woff2 public/fonts/OFL.txt ../fonts/
+cp public/fonts/*.woff2 public/fonts/*.txt ../fonts/
 touch ../.nojekyll

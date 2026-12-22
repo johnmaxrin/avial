@@ -27,6 +27,21 @@
   font-display: swap;
 }
 
+@font-face {
+  font-family: "Source Code Pro";
+  src: url("fonts/source-code-pro-400.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Source Code Pro";
+  src: url("fonts/source-code-pro-700.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
 :root {
   color-scheme: light;
   --ink: #242A34;
@@ -57,6 +72,7 @@
   --blue-fill: #BCD3F6;
   --code: #202A38;
   --sans: "Poppins", system-ui, sans-serif;
+  --mono: "Source Code Pro", ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
 }
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; scroll-padding-top: 25px; }
@@ -65,7 +81,8 @@ a { color: var(--blue-dark); text-underline-offset: 3px; }
 a:hover { color: var(--coral-dark); }
 a:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid var(--blue); outline-offset: 4px; }
 button { font: inherit; }
-code { font-family: var(--sans); font-size: .9em; }
+pre, code, kbd, samp { font-family: var(--mono); }
+code { font-size: .9em; }
 p { color: var(--body); margin: 0 0 1rem; }
 h1,h2,h3 { line-height: 1.15; margin: 0; font-weight: 600; }
 h1,h2 { letter-spacing: -.04em; }
@@ -155,9 +172,10 @@ h3 { letter-spacing: -.025em; }
 .network-line::before,.network-line::after { content: ""; flex: 1; border-top: 1px dashed var(--wire); }
 .code-box { border: 1px solid #2D3B4D; background: var(--code); color: #EAF0F6; border-radius: 6px; overflow: hidden; min-width: 0; margin: 0 0 12px; }
 .code-bar { display: flex; align-items: center; justify-content: space-between; background: #2B3849; padding: 7px 12px; min-height: 41px; gap: 12px; color: #DAE3F0; font: 13px/1.3 var(--sans); }
+.code-bar > span { font-family: var(--mono); }
 .copy-btn { color: #EAF0F6; border: 1px solid #62758F; border-radius: 4px; background: transparent; font: 12px/1.4 var(--sans); cursor: pointer; padding: 4px 9px; flex-shrink: 0; }
 .copy-btn:hover { background: #3E5574; }
-.code-box pre { margin: 0; overflow-x: auto; padding: 16px; font: 14px/1.65 var(--sans); tab-size: 2; }
+.code-box pre { margin: 0; overflow-x: auto; padding: 16px; font: 14px/1.65 var(--mono); tab-size: 2; }
 .code-box pre code { font: inherit; }
 .equation { display: flex; align-items: center; justify-content: center; padding: 22px 10px 10px; gap: clamp(8px, 4vw, 30px); background: var(--soft); border: 1px solid var(--line); border-radius: 6px; }
 .matrix-wrap { display: grid; gap: 6px; justify-items: center; color: var(--body); font-size: 13px; }
@@ -193,7 +211,7 @@ h3 { letter-spacing: -.025em; }
 .run-context { margin: 18px 0 10px; font-size: 14px; }
 .expected { display: grid; gap: 6px; align-items: start; margin: 12px 0; padding: 14px 17px; background: var(--green-soft); border: 1px solid var(--green-border); border-radius: 6px; }
 .expected-label { font-size: 12px; font-weight: 600; color: var(--green-dark); }
-.expected code { font: 700 18px var(--sans); color: var(--green-dark); }
+.expected code { font: 700 18px var(--mono); color: var(--green-dark); }
 .expected span:last-child { font-size: 13px; color: var(--body); }
 details { border: 1px solid var(--line); padding: 12px; border-radius: 6px; margin-top: 15px; }
 summary { cursor: pointer; color: var(--blue-dark); font-weight: 600; font-size: 14px; }
