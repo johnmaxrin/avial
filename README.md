@@ -1,4 +1,6 @@
-# 🥗 DHIR : An MLIR Dialect for Distributed Heterogeneous Computing
+<p><img src="https://raw.githubusercontent.com/johnmaxrin/avial/gh-pages/favicon.png" width="64"/></p>
+<h1>DHIR : An MLIR Dialect for Distributed Heterogeneous Computing</h1>
+
 DHIR is a compiler infrastructure built using MLIR that enables efficient execution of programs across distributed and heterogeneous computing systems (CPU, GPU, cluster). DHIR introduces a novel task-centric intermediate representation (IR) where tasks are first-class citizens, capturing their parallelism, device targets, and interdependencies. 
 ## 🚧 Project Status  
 ![Current Focus](https://img.shields.io/badge/Current_Focus-Topology_Aware_Optimizations-blue) <br>
