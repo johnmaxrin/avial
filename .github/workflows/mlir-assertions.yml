@@ -1,7 +1,7 @@
-name: linalg-to-dhir tests (MLIR with assertions)
+name: all tests, MLIR with assertions
 
-# lit tiers 0 and 1 with an LLVM and MLIR built with assertions. apt.llvm.org's packages, which the other workflows
-# use, are built without them, so there a broken invariant (a cast of a null value, a pass that creates ops of a
+# lit tiers 0 and 1 of the whole test suite with an LLVM and MLIR built with assertions. apt.llvm.org's packages, which
+# the other workflows use, are built without them, so there a broken invariant (a cast of a null value, a pass that creates ops of a
 # dialect it did not declare) goes unnoticed or crashes later. With them, dhir-opt's own asserts are on too.
 #
 # Building LLVM takes hours on a hosted runner, so this runs twice a week and by hand, not on pull requests. The

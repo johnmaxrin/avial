@@ -1,0 +1,24 @@
+name: affine-to-dhir tests
+
+# The affine path (--affine-to-dhir, --lower-replicate, --lower-converge): FileCheck tests and kernels run under MPI.
+
+on:
+  # A pull request that changes only Markdown files runs no tests.
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: affine-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  affine:
+    uses: ./.github/workflows/lit-suite.yml
+    with:
+      tests: tests/affine
+      tiers: "0,1"

@@ -1,8 +1,8 @@
 # REQUIRES: tier0, filecheck
 # DHIR-CATEGORY: test harness (tests/tools/env.sh, tests/linalg/handwritten/lit.local.cfg)
 # DHIR_TASK_PARALLEL_MIN_WORK goes into the default DHIR_PIPELINE, but not into one the caller gives. Empty means unset.
-# The tests in linalg/handwritten, and only they, use 0 unless it is set: their nests are too small to get threads by
-# default. This file is also the bash script; it sets up a suite with a test inside and one outside such a directory.
+# The tests in linalg/handwritten and shared/runtime, and only they, use 0 unless it is set: their nests are too small to
+# get threads by default. This file is also the bash script; it sets up a suite with a test inside and one outside such a directory.
 # RUN: rm -rf %t && mkdir -p %t/tests/handwritten
 # RUN: bash %s %t %test_tools %lit | FileCheck %s
 # CHECK:      env.sh, unset: [--linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm]

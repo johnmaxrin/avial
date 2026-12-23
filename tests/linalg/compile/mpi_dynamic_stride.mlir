@@ -3,7 +3,7 @@
 // Dynamic strides can't be checked statically: dhir-to-mpi emits a check of the
 // buffer's strides that runs before the buffer is sent, or, for a send from one
 // node to another, leaves the check to the MPI lowering
-// (tests/linalg/compile/mpi_buffer_checks.mlir).
+// (tests/shared/compile/mpi_buffer_checks.mlir).
 // RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
 // RUN: %dhir_opt %s %config_4_cpu --mpi-impl=mpich --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm | FileCheck %s --check-prefix=LLVM
 

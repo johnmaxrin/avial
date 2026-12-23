@@ -5,6 +5,6 @@
 # NoDevFiles, indices past the host's GPUs and repeats used to be counted (or
 # skipped), so a rank that CUDA gives no GPU took a GPU node. matmul_odd is only
 # linked; the driver calls buildRankNodeMaps itself.
-# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/runtime_visible_devices_driver.c --np 2 --config %configs/system_config_2_cpu.json 2>&1 | FileCheck %s
+# RUN: %run_mpi %S/../../linalg/handwritten/matmul_odd.mlir --driver %S/runtime_visible_devices_driver.c --np 2 --config %configs/system_config_2_cpu.json 2>&1 | FileCheck %s
 # CHECK-NOT: no node of the cluster config matches
 # CHECK: PASS

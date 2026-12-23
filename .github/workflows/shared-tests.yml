@@ -1,0 +1,25 @@
+name: shared lowering and runtime tests
+
+# What the linalg and the affine path share: the dhir dialect, schedules, the MPI and GPU lowering, cluster configs, the
+# runtime and the profiler (tests/shared), and the tools the tests use (tests/harness).
+
+on:
+  # A pull request that changes only Markdown files runs no tests.
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shared-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shared:
+    uses: ./.github/workflows/lit-suite.yml
+    with:
+      tests: tests/shared tests/harness
+      tiers: "0,1"

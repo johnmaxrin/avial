@@ -1,6 +1,6 @@
-name: linalg-to-dhir tests (sanitizers)
+name: all tests with sanitizers
 
-# lit tiers 0 and 1 with dhir-opt and the run-time libraries built with AddressSanitizer and
+# lit tiers 0 and 1 of the whole test suite with dhir-opt and the run-time libraries built with AddressSanitizer and
 # UndefinedBehaviorSanitizer (the CMake option DHIR_SANITIZERS). A report stops the program, so the test fails.
 # LLVM and MLIR (apt.llvm.org's) and the kernels are not instrumented.
 
