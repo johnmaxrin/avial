@@ -4,6 +4,8 @@ enum { N = 16 };
 void loop_reader(MR1_T, MR1_T);
 void select_reader(MR1_T, MR1_T, MR1_T, MR1_T, bool);
 void with_call(MR1_T, MR1_T, MR1_T);
+void global_in_call(MR1_T, MR1_T);
+void pointer_reader(MR1_T, MR1_T, MR1_T);
 void rows_in_loop(MR2_T, MR2_T);
 void tick(void) {}
 
@@ -45,6 +47,20 @@ int main(int argc, char **argv) {
     printf(
         "rank %d: select_reader res = %g, with_call res = {%g, %g} (want 12)\n",
         rank, res1[0], res2[0], res2[1]);
+    fflush(stdout);
+    bad++;
+  }
+
+  // @global_in_call and @pointer_reader: every rank reads the element too.
+  float res3[1] = {-1}, res4[1] = {-1};
+  global_in_call(MR1(x, N), MR1(res3, 1));
+  for (int i = 0; i < N; i++)
+    a[i] = -1;
+  pointer_reader(MR1(x, N), MR1(a, N), MR1(res4, 1));
+  if (res3[0] != 12 || res4[0] != 12) {
+    printf("rank %d: global_in_call res = %g, pointer_reader res = %g "
+           "(want 12)\n",
+           rank, res3[0], res4[0]);
     fflush(stdout);
     bad++;
   }

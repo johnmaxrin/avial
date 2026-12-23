@@ -1,10 +1,11 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: broadcast-analysis (which readers make a partitioned output need a broadcast)
 // A partitioned output is broadcast when something reads more of it than each node computed. Readers hidden in the
-// body of an earlier op of the loop, behind an arith.select, in a loop with unknown effects, or in a dhir.task's body
-// count; each case has a twin whose reader does not touch the output, which must stay without broadcast.
-// tests/linalg/handwritten/bcast_missed_readers.mlir runs @loop_reader, @rows_in_loop, @select_reader and @with_call
-// end to end.
+// body of an earlier op of the loop, behind an arith.select, in a loop with unknown effects, in a dhir.task's body, in a
+// called function or behind a pointer count; each case has a twin whose reader does not touch the output, which must stay
+// without broadcast.
+// tests/linalg/handwritten/bcast_missed_readers.mlir runs @loop_reader, @rows_in_loop, @select_reader, @with_call,
+// @global_in_call and @pointer_reader end to end.
 // RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir | FileCheck %s
 
 #id = affine_map<(d0) -> (d0)>
@@ -146,11 +147,12 @@ func.func @with_call(%x: memref<16xf32>, %a: memref<16xf32>, %res: memref<2xf32>
   return
 }
 
-// The same loop, using only another buffer.
+// The same loop, using only another buffer. The function called cannot know of %a, which is allocated here.
 // CHECK-LABEL: func.func @call_other(
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK-COUNT-8: needBroadcast = false
 // CHECK-NOT:     needBroadcast = true
-func.func @call_other(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>, %res: memref<2xf32>) {
+func.func @call_other(%x: memref<16xf32>, %out: memref<16xf32>, %b: memref<16xf32>, %res: memref<2xf32>) {
+  %a = memref.alloc() : memref<16xf32>
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c2 = arith.constant 2 : index
@@ -161,6 +163,8 @@ func.func @call_other(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>
     %v = memref.load %b[%c5] : memref<16xf32>
     memref.store %v, %res[%t] : memref<2xf32>
   }
+  linalg.add ins(%a, %x : memref<16xf32>, memref<16xf32>) outs(%out : memref<16xf32>)
+  memref.dealloc %a : memref<16xf32>
   return
 }
 
@@ -192,5 +196,120 @@ func.func @task_other(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>
     memref.store %v, %res[%c0] : memref<1xf32>
     "dhir.yield"() : () -> ()
   }) : () -> !dhir.taskref
+  return
+}
+
+memref.global "private" @state : memref<16xf32> = uninitialized
+func.func private @peek(memref<1xf32>)
+func.func private @keep(memref<16xf32>)
+func.func private @next() -> f32
+
+// The function called may read the global, though the call does not name it.
+// CHECK-LABEL: func.func @global_in_call(
+// CHECK-COUNT-4: needBroadcast = true
+func.func @global_in_call(%x: memref<16xf32>, %res: memref<1xf32>) {
+  %g = memref.get_global @state : memref<16xf32>
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%g : memref<16xf32>)
+  func.call @peek(%res) : (memref<1xf32>) -> ()
+  return
+}
+
+// The caller may have made %a from memory that the function called knows.
+// CHECK-LABEL: func.func @argument_in_call(
+// CHECK-COUNT-4: needBroadcast = true
+func.func @argument_in_call(%x: memref<16xf32>, %a: memref<16xf32>, %res: memref<1xf32>) {
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
+  func.call @peek(%res) : (memref<1xf32>) -> ()
+  return
+}
+
+// @keep may have stored the address of %a (of a view of it) for @peek.
+// CHECK-LABEL: func.func @address_kept(
+// CHECK-COUNT-4: needBroadcast = true
+func.func @address_kept(%x: memref<16xf32>, %res: memref<1xf32>) {
+  %a = memref.alloc() : memref<16xf32>
+  %v = memref.subview %a[0] [16] [1] : memref<16xf32> to memref<16xf32, strided<[1]>>
+  %c = memref.cast %v : memref<16xf32, strided<[1]>> to memref<16xf32>
+  func.call @keep(%c) : (memref<16xf32>) -> ()
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
+  func.call @peek(%res) : (memref<1xf32>) -> ()
+  memref.dealloc %a : memref<16xf32>
+  return
+}
+
+// The body of the second op calls a function, which may read the global.
+// CHECK-LABEL: func.func @call_in_body(
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
+func.func @call_in_body(%x: memref<16xf32>, %out: memref<16xf32>) {
+  %g = memref.get_global @state : memref<16xf32>
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%g : memref<16xf32>)
+  linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+      ins(%x : memref<16xf32>) outs(%out : memref<16xf32>) {
+  ^bb0(%e: f32, %o: f32):
+    %n = func.call @next() : () -> f32
+    %s = arith.addf %e, %n : f32
+    linalg.yield %s : f32
+  }
+  return
+}
+
+// In a loop, the call before the op reads what the op wrote in the iteration before.
+// CHECK-LABEL: func.func @call_before_in_loop(
+// CHECK-COUNT-4: needBroadcast = true
+func.func @call_before_in_loop(%x: memref<16xf32>, %res: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  %g = memref.get_global @state : memref<16xf32>
+  scf.for %t = %c0 to %c3 step %c1 {
+    func.call @peek(%res) : (memref<1xf32>) -> ()
+    linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%g : memref<16xf32>)
+  }
+  return
+}
+
+// Without a loop, that call runs before the op.
+// CHECK-LABEL: func.func @call_before(
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-NOT:     needBroadcast = true
+func.func @call_before(%x: memref<16xf32>, %res: memref<1xf32>) {
+  %g = memref.get_global @state : memref<16xf32>
+  func.call @peek(%res) : (memref<1xf32>) -> ()
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%g : memref<16xf32>)
+  return
+}
+
+// The load goes through a pointer to %a.
+// CHECK-LABEL: func.func @pointer_reader(
+// CHECK-COUNT-4: needBroadcast = true
+func.func @pointer_reader(%x: memref<16xf32>, %res: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %a = memref.alloc() : memref<16xf32>
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
+  %address = memref.extract_aligned_pointer_as_index %a : memref<16xf32> -> index
+  %int = arith.index_cast %address : index to i64
+  %pointer = llvm.inttoptr %int : i64 to !llvm.ptr
+  %v = llvm.load %pointer : !llvm.ptr -> f32
+  memref.store %v, %res[%c0] : memref<1xf32>
+  memref.dealloc %a : memref<16xf32>
+  return
+}
+
+// The load goes through a pointer to another buffer, and nothing takes the address of %a.
+// CHECK-LABEL: func.func @pointer_other(
+// CHECK-COUNT-8: needBroadcast = false
+// CHECK-NOT:     needBroadcast = true
+func.func @pointer_other(%x: memref<16xf32>, %b: memref<16xf32>, %out: memref<16xf32>, %res: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %a = memref.alloc() : memref<16xf32>
+  linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
+  %address = memref.extract_aligned_pointer_as_index %b : memref<16xf32> -> index
+  %int = arith.index_cast %address : index to i64
+  %pointer = llvm.inttoptr %int : i64 to !llvm.ptr
+  %v = llvm.load %pointer : !llvm.ptr -> f32
+  memref.store %v, %res[%c0] : memref<1xf32>
+  linalg.add ins(%a, %x : memref<16xf32>, memref<16xf32>) outs(%out : memref<16xf32>)
+  memref.dealloc %a : memref<16xf32>
   return
 }
