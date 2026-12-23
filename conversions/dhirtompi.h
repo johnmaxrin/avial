@@ -39,6 +39,7 @@
 #include "analysis/depGraph.h"
 #include "analysis/syncHoisting.h"
 #include "analysis/ownership.h"
+#include "analysis/ownershipPlan.h"
 
 #include "mlir/Dialect/DLTI/DLTI.h"
 
@@ -514,6 +515,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
         dependencyGraph.build(op);
         dependencyGraph.printDiGraph();
         dependencyGraph.schedule();
+        mlir::dhir::OwnershipTransferPlan transferPlan(dependencyGraph, op);
+        if (failed(transferPlan.build()))
+            return failure();
 
         auto devicesAttr = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
         if (!devicesAttr || devicesAttr.empty())
@@ -1377,8 +1381,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                             disq();
                             continue;
                         }
-                        auto own = mlir::dhir::decideOutputOwnership(
-                            dependencyGraph, *task, wi, 0);
+                        auto own = transferPlan.lookup(task->op, wi).ownership;
                         BoolAttr nb = mlir::dyn_cast_or_null<BoolAttr>(
                             taskOp->getAttr("needBroadcast"));
                         bool wantBcast = (nb && nb.getValue()) ||
@@ -1574,9 +1577,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                     mlir::dhir::OutputOwnership ownership;
                     if (!endpointOnly)
                     {
-                        ownership = mlir::dhir::decideOutputOwnership(
-                            dependencyGraph, *task, writeIndex,
-                            outputPartitionDims[writeIndex]);
+                        const auto &planned = transferPlan.lookup(task->op, writeIndex);
+                        ownership = planned.ownership;
                         if (mlir::dhir::printOwnershipDecisions())
                             llvm::errs() << "[ownership] repId="
                                          << task->repId << " out#" << writeIndex
@@ -1584,6 +1586,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                                          << mlir::dhir::ownershipKindName(
                                                 ownership.kind)
                                          << " (" << ownership.reason << ")\n";
+
+                        if (planned.elide)
+                            continue; // Private, or a later matching writer owes the gather.
 
                         if (ownership.kind ==
                             mlir::dhir::OwnershipKind::RetainOwnedShard)

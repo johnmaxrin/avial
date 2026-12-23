@@ -5,6 +5,7 @@
 #include "mlir/Dialect/Affine/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/Dialect/Arith/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/Dialect/MemRef/IR/ValueBoundsOpInterfaceImpl.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -144,6 +145,38 @@ inline AccessProof disjointStorage(AliasAnalysis &analysis, Value lhs,
   if (result.isMust() || result.isPartial())
     return {ProofStatus::Disproven, "aliasing-storage"};
   return {ProofStatus::Unknown, "may-alias"};
+}
+
+// Compares direct, rank-preserving, unit-stride subviews of the same SSA source.
+inline AccessProof shardRegionContains(Value owned, Value needed,
+                                       bool requireEqual = false) {
+  auto a = owned.getDefiningOp<memref::SubViewOp>();
+  auto b = needed.getDefiningOp<memref::SubViewOp>();
+  if (!a || !b || a.getSource() != b.getSource() ||
+      a.getType().getRank() != a.getSourceType().getRank() ||
+      b.getType().getRank() != b.getSourceType().getRank())
+    return {ProofStatus::Unknown, "unsupported-shard-coordinates"};
+  for (OpFoldResult stride : a.getMixedStrides())
+    if (getConstantIntValue(stride) != std::optional<int64_t>(1))
+      return {ProofStatus::Unknown, "unsupported-shard-stride"};
+  for (OpFoldResult stride : b.getMixedStrides())
+    if (getConstantIntValue(stride) != std::optional<int64_t>(1))
+      return {ProofStatus::Unknown, "unsupported-shard-stride"};
+  for (auto [ao, as, bo, bs] : llvm::zip(a.getMixedOffsets(), a.getMixedSizes(),
+                                       b.getMixedOffsets(), b.getMixedSizes())) {
+    if (equalIndexExpressions(ao, bo).isProven() &&
+        equalIndexExpressions(as, bs).isProven())
+      continue;
+    if (requireEqual)
+      return {ProofStatus::Unknown, "unequal-shard-region"};
+    auto x = getConstantIntValue(ao), n = getConstantIntValue(as);
+    auto y = getConstantIntValue(bo), m = getConstantIntValue(bs);
+    if (x && n && y && m && *n >= 0 && *m >= 0 && *x <= *y &&
+        static_cast<__int128>(*y) + *m <= static_cast<__int128>(*x) + *n)
+      continue;
+    return {ProofStatus::Unknown, "unproven-shard-containment"};
+  }
+  return {ProofStatus::Proven, "contained-shard-region"};
 }
 
 } // namespace mlir::dhir
