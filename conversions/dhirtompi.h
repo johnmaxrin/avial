@@ -733,6 +733,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
             // rows are exchanged inline each iteration and level gathers are
             // deferred until after loop exit. Determined purely from IR properties.
             bool resident = false;
+            bool checkedResident = false;
             // Tracks (task, outputIndex) pairs whose intermediate in-loop transfers were elided
             // under RetainOwnedShard, but whose final value must be gathered once after loop exit.
             llvm::SmallVector<std::pair<TaskOpInfo *, size_t>> endpointGathers;
@@ -2067,26 +2068,31 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                 if (!leftTask)
                     continue;
 
-                // Retrieve the loop-carried input state array; if null, the input
-                // is non-resident and left for deferred gather.
-                Value carried = mlir::dhir::stencilCarriedInput(rightTask, originalLoop);
-                if (!carried)
-                    continue;
-
-                HaloPair pair;
-                pair.rightTask = rightTask;
-                pair.leftTask = leftTask;
-                pair.rightNode = *rightNode;
-                pair.carried = carried;
-                pair.partitionDim = rightTask
-                    ->getAttrOfType<IntegerAttr>("stencilPartitionDim").getInt();
-                pair.leftHaloRight = leftTask
-                    ->getAttrOfType<IntegerAttr>("haloRight").getInt();
-                pair.rightHaloLeft = rightTask
-                    ->getAttrOfType<IntegerAttr>("haloLeft").getInt();
-                if (pair.leftHaloRight <= 0 && pair.rightHaloLeft <= 0)
-                    continue;
-                pairs.push_back(pair);
+                if (transferPlan.isResidentLoop(originalLoop)) {
+                    for (const auto &right : transferPlan.inputHalos(rightTask)) {
+                        auto leftInputs = transferPlan.inputHalos(leftTask);
+                        auto left = llvm::find_if(leftInputs, [&](const auto &demand) {
+                            return demand.owned.base == right.owned.base;
+                        });
+                        if (left == leftInputs.end() || left->owned.axis != right.owned.axis)
+                            return rightTask.emitError("inconsistent planned input halo across owners");
+                        if (left->right > 0 || right.left > 0)
+                            pairs.push_back({rightTask, leftTask, *rightNode, right.owned.base,
+                                             right.owned.axis, left->right, right.left});
+                    }
+                } else {
+                    Value carried = mlir::dhir::stencilCarriedInput(rightTask, originalLoop);
+                    if (!carried) continue;
+                    HaloPair pair;
+                    pair.rightTask = rightTask;
+                    pair.leftTask = leftTask;
+                    pair.rightNode = *rightNode;
+                    pair.carried = carried;
+                    pair.partitionDim = rightTask->getAttrOfType<IntegerAttr>("stencilPartitionDim").getInt();
+                    pair.leftHaloRight = leftTask->getAttrOfType<IntegerAttr>("haloRight").getInt();
+                    pair.rightHaloLeft = rightTask->getAttrOfType<IntegerAttr>("haloLeft").getInt();
+                    if (pair.leftHaloRight > 0 || pair.rightHaloLeft > 0) pairs.push_back(pair);
+                }
             }
             if (pairs.empty())
                 return success();
@@ -2367,7 +2373,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                         // loop based on IR properties (stencil tasks operating
                         // on loop-carried state).
                         deferFrames.back().resident =
-                            mlir::dhir::isResidentStencilLoop(forOp.getOperation());
+                            transferPlan.isResidentLoop(forOp) || mlir::dhir::isResidentStencilLoop(forOp.getOperation());
+                        deferFrames.back().checkedResident = transferPlan.isResidentLoop(forOp);
                         // The region builder returns void, so a failure in the
                         // recursion has to be carried out by hand; dropping it
                         // left a half-built loop to fail obscurely later.
@@ -2421,12 +2428,21 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                         // whether the buffer still has a reader there, rather
                         // than reusing a decision taken at the producer's
                         // in-loop position.
-                        for (size_t levelIdx : frame.levels)
-                            if (failed(emitLevelSync(
-                                    dependencyGraph.levelVector[levelIdx],
-                                    frame.newBody, /*endpointOnly=*/nullptr,
-                                    frame.originalLoop)))
-                                return failure();
+                        {
+                            OpBuilder::InsertionGuard materializeGuard(rewriter);
+                            if (frame.checkedResident && !frame.levels.empty()) {
+                                Value ran = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                    newForOp.getLowerBound(), newForOp.getUpperBound());
+                                auto guard = rewriter.create<scf::IfOp>(loc, TypeRange{}, ran, false);
+                                rewriter.setInsertionPointToStart(guard.thenBlock());
+                            }
+                            for (size_t levelIdx : frame.levels)
+                                if (failed(emitLevelSync(
+                                        dependencyGraph.levelVector[levelIdx],
+                                        frame.newBody, /*endpointOnly=*/nullptr,
+                                        frame.originalLoop)))
+                                    return failure();
+                        }
 
                         // Assemble observable outputs whose recurring in-loop transfers were elided.
                         // Guarded by the loop trip condition to prevent assembling unwritten buffers.

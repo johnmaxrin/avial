@@ -6,6 +6,7 @@
 #include "mlir/Dialect/Arith/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/Dialect/MemRef/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/SCF/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -177,6 +178,60 @@ inline AccessProof shardRegionContains(Value owned, Value needed,
     return {ProofStatus::Unknown, "unproven-shard-containment"};
   }
   return {ProofStatus::Proven, "contained-shard-region"};
+}
+
+// Rank-preserving slab in source coordinates covering full extents on other dims.
+struct SlabRegion {
+  Value view, base;
+  int64_t axis;
+  OpFoldResult offset, extent;
+};
+
+inline std::optional<SlabRegion> getSlabRegion(Value view, int64_t axis) {
+  auto sub = view.getDefiningOp<memref::SubViewOp>();
+  if (!sub || axis < 0 || axis >= sub.getSourceType().getRank() ||
+      sub.getType().getRank() != sub.getSourceType().getRank()) return std::nullopt;
+  auto offsets = sub.getMixedOffsets(), sizes = sub.getMixedSizes();
+  for (auto stride : sub.getMixedStrides())
+    if (getConstantIntValue(stride) != std::optional<int64_t>(1)) return std::nullopt;
+  for (int64_t dim = 0; dim < sub.getSourceType().getRank(); ++dim) {
+    if (dim == axis) continue;
+    if (getConstantIntValue(offsets[dim]) != std::optional<int64_t>(0)) return std::nullopt;
+    auto equal = ValueBoundsConstraintSet::areEqual(
+        ValueBoundsConstraintSet::Variable(sizes[dim]),
+        ValueBoundsConstraintSet::Variable(sub.getSource(), dim));
+    if (failed(equal) || !*equal) return std::nullopt;
+  }
+  return SlabRegion{view, sub.getSource(), axis, offsets[axis], sizes[axis]};
+}
+
+// Constant displacement from iv + origin proven via ValueBounds.
+inline FailureOr<int64_t> accessDisplacement(Operation *op, int64_t axis,
+                                            Value iv, OpFoldResult origin) {
+  AffineMap map;
+  SmallVector<ValueBoundsConstraintSet::Variable> operands;
+  if (auto load = dyn_cast<affine::AffineLoadOp>(op)) {
+    auto access = load.getAffineMap();
+    if (axis < 0 || axis >= int64_t(access.getNumResults())) return failure();
+    for (Value value : load.getMapOperands()) operands.emplace_back(value);
+    auto expr = access.getResult(axis) - getAffineSymbolExpr(access.getNumSymbols(), op->getContext()) -
+                getAffineSymbolExpr(access.getNumSymbols() + 1, op->getContext());
+    map = AffineMap::get(access.getNumDims(), access.getNumSymbols() + 2, expr);
+  } else {
+    ValueRange indices;
+    if (auto load = dyn_cast<memref::LoadOp>(op)) indices = load.getIndices();
+    else if (auto store = dyn_cast<memref::StoreOp>(op)) indices = store.getIndices();
+    else return failure();
+    if (axis < 0 || axis >= int64_t(indices.size())) return failure();
+    operands.emplace_back(indices[axis]);
+    auto ctx = op->getContext();
+    map = AffineMap::get(1, 2, getAffineDimExpr(0, ctx) -
+        getAffineSymbolExpr(0, ctx) - getAffineSymbolExpr(1, ctx));
+  }
+  operands.emplace_back(iv);
+  operands.emplace_back(origin);
+  return ValueBoundsConstraintSet::computeConstantBound(
+      presburger::BoundType::EQ, ValueBoundsConstraintSet::Variable(map, operands));
 }
 
 } // namespace mlir::dhir

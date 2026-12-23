@@ -3,30 +3,13 @@
 
 #include "bufferDemand.h"
 #include "ownership.h"
+#include "scheduleAlias.h"
+#include "residentStencilPlan.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
 namespace mlir::dhir {
-
-// Disambiguates fresh local allocations from entry arguments within a ScheduleOp scope.
-class ScheduleAllocationAliasAnalysis {
-  Operation *scope;
-public:
-  explicit ScheduleAllocationAliasAnalysis(Operation *scope) : scope(scope) {}
-  AliasResult alias(Value a, Value b) {
-    auto freshVsInput = [&](Value fresh, Value input) {
-      auto arg = dyn_cast<BlockArgument>(input);
-      Operation *def = fresh.getDefiningOp();
-      return def && isa<memref::AllocOp, memref::AllocaOp>(def) &&
-             scope->isAncestor(def) && arg &&
-             arg.getOwner() == &scope->getRegion(0).front();
-    };
-    return freshVsInput(a, b) || freshVsInput(b, a)
-        ? AliasResult::NoAlias : AliasResult::MayAlias;
-  }
-  ModRefResult getModRef(Operation *, Value) { return ModRefResult::getModAndRef(); }
-};
 
 struct OutputTransfer {
   OutputOwnership ownership;
@@ -45,6 +28,7 @@ class OwnershipTransferPlan {
   };
   const DependencyGraph &graph;
   Operation *scope;
+  ResidentStencilPlan residency;
   DenseMap<Operation *, SmallVector<OutputTransfer>> outputs;
   DemandEvents events;
   SmallVector<Observation> observations;
@@ -238,7 +222,7 @@ class OwnershipTransferPlan {
 
 public:
   OwnershipTransferPlan(const DependencyGraph &graph, Operation *scope)
-      : graph(graph), scope(scope) {}
+      : graph(graph), scope(scope), residency(scope, graph) {}
 
   LogicalResult build() {
     for (const auto &task : graph.tasks) {
@@ -248,6 +232,7 @@ public:
     }
     collect();
     if (observations.size() > 4096) return success();
+    residency.build();
     DataFlowSolver solver(DataFlowConfig().setInterprocedural(false));
     SymbolTableCollection symbols;
     solver.load<dataflow::DeadCodeAnalysis>();
@@ -348,6 +333,9 @@ public:
       }
     return success();
   }
+
+  bool isResidentLoop(Operation *loop) const { return residency.contains(loop); }
+  ArrayRef<InputHaloDemand> inputHalos(Operation *task) const { return residency.lookup(task); }
 
   const OutputTransfer &lookup(Operation *task, unsigned index) const {
     return outputs.find(task)->second[index];
