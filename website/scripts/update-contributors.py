@@ -1,4 +1,4 @@
-"""Refresh the static contributor snapshot from the GitHub repository."""
+"""Refresh the static repository star count and contributor snapshot from the GitHub repository."""
 from pathlib import Path
 import json
 import os
@@ -41,6 +41,9 @@ def download_avatar(user):
 
 def main():
     (ROOT / "static/contributors").mkdir(parents=True, exist_ok=True)
+    star_count = get_json(f"{API}/repos/{REPO}")["stargazers_count"]
+    if type(star_count) is not int or star_count < 0:
+        raise ValueError("Invalid GitHub star count")
     users = []
     page = 1
     while True:
@@ -63,10 +66,10 @@ def main():
         })
 
     (ROOT / "data/contributors.json").write_text(
-        json.dumps(contributors, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"stars": star_count, "contributors": contributors}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    print(f"Refreshed {len(contributors)} GitHub contributors.")
+    print(f"Refreshed {len(contributors)} GitHub contributors and {star_count} stars.")
 
 
 if __name__ == "__main__":
