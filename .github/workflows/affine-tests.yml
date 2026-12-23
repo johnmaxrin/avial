@@ -20,5 +20,5 @@ jobs:
   affine:
     uses: ./.github/workflows/lit-suite.yml
     with:
-      tests: tests/affine
+      tests: tests/affine tests/polybench
       tiers: "0,1"

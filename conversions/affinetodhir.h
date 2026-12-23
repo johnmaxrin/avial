@@ -84,14 +84,17 @@ struct ConvertAffineToDhirPass
                     access->op->getName().getStringRef() + "' writes");
     }
 
-    if (!loop.hasConstantBounds())
-      return cannot("its bounds are not constant");
-    int64_t lb = loop.getConstantLowerBound();
-    int64_t ub = loop.getConstantUpperBound();
-    int64_t step = loop.getStepAsInt();
-    if (ub <= lb)
-      return cannot("it has no iterations");
-    int64_t lastRow = lb + (ub - lb - 1) / step * step;
+    // The first and the last row, if they are known.
+    bool constantBounds = loop.hasConstantBounds();
+    int64_t firstRow = 0, lastRow = 0;
+    if (constantBounds) {
+      firstRow = loop.getConstantLowerBound();
+      int64_t ub = loop.getConstantUpperBound();
+      int64_t step = loop.getStepAsInt();
+      if (ub <= firstRow)
+        return cannot("it has no iterations");
+      lastRow = firstRow + (ub - firstRow - 1) / step * step;
+    }
 
     Value iv = loop.getInductionVar();
     bool writes = false;
@@ -102,18 +105,31 @@ struct ConvertAffineToDhirPass
       if (access.row != iv)
         return cannot("it writes a buffer whose first subscript is not the "
                       "loop's index alone");
-      if (lb < 0 || !hasRow(iv, lastRow, access.memref, accesses))
+      if (constantBounds &&
+          (firstRow < 0 || !hasRow(iv, lastRow, access.memref, accesses)))
         return cannot("its index may leave the bounds of a buffer it writes");
-      if (getContiguity(cast<MemRefType>(access.memref.getType())) ==
-          Contiguity::NonContiguous)
+      Contiguity contiguity =
+          getContiguity(cast<MemRefType>(access.memref.getType()));
+      if (contiguity == Contiguity::NonContiguous)
         return cannot("it writes a buffer that is not contiguous in memory, "
                       "whose rows MPI cannot send");
+      // Such a loop often runs over a view of the first %n rows and %m columns
+      // of a buffer, which has gaps unless %m is all of them. The program would
+      // stop when it sends the rows.
+      if (!constantBounds && contiguity == Contiguity::Unknown)
+        return cannot("its bounds are not constant and it writes a buffer that "
+                      "may not be contiguous in memory");
       // Such a buffer cannot be sliced, and dhir-to-mpi takes a subview for
       // the slice a task writes.
       if (access.memref.getDefiningOp<memref::SubViewOp>() &&
           !usesOnlyRow(loop, access.memref, iv))
         return cannot("it uses more than its own rows of a memref.subview it "
                       "writes");
+      // The rows of a node are then known only at run time as well, which
+      // dhir-lower-replicate can express only as a slice.
+      if (!constantBounds && !usesOnlyRow(loop, access.memref, iv))
+        return cannot("its bounds are not constant and it uses more than its "
+                      "own rows of a buffer it writes");
     }
     if (!writes)
       return cannot("it writes no buffer");
@@ -122,40 +138,75 @@ struct ConvertAffineToDhirPass
   }
 
   struct UnsplitLoop {
-    affine::AffineForOp loop;
+    Operation *loop;
     std::string reason;
   };
 
   // The loops directly inside `loop`, a loop whose iterations run one after
   // another, to split in each of its iterations. dhir-to-mpi emits a loop's
-  // tasks together, so no op with memory effects may come between them: of
-  // several such groups of loops, this is the largest. The others go to
-  // `unsplit`.
+  // tasks together, so no other op with memory effects may come between them,
+  // nor between them and the linalg ops that linalg-to-dhir makes tasks of: of
+  // several such groups of loops, this is the largest. The others, and the
+  // loops inside other ops, go to `unsplit`.
   static SmallVector<affine::AffineForOp>
   getInnerLoopsToSplit(affine::AffineForOp loop,
                        SmallVectorImpl<UnsplitLoop> &unsplit) {
-    SmallVector<affine::AffineForOp> best, group, splittable;
+    // The ops of the body with memory effects, in program order.
+    SmallVector<Operation *> ops;
+    llvm::DenseSet<Operation *> splittable;
+    std::optional<size_t> firstLinalg, lastLinalg;
     for (Operation &op : loop.getBody()->without_terminator()) {
       if (auto inner = dyn_cast<affine::AffineForOp>(op)) {
         SplitCheck check = checkSplit(inner);
-        if (check.canSplit) {
-          splittable.push_back(inner);
-          group.push_back(inner);
-          if (group.size() > best.size())
-            best = group;
-          continue;
-        }
-        unsplit.push_back({inner, std::move(check.reason)});
+        if (check.canSplit)
+          splittable.insert(inner);
+        else
+          unsplit.push_back({inner, std::move(check.reason)});
+      } else {
+        collectNestedLoops(&op, unsplit);
       }
       SmallVector<Value> reads, writes;
       bool touchesUnknown = false;
-      if (collectMemoryEffects(&op, reads, writes, touchesUnknown))
-        group.clear();
+      if (!collectMemoryEffects(&op, reads, writes, touchesUnknown))
+        continue;
+      if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op);
+          linalgOp && becomesLinalgTasks(linalgOp)) {
+        lastLinalg = ops.size();
+        if (!firstLinalg)
+          firstLinalg = lastLinalg;
+      }
+      ops.push_back(&op);
     }
-    for (affine::AffineForOp inner : splittable)
-      if (!llvm::is_contained(best, inner))
-        unsplit.push_back({inner, "other ops come between it and the loops "
-                                  "beside it that are split"});
+
+    // The largest range of `ops` that are all splittable, such that only linalg
+    // tasks come between it and the linalg tasks.
+    size_t bestBegin = 0, bestEnd = 0;
+    for (size_t begin = 0; begin < ops.size(); ++begin) {
+      size_t end = begin;
+      while (end < ops.size() && splittable.contains(ops[end]))
+        ++end;
+      if (end - begin <= bestEnd - bestBegin)
+        continue;
+      bool nextToLinalg = true;
+      if (firstLinalg)
+        for (size_t i = std::min(begin, *firstLinalg);
+             i < std::max(end, *lastLinalg + 1); ++i) {
+          auto linalgOp = dyn_cast<linalg::LinalgOp>(ops[i]);
+          nextToLinalg &= (i >= begin && i < end) ||
+                          (linalgOp && becomesLinalgTasks(linalgOp));
+        }
+      if (nextToLinalg)
+        std::tie(bestBegin, bestEnd) = std::pair(begin, end);
+    }
+
+    SmallVector<affine::AffineForOp> best;
+    for (auto [index, op] : llvm::enumerate(ops)) {
+      if (index >= bestBegin && index < bestEnd)
+        best.push_back(cast<affine::AffineForOp>(op));
+      else if (splittable.contains(op))
+        unsplit.push_back({op, "other ops come between it and the loops or "
+                               "linalg ops beside it that become tasks"});
+    }
     return best;
   }
 
@@ -174,29 +225,44 @@ struct ConvertAffineToDhirPass
     builder.create<YieldOp>(builder.getUnknownLoc());
   }
 
-  static void reportUnsplit(Operation *loop, const Twine &reason) {
+  static InFlightDiagnostic reportUnsplit(Operation *loop,
+                                          const Twine &reason) {
     // Not loop->emitRemark(), which would print the loop as well.
-    mlir::emitRemark(loop->getLoc())
-        << "affine-to-dhir: every node runs this whole loop: " << reason;
+    return mlir::emitRemark(loop->getLoc())
+           << "affine-to-dhir: every node runs this whole loop: " << reason;
   }
 
-  // Reports the outermost affine loops that convertFunction does not look at.
-  static void reportNestedLoops(func::FuncOp func) {
-    func.walk<WalkOrder::PreOrder>([&](Operation *op) {
+  // Adds the outermost affine loops in `root`, or `root` itself, to `unsplit`:
+  // no loop inside another op is split. `skipBlock`, if any, is a block whose
+  // own affine.for ops are looked at elsewhere.
+  static void collectNestedLoops(Operation *root,
+                                 SmallVectorImpl<UnsplitLoop> &unsplit,
+                                 Block *skipBlock = nullptr) {
+    root->walk<WalkOrder::PreOrder>([&](Operation *op) {
       // The body of a dhir.replicate in the input is split later.
       if (isa_and_nonnull<DhirDialect>(op->getDialect()))
         return WalkResult::skip();
       if (isa<affine::AffineParallelOp>(op)) {
-        reportUnsplit(op, "it is an affine.parallel, and only an affine.for "
-                          "can be split");
+        unsplit.push_back({op, "it is an affine.parallel, and only an "
+                               "affine.for can be split"});
         return WalkResult::skip();
       }
       if (!isa<affine::AffineForOp>(op))
         return WalkResult::advance();
-      if (op->getBlock() != &func.getBody().front())
-        reportUnsplit(op, "it is inside another op or in a later block of the "
-                          "function");
+      if (!skipBlock || op->getBlock() != skipBlock)
+        unsplit.push_back({op, "it is inside another op or in a later block of "
+                               "the function"});
       return WalkResult::skip();
+    });
+  }
+
+  // Makes the bounds of the loops in `func` constant where they are given by
+  // arith.constant ops. Once affine is lowered, the two look the same to
+  // dhir-lower-replicate, so checkSplit must not tell them apart either.
+  static void foldLoopBounds(func::FuncOp func) {
+    func.walk([](affine::AffineForOp loop) {
+      SmallVector<OpFoldResult> results;
+      (void)loop->fold(results);
     });
   }
 
@@ -241,15 +307,6 @@ struct ConvertAffineToDhirPass
     }
   }
 
-  static bool hasLinalgTasks(Operation *op) {
-    return op
-        ->walk([](linalg::LinalgOp linalgOp) {
-          return becomesLinalgTasks(linalgOp) ? WalkResult::interrupt()
-                                              : WalkResult::advance();
-        })
-        .wasInterrupted();
-  }
-
   // Splits what it can of the function's loops. A loop that is not split runs
   // as it is on every node, which leaves all of them with the same data.
   static void convertFunction(func::FuncOp func, int64_t &repId,
@@ -257,21 +314,15 @@ struct ConvertAffineToDhirPass
     struct TimeLoop {
       affine::AffineForOp loop;
       SmallVector<affine::AffineForOp> inner;
-      SmallVector<UnsplitLoop> unsplit;
-      std::string reason;
     };
-    reportNestedLoops(func);
+    foldLoopBounds(func);
+    SmallVector<UnsplitLoop> nested;
+    collectNestedLoops(func, nested, &func.getBody().front());
+    for (const UnsplitLoop &loop : nested)
+      reportUnsplit(loop.loop, loop.reason);
     SmallVector<affine::AffineForOp> toReplicate;
     SmallVector<TimeLoop> timeLoops;
-    // Counts the linalg ops that linalg-to-dhir makes tasks of as well.
-    int numLoops = 0;
-    for (Operation &op : func.getBody().front()) {
-      auto loop = dyn_cast<affine::AffineForOp>(op);
-      if (loop || isa<scf::ForOp>(op) ||
-          isa_and_nonnull<DhirDialect>(op.getDialect()) || hasLinalgTasks(&op))
-        ++numLoops;
-      if (!loop)
-        continue;
+    for (auto loop : func.getBody().front().getOps<affine::AffineForOp>()) {
       hoistGlobals(loop);
       lookThroughCasts(loop);
       SplitCheck check = checkSplit(loop);
@@ -286,27 +337,23 @@ struct ConvertAffineToDhirPass
       SmallVector<UnsplitLoop> unsplit;
       if (check.carriesDependence)
         inner = getInnerLoopsToSplit(loop, unsplit);
-      if (inner.empty())
-        reportUnsplit(loop, check.reason);
-      else
-        timeLoops.push_back({loop, std::move(inner), std::move(unsplit),
-                             std::move(check.reason)});
+      if (inner.empty()) {
+        InFlightDiagnostic remark = reportUnsplit(loop, check.reason);
+        for (const UnsplitLoop &innerLoop : unsplit)
+          remark.attachNote(innerLoop.loop->getLoc())
+              << "this loop inside it is not split either: "
+              << innerLoop.reason;
+        continue;
+      }
+      for (const UnsplitLoop &innerLoop : unsplit)
+        reportUnsplit(innerLoop.loop, innerLoop.reason);
+      timeLoops.push_back({loop, std::move(inner)});
     }
 
     for (affine::AffineForOp loop : toReplicate)
       wrapLoop<ReplicateOp>(loop, "replicateID", repId++);
 
     for (TimeLoop &timeLoop : timeLoops) {
-      // dhir-to-mpi emits all of a function's tasks in one loop.
-      if (numLoops != 1) {
-        reportUnsplit(timeLoop.loop,
-                      timeLoop.reason +
-                          "; the loops inside it could be split only if it "
-                          "were the function's only loop");
-        continue;
-      }
-      for (UnsplitLoop &unsplit : timeLoop.unsplit)
-        reportUnsplit(unsplit.loop, unsplit.reason);
       for (affine::AffineForOp loop : timeLoop.inner)
         wrapLoop<ReplicateOp>(loop, "replicateID", repId++);
       wrapLoop<ConvergeOp>(timeLoop.loop, "ConvergeID", convergeId++);
@@ -318,9 +365,23 @@ struct ConvertAffineToDhirPass
     // The input may hold DHIR ops with IDs of their own.
     int64_t repId = nextRepId(module);
     int64_t convergeId = 1;
+    SymbolTableCollection symbolTables;
+    SymbolUserMap users(symbolTables, module);
     module.walk([&](func::FuncOp func) {
-      if (!func.isDeclaration())
+      if (func.isDeclaration())
+        return;
+      if (users.useEmpty(func)) {
         convertFunction(func, repId, convergeId);
+        return;
+      }
+      // convert-std-to-dhir would make a dhir.schedule of it, which no op can
+      // call.
+      SmallVector<UnsplitLoop> loops;
+      collectNestedLoops(func, loops);
+      for (const UnsplitLoop &loop : loops)
+        reportUnsplit(loop.loop, "the module itself uses '" + func.getName() +
+                                     "', and only a function that is called "
+                                     "from outside it can be split into tasks");
     });
   }
 };

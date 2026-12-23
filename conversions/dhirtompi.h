@@ -610,15 +610,15 @@ static void unstageGpuBuffers(OpBuilder &b, Location loc,
   }
 }
 
-// The memref.alloc ops of a straight-line schedule and the pure ops that use
-// them (views, sizes). Emitted at the top of the function, all of the
-// schedule's intermediate buffers would exist at once; each of these is instead
-// emitted just before the first level that uses it. The deallocations are
-// scheduled in levels already.
+// The memref.alloc ops that a schedule has beside its tasks, outside any task
+// loop, and the pure ops that use them (views, sizes). Emitted at the top of
+// the function, all of the schedule's intermediate buffers would exist at once;
+// each of these is instead emitted just before the first level, task loop or
+// other op that uses it. The deallocations are scheduled in levels already.
 //
-// memref.alloca ops stay at the top: the stack is only released when the
-// function returns, and outside the entry block they would become dynamic
-// allocations.
+// memref.alloca ops are not deferred: they stay in the function's entry block,
+// as the stack is only released when the function returns and elsewhere they
+// would become dynamic allocations.
 class DeferredAllocations {
 public:
   // Takes `op`, one of the schedule's unscheduled ops, visited in program
@@ -650,6 +650,40 @@ public:
 private:
   llvm::DenseSet<Operation *> pending;
 };
+
+// Whether the GPU task `task` has anything to do when the program runs, or null
+// if it surely has: one that writes only buffers without elements has not, and
+// its kernel, whose grid would be empty, cannot be launched. A node may get no
+// rows of a loop whose bounds are not constant.
+static Value makeHasWork(OpBuilder &b, Location loc, const TaskOpInfo &task,
+                         const IRMapping &mapping) {
+  if (!task.isGPU() || !task.capturedWrites.empty() ||
+      llvm::any_of(task.writes, [](Value write) {
+        auto type = dyn_cast<MemRefType>(write.getType());
+        return !type || type.hasStaticShape();
+      }))
+    return nullptr;
+  Value hasWork;
+  for (Value write : task.writes) {
+    Value buffer = mapping.lookupOrDefault(write);
+    auto type = cast<MemRefType>(write.getType());
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value hasElements;
+    for (int64_t i = 0; i < type.getRank(); ++i) {
+      if (!type.isDynamicDim(i))
+        continue;
+      Value isPositive = b.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::sgt,
+          b.create<memref::DimOp>(loc, buffer, i), zero);
+      hasElements = hasElements
+                        ? b.create<arith::AndIOp>(loc, hasElements, isPositive)
+                        : isPositive;
+    }
+    hasWork = hasWork ? b.create<arith::OrIOp>(loc, hasWork, hasElements)
+                      : hasElements;
+  }
+  return hasWork;
+}
 
 // Emits the communication after the tasks of `level`: what they wrote goes to
 // node 0, or to every node if a later task needs it there.
@@ -710,14 +744,17 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                   ConversionPatternRewriter &rewriter) const override {
 
     // Do the dependence analysis.
-    DependencyGraph dependencyGraph;
-    if (failed(dependencyGraph.build(op)))
-      return failure();
-    dependencyGraph.printDiGraph();
-    if (failed(dependencyGraph.schedule(op)))
-      return failure();
+    SmallVector<ScheduleStage> stages = getScheduleStages(op);
+    std::vector<DependencyGraph> graphs(stages.size());
+    for (auto [stage, graph] : llvm::zip_equal(stages, graphs)) {
+      if (failed(graph.build(stage)))
+        return failure();
+      graph.printDiGraph();
+      if (failed(graph.schedule(op)))
+        return failure();
+    }
 
-    // Now that we have the level vector. Let's generate code for it!
+    // Now that we have the level vectors. Let's generate code for them!
 
     auto loc = op.getLoc();
     auto module = op->getParentOfType<mlir::ModuleOp>();
@@ -826,185 +863,156 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       return devIt->second;
     };
 
-    // Find the top-level scf.for wrapping tasks (ignoring non-task loops).
-    mlir::scf::ForOp outerLoop = findTaskLoop(op);
-    if (outerLoop)
-      DHIR_DEPGRAPH_LOG(llvm::errs() << "Found scf.for loop wrapping tasks\n");
-
-    // In straight-line schedules, non-task memory ops are scheduled in levels
-    // rather than cloned into the prologue (a looped schedule has none: build()
-    // leaves them in the prologue).
-    llvm::DenseSet<Operation *> memoryOps;
-    for (auto &info : dependencyGraph.tasks)
-      if (info.isMemoryOp)
-        memoryOps.insert(info.op);
-
-    // Prologue: everything except tasks, the task loop, scheduled memory ops
-    // (emitted per level below), the epilogue after the task loop and, in a
-    // straight-line schedule, the allocations and what uses them (emitted
-    // before the first level that needs them; a looped schedule allocates once,
-    // before the loop). This includes the schedule's memref.alloca ops, cloned
-    // once each, at the top of the function, before any rank's scf.if: an
-    // alloca has no read or write effects, so the dependence graph schedules
-    // one at a level only if its size comes from a scheduled op, and then it is
-    // cloned there, also outside every scf.if.
     DeferredAllocations deferred;
-    auto &scheduleOps = op.getBodyRegion().front().getOperations();
-    for (auto it = scheduleOps.begin(); it != scheduleOps.end(); ++it) {
-      if (mlir::isa<mlir::dhir::TaskOp>(*it) ||
-          mlir::isa<mlir::dhir::YieldOp>(*it) ||
-          (outerLoop && &*it == outerLoop.getOperation()) ||
-          memoryOps.count(&*it) ||
-          DependencyGraph::inEpilogue(&*it,
-                                      dependencyGraph.scheduleEpilogueStart))
-        continue;
-      if (!outerLoop && deferred.take(*it))
-        continue;
-
-      rewriter.clone(*it, mapping);
-    }
-
-    // If there's a loop, clone it and set insertion point inside
-    mlir::scf::ForOp newForOp = nullptr;
-    if (outerLoop) {
-      DHIR_DEPGRAPH_LOG(llvm::errs() << "Cloning scf.for loop structure\n");
-
-      // Map loop bounds
-      Value lowerBound = mapping.lookupOrDefault(outerLoop.getLowerBound());
-      Value upperBound = mapping.lookupOrDefault(outerLoop.getUpperBound());
-      Value step = mapping.lookupOrDefault(outerLoop.getStep());
-
-      // Create new loop
-      newForOp =
-          rewriter.create<mlir::scf::ForOp>(loc, lowerBound, upperBound, step);
-
-      // Map the induction variable
-      mapping.map(outerLoop.getInductionVar(), newForOp.getInductionVar());
-
-      // Clone operations inside the loop (subviews, constants, etc.) EXCEPT
-      // tasks and the ops that run after them
-      Block *loopBody = newForOp.getBody();
-      rewriter.setInsertionPointToStart(loopBody);
-
-      for (auto &loopOp : outerLoop.getBody()->getOperations()) {
-        if (mlir::isa<mlir::scf::YieldOp>(loopOp) ||
-            mlir::isa<mlir::dhir::TaskOp>(loopOp) ||
-            DependencyGraph::inEpilogue(&loopOp,
-                                        dependencyGraph.loopEpilogueStart))
-          continue;
-
-        rewriter.clone(loopOp, mapping);
-      }
-
-      // Set insertion point at the END of loop body, before the yield
-      // This is where we'll insert task execution and communication
-      rewriter.setInsertionPoint(loopBody->getTerminator());
-
+    // Lowers the tasks and memory ops of a stage at the insertion point.
+    auto emitLevels = [&](DependencyGraph &graph) -> LogicalResult {
       DHIR_DEPGRAPH_LOG(llvm::errs()
-                        << "Insertion point set inside loop body\n");
-    }
+                        << "Size: " << graph.levels.size() << "\n");
+      for (const std::vector<size_t> &levelIndices : graph.levels) {
+        std::vector<TaskOpInfo *> level = graph.tasksAt(levelIndices);
 
-    DHIR_DEPGRAPH_LOG(llvm::errs()
-                      << "Size: " << dependencyGraph.levels.size() << "\n");
-
-    // Lower the tasks (they will be inserted at current insertion point)
-    for (const std::vector<size_t> &levelIndices : dependencyGraph.levels) {
-      std::vector<TaskOpInfo *> level = dependencyGraph.tasksAt(levelIndices);
-
-      // The ops of a level are independent of each other: free buffers before
-      // allocating the ones this level is the first to use.
-      auto isDealloc = [](TaskOpInfo *task) {
-        return isa<memref::DeallocOp>(task->op);
-      };
-      std::stable_partition(level.begin(), level.end(), isDealloc);
-      for (auto task : level) {
-        // Outside every rank's scf.if, so that later levels can use it.
-        deferred.emitFor(task->op, rewriter, mapping);
-        if (isDealloc(task))
-          rewriter.clone(*task->op, mapping);
-      }
-
-      for (auto task : level) {
-        if (isDealloc(task))
-          continue;
-
-        // Run non-task memory ops unconditionally on every node in scheduled
-        // level order.
-        if (task->isMemoryOp) {
-          rewriter.clone(*task->op, mapping);
-          continue;
+        // The ops of a level are independent of each other: free buffers before
+        // allocating the ones this level is the first to use.
+        auto isDealloc = [](TaskOpInfo *task) {
+          return isa<memref::DeallocOp>(task->op);
+        };
+        std::stable_partition(level.begin(), level.end(), isDealloc);
+        for (auto task : level) {
+          // Outside every rank's scf.if, so that later levels can use it.
+          deferred.emitFor(task->op, rewriter, mapping);
+          if (isDealloc(task))
+            rewriter.clone(*task->op, mapping);
         }
 
-        auto taskOp = cast<dhir::TaskOp>(task->op);
-        auto nodeIdxOr = resolveNodeIndex(taskOp);
-        if (failed(nodeIdxOr))
+        for (auto task : level) {
+          if (isDealloc(task))
+            continue;
+
+          // Run non-task memory ops unconditionally on every node in scheduled
+          // level order.
+          if (task->isMemoryOp) {
+            rewriter.clone(*task->op, mapping);
+            continue;
+          }
+
+          auto taskOp = cast<dhir::TaskOp>(task->op);
+          auto nodeIdxOr = resolveNodeIndex(taskOp);
+          if (failed(nodeIdxOr))
+            return failure();
+          int targetNodeIdx = *nodeIdxOr;
+
+          // Only outputs are communicated: the other nodes would silently keep
+          // the old contents.
+          if (devicesAttr.size() > 1 && !task->capturedWrites.empty())
+            return taskOp.emitError("task writes a buffer of type ")
+                   << task->capturedWrites.front().getType()
+                   << " that is not one of its outputs, so the other nodes "
+                      "would not receive it";
+
+          auto targetNode =
+              rewriter.create<arith::ConstantIntOp>(loc, targetNodeIdx, 32);
+          Value cond = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
+                                                      arith::CmpIPredicate::eq,
+                                                      rankNode, targetNode);
+          if (Value hasWork = makeHasWork(rewriter, loc, *task, mapping))
+            cond = rewriter.create<arith::AndIOp>(loc, cond, hasWork);
+
+          rewriter.create<mlir::scf::IfOp>(
+              loc, cond, [&](OpBuilder &ifbuilder, Location loc) {
+                Block &taskBlock = task->op->getRegion(0).front();
+                IRMapping rankMapping = mapping;
+                SmallVector<StagedBuffer> staged;
+                if (task->isGPU())
+                  staged = stageGpuBuffers(ifbuilder, loc, *task, rankMapping);
+
+                // The body's arguments, if it has any, stand for the task's
+                // inputs and outputs (on a GPU node, for their device copies).
+                for (BlockArgument arg : taskBlock.getArguments())
+                  rankMapping.map(arg,
+                                  rankMapping.lookupOrDefault(
+                                      taskOp->getOperand(arg.getArgNumber())));
+
+                for (auto &op : taskBlock) {
+                  if (mlir::isa<mlir::dhir::YieldOp>(op))
+                    continue;
+
+                  ifbuilder.clone(op, rankMapping);
+                }
+
+                unstageGpuBuffers(ifbuilder, loc, *task, staged);
+
+                ifbuilder.create<mlir::scf::YieldOp>(loc);
+              });
+        }
+
+        if (failed(emitLevelCommunication(rewriter, loc, cluster, level,
+                                          mapping, resolveNodeIndex)))
           return failure();
-        int targetNodeIdx = *nodeIdxOr;
-
-        // Only outputs are communicated: the other nodes would silently keep
-        // the old contents.
-        if (devicesAttr.size() > 1 && !task->capturedWrites.empty())
-          return taskOp.emitError("task writes a buffer of type ")
-                 << task->capturedWrites.front().getType()
-                 << " that is not one of its outputs, so the other nodes "
-                    "would not receive it";
-
-        auto targetNode =
-            rewriter.create<arith::ConstantIntOp>(loc, targetNodeIdx, 32);
-        auto cond = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
-                                                   arith::CmpIPredicate::eq,
-                                                   rankNode, targetNode);
-
-        rewriter.create<mlir::scf::IfOp>(
-            loc, cond, [&](OpBuilder &ifbuilder, Location loc) {
-              Block &taskBlock = task->op->getRegion(0).front();
-              IRMapping rankMapping = mapping;
-              SmallVector<StagedBuffer> staged;
-              if (task->isGPU())
-                staged = stageGpuBuffers(ifbuilder, loc, *task, rankMapping);
-
-              // The body's arguments, if it has any, stand for the task's
-              // inputs and outputs (on a GPU node, for their device copies).
-              for (BlockArgument arg : taskBlock.getArguments())
-                rankMapping.map(arg,
-                                rankMapping.lookupOrDefault(
-                                    taskOp->getOperand(arg.getArgNumber())));
-
-              for (auto &op : taskBlock) {
-                if (mlir::isa<mlir::dhir::YieldOp>(op))
-                  continue;
-
-                ifbuilder.clone(op, rankMapping);
-              }
-
-              unstageGpuBuffers(ifbuilder, loc, *task, staged);
-
-              ifbuilder.create<mlir::scf::YieldOp>(loc);
-            });
       }
-
-      if (failed(emitLevelCommunication(rewriter, loc, cluster, level, mapping,
-                                        resolveNodeIndex)))
-        return failure();
-    }
-
-    // The task loop body's ops after its tasks run at the end of each
-    // iteration, after the last level.
-    auto cloneEpilogue = [&](Operation *start) {
-      if (!start)
-        return;
-      for (Operation *o = start; o; o = o->getNextNode())
-        if (!o->hasTrait<OpTrait::IsTerminator>())
-          rewriter.clone(*o, mapping);
+      return success();
     };
-    cloneEpilogue(dependencyGraph.loopEpilogueStart);
 
-    // The schedule's ops after the task loop, then the final barrier and
-    // return, go at the end of the function. The results do not need the
-    // barrier, but without it a rank that only sends could run any number of
-    // calls ahead of node 0's, which would have to buffer its messages.
-    rewriter.setInsertionPointToEnd(block);
-    cloneEpilogue(dependencyGraph.scheduleEpilogueStart);
+    // A stage without a task loop. First its ops without memory effects,
+    // memref.alloca ops included; then the levels, which hold the tasks and the
+    // ops with memory effects. Allocations and what uses them wait for the
+    // first level that needs them. An alloca is in a level only if its size
+    // comes from an op that is, and it is outside every rank's scf.if there
+    // too.
+    auto emitStraightLine = [&](const ScheduleStage &stage,
+                                DependencyGraph &graph) -> LogicalResult {
+      // A stage without tasks beside task loops: every node runs its ops as
+      // they are.
+      if (stages.size() > 1 && !stage.hasTasks()) {
+        for (Operation *o : stage.ops) {
+          deferred.emitFor(o, rewriter, mapping);
+          rewriter.clone(*o, mapping);
+        }
+        return success();
+      }
+      llvm::DenseSet<Operation *> scheduled;
+      for (const TaskOpInfo &info : graph.tasks)
+        scheduled.insert(info.op);
+      for (Operation *o : stage.ops)
+        if (!scheduled.contains(o) && !deferred.take(*o))
+          rewriter.clone(*o, mapping);
+      return emitLevels(graph);
+    };
+
+    // A task loop. In each iteration, the ops of its body (subviews, constants,
+    // allocations, ...) come before the tasks, except those from the first one
+    // with memory effects after the last task on, which come after the last
+    // level.
+    auto emitTaskLoop = [&](scf::ForOp loop,
+                            DependencyGraph &graph) -> LogicalResult {
+      // In the loop, a buffer would be another one in each iteration.
+      deferred.emitFor(loop, rewriter, mapping);
+      auto newLoop = rewriter.create<scf::ForOp>(
+          loc, mapping.lookupOrDefault(loop.getLowerBound()),
+          mapping.lookupOrDefault(loop.getUpperBound()),
+          mapping.lookupOrDefault(loop.getStep()));
+      mapping.map(loop.getInductionVar(), newLoop.getInductionVar());
+
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(newLoop.getBody()->getTerminator());
+      for (Operation &o : loop.getBody()->without_terminator())
+        if (!isa<dhir::TaskOp>(o) && !graph.inLoopEpilogue(&o))
+          rewriter.clone(o, mapping);
+      if (failed(emitLevels(graph)))
+        return failure();
+      for (Operation &o : loop.getBody()->without_terminator())
+        if (graph.inLoopEpilogue(&o))
+          rewriter.clone(o, mapping);
+      return success();
+    };
+
+    for (auto [stage, graph] : llvm::zip_equal(stages, graphs))
+      if (failed(stage.taskLoop ? emitTaskLoop(stage.taskLoop, graph)
+                                : emitStraightLine(stage, graph)))
+        return failure();
+
+    // The final barrier. The results do not need it, but without it a rank that
+    // only sends could run any number of calls ahead of node 0's, which would
+    // have to buffer its messages.
     rewriter.create<mpi::Barrier>(loc, retVal, comm->getResult(0));
     rewriter.create<func::ReturnOp>(loc);
     rewriter.eraseOp(op);
@@ -1074,17 +1082,19 @@ struct ConvertDhirToMPIPass
     if (topology.wasInterrupted())
       return signalPassFailure();
 
-    // The task loop is rebuilt without iter_args (the dependence graph already
-    // rejects a loop whose results are used), so loop-carried values would
-    // be left referring to the erased loop.
+    // A task loop is rebuilt without iter_args, so loop-carried values would be
+    // left referring to the erased loop.
     WalkResult carried = module.walk([](dhir::ScheduleOp schedule) {
-      scf::ForOp taskLoop = findTaskLoop(schedule);
-      if (!taskLoop || taskLoop.getNumRegionIterArgs() == 0)
-        return WalkResult::advance();
-      taskLoop.emitOpError()
-          << "is the task loop of a dhir.schedule and carries values "
-             "(iter_args), which convert-dhir-to-mpi does not support";
-      return WalkResult::interrupt();
+      for (const ScheduleStage &stage : getScheduleStages(schedule)) {
+        scf::ForOp taskLoop = stage.taskLoop;
+        if (!taskLoop || taskLoop.getNumRegionIterArgs() == 0)
+          continue;
+        taskLoop.emitOpError()
+            << "is the task loop of a dhir.schedule and carries values "
+               "(iter_args), which convert-dhir-to-mpi does not support";
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
     });
     if (carried.wasInterrupted())
       return signalPassFailure();

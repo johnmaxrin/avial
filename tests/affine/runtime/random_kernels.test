@@ -1,0 +1,22 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: random affine kernels
+# Random loop nests give the serial result on 1 and 3 ranks. The seed is fixed, so every run checks the same kernels;
+# tests/tools/random_affine_kernels.py --repeat checks more of them by hand, and --shrink reduces one that fails.
+# RUN: %python %test_tools/random_affine_kernels.py --seed 1 --count 40 --out %t | FileCheck %s
+# CHECK: seed 1: 40 of 40 kernels pass
+
+# Many of their loops are split, also ones with bounds known only at run time: on one node, each becomes one task, and
+# `partitioned = false` marks those whose rows are known only at run time.
+# RUN: %dhir_opt %t/seed1/kernels.mlir %configs/system_config_1_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate -o %t.tasks.mlir 2>/dev/null
+# RUN: FileCheck %s --check-prefix=SPLIT --input-file=%t.tasks.mlir
+# RUN: FileCheck %s --check-prefix=RUNTIME --input-file=%t.tasks.mlir
+# SPLIT-COUNT-50: "dhir.task"(
+# RUNTIME-COUNT-20: partitioned = false
+
+# A program that fails is reported even if all its kernels pass in smaller ones: here, the compiler rejects two kernels
+# at a time.
+# RUN: mkdir -p %t && printf '#!/bin/sh\n[ "$(grep -c "^func.func" "$1")" -lt 2 ] || exit 1\nexec %dhir_opt "$@"\n' > %t/one_kernel_opt
+# RUN: chmod +x %t/one_kernel_opt
+# RUN: not env DHIR_OPT=%t/one_kernel_opt %python %test_tools/random_affine_kernels.py --seed 1 --count 2 --np 1 --out %t/together | FileCheck %s --check-prefix=TOGETHER
+# TOGETHER: seed 1 FAILS: its kernels pass in smaller programs, but not in one
+# TOGETHER-NEXT: 1 ranks, system_config_1_cpu.json: exit status 1

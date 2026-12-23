@@ -117,25 +117,3 @@ func.func @columns_between(%a: memref<?x8xf32>, %t: memref<?x8xf32>, %c: memref<
   }
   return
 }
-
-// The first loop is split. The time loop is not, as it is not the function's only loop.
-func.func @time_loop_second(%a: memref<?xf32>, %b: memref<?xf32>, %c: memref<?xf32>) {
-  affine.for %i = 0 to 15 {
-    %x = affine.load %a[%i] : memref<?xf32>
-    %y = arith.addf %x, %x : f32
-    affine.store %y, %b[%i] : memref<?xf32>
-  }
-  affine.for %t = 0 to 4 {
-    affine.for %i = 1 to 14 {
-      %x = affine.load %b[%i - 1] : memref<?xf32>
-      %y = affine.load %b[%i + 1] : memref<?xf32>
-      %z = arith.addf %x, %y : f32
-      affine.store %z, %c[%i] : memref<?xf32>
-    }
-    affine.for %i = 1 to 14 {
-      %x = affine.load %c[%i] : memref<?xf32>
-      affine.store %x, %b[%i] : memref<?xf32>
-    }
-  }
-  return
-}

@@ -97,3 +97,44 @@ func.func @loop(%a: memref<8xf32>, %out: memref<8xf32>) {
   memref.dealloc %t : memref<8xf32>
   return
 }
+
+// Also without a deallocation after it: in the loop, the buffer would be a new
+// one in each iteration, and lose what the iteration before left in it.
+// CHECK-LABEL: func.func @loop_without_dealloc(
+// CHECK:         memref.alloc() : memref<8xf32>
+// CHECK:         scf.for
+// CHECK-NOT:     memref.alloc()
+// CHECK:         return
+func.func @loop_without_dealloc(%a: memref<8xf32>, %out: memref<8xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  %t = memref.alloc() : memref<8xf32>
+  linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%out : memref<8xf32>)
+  scf.for %i = %c0 to %c3 step %c1 {
+    linalg.add ins(%a, %out : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+    linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%out : memref<8xf32>)
+  }
+  return
+}
+
+// A buffer allocated before a loop that does not use it is allocated after it.
+// CHECK-LABEL: func.func @used_after_loop(
+// CHECK-NOT:     memref.alloc()
+// CHECK:         scf.for
+// CHECK:         memref.alloc() : memref<8xf32>
+// CHECK:         memref.dealloc
+func.func @used_after_loop(%a: memref<8xf32>, %out: memref<8xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  %t = memref.alloc() : memref<8xf32>
+  linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%out : memref<8xf32>)
+  scf.for %i = %c0 to %c3 step %c1 {
+    linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%out : memref<8xf32>)
+  }
+  linalg.add ins(%out, %a : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  linalg.add ins(%t, %a : memref<8xf32>, memref<8xf32>) outs(%out : memref<8xf32>)
+  memref.dealloc %t : memref<8xf32>
+  return
+}

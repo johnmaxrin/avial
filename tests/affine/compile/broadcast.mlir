@@ -4,6 +4,7 @@
 // did not compute them. runtime/broadcast.mlir runs the same kernels and checks the results.
 // RUN: %dhir_opt %S/../runtime/broadcast.mlir %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate | FileCheck %s
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate | FileCheck %s --check-prefix=OWN
+// RUN: %dhir_opt %S/../runtime/run_time_bounds.mlir %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate | FileCheck %s --check-prefix=RUNTIME
 
 // CHECK-LABEL: scheduleName = "shifted_range"
 // CHECK-COUNT-4: needBroadcast = true
@@ -43,6 +44,19 @@
 // CHECK-LABEL: scheduleName = "through_pointer"
 // CHECK-COUNT-4: needBroadcast = true
 // CHECK-COUNT-4: needBroadcast = false
+
+// Bounds that are the same value outside any loop give two loops the same rows; two arguments, or a value computed in the
+// time loop, which is another one in its next iteration, do not.
+// RUNTIME-LABEL: scheduleName = "size_argument"
+// RUNTIME-COUNT-4: needBroadcast = false
+// RUNTIME-COUNT-4: needBroadcast = true
+// RUNTIME-COUNT-4: needBroadcast = false
+// RUNTIME-LABEL: scheduleName = "two_sizes"
+// RUNTIME-COUNT-4: needBroadcast = true
+// RUNTIME-COUNT-4: needBroadcast = false
+// RUNTIME-LABEL: scheduleName = "own_rows_change"
+// RUNTIME-COUNT-4: needBroadcast = true
+// RUNTIME-COUNT-4: needBroadcast = false
 
 // OWN-LABEL: scheduleName = "own_rows"
 // OWN-NOT: needBroadcast = true

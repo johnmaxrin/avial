@@ -1,6 +1,6 @@
 // REQUIRES: tier1, mpi
 // DHIR-CATEGORY: stencil, neighbour reads across task boundaries
-// polybench/jacobi.mlir with a small size: 65 interior points, which do not divide by 2, 3 or 4
+// The kernel of polybench/jacobi.mlir on 1 to 4 ranks: 65 interior points, which do not divide by 2, 3 or 4
 // ranks, and every time step reads values that another rank computed in the step before.
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/jacobi_driver.c --np 1 --config %configs/system_config_1_cpu.json
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/jacobi_driver.c --np 2 --config %configs/system_config_2_cpu.json

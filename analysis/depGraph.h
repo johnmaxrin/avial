@@ -38,9 +38,7 @@ struct TaskOpInfo {
   llvm::SmallVector<size_t> deps;
   TargetType target = TargetType::CPU;
 
-  int64_t repId = -1;      // Which replicate this task came from, or -1
-  bool insideLoop = false; // Whether this task is in the task loop body (all
-                           // tasks of a looped schedule are)
+  int64_t repId = -1; // Which replicate this task came from, or -1
 
   // Non-task memory op (e.g. memref.copy): runs on every rank, never
   // communicates.
@@ -276,26 +274,49 @@ inline bool &depGraphDebugEnabled() {
     }                                                                          \
   } while (0)
 
-// Return the first top-level scf.for containing a dhir.task, or nullptr.
-inline mlir::scf::ForOp findTaskLoop(mlir::dhir::ScheduleOp schedule) {
-  for (mlir::Operation &innerOp : schedule.getBody().front().getOperations()) {
-    if (auto forOp = mlir::dyn_cast<mlir::scf::ForOp>(innerOp)) {
-      bool containsTask = false;
-      forOp.getBody()->walk([&](mlir::dhir::TaskOp) { containsTask = true; });
-      if (containsTask)
-        return forOp;
-    }
-  }
-  return nullptr;
+inline bool containsTaskOp(mlir::Operation &op) {
+  return op.walk([](TaskOp) { return mlir::WalkResult::interrupt(); })
+      .wasInterrupted();
 }
 
+// A part of a schedule's body: a task loop, which is an scf.for of the body
+// that contains dhir.tasks, or the ops before, between or after the task loops.
+// dhir-to-mpi emits the stages in order, so no op moves past a task loop,
+// except that an allocation may be emitted later, where it is first used
+// (DeferredAllocations).
+struct ScheduleStage {
+  mlir::scf::ForOp taskLoop; // Null for the other ops
+  // The other ops in program order, without the schedule's terminator; empty
+  // for a task loop.
+  llvm::SmallVector<mlir::Operation *> ops;
+
+  bool hasTasks() const {
+    return taskLoop || llvm::any_of(ops, llvm::IsaPred<TaskOp>);
+  }
+};
+
+inline llvm::SmallVector<ScheduleStage>
+getScheduleStages(mlir::dhir::ScheduleOp schedule) {
+  llvm::SmallVector<ScheduleStage> stages;
+  for (mlir::Operation &op : schedule.getBody().front().without_terminator()) {
+    auto loop = mlir::dyn_cast<mlir::scf::ForOp>(op);
+    if (loop && containsTaskOp(op)) {
+      stages.push_back({loop, {}});
+      continue;
+    }
+    if (stages.empty() || stages.back().taskLoop)
+      stages.emplace_back();
+    stages.back().ops.push_back(&op);
+  }
+  return stages;
+}
+
+// The dependences between the tasks of one stage of a schedule.
 struct DependencyGraph {
   std::vector<TaskOpInfo> tasks;
   // The levels schedule() makes, each the indices into `tasks` of the tasks
   // that run in it, in program order.
   std::vector<std::vector<size_t>> levels;
-
-  bool hasLoop = false; // Whether tasks are inside a loop
 
   // The tasks of a level; the pointers last while `tasks` is unchanged.
   std::vector<TaskOpInfo *> tasksAt(llvm::ArrayRef<size_t> level) {
@@ -306,25 +327,21 @@ struct DependencyGraph {
     return result;
   }
 
-  // Looped schedules: the first op of the task loop body that runs after the
-  // tasks, and the first op of the schedule that runs after the task loop
-  // (each from the first op with memory effects onward, e.g. the deallocs of
-  // dhir-bufferize); null if none. dhir-to-mpi emits them after the levels
-  // and after the loop, in program order.
+  // Of a task loop: the first op of its body that runs after the tasks (the
+  // first with memory effects after the last task, e.g. a dealloc of
+  // dhir-bufferize); null if none. dhir-to-mpi emits it and the ops after it
+  // after the levels, in program order.
   mlir::Operation *loopEpilogueStart = nullptr;
-  mlir::Operation *scheduleEpilogueStart = nullptr;
 
-  // True if `op` is at or after `start` in its block.
-  static bool inEpilogue(mlir::Operation *op, mlir::Operation *start) {
-    return start && op->getBlock() == start->getBlock() &&
-           !op->isBeforeInBlock(start);
+  // Whether `op`, of a task loop's body, runs after the tasks.
+  bool inLoopEpilogue(mlir::Operation *op) const {
+    return loopEpilogueStart && !op->isBeforeInBlock(loopEpilogueStart);
   }
 
-  static TaskOpInfo makeTaskInfo(dhir::TaskOp task, bool insideLoop) {
+  static TaskOpInfo makeTaskInfo(dhir::TaskOp task) {
     TaskOpInfo info;
     info.target = getTargetTypeFromAttr(task->getAttr("target"));
     info.op = task.getOperation();
-    info.insideLoop = insideLoop;
     auto repIdAttr = task->getAttrOfType<mlir::IntegerAttr>("repId");
     info.repId = repIdAttr ? repIdAttr.getInt() : -1;
     for (auto in : task.getInputs())
@@ -363,152 +380,114 @@ struct DependencyGraph {
     return walkResult.wasInterrupted();
   }
 
-  static bool containsTaskOp(mlir::Operation &op) {
-    bool found = false;
-    op.walk([&](TaskOp) { found = true; });
-    return found;
-  }
-
-  mlir::LogicalResult build(dhir::ScheduleOp schedule) {
+  mlir::LogicalResult build(const ScheduleStage &stage) {
     DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Building task dependency graph\n");
-
-    mlir::scf::ForOp taskLoop = findTaskLoop(schedule);
-    hasLoop = static_cast<bool>(taskLoop);
-    if (hasLoop)
+    if (stage.taskLoop)
       DHIR_DEPGRAPH_LOG(llvm::errs() << "Found tasks inside scf.for loop\n");
-
-    mlir::Block *schedBlock = &schedule.getBody().front();
-    if (hasLoop) {
-      // dhir-to-mpi emits every task inside the cloned task loop and hoists the
-      // other ops around it, so only shapes where that keeps program order are
-      // accepted.
-      bool seenTaskLoop = false;
-      for (mlir::Operation &o : schedBlock->getOperations()) {
-        if (&o == taskLoop.getOperation()) {
-          seenTaskLoop = true;
-          continue;
-        }
-        if (mlir::isa<mlir::dhir::YieldOp>(&o))
-          continue;
-        if (mlir::isa<TaskOp>(&o))
-          return o.emitOpError(
-              "outside the task loop is not supported in a looped schedule; "
-              "it would run on every iteration");
-        if (o.getNumRegions() > 0 && containsTaskOp(o))
-          return o.emitOpError(
-              mlir::isa<mlir::scf::ForOp>(&o)
-                  ? "multiple task loops in a schedule are not supported"
-                  : "nested dhir.task inside non-loop op is not supported");
-        // A non-task loop has no well-defined place relative to the task loop.
-        if (mlir::isa<mlir::scf::ForOp>(&o))
-          return o.emitOpError(
-              "non-task loop inside a looped schedule is not supported");
-        // Ops after the task loop, from the first one with memory effects
-        // on, run after the loop; the pure ones before it stay in the
-        // prologue.
-        if (seenTaskLoop && !scheduleEpilogueStart) {
-          llvm::SmallVector<mlir::Value> r, w;
-          bool unk = false;
-          if (collectMemoryEffects(&o, r, w, unk))
-            scheduleEpilogueStart = &o;
-        }
-      }
-      // Inside the loop, non-task ops are cloned ahead of all tasks, except
-      // those after the last task from the first one with memory effects on,
-      // which run after the tasks.
-      mlir::Operation *lastTask = nullptr;
-      for (mlir::Operation &o : taskLoop.getBody()->getOperations())
-        if (mlir::isa<TaskOp>(&o))
-          lastTask = &o;
-      bool seenTask = false;
-      for (mlir::Operation &o : taskLoop.getBody()->getOperations()) {
-        if (auto task = mlir::dyn_cast<TaskOp>(&o)) {
-          seenTask = true;
-          tasks.push_back(makeTaskInfo(task, true));
-          continue;
-        }
-        if (o.hasTrait<mlir::OpTrait::IsTerminator>())
-          continue;
-        if (o.getNumRegions() > 0 && containsTaskOp(o))
-          return o.emitOpError(
-              "nested dhir.task inside the task loop body is not supported");
-        if (!seenTask || loopEpilogueStart)
-          continue;
-        llvm::SmallVector<mlir::Value> r, w;
-        bool unk = false;
-        if (!collectMemoryEffects(&o, r, w, unk))
-          continue;
-        if (lastTask->isBeforeInBlock(&o)) {
-          loopEpilogueStart = &o;
-          continue;
-        }
-        return o.emitOpError()
-               << (unk ? "has unknown memory effects" : "has memory effects")
-               << " between dhir.tasks in the task loop; hoisting would "
-                  "reorder it";
-      }
-    } else {
-      // Walk straight-line schedule body in program order, interleaving tasks
-      // with non-task memory ops (including effectful scf.for loops); pure
-      // loops stay in the prologue.
-      llvm::DenseSet<mlir::Operation *> scheduledOps;
-      for (mlir::Operation &o : schedBlock->getOperations()) {
-        if (auto task = mlir::dyn_cast<TaskOp>(&o)) {
-          tasks.push_back(makeTaskInfo(task, false));
-          scheduledOps.insert(&o);
-          continue;
-        }
-
-        if (mlir::isa<mlir::dhir::YieldOp>(&o))
-          continue;
-
-        if (o.getNumRegions() > 0 && containsTaskOp(o))
-          return o.emitOpError(
-              "nested dhir.task inside non-loop op is not supported");
-
-        TaskOpInfo info;
-        bool hasEffects = collectMemoryEffects(&o, info.reads, info.writes,
-                                               info.touchesUnknownMemory);
-        // A pure op is hoisted into the prologue, unless it uses the result
-        // of a scheduled op (e.g. the metadata of a buffer an scf.if picks):
-        // then it is scheduled too, after its producer.
-        if (!hasEffects && !usesScheduledResult(o, scheduledOps))
-          continue;
-
-        info.op = &o;
-        info.target = TargetType::CPU;
-        info.isMemoryOp = true;
-        info.insideLoop = false;
-        info.repId = -1;
-        scheduledOps.insert(&o);
-        tasks.push_back(std::move(info));
-      }
-
-      auto topLevelInSchedule = [&](mlir::Operation *u) -> mlir::Operation * {
-        while (u && u->getBlock() != schedBlock)
-          u = u->getParentOp();
-        return u;
-      };
-      for (const TaskOpInfo &info : tasks) {
-        if (!info.isMemoryOp)
-          continue;
-        for (mlir::Value res : info.op->getResults()) {
-          for (mlir::Operation *user : res.getUsers()) {
-            mlir::Operation *topUser = topLevelInSchedule(user);
-            if (topUser && !scheduledOps.count(topUser))
-              return info.op->emitOpError(
-                  "has results used by prologue-hoisted op; hoisting would "
-                  "reorder it before tasks");
-          }
-        }
-      }
-    }
-
+    if (failed(stage.taskLoop ? collectLoopTasks(stage.taskLoop)
+                              : collectTasks(stage.ops)))
+      return mlir::failure();
     DHIR_DEPGRAPH_LOG(llvm::errs()
                       << "Collected " << tasks.size() << " tasks\n");
 
-    // Build the dependency graph
     buildDependencies();
+    return mlir::success();
+  }
+
+  // The tasks in the body of a task loop. The other ops of the body are cloned
+  // ahead of all tasks, except those after the last task from the first one
+  // with memory effects on, which run after the tasks; only shapes where that
+  // keeps program order are accepted.
+  mlir::LogicalResult collectLoopTasks(mlir::scf::ForOp taskLoop) {
+    mlir::Operation *lastTask = nullptr;
+    for (mlir::Operation &o : taskLoop.getBody()->getOperations())
+      if (mlir::isa<TaskOp>(&o))
+        lastTask = &o;
+    bool seenTask = false;
+    for (mlir::Operation &o : taskLoop.getBody()->getOperations()) {
+      if (auto task = mlir::dyn_cast<TaskOp>(&o)) {
+        seenTask = true;
+        tasks.push_back(makeTaskInfo(task));
+        continue;
+      }
+      if (o.hasTrait<mlir::OpTrait::IsTerminator>())
+        continue;
+      if (o.getNumRegions() > 0 && containsTaskOp(o))
+        return o.emitOpError(
+            "nested dhir.task inside the task loop body is not supported");
+      if (!seenTask || loopEpilogueStart)
+        continue;
+      llvm::SmallVector<mlir::Value> r, w;
+      bool unk = false;
+      if (!collectMemoryEffects(&o, r, w, unk))
+        continue;
+      if (lastTask->isBeforeInBlock(&o)) {
+        loopEpilogueStart = &o;
+        continue;
+      }
+      return o.emitOpError()
+             << (unk ? "has unknown memory effects" : "has memory effects")
+             << " between dhir.tasks in the task loop; hoisting would "
+                "reorder it";
+    }
+    return mlir::success();
+  }
+
+  // The tasks among `ops`, consecutive ops of the schedule's body, and those of
+  // the other ops that must stay in order with them: the ones with memory
+  // effects (including whole scf.for loops) or that use a result of one. The
+  // rest are cloned ahead of all of these.
+  mlir::LogicalResult collectTasks(llvm::ArrayRef<mlir::Operation *> ops) {
+    llvm::DenseSet<mlir::Operation *> scheduledOps;
+    for (mlir::Operation *o : ops) {
+      if (auto task = mlir::dyn_cast<TaskOp>(o)) {
+        tasks.push_back(makeTaskInfo(task));
+        scheduledOps.insert(o);
+        continue;
+      }
+
+      if (o->getNumRegions() > 0 && containsTaskOp(*o))
+        return o->emitOpError(
+            "has a dhir.task nested in it, which is supported only in an "
+            "scf.for");
+
+      TaskOpInfo info;
+      bool hasEffects = collectMemoryEffects(o, info.reads, info.writes,
+                                             info.touchesUnknownMemory);
+      // A pure op is hoisted ahead of the tasks, unless it uses the result of a
+      // scheduled op (e.g. the metadata of a buffer an scf.if picks): then it
+      // is scheduled too, after its producer.
+      if (!hasEffects && !usesScheduledResult(*o, scheduledOps))
+        continue;
+
+      info.op = o;
+      info.target = TargetType::CPU;
+      info.isMemoryOp = true;
+      info.repId = -1;
+      scheduledOps.insert(o);
+      tasks.push_back(std::move(info));
+    }
+
+    // An op of a later stage may use the results: it is emitted after this one.
+    llvm::DenseSet<mlir::Operation *> stageOps(ops.begin(), ops.end());
+    auto topLevelInStage = [&](mlir::Operation *u) -> mlir::Operation * {
+      while (u && !stageOps.contains(u))
+        u = u->getParentOp();
+      return u;
+    };
+    for (const TaskOpInfo &info : tasks) {
+      if (!info.isMemoryOp)
+        continue;
+      for (mlir::Value res : info.op->getResults()) {
+        for (mlir::Operation *user : res.getUsers()) {
+          mlir::Operation *topUser = topLevelInStage(user);
+          if (topUser && !scheduledOps.count(topUser))
+            return info.op->emitOpError(
+                "has results used by prologue-hoisted op; hoisting would "
+                "reorder it before tasks");
+        }
+      }
+    }
     return mlir::success();
   }
 

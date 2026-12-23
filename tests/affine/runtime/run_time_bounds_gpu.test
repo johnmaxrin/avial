@@ -1,0 +1,7 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: loops with bounds known at run time
+# The loops of run_time_bounds.mlir on two GPU nodes. A node that gets no rows launches no kernel: CUDA rejects an empty
+# grid, and so does the mock GPU, which runs no kernels but checks every call.
+# RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm --gpu-binary-format=isa" %run_mpi %S/run_time_bounds.mlir --driver %S/run_time_bounds_driver.c --np 2 --config %configs/system_config_2_gpu.json --mock-gpu > %t.log 2>&1
+# RUN: FileCheck %s --input-file=%t.log --implicit-check-not="mock GPU: error"
+# CHECK: mock-gpu rank {{[01]}}: {{.*}}launch

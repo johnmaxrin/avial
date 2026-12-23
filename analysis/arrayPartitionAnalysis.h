@@ -252,27 +252,28 @@ evaluateElementAt(const BufferAccess &access, Value iv, int64_t ivValue) {
   return evaluateMapAt(map, operands, iv, ivValue);
 }
 
-// Whether an iteration of `loop` surely accesses an element that another one
-// writes. `write` writes the row that the loop's index picks, which is `last`
-// in the last iteration. Unlike findCarriedDependence, this also understands
-// loops that are no longer affine, but it only finds dependences at the first
-// iteration of the loops inside `loop`: false proves nothing.
-inline bool surelyDepends(const ReplicatedLoop &loop, int64_t last,
-                          const BufferAccess &write,
+// Whether an iteration of `loop`, whose bounds are constant, surely accesses an
+// element that another one writes. `write` writes the row that the loop's index
+// picks, which is `first` in the first iteration and `last` in the last one.
+// Unlike findCarriedDependence, this also understands loops that are no longer
+// affine, but it only finds dependences at the first iteration of the loops
+// inside `loop`: false proves nothing.
+inline bool surelyDepends(const ReplicatedLoop &loop, int64_t first,
+                          int64_t last, const BufferAccess &write,
                           const BufferAccess &other) {
   if (write.memref != other.memref || other.row == loop.iv)
     return false;
   // If the distance to the other iteration is constant, it exists for the
   // first or the last one, or for none.
-  for (int64_t i : {loop.lb, std::min(loop.lb + loop.step, last), last}) {
+  for (int64_t i : {first, std::min(first + loop.step, last), last}) {
     if (!runsInIteration(other.op, loop.iv, i))
       continue;
     auto element = evaluateElementAt(other, loop.iv, i);
     if (!element || element->empty())
       continue;
     int64_t writer = element->front();
-    if (writer != i && writer >= loop.lb && writer <= last &&
-        (writer - loop.lb) % loop.step == 0 &&
+    if (writer != i && writer >= first && writer <= last &&
+        (writer - first) % loop.step == 0 &&
         runsInIteration(write.op, loop.iv, writer) &&
         evaluateElementAt(write, loop.iv, writer) == element)
       return true;

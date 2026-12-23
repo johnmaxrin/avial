@@ -24,11 +24,15 @@ used in two tiers (lit stops with an error if it is).
 ## The test directories
 
 lit runs every test under `tests/` but those of the directories `tests/lit.cfg.py` leaves out (`config.excludes`):
-the legacy suites `polybench`, `dhir`, `mixed` and `manual`, which have no RUN lines, and `configs` and `tools`, which
-hold the cluster configs and the test tools.
+the legacy suites `dhir` and `manual`, which have no RUN lines, and `configs` and `tools`, which hold the cluster
+configs and the test tools.
 - `linalg/`: this suite, the linalg path from bufferization to a running program (the table above).
 - `affine/compile/` and `affine/runtime/`: the affine path (`--affine-to-dhir`, `--lower-replicate`,
-  `--lower-converge`): FileCheck tests (tier 0) and small Polybench kernels run under MPI (tier 1).
+  `--lower-converge`): FileCheck tests (tier 0) and small kernels run under MPI (tier 1). `random_kernels.test` runs
+  kernels that `tests/tools/random_affine_kernels.py` makes up and compares them with the same loops in C; to check more
+  of them by hand, give that script `--repeat`, and `--shrink` to reduce one that fails.
+- `polybench/`: the Polybench kernels, through the affine path (tier 1). Each has a driver that compares the result with
+  the same loops in C (`polybench.h` has the common part) and a check of how many of its loops are split.
 - `shared/compile/` and `shared/runtime/`: what the two paths share, checked without either: the dialect's verifiers,
   schedules, the MPI and GPU lowering and cluster configs (tier 0), and the lowered MPI ops, hand-written tasks, the
   runtime and the profiler (tier 1; those that need some program run `linalg/handwritten/matmul_odd.mlir`).
@@ -70,7 +74,7 @@ lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 ```
 
 On a pull request, each part of the suite has its own CI workflow, so that a failure shows which part broke:
-`linalg-tests.yml` (`linalg/`), `affine-tests.yml` (`affine/`), `shared-tests.yml` (`shared/` and `harness/`) and
+`linalg-tests.yml` (`linalg/`), `affine-tests.yml` (`affine/` and `polybench/`), `shared-tests.yml` (`shared/` and `harness/`) and
 `python-tools.yml` (`python/`). They call `lit-suite.yml`, which builds the compiler and runs the directories it is
 given; a new directory of tests must be added to one of them.
 

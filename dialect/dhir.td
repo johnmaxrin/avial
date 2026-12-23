@@ -74,9 +74,9 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
     - `name`: a label for diagnostics.
     - `needBroadcast`: true if every node needs the outputs; false, the
       default, if only node 0 does.
-    - `partitioned`: false if the task writes all of each output, and
-      `outRanges` is not read; true, the default, if it writes only the region
-      `outRanges` gives.
+    - `partitioned`: false if the other nodes receive all of each output, and
+      `outRanges` is not read; true, the default, if they receive only the
+      region `outRanges` gives.
     - `deadOutputs`: the outputs that nothing reads after the task, each once,
       as indices into `outputs`. They are not communicated.
     - `overwrittenOutputs`: the outputs of which the task writes every element
@@ -157,6 +157,12 @@ def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, Single
     the iteration writes it. Each device then sends the rows of its own
     iterations. dhir-lower-replicate rejects a loop that surely breaks these
     rules, but it cannot always tell that iterations are independent.
+
+    The loop's step must be constant. Its bounds need not be, but then each
+    device works out its rows when the program runs, and the loop may use only
+    the row that its index picks of the buffers it writes. The rows are then
+    limited to those the buffer has, so the loop may run past its ends if a
+    condition keeps the body off the buffer there.
 
     `replicateID` tells the replicates of a schedule apart: tasks with the same
     ID run in parallel. One without it is given a new one.
