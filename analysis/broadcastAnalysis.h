@@ -26,30 +26,45 @@ namespace dhir {
 // whatever uses the output later needs only the rows its own node computed.
 
 // The loop a dhir.replicate splits over the nodes. Its bounds and step alone
-// decide which rows each node gets, so equal ones mean equal shares.
+// decide which rows each node gets (see haveSameShares).
 struct ReplicatedLoop {
   Value iv;
-  int64_t lb, ub, step;
+  // Index attributes if they are constant.
+  OpFoldResult lb, ub;
+  int64_t step;
+
+  bool hasConstantBounds() const {
+    return isa<Attribute>(lb) && isa<Attribute>(ub);
+  }
 };
 
-// Returns nothing if the bounds or the step are not constant; lower-replicate
-// rejects that.
+// Returns nothing if the step is not constant, or if a bound is neither
+// constant nor an index value (as in an affine.for, where it is a map);
+// lower-replicate rejects that.
 inline std::optional<ReplicatedLoop> getReplicatedLoop(ReplicateOp op) {
   for (Operation &inner : op.getRegion().front().without_terminator()) {
     if (auto loop = dyn_cast<affine::AffineForOp>(inner)) {
       if (!loop.hasConstantBounds())
         return std::nullopt;
-      return ReplicatedLoop{loop.getInductionVar(),
-                            loop.getConstantLowerBound(),
-                            loop.getConstantUpperBound(), loop.getStepAsInt()};
+      Builder b(loop.getContext());
+      return ReplicatedLoop{
+          loop.getInductionVar(), b.getIndexAttr(loop.getConstantLowerBound()),
+          b.getIndexAttr(loop.getConstantUpperBound()), loop.getStepAsInt()};
     }
     if (auto loop = dyn_cast<scf::ForOp>(inner)) {
-      auto lb = getConstantIntValue(loop.getLowerBound());
-      auto ub = getConstantIntValue(loop.getUpperBound());
       auto step = getConstantIntValue(loop.getStep());
-      if (!lb || !ub || !step)
+      if (!step)
         return std::nullopt;
-      return ReplicatedLoop{loop.getInductionVar(), *lb, *ub, *step};
+      auto getBound = [&](Value bound) -> OpFoldResult {
+        if (auto constant = getConstantIntValue(bound))
+          return Builder(loop.getContext()).getIndexAttr(*constant);
+        return bound.getType().isIndex() ? bound : Value();
+      };
+      OpFoldResult lb = getBound(loop.getLowerBound());
+      OpFoldResult ub = getBound(loop.getUpperBound());
+      if (!lb || !ub)
+        return std::nullopt;
+      return ReplicatedLoop{loop.getInductionVar(), lb, ub, *step};
     }
   }
   return std::nullopt;
@@ -101,6 +116,30 @@ inline bool usesBuffer(Operation *op, ArrayRef<Value> bases) {
   });
 }
 
+// Whether two loops surely have the same bound. A value computed inside a loop
+// is another one in each iteration, and the two may run in different ones.
+inline bool isSameBound(OpFoldResult a, OpFoldResult b) {
+  if (a != b)
+    return false;
+  auto value = dyn_cast<Value>(a);
+  if (!value)
+    return true;
+  for (Operation *p = value.getParentRegion()->getParentOp(); p;
+       p = p->getParentOp())
+    if (isa<LoopLikeOpInterface>(p))
+      return false;
+  return true;
+}
+
+// Whether each node surely gets the same iterations of both loops, so that it
+// needs no rows of the other nodes to use in one what it wrote in the other.
+// This holds only as long as the shares depend on nothing but the bounds, the
+// step and the schedule's devices (computeCostBasedChunks and
+// computeSharesAtRunTime).
+inline bool haveSameShares(const ReplicatedLoop &a, const ReplicatedLoop &b) {
+  return isSameBound(a.lb, b.lb) && isSameBound(a.ub, b.ub) && a.step == b.step;
+}
+
 // Whether each node, running its share of `user`, touches only rows of `out`
 // that it computed itself in `producer`. Stores count as well as loads: the
 // node sends whole rows to node 0 afterwards, including the elements the loop
@@ -109,9 +148,8 @@ inline bool usesOnlyOwnRows(ReplicateOp user, ReplicateOp producer, Value out,
                             ArrayRef<Value> bases) {
   auto loop = getReplicatedLoop(user);
   auto producerLoop = getReplicatedLoop(producer);
-  bool sameShares = loop && producerLoop && loop->lb == producerLoop->lb &&
-                    loop->ub == producerLoop->ub &&
-                    loop->step == producerLoop->step;
+  bool sameShares =
+      loop && producerLoop && haveSameShares(*loop, *producerLoop);
   return !user.getRegion()
               .walk([&](Operation *op) {
                 if (!usesBuffer(op, bases) ||

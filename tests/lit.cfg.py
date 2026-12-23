@@ -22,7 +22,7 @@ config.test_exec_root = os.environ.get("DHIR_TEST_OUTPUT", os.path.join(repo, "b
 config.environment["DHIR_TEST_OUTPUT"] = config.test_exec_root  # scripts put work dirs here
 
 # Dirs without lit RUN lines (legacy suites and support files). Remove a legacy dir once its tests have RUN lines.
-config.excludes = ["polybench", "dhir", "mixed", "manual", "configs", "tools", "__pycache__"]
+config.excludes = ["dhir", "manual", "configs", "tools", "__pycache__"]
 
 # Tier selection -> features, used as "// REQUIRES: tier1" in test files.
 # A bad value would mark every test UNSUPPORTED and still pass, so reject it.

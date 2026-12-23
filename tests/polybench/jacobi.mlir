@@ -1,10 +1,19 @@
+// REQUIRES: tier1, mpi
+// DHIR-CATEGORY: Polybench
+// Time steps of a 3-point stencil: both sweeps of a step are split.
+// RUN: %run_mpi %s --driver %S/jacobi_driver.c --np 1
+// RUN: %run_mpi %s --driver %S/jacobi_driver.c --np 3
+// RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir 2>/dev/null | FileCheck %s
+
+// CHECK-COUNT-2: "dhir.replicate"
+// CHECK-NOT: "dhir.replicate"
 module {
   func.func @kernel_jacobi(%arg0: i32, %arg1: i32, %arg2: memref<?xf32>, %arg3: memref<?xf32>) {
     %c-1_i32 = arith.constant -1 : i32
     %cst = arith.constant 3.333300e-01 : f64
     %c1_i32 = arith.constant 1 : i32
-    affine.for %arg4 = 0 to 10000 {
-      affine.for %arg5 = 1 to 999 {
+    affine.for %arg4 = 0 to 5 {
+      affine.for %arg5 = 1 to 30 {
         %0 = arith.index_cast %arg5 : index to i32
         %1 = arith.addi %0, %c-1_i32 : i32
         %2 = arith.index_cast %1 : i32 to index
@@ -20,7 +29,7 @@ module {
         %12 = arith.truncf %11 : f64 to f32
         affine.store %12, %arg3[%arg5] : memref<?xf32>
       }
-      affine.for %arg5 = 1 to 999 {
+      affine.for %arg5 = 1 to 30 {
         %0 = affine.load %arg3[%arg5] : memref<?xf32>
         affine.store %0, %arg2[%arg5] : memref<?xf32>
       }

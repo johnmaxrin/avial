@@ -1,6 +1,6 @@
 // REQUIRES: tier1, mpi
 // DHIR-CATEGORY: parallel-outer + reduction-inner, 2-D gather
-// polybench/gemm.mlir with a small, non-square size, 13x7 * 7x11: the 13 rows do not divide by 2, 3 or 4 ranks, and
+// The kernel of polybench/gemm.mlir on 1 to 4 ranks, 13x7 * 7x11: the 13 rows do not divide by 2, 3 or 4 ranks, and
 // each rank sends whole rows of the result (a message of only the row count would pass for a 1-D result).
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/gemm_driver.c --np 1 --config %configs/system_config_1_cpu.json
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/gemm_driver.c --np 2 --config %configs/system_config_2_cpu.json

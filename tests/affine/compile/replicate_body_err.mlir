@@ -118,16 +118,14 @@ module {
 module {
   "dhir.schedule"() <{inputs = [{type = memref<8xf32>}, {type = memref<8xf32>}], scheduleName = "f"}> ({
   ^bb0(%arg0: memref<8xf32>, %arg1: memref<8xf32>):
-    %z = arith.constant 0 : index
-    %x = memref.load %arg0[%z] : memref<8xf32>
-    %int = arith.fptosi %x : f32 to i32
-    %n = arith.index_cast %int : i32 to index
     // expected-error @below {{failed to legalize operation 'dhir.replicate'}}
     "dhir.replicate"(%arg0, %arg1) <{operandSegmentSizes = array<i32: 1, 1>}> ({
       %c0 = arith.constant 0 : index
       %c1 = arith.constant 1 : index
-      %c8 = arith.constant 8 : index
-      // expected-error @below {{loop bounds and step must be constants}}
+      %x = memref.load %arg0[%c0] : memref<8xf32>
+      %int = arith.fptosi %x : f32 to i32
+      %n = arith.index_cast %int : i32 to index
+      // expected-error @below {{the loop's bounds must be known before the dhir.replicate}}
       scf.for %i = %c0 to %n step %c1 {
         %0 = memref.load %arg0[%i] : memref<8xf32>
         memref.store %0, %arg1[%i] : memref<8xf32>
@@ -152,7 +150,7 @@ module {
       %c0 = arith.constant 0 : index
       %c1 = arith.constant 1 : index
       %c8 = arith.constant 8 : index
-      // expected-error @below {{loop bounds and step must be constants}}
+      // expected-error @below {{the loop's step must be a constant, and its bounds constants or the index values of an scf.for}}
       scf.for %i = %c0 to %c8 step %n {
         %0 = memref.load %arg0[%i] : memref<8xf32>
         memref.store %0, %arg1[%i] : memref<8xf32>
@@ -373,6 +371,90 @@ module {
       }
       "dhir.yield"() : () -> ()
     }) {replicateID = 1 : i64} : (memref<8xf32>, memref<8xf32>) -> ()
+    "dhir.yield"() : () -> ()
+  }) : () -> ()
+}
+
+// -----
+
+// The nodes' rows are known only at run time, so each task gets only a slice with its own rows of what the loop writes,
+// and row 9 need not be in it.
+module {
+  "dhir.schedule"() <{inputs = [{type = memref<10xf32>}, {type = index}], scheduleName = "f"}> ({
+  ^bb0(%arg0: memref<10xf32>, %n: index):
+    // expected-error @below {{cannot split a loop whose bounds are not constant and that uses other rows of a buffer it writes than the ones its index picks}}
+    // expected-error @below {{failed to legalize operation 'dhir.replicate'}}
+    "dhir.replicate"(%arg0) <{operandSegmentSizes = array<i32: 0, 1>}> ({
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c9 = arith.constant 9 : index
+      scf.for %i = %c0 to %n step %c1 {
+        %0 = memref.load %arg0[%c9] : memref<10xf32>
+        memref.store %0, %arg0[%i] : memref<10xf32>
+      }
+      "dhir.yield"() : () -> ()
+    }) {replicateID = 1 : i64} : (memref<10xf32>) -> ()
+    "dhir.yield"() : () -> ()
+  }) : () -> ()
+}
+
+// -----
+
+module {
+  "dhir.schedule"() <{inputs = [{type = memref<10xf32>}, {type = memref<10xf32>}, {type = index}], scheduleName = "f"}> ({
+  ^bb0(%arg0: memref<10xf32>, %arg1: memref<10xf32>, %n: index):
+    // expected-error @below {{cannot split a loop whose bounds are not constant before its affine loads and stores are lowered}}
+    // expected-error @below {{failed to legalize operation 'dhir.replicate'}}
+    "dhir.replicate"(%arg0, %arg1) <{operandSegmentSizes = array<i32: 1, 1>}> ({
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      scf.for %i = %c0 to %n step %c1 {
+        %0 = affine.load %arg0[0] : memref<10xf32>
+        memref.store %0, %arg1[%i] : memref<10xf32>
+      }
+      "dhir.yield"() : () -> ()
+    }) {replicateID = 1 : i64} : (memref<10xf32>, memref<10xf32>) -> ()
+    "dhir.yield"() : () -> ()
+  }) : () -> ()
+}
+
+// -----
+
+module {
+  "dhir.schedule"() <{inputs = [{type = memref<8xf32>}, {type = index}], scheduleName = "f"}> ({
+  ^bb0(%arg0: memref<8xf32>, %n: index):
+    // expected-error @below {{cannot partition a loop whose step is not positive}}
+    // expected-error @below {{failed to legalize operation 'dhir.replicate'}}
+    "dhir.replicate"(%arg0) <{operandSegmentSizes = array<i32: 0, 1>}> ({
+      %one = arith.constant 1.0 : f32
+      %c0 = arith.constant 0 : index
+      %cm1 = arith.constant -1 : index
+      scf.for %i = %c0 to %n step %cm1 {
+        memref.store %one, %arg0[%i] : memref<8xf32>
+      }
+      "dhir.yield"() : () -> ()
+    }) {replicateID = 1 : i64} : (memref<8xf32>) -> ()
+    "dhir.yield"() : () -> ()
+  }) : () -> ()
+}
+
+// -----
+
+module {
+  "dhir.schedule"() <{inputs = [{type = memref<8xf32>}, {type = i32}], scheduleName = "f"}> ({
+  ^bb0(%arg0: memref<8xf32>, %n: i32):
+    // expected-error @below {{failed to legalize operation 'dhir.replicate'}}
+    "dhir.replicate"(%arg0) <{operandSegmentSizes = array<i32: 0, 1>}> ({
+      %one = arith.constant 1.0 : f32
+      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      // expected-error @below {{the loop's step must be a constant, and its bounds constants or the index values of an scf.for}}
+      scf.for %i = %c0 to %n step %c1 : i32 {
+        %j = arith.index_cast %i : i32 to index
+        memref.store %one, %arg0[%j] : memref<8xf32>
+      }
+      "dhir.yield"() : () -> ()
+    }) {replicateID = 1 : i64} : (memref<8xf32>) -> ()
     "dhir.yield"() : () -> ()
   }) : () -> ()
 }

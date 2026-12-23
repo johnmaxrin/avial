@@ -12,7 +12,6 @@ void row_of_outer_loop(MR2_T, MR2_T);
 void unknown_subscript(MR1_T, int64_t);
 void guarded_end(MR1_T, MR1_T);
 void columns_between(MR2_T, MR2_T, MR2_T);
-void time_loop_second(MR1_T, MR1_T, MR1_T);
 
 static int rank, bad;
 
@@ -88,7 +87,7 @@ int main(int argc, char **argv) {
   }
 
   // columns_between ends with a split loop, so only rank 0 has all of its
-  // result. time_loop_second ends with a loop that every rank runs.
+  // result.
   {
     float t[M * N] = {0}, c[M * N] = {0}, want[M * N];
     for (int i = 0; i < M; i++)
@@ -99,20 +98,6 @@ int main(int argc, char **argv) {
     columns_between(MR2(a, M, N), MR2(t, M, N), MR2(c, M, N));
     if (rank == 0)
       check("columns_between", c, want, M * N);
-  }
-  {
-    float b[L] = {0}, c[L] = {0}, want_b[L], want_c[L] = {0};
-    for (int i = 0; i < L; i++)
-      want_b[i] = 2 * a[i];
-    for (int t = 0; t < 4; t++) {
-      for (int i = 1; i < L - 1; i++)
-        want_c[i] = want_b[i - 1] + want_b[i + 1];
-      for (int i = 1; i < L - 1; i++)
-        want_b[i] = want_c[i];
-    }
-    time_loop_second(MR1(a, L), MR1(b, L), MR1(c, L));
-    check("time_loop_second, b", b, want_b, L);
-    check("time_loop_second, c", c, want_c, L);
   }
   return dh_finish(rank, bad);
 }

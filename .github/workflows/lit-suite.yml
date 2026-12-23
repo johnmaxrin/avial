@@ -3,7 +3,7 @@ name: lit suite (called by other workflows)
 # Builds dhir-opt and the runtime and runs the lit tests of some directories, once per MPI ABI the lowering supports.
 # Each part of the test suite has a workflow that calls this one:
 #   linalg-tests.yml   tests/linalg                  the linalg path and the models
-#   affine-tests.yml   tests/affine                  the affine path
+#   affine-tests.yml   tests/affine, tests/polybench the affine path
 #   shared-tests.yml   tests/shared, tests/harness   what both paths share, and the test tools
 #   python-tools.yml   tests/python                  the Python tools
 # A new directory of tests must be added to one of them. gpu-mock-tests.yml, sanitizer-tests.yml and

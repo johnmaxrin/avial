@@ -247,7 +247,8 @@ cat analysis.txt
 
 ## Adding New Tests
 
-1. Add your `.mlir` file to `tests/polybench/`
+1. Add your `.mlir` file to `tests/polybench/`. lit runs this directory too, so the file needs RUN lines and a driver
+   that checks its results: see the other kernels and `polybench.h`.
 2. Run the test:
    ```bash
    make test-single TEST=your_test_name
