@@ -21,6 +21,8 @@
 #include "analysis/broadcastAnalysis.h"
 #include "analysis/syncHoisting.h"
 #include "analysis/ownership.h"
+#include "analysis/integerScatterAnalysis.h"
+#include "runtimeMemoryGuards.h"
 
 #include <cmath>
 #include <functional>
@@ -85,114 +87,6 @@ using namespace mlir;
 //     (e.g., dot product and bin search) remains contiguous and unmodified within
 //     its tile, preserving original evaluation order.
 // ============================================================================
-
-// Identifies loops whose memory side effects consist strictly of integer additive
-// read-modify-write updates targeting exactly one buffer in `histBufs` (a scatter-add
-// reduction). On success, sets `outHist` to that buffer.
-static bool matchIntegerScatterLoop(
-    mlir::scf::ForOp loop,
-    const llvm::SmallPtrSetImpl<mlir::Value> &histBufs,
-    mlir::Value &outHist)
-{
-    // Disallow loop-carried scalars: cross-iteration dependencies must be restricted
-    // strictly to the histogram reduction itself.
-    if (!loop.getInitArgs().empty())
-        return false;
-    // Require unit step: cyclic partitioning maps iteration i to tile (i - lb) mod T,
-    // requiring unit step for exact and disjoint iteration coverage.
-    auto stepC = loop.getStep().getDefiningOp<mlir::arith::ConstantIndexOp>();
-    if (!stepC || stepC.value() != 1)
-        return false;
-
-    auto definedInsideLoop = [&](mlir::Value v) -> bool {
-        if (mlir::Operation *d = v.getDefiningOp())
-            return loop->isAncestor(d);
-        // Block argument: defined internally if its owning region is nested within the loop.
-        mlir::Block *b = mlir::cast<mlir::BlockArgument>(v).getOwner();
-        return loop->isAncestor(b->getParentOp());
-    };
-
-    llvm::SmallPtrSet<mlir::Value, 2> written;
-    bool ok = true;
-
-    loop.getBody()->walk([&](mlir::Operation *nop) {
-        if (!ok)
-            return;
-        // Disallow function calls that could maintain state across iterations.
-        if (mlir::isa<mlir::CallOpInterface>(nop))
-        {
-            ok = false;
-            return;
-        }
-        // Disallow affine stores to histogram buffers; index redirection operates on memref stores.
-        if (mlir::isa<mlir::affine::AffineStoreOp>(nop))
-        {
-            auto st = mlir::cast<mlir::affine::AffineStoreOp>(nop);
-            if (histBufs.contains(st.getMemRef()))
-                ok = false;
-            return;
-        }
-        auto store = mlir::dyn_cast<mlir::memref::StoreOp>(nop);
-        if (!store)
-            return; // Read-only operations, arithmetic, and control flow without stores are valid.
-
-        mlir::Value mem = store.getMemRef();
-        // All memory stores in the loop must target a designated privatizable histogram buffer.
-        if (!histBufs.contains(mem))
-        {
-            ok = false;
-            return;
-        }
-        auto memTy = mlir::cast<mlir::MemRefType>(mem.getType());
-        if (!mlir::isa<mlir::IntegerType>(memTy.getElementType()))
-        {
-            ok = false; // Integer elements only; floating-point reassociation is disallowed.
-            return;
-        }
-        // The stored value must match: arith.addi(memref.load(same_cell), invariant_addend).
-        auto add = store.getValueToStore().getDefiningOp<mlir::arith::AddIOp>();
-        if (!add)
-        {
-            ok = false;
-            return;
-        }
-        auto isRmwLoad = [&](mlir::Value v) -> bool {
-            auto ld = v.getDefiningOp<mlir::memref::LoadOp>();
-            if (!ld || ld.getMemRef() != mem)
-                return false;
-            if (ld.getIndices().size() != store.getIndices().size())
-                return false;
-            for (auto [a, b] : llvm::zip(ld.getIndices(), store.getIndices()))
-                if (a != b)
-                    return false;
-            return true;
-        };
-        bool lhsRmw = isRmwLoad(add.getLhs());
-        bool rhsRmw = isRmwLoad(add.getRhs());
-        mlir::Value addend;
-        if (lhsRmw && !rhsRmw)
-            addend = add.getRhs();
-        else if (rhsRmw && !lhsRmw)
-            addend = add.getLhs();
-        else
-        {
-            ok = false; // Pattern does not match a clean read-modify-write of the target memory cell.
-            return;
-        }
-        // The addend must be loop-invariant to ensure a reduction rather than a scan dependency.
-        if (definedInsideLoop(addend))
-        {
-            ok = false;
-            return;
-        }
-        written.insert(mem);
-    });
-
-    if (!ok || written.size() != 1)
-        return false;
-    outHist = *written.begin();
-    return true;
-}
 
 // Redirects all memref load and store operations referencing `hist` within `body` to row
 // `tile` of the privatized buffer `histPriv`, prepending `tile` to the index coordinates.
@@ -269,6 +163,8 @@ static void tileHistogramScatterLoop(
     mlir::Value cT = rewriter.create<mlir::arith::ConstantIndexOp>(loc, T);
     mlir::Value zeroElem =
         rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getZeroAttr(elemTy));
+
+    histPriv.getDefiningOp()->setAttr("dhir.local_histogram_private", rewriter.getUnitAttr());
 
     // Zero-initialize the privatized buffer across all R+1 dimensions.
     std::function<void(mlir::Value, unsigned, llvm::SmallVectorImpl<mlir::Value> &)> zeroFill =
@@ -368,11 +264,57 @@ static void parallelizeLocalHistogramScatters(
         loops.push_back(f);
     for (auto loop : loops)
     {
-        mlir::Value hist;
-        if (matchIntegerScatterLoop(loop, histBufs, hist))
-            tileHistogramScatterLoop(rewriter, loop, hist);
-        else
+        auto plan = mlir::dhir::analyzeIntegerScatter(loop, histBufs);
+        if (!plan.proof.isProven()) {
             parallelizeLocalHistogramScatters(rewriter, loop.getBody(), histBufs);
+            continue;
+        }
+        // Guard ordinary outputs for layout injectivity and alias separation.
+        llvm::SetVector<mlir::Value> guarded(plan.ordinaryWrites.begin(),
+                                           plan.ordinaryWrites.end());
+        for (auto [a, b] : plan.runtimeDisjoint) {
+            guarded.insert(a);
+            guarded.insert(b);
+        }
+        if (!llvm::all_of(guarded, mlir::dhir::RuntimeMemoryGuards::supports)) {
+            parallelizeLocalHistogramScatters(rewriter, loop.getBody(), histBufs);
+            continue;
+        }
+        if (guarded.empty()) {
+            tileHistogramScatterLoop(rewriter, loop, plan.histogram);
+            continue;
+        }
+        auto task = loop->getParentOfType<mlir::dhir::TaskOp>();
+        auto target = task ? mlir::dyn_cast<mlir::TargetDeviceSpecAttr>(task.getTarget())
+                           : mlir::TargetDeviceSpecAttr();
+        auto gpuCount = target ? mlir::dyn_cast_or_null<mlir::IntegerAttr>(
+            getDeviceAttribute(target, "gpu_count")) : mlir::IntegerAttr();
+        if (!gpuCount || gpuCount.getInt() != 0) {
+            parallelizeLocalHistogramScatters(rewriter, loop.getBody(), histBufs);
+            continue; // Runtime pointer-range guard is CPU-only.
+        }
+        rewriter.setInsertionPoint(loop);
+        mlir::dhir::RuntimeMemoryGuards guard(rewriter, loop.getLoc());
+        llvm::DenseMap<mlir::Value, std::pair<mlir::Value, mlir::Value>> spans;
+        for (mlir::Value value : guarded) spans[value] = guard.span(value);
+        for (auto [a, b] : plan.runtimeDisjoint) guard.disjoint(spans[a], spans[b]);
+        // Guard against wrap when cyclic tiling adds at most T.
+        guard.require(guard.cmp(mlir::arith::CmpIPredicate::sge,
+                                guard.i64(loop.getLowerBound()), guard.zero));
+        auto maximum = rewriter.create<mlir::arith::ConstantIntOp>(loop.getLoc(),
+            INT64_MAX - mlir::dhir::localHistogramTileFactor(), 64);
+        guard.require(guard.cmp(mlir::arith::CmpIPredicate::sle,
+                                guard.i64(loop.getLowerBound()), maximum));
+        guard.require(guard.cmp(mlir::arith::CmpIPredicate::sle,
+                                guard.i64(loop.getUpperBound()), maximum));
+        auto branch = rewriter.create<mlir::scf::IfOp>(loop.getLoc(), guard.valid, true);
+        branch->setAttr("dhir.local_histogram_guard", rewriter.getUnitAttr());
+        rewriter.setInsertionPointToStart(branch.elseBlock());
+        rewriter.clone(*loop);
+        rewriter.setInsertionPointToStart(branch.thenBlock());
+        auto parallel = mlir::cast<mlir::scf::ForOp>(rewriter.clone(*loop));
+        tileHistogramScatterLoop(rewriter, parallel, plan.histogram);
+        rewriter.eraseOp(loop);
     }
 }
 

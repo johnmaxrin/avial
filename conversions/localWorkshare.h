@@ -3,6 +3,7 @@
 
 #include "includes/dhirOps.h"
 #include "includes/utils.h"
+#include "runtimeMemoryGuards.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -153,59 +154,7 @@ inline std::optional<Nest> analyze(scf::ParallelOp outer) {
   return Nest{outer, row, col, reads.takeVector(), writes.takeVector()};
 }
 
-// Synthesizes half-open byte interval bounds accounting for base offsets and
-// strides to detect partial overlaps arising from subviews, type casts, or
-// aliased function arguments. Non-canonical layouts or arithmetic overflow
-// during address and extent computation conservatively trigger fallback to
-// the original schedule.
-struct Guards {
-  IRRewriter &b;
-  Location loc;
-  Value valid, zero, one;
-  Guards(IRRewriter &b, Location loc) : b(b), loc(loc) {
-    valid = b.create<arith::ConstantIntOp>(loc, 1, 1);
-    zero = b.create<arith::ConstantIntOp>(loc, 0, 64);
-    one = b.create<arith::ConstantIntOp>(loc, 1, 64);
-  }
-  Value i64(Value v) { return b.create<arith::IndexCastUIOp>(loc, b.getI64Type(), v); }
-  Value cmp(arith::CmpIPredicate p, Value a, Value c) {
-    return b.create<arith::CmpIOp>(loc, p, a, c);
-  }
-  void require(Value v) { valid = b.create<arith::AndIOp>(loc, valid, v); }
-  Value mul(Value a, Value c) {
-    auto x = b.create<arith::MulUIExtendedOp>(loc, a, c);
-    require(cmp(arith::CmpIPredicate::eq, x.getHigh(), zero));
-    return x.getLow();
-  }
-  Value add(Value a, Value c) {
-    auto x = b.create<arith::AddUIExtendedOp>(loc, a, c);
-    Value noOverflow = b.create<arith::XOrIOp>(loc, x.getOverflow(),
-        b.create<arith::ConstantIntOp>(loc, 1, 1));
-    require(noOverflow);
-    return x.getSum();
-  }
-  std::pair<Value, Value> span(Value v) {
-    auto md = b.create<memref::ExtractStridedMetadataOp>(loc, v);
-    Value offset = i64(md.getOffset());
-    require(cmp(arith::CmpIPredicate::sge, offset, zero));
-    Value extent = one;
-    for (int d = 2; d >= 0; --d) {
-      Value size = i64(md.getSizes()[d]);
-      Value stride = i64(md.getStrides()[d]);
-      require(cmp(arith::CmpIPredicate::sgt, size, zero));
-      require(cmp(arith::CmpIPredicate::sge, stride, extent));
-      Value last = b.create<arith::SubIOp>(loc, size, one);
-      extent = add(mul(last, stride), extent);
-    }
-    auto t = cast<MemRefType>(v.getType());
-    Value bytes = b.create<arith::ConstantIntOp>(loc,
-        t.getElementType().getIntOrFloatBitWidth() / 8, 64);
-    Value ptr = i64(b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, v));
-    Value lo = add(ptr, mul(offset, bytes));
-    Value hi = add(lo, mul(extent, bytes));
-    return {lo, hi};
-  }
-};
+using Guards = RuntimeMemoryGuards;
 
 // Matches an affine offset expression relative to an atomic base value.
 // Reassociation of addition operations across narrowing casts is prohibited,

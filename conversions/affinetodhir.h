@@ -28,6 +28,8 @@
 #include "analysis/polyhedralAnalysis.h"
 #include "analysis/arrayPartitionAnalysis.h"
 #include "analysis/affineBandAnalysis.h"
+#include "analysis/accessDependence.h"
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Affine/Transforms/Passes.h"
 #include "mlir/IR/IRMapping.h"
 
@@ -523,12 +525,14 @@ namespace mlir
                 return nullptr;
             }
 
-            // Partitions a run of non-loop operations into disjoint backward slices
-            // per affine.store. Returns false if slices overlap or leave unassigned ops.
+            // Group stores by backward slice. Shared pure ops may be cloned; DAGs or
+            // shared expressions trigger the full dependence check below.
             bool splitRunByStores(
                 llvm::ArrayRef<mlir::Operation *> run,
-                llvm::SmallVectorImpl<llvm::SmallVector<mlir::Operation *>> &out)
+                llvm::SmallVectorImpl<llvm::SmallVector<mlir::Operation *>> &out,
+                bool &needsFullProof)
             {
+                bool extendedSlice = false;
                 llvm::SmallVector<mlir::Operation *> stores;
                 for (mlir::Operation *op : run)
                     if (mlir::isa<mlir::affine::AffineStoreOp>(op))
@@ -542,29 +546,28 @@ namespace mlir
 
                 for (mlir::Operation *store : stores)
                 {
-                    // Intra-run backward slice for store.
-                    llvm::SmallPtrSet<mlir::Operation *, 16> slice;
-                    llvm::SmallVector<mlir::Operation *> worklist = {store};
-                    while (!worklist.empty())
-                    {
-                        mlir::Operation *cur = worklist.pop_back_val();
-                        if (!slice.insert(cur).second)
-                            return false; // Dependency cycle or non-tree structure.
-                        for (mlir::Value v : cur->getOperands())
-                        {
-                            mlir::Operation *def = v.getDefiningOp();
-                            if (def && inRun.count(def) && !slice.count(def))
-                                worklist.push_back(def);
+                    mlir::SetVector<mlir::Operation *> slice;
+                    mlir::BackwardSliceOptions options;
+                    options.inclusive = true;
+                    options.omitBlockArguments = true;
+                    options.filter = [&](mlir::Operation *op) { return inRun.contains(op); };
+                    if (mlir::failed(mlir::getBackwardSlice(store, &slice, options)))
+                        return false;
+                    for (mlir::Operation *op : slice) {
+                        if (!claimed.insert(op).second) {
+                            if (op->getNumRegions() || !mlir::isPure(op))
+                                return false;
+                            extendedSlice = true;
                         }
+                        unsigned localUses = 0;
+                        for (auto &use : op->getUses())
+                            localUses += slice.contains(use.getOwner());
+                        extendedSlice |= localUses > 1;
                     }
-                    // Ensure store slices are strictly disjoint.
-                    for (mlir::Operation *op : slice)
-                        if (!claimed.insert(op).second)
-                            return false;
 
                     llvm::SmallVector<mlir::Operation *> group;
                     for (mlir::Operation *op : run)
-                        if (slice.count(op))
+                        if (slice.contains(op))
                             group.push_back(op);
                     groups.push_back(std::move(group));
                 }
@@ -574,6 +577,7 @@ namespace mlir
                     if (!claimed.count(op))
                         return false;
 
+                needsFullProof |= extendedSlice;
                 out.append(groups.begin(), groups.end());
                 return true;
             }
@@ -617,11 +621,12 @@ namespace mlir
                 // Group body operations into nested loops and runs of non-loop ops.
                 llvm::SmallVector<llvm::SmallVector<mlir::Operation *>> groups;
                 llvm::SmallVector<mlir::Operation *> run;
+                bool needsFullProof = false;
                 auto flushRun = [&]() {
                     if (run.empty())
                         return;
                     llvm::SmallVector<llvm::SmallVector<mlir::Operation *>> split;
-                    if (splitRunByStores(run, split))
+                    if (splitRunByStores(run, split, needsFullProof))
                         groups.append(split.begin(), split.end());
                     else
                         groups.push_back(run);
@@ -658,26 +663,21 @@ namespace mlir
                         return false;
                 }
 
-                // Disallow cross-group SSA value dependencies.
-                llvm::DenseMap<mlir::Operation *, unsigned> groupOf;
-                for (unsigned g = 0; g < groups.size(); ++g)
-                    for (mlir::Operation *op : groups[g])
-                        op->walk([&](mlir::Operation *nested) { groupOf[nested] = g; });
-                for (unsigned g = 0; g < groups.size(); ++g)
-                {
-                    bool foreign = false;
-                    for (mlir::Operation *op : groups[g])
-                        op->walk([&](mlir::Operation *nested) {
-                            for (mlir::Value v : nested->getOperands())
-                                if (mlir::Operation *def = v.getDefiningOp())
-                                {
-                                    auto it = groupOf.find(def);
-                                    if (it != groupOf.end() && it->second != g)
-                                        foreign = true;
-                                }
-                        });
-                    if (foreign)
-                        return false;
+                // Each group must contain every local SSA definition it uses;
+                // shared pure ops are duplicated into each consuming group.
+                llvm::SmallPtrSet<mlir::Operation *, 32> grouped;
+                for (auto &group : groups)
+                    for (auto *op : group)
+                        op->walk([&](mlir::Operation *nested) { grouped.insert(nested); });
+                for (auto &group : groups) {
+                    llvm::SmallPtrSet<mlir::Operation *, 32> local;
+                    for (auto *op : group)
+                        op->walk([&](mlir::Operation *nested) { local.insert(nested); });
+                    for (auto *op : local)
+                        for (mlir::Value value : op->getOperands())
+                            if (auto *def = value.getDefiningOp())
+                                if (grouped.contains(def) && !local.contains(def))
+                                    return false;
                 }
 
                 // Track memref accesses and accessing groups.
@@ -728,11 +728,30 @@ namespace mlir
                     for (mlir::Operation *acc : entry.second)
                         if (!firstAffineIndexIsIV(acc, iv))
                         {
-                            llvm::errs() << "Output-owned distribution refused: a "
-                                            "shared written buffer is not indexed "
-                                            "by the distributed loop IV\n";
-                            return false;
+                            needsFullProof = true;
                         }
+                }
+
+                if (needsFullProof) {
+                    // Fission only reverses later-group(i) vs earlier-group(i+k) pairs.
+                    llvm::SmallVector<llvm::SmallVector<mlir::Operation *>> memory(groups.size());
+                    bool closed = true;
+                    for (unsigned g = 0; g < groups.size(); ++g)
+                        for (auto *op : groups[g])
+                            op->walk([&](mlir::Operation *nested) {
+                                if (affineMemRef(nested)) memory[g].push_back(nested);
+                                else if (!mlir::isa<mlir::affine::AffineForOp>(nested) &&
+                                         (nested->getNumRegions() || !mlir::isMemoryEffectFree(nested)))
+                                    closed = false;
+                            });
+                    if (!closed) return false;
+                    mlir::AliasAnalysis aliases(outer->getParentOp());
+                    for (unsigned later = 1; later < memory.size(); ++later)
+                        for (unsigned earlier = 0; earlier < later; ++earlier)
+                            for (auto *src : memory[later])
+                                for (auto *dst : memory[earlier])
+                                    if (!mlir::dhir::noForwardDependence(src, dst, outer, aliases).isProven())
+                                        return false;
                 }
 
                 // Do not fission nests the classifier can already partition as a whole.
