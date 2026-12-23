@@ -9,6 +9,7 @@
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "analysis/bodyWrites.h"
+#include "includes/dhirDialect.h"
 #include "includes/utils.h"
 
 namespace mlir {
@@ -108,6 +109,85 @@ inline bool collectOwnAllocations(Value v, SmallVectorImpl<Value> &bases) {
          });
 }
 
+// If the user of `use`, a memref, only gives the buffer another name that
+// collectUnderlyingMemRefs traces back, adds that name to `aliases` and returns
+// true.
+inline bool addAliasMadeBy(OpOperand &use, SmallVectorImpl<Value> &aliases) {
+  Operation *user = use.getOwner();
+  if (auto view = dyn_cast<ViewLikeOpInterface>(user);
+      view && view.getViewSource() == use.get()) {
+    aliases.append(user->result_begin(), user->result_end());
+    return true;
+  }
+  if (auto select = dyn_cast<arith::SelectOp>(user)) {
+    aliases.push_back(select.getResult());
+    return true;
+  }
+  if (auto ifOp = dyn_cast<scf::IfOp>(user->getParentOp());
+      ifOp && isa<scf::YieldOp>(user)) {
+    aliases.push_back(ifOp.getResult(use.getOperandNumber()));
+    return true;
+  }
+  if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(user)) {
+    aliases.push_back(meta.getBaseBuffer());
+    return true;
+  }
+  return false;
+}
+
+// Whether an op may read `base`, a buffer as collectUnderlyingMemRefs names it,
+// that does not use it: a called function reaches a global, or a buffer that
+// the caller or someone else has kept the address of. Only a buffer that the
+// function allocates and whose address no op takes is safe from that.
+inline bool mayBeReadUnnamed(Value base) {
+  if (!base.getDefiningOp<memref::AllocOp>() &&
+      !base.getDefiningOp<memref::AllocaOp>())
+    return true;
+  SmallVector<Value> aliases{base};
+  llvm::DenseSet<Value> visited;
+  while (!aliases.empty()) {
+    Value v = aliases.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (isa<linalg::LinalgOp, memref::DimOp, func::ReturnOp>(user) ||
+          addAliasMadeBy(use, aliases))
+        continue;
+      // An op that reads, writes or frees the buffer does no more than that.
+      // One without an effect on it may take its address.
+      auto effects = dyn_cast<MemoryEffectOpInterface>(user);
+      if (!effects)
+        return true;
+      SmallVector<MemoryEffects::EffectInstance> instances;
+      effects.getEffectsOnValue(v, instances);
+      if (instances.empty())
+        return true;
+    }
+  }
+  return false;
+}
+
+// Whether `op` itself (not an op nested in it) may read buffers that it does
+// not use: its effects are unknown, as for a call, or it reads through
+// something that is not a memref, such as an !llvm.ptr. A DHIR op does what the
+// ops in it do.
+inline bool readsUnnamedBuffers(Operation *op) {
+  if (op->hasTrait<OpTrait::IsTerminator>() ||
+      isa_and_nonnull<DhirDialect>(op->getDialect()))
+    return false;
+  auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+  if (!effects)
+    return !op->hasTrait<OpTrait::HasRecursiveMemoryEffects>();
+  SmallVector<MemoryEffects::EffectInstance> instances;
+  effects.getEffects(instances);
+  return llvm::any_of(instances, [](const auto &inst) {
+    Value value = inst.getValue();
+    return isa<MemoryEffects::Read>(inst.getEffect()) &&
+           (!value || !isa<BaseMemRefType>(value.getType()));
+  });
+}
+
 // Ops that read only constant globals (through views) are not turned into
 // tasks either, so that their result is neither gathered nor broadcast: every
 // rank computes it, as for a pure initializer. That is torch-mlir's transpose
@@ -177,7 +257,8 @@ inline Operation *linalgBroadcastScope(Operation *producer) {
 // producer and, in a loop, the ops before it in that loop (next iteration).
 // Aliases are traced through views, arith.select and scf.if; a dhir.task reads
 // its operands and whatever its body uses; an op with unknown effects reads
-// every buffer used in it.
+// every buffer used in it, and those it may reach without using them
+// (mayBeReadUnnamed), as does an op that reads through a pointer.
 //
 // One walk of the scope, before any of its linalg ops is converted, records
 // the readers by the buffers they read and the partitioning dim of every
@@ -211,17 +292,19 @@ public:
                return llvm::is_contained(outBases, b);
              });
     };
-    auto needs = [&](unsigned r) {
-      const Reader &reader = readers[r];
-      unsigned begin = reader.position, end = subtreeEnd[begin];
+    auto runsLater = [&](unsigned begin) {
       // The producer itself and the ops that contain it.
-      if (begin <= p.position && p.position <= end)
+      if (begin <= p.position && p.position <= subtreeEnd[begin])
         return false;
       bool after = begin > p.position;
       bool inLoop = p.outerLoop >= 0 &&
                     static_cast<unsigned>(p.outerLoop) < begin &&
                     begin <= subtreeEnd[p.outerLoop];
-      if (!after && !inLoop)
+      return after || inLoop;
+    };
+    auto needs = [&](unsigned r) {
+      const Reader &reader = readers[r];
+      if (!runsLater(reader.position))
         return false;
       if (!reader.isLinalg)
         return true; // It was indexed under one of outBases.
@@ -241,7 +324,9 @@ public:
         for (unsigned r : it->second)
           if (needs(r))
             return true;
-    return llvm::any_of(unknownReaders, needs);
+    return llvm::any_of(unknownReaders, needs) ||
+           (llvm::any_of(unnamedReads, runsLater) &&
+            llvm::any_of(outBases, mayBeReadUnnamed));
   }
 
 private:
@@ -274,6 +359,8 @@ private:
   std::vector<Reader> readers;
   llvm::DenseMap<Value, SmallVector<unsigned>> readersByBase;
   SmallVector<unsigned> unknownReaders;
+  // Positions of the ops that may read a buffer without using it
+  SmallVector<unsigned> unnamedReads;
   std::vector<unsigned> subtreeEnd; // By position: last position in the op
   llvm::DenseMap<Value, Access> accessCache;
 
@@ -340,8 +427,15 @@ private:
       producers[op] = {position, dp, outerLoop};
       // An unpartitioned op runs on the root, which has every row; pure
       // initializers read nothing.
-      if (dp >= 0 && !isPureInitLinalgOp(linalgOp))
+      if (dp >= 0 && !isPureInitLinalgOp(linalgOp)) {
         addLinalgReader(position, linalgOp, dp);
+        WalkResult body = op->getRegion(0).walk([](Operation *nested) {
+          return readsUnnamedBuffers(nested) ? WalkResult::interrupt()
+                                             : WalkResult::advance();
+        });
+        if (body.wasInterrupted())
+          unnamedReads.push_back(position);
+      }
       descend = false;
     } else if (isa<dhir::TaskOp>(op)) {
       // Neither a task's operands nor its body have a memory effect interface.
@@ -349,6 +443,8 @@ private:
       addReader(position, memrefsUsedBy(op));
     } else if (!isa<ViewLikeOpInterface>(op) &&
                !op->hasTrait<OpTrait::IsTerminator>()) {
+      if (readsUnnamedBuffers(op))
+        unnamedReads.push_back(position);
       if (op->getNumRegions() > 0)
         addReader(position, llvm::to_vector(op->getOperands()));
       if (auto effects = getEffectsRecursively(op)) {
@@ -408,25 +504,8 @@ inline bool linalgOutputIsDead(linalg::LinalgOp producer, Value out) {
       Operation *user = use.getOwner();
       if (user == prod || isa<memref::DeallocOp>(user))
         continue;
-      if (auto view = dyn_cast<ViewLikeOpInterface>(user);
-          view && view.getViewSource() == v) {
-        aliases.append(user->result_begin(), user->result_end());
+      if (addAliasMadeBy(use, aliases))
         continue;
-      }
-      // What collectUnderlyingMemRefs looks through besides views.
-      if (auto select = dyn_cast<arith::SelectOp>(user)) {
-        aliases.push_back(select.getResult());
-        continue;
-      }
-      if (auto ifOp = dyn_cast<scf::IfOp>(user->getParentOp());
-          ifOp && isa<scf::YieldOp>(user)) {
-        aliases.push_back(ifOp.getResult(use.getOperandNumber()));
-        continue;
-      }
-      if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(user)) {
-        aliases.push_back(meta.getBaseBuffer());
-        continue;
-      }
       Operation *ancestor = block->findAncestorOpInBlock(*user);
       auto effects = dyn_cast<MemoryEffectOpInterface>(user);
       if (!ancestor || !ancestor->isBeforeInBlock(prod) || !effects)
