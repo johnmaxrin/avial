@@ -40,6 +40,7 @@
 #include "analysis/syncHoisting.h"
 #include "analysis/ownership.h"
 #include "analysis/ownershipPlan.h"
+#include "reductionLowering.h"
 
 #include "mlir/Dialect/DLTI/DLTI.h"
 
@@ -419,8 +420,13 @@ static Value createMirrorBuffer(OpBuilder &builder, Location loc, Value like)
 // requires explicit proof from the source operation (such as a clamped RMW attribute),
 // rather than an assumption based on type width.
 static void emitElementwiseAccumulate(OpBuilder &builder, Location loc,
-                                      Value dst, Value src)
+                                      Value dst, Value src,
+                                      std::optional<mlir::dhir::IntegerReductionKind> kind)
 {
+    if (kind) {
+        mlir::dhir::combineReductionBuffers(builder, loc, dst, src, *kind);
+        return;
+    }
     auto dstType = cast<MemRefType>(dst.getType());
     Type elemType = dstType.getElementType();
 
@@ -515,6 +521,41 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
         dependencyGraph.build(op);
         dependencyGraph.printDiGraph();
         dependencyGraph.schedule();
+        // Validate reduction descriptors once before mutation; reject malformed or inconsistent kinds.
+        using ReductionKinds = SmallVector<std::optional<mlir::dhir::IntegerReductionKind>>;
+        llvm::DenseMap<Operation *, ReductionKinds> reductionPlan;
+        for (const auto &task : dependencyGraph.tasks) {
+            ReductionKinds kinds(task.writes.size());
+            auto indices = task.op->getAttrOfType<DenseI64ArrayAttr>("partialReduce");
+            auto attr = task.op->getAttr("partialReduceKinds");
+            auto names = dyn_cast_or_null<ArrayAttr>(attr);
+            if (attr && (!indices || !names || names.size() != indices.size()))
+                return task.op->emitError("invalid partialReduceKinds descriptor length or type");
+            llvm::SmallSet<int64_t, 4> seen;
+            if (indices) for (auto [position, index] : llvm::enumerate(indices.asArrayRef())) {
+                if (index < 0 || index >= int64_t(task.writes.size()) ||
+                    index >= int64_t(task.actualBuffer.size()) || !seen.insert(index).second)
+                    return task.op->emitError("invalid partialReduce output index");
+                if (!names) continue; // Legacy DHIR uses SUM.
+                auto name = dyn_cast<StringAttr>(names[position]);
+                if (!name) return task.op->emitError("reduction kind must be a string");
+                if (name.getValue() == "legacy_sum") continue;
+                auto kind = mlir::dhir::parseReductionKind(name.getValue());
+                auto type = dyn_cast<MemRefType>(task.writes[index].getType());
+                if (!kind || !type || !isa<IntegerType>(type.getElementType()))
+                    return task.op->emitError("unsupported integer reduction descriptor");
+                kinds[index] = kind;
+            }
+            for (const auto &previous : dependencyGraph.tasks) {
+                if (previous.op == task.op) break;
+                if (task.shardGroup && task.shardGroup == previous.shardGroup &&
+                    task.emissionGroup == previous.emissionGroup &&
+                    (indices != previous.op->getAttr("partialReduce") ||
+                     kinds != reductionPlan[previous.op]))
+                    return task.op->emitError("inconsistent reduction descriptors across shards");
+            }
+            reductionPlan[task.op] = std::move(kinds);
+        }
         mlir::dhir::OwnershipTransferPlan transferPlan(dependencyGraph, op);
         if (failed(transferPlan.build()))
             return failure();
@@ -1491,13 +1532,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                         return failure();
                     }
 
-                    // A reduction shard accumulated into a private buffer.  The
-                    // combine is a sum: shard 0's buffer already holds the
-                    // output as it was plus its own partials, so the root copies
-                    // it over the real output and adds every other shard's
-                    // buffer to it.  Summing is exactly the sequential result
-                    // for both read-modify-write accumulation and disjoint
-                    // overwrite.
+                    // Combine shard partials using the validated reduction descriptor (legacy SUM if unset).
                     if (llvm::is_contained(partialReduceWriteIdx, (int64_t)writeIndex))
                     {
                         Value actualOut = syncValue(
@@ -1535,7 +1570,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                             thenBuilder.create<mlir::mpi::RecvOp>(
                                 loc, retVal, incoming, tag.getResult(),
                                 reduceOwnerRank, comm->getResult(0));
-                            emitElementwiseAccumulate(thenBuilder, loc, actualOut, incoming);
+                            emitElementwiseAccumulate(thenBuilder, loc, actualOut, incoming,
+                                reductionPlan[task->op][writeIndex]);
 
                             OpBuilder elseBuilder = recvIf.getElseBodyBuilder(rewriter.getListener());
                             auto sendIf = elseBuilder.create<mlir::scf::IfOp>(

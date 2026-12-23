@@ -23,6 +23,7 @@
 #include "analysis/ownership.h"
 #include "analysis/integerScatterAnalysis.h"
 #include "runtimeMemoryGuards.h"
+#include "reductionLowering.h"
 
 #include <cmath>
 #include <functional>
@@ -129,132 +130,60 @@ static void redirectHistToPrivateRow(
     }
 }
 
-// Replaces scatter `loop` (which additively updates `hist`) with:
-//   1. Allocation and zero-initialization of an auxiliary [T][hist dims...] private buffer;
-//   2. An scf.parallel loop over T tiles, where tile t executes cyclic iterations
-//      i in {lb + t, lb + t + T, ...} and accumulates into private slice t;
-//   3. A serial reduction accumulating the T rows back into `hist`;
-//   4. Deallocation of the private buffer.
+// Privatizes each independent reduction target with its own identity and combiner.
 static void tileHistogramScatterLoop(
-    mlir::PatternRewriter &rewriter, mlir::scf::ForOp loop, mlir::Value hist)
+    mlir::PatternRewriter &rewriter, mlir::scf::ForOp loop,
+    llvm::ArrayRef<mlir::dhir::IntegerReductionTarget> reductions)
 {
-    mlir::Location loc = loop.getLoc();
-    auto histTy = mlir::cast<mlir::MemRefType>(hist.getType());
-    unsigned R = histTy.getRank();
-    mlir::Type elemTy = histTy.getElementType();
-    int64_t T = mlir::dhir::localHistogramTileFactor();
-
+    auto loc = loop.getLoc();
     rewriter.setInsertionPoint(loop);
-
-    // Allocate privatized accumulation buffer with leading dimension T: [T, hist dims...].
-    llvm::SmallVector<int64_t> privShape;
-    privShape.push_back(T);
-    for (int64_t d : histTy.getShape())
-        privShape.push_back(d);
-    auto privTy = mlir::MemRefType::get(privShape, elemTy);
-    llvm::SmallVector<mlir::Value> dynSizes;
-    for (unsigned d = 0; d < R; ++d)
-        if (histTy.isDynamicDim(d))
-            dynSizes.push_back(rewriter.create<mlir::memref::DimOp>(loc, hist, (int64_t)d));
-    mlir::Value histPriv = rewriter.create<mlir::memref::AllocOp>(loc, privTy, dynSizes);
-
-    mlir::Value c0 = rewriter.create<mlir::arith::ConstantIndexOp>(loc, 0);
-    mlir::Value c1 = rewriter.create<mlir::arith::ConstantIndexOp>(loc, 1);
-    mlir::Value cT = rewriter.create<mlir::arith::ConstantIndexOp>(loc, T);
-    mlir::Value zeroElem =
-        rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getZeroAttr(elemTy));
-
-    histPriv.getDefiningOp()->setAttr("dhir.local_histogram_private", rewriter.getUnitAttr());
-
-    // Zero-initialize the privatized buffer across all R+1 dimensions.
-    std::function<void(mlir::Value, unsigned, llvm::SmallVectorImpl<mlir::Value> &)> zeroFill =
-        [&](mlir::Value mem, unsigned dim, llvm::SmallVectorImpl<mlir::Value> &idx) {
-            auto mt = mlir::cast<mlir::MemRefType>(mem.getType());
-            if (dim == (unsigned)mt.getRank())
-            {
-                rewriter.create<mlir::memref::StoreOp>(loc, zeroElem, mem, idx);
-                return;
-            }
-            mlir::Value ub = mt.isDynamicDim(dim)
-                ? rewriter.create<mlir::memref::DimOp>(loc, mem, (int64_t)dim).getResult()
-                : rewriter.create<mlir::arith::ConstantIndexOp>(loc, mt.getDimSize(dim)).getResult();
-            auto f = rewriter.create<mlir::scf::ForOp>(loc, c0, ub, c1);
-            mlir::OpBuilder::InsertPoint ip = rewriter.saveInsertionPoint();
-            rewriter.setInsertionPointToStart(f.getBody());
-            idx.push_back(f.getInductionVar());
-            zeroFill(mem, dim + 1, idx);
-            idx.pop_back();
-            rewriter.restoreInsertionPoint(ip);
-        };
-    {
-        llvm::SmallVector<mlir::Value> idx;
-        zeroFill(histPriv, 0, idx);
+    SmallVector<Value> privateBuffers;
+    int64_t tiles = mlir::dhir::localHistogramTileFactor();
+    for (const auto &target : reductions) {
+        auto type = cast<MemRefType>(target.buffer.getType());
+        SmallVector<int64_t> shape{tiles};
+        shape.append(type.getShape().begin(), type.getShape().end());
+        SmallVector<Value> dynamic;
+        for (int64_t dim = 0; dim < type.getRank(); ++dim)
+            if (type.isDynamicDim(dim))
+                dynamic.push_back(rewriter.create<memref::DimOp>(loc, target.buffer, dim));
+        Value buffer = rewriter.create<memref::AllocOp>(loc,
+            MemRefType::get(shape, type.getElementType()), dynamic);
+        buffer.getDefiningOp()->setAttr("dhir.local_histogram_private", rewriter.getUnitAttr());
+        mlir::dhir::fillReductionIdentity(rewriter, loc, buffer, target.kind);
+        privateBuffers.push_back(buffer);
     }
-
-    // Parallel execution across T tiles; tile t executes cyclic partition i in {lb + t, lb + t + T, ...}.
-    mlir::Value lb = loop.getLowerBound();
-    mlir::Value ub = loop.getUpperBound();
-    auto par = rewriter.create<mlir::scf::ParallelOp>(
-        loc, mlir::ValueRange{c0}, mlir::ValueRange{cT}, mlir::ValueRange{c1},
-        mlir::ValueRange{});
+    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    Value count = rewriter.create<arith::ConstantIndexOp>(loc, tiles);
+    auto parallel = rewriter.create<scf::ParallelOp>(loc,
+        ValueRange{zero}, ValueRange{count}, ValueRange{one}, ValueRange{});
     {
-        mlir::OpBuilder::InsertPoint ip = rewriter.saveInsertionPoint();
-        rewriter.setInsertionPointToStart(par.getBody());
-        mlir::Value t = par.getInductionVars()[0];
-        mlir::Value loStart = rewriter.create<mlir::arith::AddIOp>(loc, lb, t);
-        auto inner = rewriter.create<mlir::scf::ForOp>(loc, loStart, ub, cT);
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(parallel.getBody());
+        Value tile = parallel.getInductionVars()[0];
+        Value start = rewriter.create<arith::AddIOp>(loc, loop.getLowerBound(), tile);
+        auto inner = rewriter.create<scf::ForOp>(loc, start, loop.getUpperBound(), count);
         rewriter.setInsertionPointToStart(inner.getBody());
-        mlir::IRMapping map;
-        map.map(loop.getInductionVar(), inner.getInductionVar());
-        for (auto &bodyOp : loop.getBody()->without_terminator())
-            rewriter.clone(bodyOp, map);
-        redirectHistToPrivateRow(rewriter, inner.getBody(), hist, histPriv, t);
-        rewriter.restoreInsertionPoint(ip);
+        IRMapping mapping;
+        mapping.map(loop.getInductionVar(), inner.getInductionVar());
+        for (auto &op : loop.getBody()->without_terminator()) rewriter.clone(op, mapping);
+        for (auto [target, buffer] : llvm::zip(reductions, privateBuffers))
+            redirectHistToPrivateRow(rewriter, inner.getBody(), target.buffer, buffer, tile);
     }
-
-    // Serial reduction across tiles: hist[b...] += sum_{t=0}^{T-1} histPriv[t, b...].
-    rewriter.setInsertionPointAfter(par);
-    auto tLoop = rewriter.create<mlir::scf::ForOp>(loc, c0, cT, c1);
+    auto merge = rewriter.create<scf::ForOp>(loc, zero, count, one);
     {
-        mlir::OpBuilder::InsertPoint ip = rewriter.saveInsertionPoint();
-        rewriter.setInsertionPointToStart(tLoop.getBody());
-        mlir::Value tt = tLoop.getInductionVar();
-        std::function<void(unsigned, llvm::SmallVectorImpl<mlir::Value> &)> combine =
-            [&](unsigned dim, llvm::SmallVectorImpl<mlir::Value> &bidx) {
-                if (dim == R)
-                {
-                    llvm::SmallVector<mlir::Value> pidx;
-                    pidx.push_back(tt);
-                    pidx.append(bidx.begin(), bidx.end());
-                    mlir::Value acc = rewriter.create<mlir::memref::LoadOp>(loc, hist, bidx);
-                    mlir::Value add = rewriter.create<mlir::memref::LoadOp>(loc, histPriv, pidx);
-                    mlir::Value sum = rewriter.create<mlir::arith::AddIOp>(loc, acc, add);
-                    rewriter.create<mlir::memref::StoreOp>(loc, sum, hist, bidx);
-                    return;
-                }
-                mlir::Value ub2 = histTy.isDynamicDim(dim)
-                    ? rewriter.create<mlir::memref::DimOp>(loc, hist, (int64_t)dim).getResult()
-                    : rewriter.create<mlir::arith::ConstantIndexOp>(loc, histTy.getDimSize(dim)).getResult();
-                auto f = rewriter.create<mlir::scf::ForOp>(loc, c0, ub2, c1);
-                mlir::OpBuilder::InsertPoint ip2 = rewriter.saveInsertionPoint();
-                rewriter.setInsertionPointToStart(f.getBody());
-                bidx.push_back(f.getInductionVar());
-                combine(dim + 1, bidx);
-                bidx.pop_back();
-                rewriter.restoreInsertionPoint(ip2);
-            };
-        llvm::SmallVector<mlir::Value> bidx;
-        combine(0, bidx);
-        rewriter.restoreInsertionPoint(ip);
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(merge.getBody());
+        for (auto [target, buffer] : llvm::zip(reductions, privateBuffers))
+            mlir::dhir::combineReductionBuffers(rewriter, loc, target.buffer, buffer,
+                target.kind, ValueRange{merge.getInductionVar()});
     }
-
-    rewriter.create<mlir::memref::DeallocOp>(loc, histPriv);
+    for (Value buffer : privateBuffers) rewriter.create<memref::DeallocOp>(loc, buffer);
     rewriter.eraseOp(loop);
 }
 
-// Traverses immediate scf.for operations in `block`. Tiles loops that represent
-// integer scatter-add reductions over a single histogram buffer; otherwise recurses
-// into nested loop bodies.
+// Tiles immediate scf.for loops with consistent exact integer reductions; descends otherwise.
 static void parallelizeLocalHistogramScatters(
     mlir::PatternRewriter &rewriter, mlir::Block *block,
     const llvm::SmallPtrSetImpl<mlir::Value> &histBufs)
@@ -278,10 +207,6 @@ static void parallelizeLocalHistogramScatters(
         }
         if (!llvm::all_of(guarded, mlir::dhir::RuntimeMemoryGuards::supports)) {
             parallelizeLocalHistogramScatters(rewriter, loop.getBody(), histBufs);
-            continue;
-        }
-        if (guarded.empty()) {
-            tileHistogramScatterLoop(rewriter, loop, plan.histogram);
             continue;
         }
         auto task = loop->getParentOfType<mlir::dhir::TaskOp>();
@@ -313,7 +238,7 @@ static void parallelizeLocalHistogramScatters(
         rewriter.clone(*loop);
         rewriter.setInsertionPointToStart(branch.thenBlock());
         auto parallel = mlir::cast<mlir::scf::ForOp>(rewriter.clone(*loop));
-        tileHistogramScatterLoop(rewriter, parallel, plan.histogram);
+        tileHistogramScatterLoop(rewriter, parallel, plan.reductions);
         rewriter.eraseOp(loop);
     }
 }
@@ -797,6 +722,8 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
         // others makes that sum exactly the sequential result, both for
         // read-modify-write accumulation and for disjoint overwrite.
         llvm::SmallVector<bool> partialReduceOut(outsVec.size(), false);
+        llvm::SmallVector<std::optional<mlir::dhir::IntegerReductionKind>>
+            reductionKinds(outsVec.size());
         bool hasPartialReduceOutput = false;
 
         for (size_t outIdx = 0; outIdx < outsVec.size(); ++outIdx) {
@@ -864,6 +791,26 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
             if (unsupportedStore) {
                 partialReduceOut[outIdx] = true;
                 hasPartialReduceOutput = true;
+                // Keep legacy SUM for existing outputs; require uniform descriptors for new algebras.
+                bool allMatched = true, newKind = false;
+                std::optional<mlir::dhir::IntegerReductionKind> kind;
+                outerForOp->walk([&](memref::StoreOp store) {
+                    if (store.getMemRef() != out) return;
+                    auto update = mlir::dhir::matchIntegerReduction(store);
+                    if (!update) { allMatched = false; return; }
+                    newKind |= update->kind != mlir::dhir::IntegerReductionKind::Add;
+                    if (kind && *kind != update->kind) allMatched = false;
+                    kind = update->kind;
+                });
+                if (newKind && !allMatched) {
+                    op.emitError("reduction output mixes unsupported or different combiners");
+                    return failure();
+                }
+                if (newKind && !type.getLayout().isIdentity()) {
+                    op.emitError("new integer reductions require an identity output layout");
+                    return failure();
+                }
+                if (allMatched) reductionKinds[outIdx] = kind;
             }
         }
 
@@ -1442,8 +1389,16 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
             taskOp->setAttr("shardGroup", repIdAttr);
 
             if (!partialReduceIdx.empty())
+            {
                 taskOp->setAttr("partialReduce",
                                 rewriter.getDenseI64ArrayAttr(partialReduceIdx));
+                SmallVector<Attribute> kinds;
+                for (int64_t output : partialReduceIdx)
+                    kinds.push_back(rewriter.getStringAttr(reductionKinds[output]
+                        ? mlir::dhir::reductionName(*reductionKinds[output])
+                        : "legacy_sum"));
+                taskOp->setAttr("partialReduceKinds", rewriter.getArrayAttr(kinds));
+            }
             taskOp->setAttr("outputPartitionDims",
                             rewriter.getDenseI64ArrayAttr(outputPartitionDims));
             if (isStencil && stencilPartitionDim >= 0)
@@ -1462,9 +1417,7 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
 
             rewriter.setInsertionPointToStart(&taskOp.getRegion().front());
 
-            // Initialise the private buffers before the body runs: shard 0
-            // starts from the output as it stands, every other shard from zero.
-            // Their sum is therefore the sequential result.
+            // Seed shard 0 with the prior output; other shards start from the combiner identity.
             for (int64_t reduceIdx : partialReduceIdx)
             {
                 Value priv = privateOutBuffers[reduceIdx];
@@ -1472,8 +1425,13 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
                     rewriter.create<memref::CopyOp>(op.getLoc(), outsVec[reduceIdx], priv);
                 else
                 {
-                    llvm::SmallVector<Value, 4> zeroIndices;
-                    emitZeroFill(rewriter, priv, 0, zeroIndices);
+                    if (reductionKinds[reduceIdx])
+                        mlir::dhir::fillReductionIdentity(rewriter, op.getLoc(), priv,
+                                                        *reductionKinds[reduceIdx]);
+                    else {
+                        llvm::SmallVector<Value, 4> zeroIndices;
+                        emitZeroFill(rewriter, priv, 0, zeroIndices);
+                    }
                 }
             }
             // The zero-fill loops moved the insertion point inside them; put

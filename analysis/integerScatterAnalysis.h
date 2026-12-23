@@ -2,6 +2,7 @@
 #define DHIR_INTEGER_SCATTER_ANALYSIS_H
 
 #include "accessDependence.h"
+#include "reduction.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/CallInterfaces.h"
@@ -12,7 +13,7 @@ namespace mlir::dhir {
 
 struct IntegerScatterPlan {
   AccessProof proof{ProofStatus::Unknown, "not-an-integer-scatter"};
-  Value histogram;
+  SmallVector<IntegerReductionTarget> reductions;
   SmallVector<Value> ordinaryWrites;
   SmallVector<std::pair<Value, Value>> runtimeDisjoint;
 };
@@ -24,7 +25,7 @@ inline bool scatterValueDefinedOutside(Value value, Operation *scope) {
   return owner && !scope->isAncestor(owner);
 }
 
-// Permits only a modular integer sum as shared state; ordinary writes must be
+// Permits only exact integer reductions as shared state; ordinary writes must be
 // iteration-disjoint, with possible aliases returned as runtime check obligations.
 inline IntegerScatterPlan analyzeIntegerScatter(
     scf::ForOp loop, const llvm::SmallPtrSetImpl<Value> &histograms) {
@@ -62,35 +63,23 @@ inline IntegerScatterPlan analyzeIntegerScatter(
   for (const Access &access : accesses) {
     if (!access.writes || !histograms.contains(access.memref))
       continue;
-    if (plan.histogram && plan.histogram != access.memref)
-      return refuse("multiple-histograms");
-    plan.histogram = access.memref;
     auto store = cast<memref::StoreOp>(access.op);
-    auto type = cast<MemRefType>(access.memref.getType());
-    auto add = store.getValueToStore().getDefiningOp<arith::AddIOp>();
-    if (!isa<IntegerType>(type.getElementType()) || !add || !add->hasOneUse() ||
-        add.hasNoSignedWrap() || add.hasNoUnsignedWrap())
+    auto reduction = matchIntegerReduction(store);
+    if (!reduction)
       return refuse("unsupported-scatter-combiner");
-    auto sameCell = [&](Value value) -> memref::LoadOp {
-      auto load = value.getDefiningOp<memref::LoadOp>();
-      if (!load || load.getMemRef() != access.memref ||
-          load.getIndices().size() != access.indices.size()) return {};
-      for (auto [a, b] : llvm::zip(load.getIndices(), access.indices))
-        if (!equalIndexExpressions(a, b).isProven()) return {};
-      return load;
-    };
-    auto lhs = sameCell(add.getLhs()), rhs = sameCell(add.getRhs());
-    if (bool(lhs) == bool(rhs))
-      return refuse("not-an-additive-rmw");
-    auto load = lhs ? lhs : rhs;
-    if (!loop->isAncestor(load) || !load->hasOneUse())
-      return refuse("observed-accumulator-state");
-    reductionLoads.insert(load);
+    auto target = llvm::find_if(plan.reductions, [&](const auto &target) {
+      return target.buffer == access.memref;
+    });
+    if (target == plan.reductions.end())
+      plan.reductions.push_back({access.memref, reduction->kind});
+    else if (target->kind != reduction->kind)
+      return refuse("mixed-combiners-on-one-target");
+    reductionLoads.insert(reduction->accumulator);
   }
-  if (!plan.histogram)
+  if (plan.reductions.empty())
     return refuse("no-histogram-update");
   for (const Access &access : accesses)
-    if (access.memref == plan.histogram && !access.writes &&
+    if (histograms.contains(access.memref) && !access.writes &&
         !reductionLoads.contains(access.op))
       return refuse("observed-accumulator-state");
 
@@ -98,11 +87,11 @@ inline IntegerScatterPlan analyzeIntegerScatter(
   for (Value written : writes) {
     if (!scatterValueDefinedOutside(written, loop))
       return refuse("iteration-local-buffer");
-    if (written != plan.histogram)
+    if (!histograms.contains(written))
       plan.ordinaryWrites.push_back(written);
     for (const Access &a : accesses) {
       if (a.memref == written) {
-        if (written == plan.histogram) continue;
+        if (histograms.contains(written)) continue;
         for (const Access &b : accesses)
           if (b.memref == written && (a.writes || b.writes) &&
               !disjointIterationSlices(a.indices, b.indices,

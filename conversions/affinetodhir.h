@@ -29,6 +29,7 @@
 #include "analysis/arrayPartitionAnalysis.h"
 #include "analysis/affineBandAnalysis.h"
 #include "analysis/accessDependence.h"
+#include "analysis/integerScatterAnalysis.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Affine/Transforms/Passes.h"
 #include "mlir/IR/IRMapping.h"
@@ -151,6 +152,37 @@ namespace mlir
 
                 if (stores.empty())
                     return false;
+
+                // New integer combiners require a whole-loop proof with static disjointness
+                // and identity layouts before authorizing MPI distribution.
+                llvm::SmallPtrSet<Value, 4> integerTargets;
+                bool newCombiner = false;
+                for (auto store : stores) {
+                    if (analysis.getUnitStrideDimensionAndOffset(store, iv)) continue;
+                    if (isa<IntegerType>(store.getValue().getType())) {
+                        integerTargets.insert(store.getMemRef());
+                        auto kind = integerCombiner(store.getValue().getDefiningOp());
+                        if (!kind) return false;
+                        newCombiner |= *kind != IntegerReductionKind::Add;
+                    }
+                }
+                if (newCombiner) {
+                    auto plan = analyzeIntegerScatter(loop, integerTargets);
+                    if (!plan.proof.isProven() || !plan.runtimeDisjoint.empty()) {
+                        llvm::errs() << "Integer reduction distribution refused: "
+                                     << (plan.proof.isProven() ? "unproven storage separation"
+                                                               : plan.proof.reason) << "\n";
+                        return false;
+                    }
+                    for (const auto &target : plan.reductions)
+                        if (!cast<MemRefType>(target.buffer.getType()).getLayout().isIdentity())
+                            return false;
+                    for (Value written : plan.ordinaryWrites)
+                        if (!cast<MemRefType>(written.getType()).getLayout().isIdentity())
+                            return false;
+                    llvm::errs() << "Exact integer reduction loop is independent\n";
+                    return true;
+                }
 
                 for (mlir::memref::StoreOp store : stores)
                 {
