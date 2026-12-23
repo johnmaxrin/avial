@@ -1,8 +1,6 @@
 // REQUIRES: tier1, mpi
-// XFAIL: *
 // DHIR-CATEGORY: a 1-D input indexed by the inner loop
 // The inner loop indexes %x, so every node needs all of it.
-// Fails from 2 ranks up: array partitioning slices %x by rows as if the outer loop indexed it.
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/matvec_driver.c --np 1 --config %configs/system_config_1_cpu.json
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/matvec_driver.c --np 2 --config %configs/system_config_2_cpu.json
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/matvec_driver.c --np 3 --config %configs/system_config_3_cpu.json

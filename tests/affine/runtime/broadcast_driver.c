@@ -10,6 +10,8 @@ void next_iteration(MR1_T, MR1_T, MR1_T);
 void through_select(MR1_T, MR1_T, MR1_T, int32_t);
 void through_if(MR1_T, MR1_T, MR1_T, int32_t);
 void through_iter_arg(MR1_T, MR1_T, MR1_T);
+void through_call(MR1_T, MR1_T, MR1_T);
+void through_pointer(MR1_T, MR1_T, MR1_T);
 
 static int rank, bad;
 
@@ -113,6 +115,12 @@ int main(int argc, char **argv) {
     float b3[N] = {0}, c3[N] = {0};
     through_iter_arg(MR1(a, N), MR1(b3, N), MR1(c3, N));
     check("through_iter_arg", c3, want, N);
+    float first[1] = {0}, c4[N] = {0};
+    through_call(MR1(a, N), MR1(first, 1), MR1(c4, N));
+    check("through_call", c4, want, N);
+    float b5[N] = {0}, c5[N] = {0};
+    through_pointer(MR1(a, N), MR1(b5, N), MR1(c5, N));
+    check("through_pointer", c5, want, N);
   }
   return dh_finish(rank, bad);
 }

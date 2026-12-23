@@ -37,6 +37,12 @@
 // CHECK-LABEL: scheduleName = "through_iter_arg"
 // CHECK-COUNT-4: needBroadcast = true
 // CHECK-COUNT-4: needBroadcast = false
+// CHECK-LABEL: scheduleName = "through_call"
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
+// CHECK-LABEL: scheduleName = "through_pointer"
+// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
 
 // OWN-LABEL: scheduleName = "own_rows"
 // OWN-NOT: needBroadcast = true
