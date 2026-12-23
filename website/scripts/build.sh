@@ -8,4 +8,6 @@ for file in index.html 404.html site.js style.css favicon.ico favicon.png robots
 done
 mkdir -p ../fonts
 cp public/fonts/*.woff2 public/fonts/*.txt ../fonts/
+mkdir -p ../contributors
+cp public/contributors/* ../contributors/
 touch ../.nojekyll

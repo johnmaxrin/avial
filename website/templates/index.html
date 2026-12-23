@@ -18,7 +18,7 @@
   <link rel="icon" href="favicon.ico?v=5" sizes="any">
   <link rel="icon" href="favicon.png?v=5" type="image/png" sizes="64x64">
   <link rel="preload" href="fonts/source-code-pro-400.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=5">
   <script defer src="site.js"></script>
 </head>
 <body>
@@ -119,6 +119,30 @@
     <section class="further wrap" aria-labelledby="further-title">
       <div><h2 id="further-title">Explore DHIR</h2><p>The repository includes affine and linalg kernels, model-conformance tests, and GPU evaluation instructions. GPU transfers currently occur per task; heterogeneous execution is not a guarantee of speedup.</p></div>
       <ul><li><a href="{{ config.extra.repo }}/tree/main/tests">Test suite</a></li><li><a href="{{ config.extra.repo }}/blob/main/frontends/README.md">Model frontends</a></li><li><a href="{{ config.extra.repo }}/blob/main/tools/colab/COLAB.md">Run on Colab or Kaggle</a></li><li><a href="{{ config.extra.repo }}/blob/main/tests/linalg/GPU_PERFORMANCE.md">GPU evaluation results</a></li></ul>
+    </section>
+    <section class="contributors wrap" aria-labelledby="contributors-title">
+      <div class="contributors-heading">
+        <h2 id="contributors-title">Contributors</h2>
+        <a href="{{ config.extra.repo }}/graphs/contributors">View on GitHub</a>
+      </div>
+      {%- set contributors = load_data(path="data/contributors.json", format="json") %}
+      <ul class="contributor-list">
+        {%- for contributor in contributors %}
+        <li>
+          <a class="contributor" href="{{ contributor.profile }}">
+            <img src="{{ contributor.avatar }}" alt="" width="44" height="44" loading="lazy">
+            <span class="contributor-info">
+              {%- if contributor.name != contributor.login %}
+              <strong>{{ contributor.name }}</strong>
+              <span class="contributor-handle">@{{ contributor.login }}</span>
+              {%- else %}
+              <strong>@{{ contributor.login }}</strong>
+              {%- endif %}
+            </span>
+          </a>
+        </li>
+        {%- endfor %}
+      </ul>
     </section>
     <section class="contribute wrap" id="contribute" aria-labelledby="contribute-title">
       <h2 id="contribute-title">Interested to Contribute?</h2>

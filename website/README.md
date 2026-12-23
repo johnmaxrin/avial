@@ -27,6 +27,16 @@ git status --short
 Check the generated changes, commit them and push to `gh-pages`. GitHub Pages serves the root of that branch.
 The script builds into `website/public/` and copies only the site's output files. The source ZIP excludes build artifacts.
 
+## Refresh contributors
+
+The Contributors section uses a static snapshot of public profiles from the repository's GitHub contributors API. To update the list and avatars, run:
+
+```sh
+python3 scripts/update-contributors.py
+```
+
+The website can be built offline using the checked-in snapshot. An optional `GITHUB_TOKEN` environment variable raises the API rate limit.
+
 ## Files
 
 - `content/_index.md` contains the introduction.
