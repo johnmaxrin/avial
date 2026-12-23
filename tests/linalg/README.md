@@ -30,7 +30,7 @@ hold the cluster configs and the test tools.
 - `affine/compile/` and `affine/runtime/`: the affine path (`--affine-to-dhir`, `--lower-replicate`,
   `--lower-converge`): FileCheck tests (tier 0) and small Polybench kernels run under MPI (tier 1).
 - `harness/`: the tests of the test tools in `tests/tools`: `env.sh`, `driver_utils.h` and the mock GPU runtime, and of
-  how `lit.cfg.py` reads `DHIR_KERNEL_OPT`; and C tests of the runtime libraries (`runtime_hwloc.test`,
+  how lit reads `DHIR_KERNEL_OPT` and `DHIR_TASK_PARALLEL_MIN_WORK`; and C tests of the runtime libraries (`runtime_hwloc.test`,
   `gpu_module_load.test`).
 - `python/`: the tests of the Python tools (below).
 
@@ -118,6 +118,9 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
   compile for each of the two whatever `DHIR_GPU_ARCH` is.
 - `DHIR_PIPELINE`: override the dhir-opt flags. Runtime tests pick their cluster config per test (`--config`,
   default by `DHIR_CONFIG_KIND`, below); `DHIR_CONFIG` only applies to `tools/lower_linalg_to_llvmir.sh`.
+- `DHIR_TASK_PARALLEL_MIN_WORK`: the least work of a loop nest that runs on several OpenMP threads (dhir-opt's
+  `--task-parallel-min-work`; 0: every nest), added to the default `DHIR_PIPELINE`. The tests in `linalg/handwritten`,
+  whose nests are too small to get threads by default, use 0 unless it is set (`handwritten/lit.local.cfg`).
 - `DHIR_CONFIG_KIND`: `cpu` (default), `hetero` or `gpu`: the cluster of every runtime test that names no config
   of its own, for its rank count: `configs/system_config_<np>_cpu.json`, the same with one GPU on node0 (rank 0
   sees a GPU, the others do not), or with one GPU on every node, of architecture `DHIR_GPU_ARCH`. Every workload

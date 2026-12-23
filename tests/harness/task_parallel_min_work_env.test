@@ -1,0 +1,43 @@
+# REQUIRES: tier0, filecheck
+# DHIR-CATEGORY: test harness (tests/tools/env.sh, tests/linalg/handwritten/lit.local.cfg)
+# DHIR_TASK_PARALLEL_MIN_WORK goes into the default DHIR_PIPELINE, but not into one the caller gives. Empty means unset.
+# The tests in linalg/handwritten, and only they, use 0 unless it is set: their nests are too small to get threads by
+# default. This file is also the bash script; it sets up a suite with a test inside and one outside such a directory.
+# RUN: rm -rf %t && mkdir -p %t/tests/handwritten
+# RUN: bash %s %t %test_tools %lit | FileCheck %s
+# CHECK:      env.sh, unset: [--linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm]
+# CHECK-NEXT: env.sh, empty: [--linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm]
+# CHECK-NEXT: env.sh, 0: [--linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm --task-parallel-min-work=0]
+# CHECK-NEXT: env.sh, own pipeline: [--std-to-dhir]
+# CHECK-NEXT: lit, unset: handwritten [0], others []
+# CHECK-NEXT: lit, blank: handwritten [0], others []
+# CHECK-NEXT: lit, 64: handwritten [64], others [64]
+set -eu
+t=$1 tools=$2; shift 2
+lit=("$@")
+export DHIR_MPI_IMPL=openmpi DHIR_BUILD_DIR="$t/nobuild" DHIR_TEST_OUTPUT="$t/out"
+unset DHIR_TASK_PARALLEL_MIN_WORK DHIR_PIPELINE
+
+show_env() { # name [VARIABLE=value...]
+  env "${@:2}" bash -c 'source "$1/env.sh"; echo "env.sh, $2: [${DHIR_PIPELINE#--mpi-impl=openmpi }]"' _ "$tools" "$1"
+}
+show_env unset
+show_env empty DHIR_TASK_PARALLEL_MIN_WORK=
+show_env 0 DHIR_TASK_PARALLEL_MIN_WORK=0
+show_env "own pipeline" DHIR_TASK_PARALLEL_MIN_WORK=0 DHIR_PIPELINE=--std-to-dhir
+
+ln -s "$tools/../lit.cfg.py" "$tools/../configs" "$tools" "$t/tests"
+ln -s "$tools/../linalg/handwritten/lit.local.cfg" "$t/tests/handwritten"
+# "RUN" is an argument so that lit does not take this line for a RUN line of this file.
+for where in others handwritten; do
+  dir=$t/tests; [[ $where == others ]] || dir+=/$where
+  printf "# %s: bash -c 'echo \"\$DHIR_TASK_PARALLEL_MIN_WORK\"' > $t/$where\n" RUN > "$dir/$where.test"
+done
+show_lit() { # name [DHIR_TASK_PARALLEL_MIN_WORK=value]
+  rm -f "$t/handwritten" "$t/others"
+  env "${@:2}" "${lit[@]}" -q "$t/tests" -Dtiers=0 >&2
+  echo "lit, $1: handwritten [$(xargs < "$t/handwritten")], others [$(xargs < "$t/others")]"
+}
+show_lit unset
+show_lit blank DHIR_TASK_PARALLEL_MIN_WORK=" "
+show_lit 64 DHIR_TASK_PARALLEL_MIN_WORK=64

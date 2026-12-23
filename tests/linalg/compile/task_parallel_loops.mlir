@@ -4,13 +4,14 @@
 // scf.parallel over their parallel iterators, with scf.for for the reduction
 // iterators inside, so each rank runs its rows on several OpenMP threads.
 // Linalg ops outside tasks (pure initializers) are left to linalg-to-loops,
-// which makes scf.for.
+// which makes scf.for. The nests here are tiny, so min-work=0 asks for threads
+// whatever the size (task_parallel_min_work.mlir tests the threshold).
 
 // The pass on its own.
-// RUN: %dhir_opt %s --dhir-attach-topology=config=%config_4_cpu --convert-linalg-to-dhir --dhir-parallelize-tasks | FileCheck %s --check-prefix=PASS
+// RUN: %dhir_opt %s --dhir-attach-topology=config=%config_4_cpu --convert-linalg-to-dhir --dhir-parallelize-tasks=min-work=0 | FileCheck %s --check-prefix=PASS
 
 // Through dhir-to-mpi: an OpenMP loop inside the task's rank guard.
-// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=MPI
+// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --task-parallel-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=MPI
 
 // task-parallel-loops=false (and --task-parallel-loops=false) give the old
 // output: linalg-to-loops for every op, so no OpenMP.
