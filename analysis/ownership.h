@@ -29,6 +29,7 @@
 // ===========================================================================
 
 #include "analysis/depGraph.h"      // TaskOpInfo, DependencyGraph, getMemRefAccess
+#include "analysis/accessProof.h"
 #include "analysis/syncHoisting.h"  // nearestEnclosingSerialLoop
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -156,42 +157,10 @@ namespace mlir
             return std::make_pair(offsets[dim], sizes[dim]);
         }
 
-        // Checks whether two index expressions represent structurally identical computations.
-        // Accepts equal attributes, identical SSA values, or matching pure operations
-        // applied to structurally equal operands. Supports dynamic partitioned bounds
-        // computed by identical arithmetic chains across tasks. Recursion is depth-bounded.
-        inline bool sameIndexExpr(mlir::OpFoldResult a, mlir::OpFoldResult b,
-                                  unsigned depth = 0)
+        // Shared structural and symbolic ValueBounds equality proof; Unknown requires a transfer.
+        inline bool sameIndexExpr(mlir::OpFoldResult a, mlir::OpFoldResult b)
         {
-            if (depth > 12)
-                return false;
-            auto attrA = mlir::dyn_cast<mlir::Attribute>(a);
-            auto attrB = mlir::dyn_cast<mlir::Attribute>(b);
-            if (attrA || attrB)
-                return attrA && attrB && attrA == attrB;
-
-            auto valA = mlir::cast<mlir::Value>(a);
-            auto valB = mlir::cast<mlir::Value>(b);
-            if (valA == valB)
-                return true;
-
-            mlir::Operation *defA = valA.getDefiningOp();
-            mlir::Operation *defB = valB.getDefiningOp();
-            if (!defA || !defB || defA->getName() != defB->getName() ||
-                !mlir::isPure(defA) || !mlir::isPure(defB) ||
-                defA->getNumOperands() != defB->getNumOperands() ||
-                defA->getAttrDictionary() != defB->getAttrDictionary())
-                return false;
-            // Differentiate results of a multi-result operation.
-            if (mlir::cast<mlir::OpResult>(valA).getResultNumber() !=
-                mlir::cast<mlir::OpResult>(valB).getResultNumber())
-                return false;
-            for (auto [opndA, opndB] :
-                 llvm::zip(defA->getOperands(), defB->getOperands()))
-                if (!sameIndexExpr(mlir::OpFoldResult(opndA),
-                                   mlir::OpFoldResult(opndB), depth + 1))
-                    return false;
-            return true;
+            return equalIndexExpressions(a, b).isProven();
         }
 
         // Checks whether two subviews cover structurally equivalent ranges along `dim`.

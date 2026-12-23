@@ -27,6 +27,9 @@
 
 #include "analysis/polyhedralAnalysis.h"
 #include "analysis/arrayPartitionAnalysis.h"
+#include "analysis/affineBandAnalysis.h"
+#include "mlir/Dialect/Affine/Transforms/Passes.h"
+#include "mlir/IR/IRMapping.h"
 
 #include <string>
 #include <functional>
@@ -868,16 +871,105 @@ namespace mlir
 
             // Interchanges qualifying reduction-over-parallel nests across the module
             // before loops are classified into Replicate, Converge, or Task operations.
-            void hoistParallelReductionNests(mlir::Operation *module)
+            LogicalResult hoistParallelReductionNests(mlir::Operation *module)
             {
                 llvm::SmallVector<mlir::affine::AffineForOp> topLevel;
                 module->walk<mlir::WalkOrder::PreOrder>([&](func::FuncOp funcOp) {
+                    if (funcOp.isExternal())
+                        return;
                     for (auto &op : funcOp.getBody().front().getOperations())
                         if (auto forOp = mlir::dyn_cast<mlir::affine::AffineForOp>(&op))
                             topLevel.push_back(forOp);
                 });
+                llvm::SmallVector<mlir::affine::AffineForOp> remaining;
                 for (auto forOp : topLevel)
-                    tryHoistParallelReductionNest(forOp);
+                    if (!tryHoistParallelReductionNest(forOp))
+                        remaining.push_back(forOp);
+                if (remaining.empty())
+                    return success();
+
+                // Raise a scratch clone so global raising does not perturb SCF scatter matchers.
+                IRMapping toScratch;
+                OwningOpRef<ModuleOp> scratch(
+                    cast<ModuleOp>(module->clone(toScratch)));
+                // Temporary nested module owns its symbol table and is erased on exit.
+                OpBuilder::atBlockEnd(&module->getRegion(0).front())
+                    .insert(scratch->getOperation());
+                OpPassManager preparation(ModuleOp::getOperationName());
+                preparation.addNestedPass<func::FuncOp>(
+                    affine::createRaiseMemrefToAffine());
+                if (failed(runPipeline(preparation, scratch->getOperation())))
+                    return failure();
+
+                IRMapping toOriginal;
+                for (const auto &entry : toScratch.getValueMap())
+                    toOriginal.map(entry.second, entry.first);
+
+                for (auto original : remaining)
+                {
+                    auto trace = [&](StringRef decision) {
+                        if (printAffineBandDecisions())
+                            llvm::errs() << "[affine-band] " << decision
+                                         << " at " << original.getLoc() << "\n";
+                    };
+                    auto candidate = cast<affine::AffineForOp>(
+                        toScratch.lookup(original.getOperation()));
+                    auto plan = analyzeAffineBand(candidate);
+                    if (!plan.proof.isProven()) {
+                        trace(plan.proof.reason);
+                        continue;
+                    }
+
+                    unsigned newRoot = llvm::find(plan.permutation, 0) -
+                                       plan.permutation.begin();
+                    Value partitionIV = plan.loops[newRoot].getInductionVar();
+                    // Require the emitter's dim-0 slab contract before exposing parallelism.
+                    ArrayPartitioningAnalysis partition(candidate, partitionIV);
+                    bool supported = true;
+                    for (Value output : plan.outputs)
+                    {
+                        auto info = partition.analyzeArray(output);
+                        supported &= info.strategy ==
+                                         ArrayPartitioningInfo::ROW_PARTITION &&
+                                     info.haloLeft == 0 && info.haloRight == 0;
+                    }
+                    if (!supported) {
+                        trace("unsupported-transfer-layout");
+                        continue;
+                    }
+
+                    // Require every captured value to map back to the original IR.
+                    IRMapping mapping;
+                    candidate->walk([&](Operation *op) {
+                        for (Value operand : op->getOperands()) {
+                            Operation *owner = operand.getDefiningOp();
+                            if (auto arg = dyn_cast<BlockArgument>(operand))
+                                owner = arg.getOwner()->getParentOp();
+                            if (!candidate->isAncestor(owner)) {
+                                if (Value value = toOriginal.lookupOrNull(operand))
+                                    mapping.map(operand, value);
+                                else
+                                    supported = false;
+                            }
+                        }
+                    });
+                    if (!supported) {
+                        trace("unmapped-captured-value");
+                        continue;
+                    }
+
+                    trace(plan.proof.reason);
+                    affine::permuteLoops(plan.loops, plan.permutation);
+                    OpBuilder builder(original);
+                    // Map only captures so Region::cloneInto allocates fresh IV block args.
+                    builder.clone(*plan.loops[newRoot], mapping);
+                    original.erase();
+                    llvm::errs() << "Interchanged affine band ("
+                                 << plan.loops.size() << " loops): exposed "
+                                 << plan.parallelLoops
+                                 << " outer parallel dimension(s)\n";
+                }
+                return success();
             }
             // ================= kmeans loop fission =====================
             //
@@ -1392,7 +1484,10 @@ namespace mlir
                 // are classified into Replicate/Converge/Task.
                 // Distribute multi-output loop nests before interchange and partitioning.
                 distributeOutputOwnedNests(module);
-                hoistParallelReductionNests(module);
+                if (failed(hoistParallelReductionNests(module))) {
+                    signalPassFailure();
+                    return;
+                }
 
                 // Split a loop that mixes distributable assignment with a
                 // reassociation-sensitive scatter-accumulation (kmeans): the

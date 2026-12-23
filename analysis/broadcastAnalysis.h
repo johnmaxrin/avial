@@ -12,6 +12,7 @@
 #include <vector>
 #include <algorithm>
 #include "arrayPartitionAnalysis.h"
+#include "accessProof.h"
 
 #include "includes/dhirOps.h"
 #include "includes/dhirDialect.h"
@@ -428,19 +429,10 @@ namespace mlir
                 return bounds;
             }
 
-            // Two values are provably the same extent: identical SSA value, or
-            // two constants of equal value.  Anything else is treated as unknown.
+            // Shared symbolic equality proof used by ownership analysis.
             static bool sameExtent(Value a, Value b)
             {
-                if (!a || !b)
-                    return false;
-                if (a == b)
-                    return true;
-                mlir::IntegerAttr ca, cb;
-                if (mlir::matchPattern(a, mlir::m_Constant(&ca)) &&
-                    mlir::matchPattern(b, mlir::m_Constant(&cb)))
-                    return ca.getValue() == cb.getValue();
-                return false;
+                return equalIndexExpressions(a, b).isProven();
             }
 
             // True when the producer's shard is exactly the slab each consumer

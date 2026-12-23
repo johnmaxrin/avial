@@ -126,6 +126,11 @@ static llvm::cl::opt<bool> printOwnership(
                    "at each level sync (verification aid; off by default)"),
     llvm::cl::init(false));
 
+static llvm::cl::opt<bool> printAffineBands(
+    "print-affine-band-decisions",
+    llvm::cl::desc("Print proof/refusal reasons for the extended affine band scheduler"),
+    llvm::cl::init(false));
+
 static llvm::cl::opt<bool> profitabilityFallback(
     "profitability-fallback",
     llvm::cl::desc("At partition selection, decline to distribute a region "
@@ -209,6 +214,7 @@ int main(int argc, char *argv[])
 
     // Enable verbose logging of per-output ownership decisions when requested.
     mlir::dhir::printOwnershipDecisions() = printOwnership;
+    mlir::dhir::printAffineBandDecisions() = printAffineBands;
     mlir::dhir::printUpliftDecisions() = printUplift;
     // Configure partition selection policy flags; disabled by default to preserve baseline behavior.
     mlir::dhir::profitabilityFallbackEnabled() = profitabilityFallback;
@@ -218,6 +224,7 @@ int main(int argc, char *argv[])
     
     mlir::DialectRegistry registry;
     registry.insert<mlir::dhir::DhirDialect, mlir::affine::AffineDialect, mlir::memref::MemRefDialect, mlir::func::FuncDialect, mlir::arith::ArithDialect, mlir::scf::SCFDialect, mlir::DLTIDialect, mlir::gpu::GPUDialect, mlir::math::MathDialect, mlir::LLVM::LLVMDialect>();
+    mlir::dhir::registerAccessProofInterfaces(registry);
 
     mlir::MLIRContext context(registry);
     context.loadAllAvailableDialects();
