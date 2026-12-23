@@ -40,6 +40,7 @@
 #include "analysis/syncHoisting.h"
 #include "analysis/ownership.h"
 #include "analysis/ownershipPlan.h"
+#include "conversions/runtimeMemoryGuards.h"
 #include "reductionLowering.h"
 
 #include "mlir/Dialect/DLTI/DLTI.h"
@@ -401,6 +402,8 @@ static Value createRuntimeTopology(ModuleOp module, ConversionPatternRewriter &r
 static Value createMirrorBuffer(OpBuilder &builder, Location loc, Value like)
 {
     auto type = cast<MemRefType>(like.getType());
+    if (!type.getLayout().isIdentity())
+        return Value();
     SmallVector<Value> dynSizes;
     for (unsigned dim = 0; dim < (unsigned)type.getRank(); ++dim)
         if (type.isDynamicDim(dim))
@@ -517,8 +520,10 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
         }
 
         // Do the dependence analysis.
+        auto devicesAttr = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
+        bool canEmitMpiGuard = devicesAttr && !devicesAttr.empty();
         DependencyGraph dependencyGraph;
-        dependencyGraph.build(op);
+        dependencyGraph.build(op, canEmitMpiGuard);
         dependencyGraph.printDiGraph();
         dependencyGraph.schedule();
         // Validate reduction descriptors once before mutation; reject malformed or inconsistent kinds.
@@ -560,7 +565,6 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
         if (failed(transferPlan.build()))
             return failure();
 
-        auto devicesAttr = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
         if (!devicesAttr || devicesAttr.empty())
         {
             op.emitError("requires a non-empty dhir.target_devices attribute");
@@ -701,6 +705,10 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
             }
 
         std::vector<bool> levelEmitted(dependencyGraph.levelVector.size(), false);
+        llvm::DenseMap<size_t, size_t> levelToGuardedGroup;
+        for (const auto &[group, plan] : dependencyGraph.guardedGroups)
+            for (size_t li : plan.optimisticLevels)
+                levelToGuardedGroup[li] = group;
         size_t nextLevelToEmit = 0;
 
         auto cloneAndMapResults = [&](OpBuilder &builder, Operation &source,
@@ -770,7 +778,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
             if (!definedInsideBlock(value, block))
                 return true;
             Operation *def = value.getDefiningOp();
-            if (!def || !mlir::isPure(def))
+            if (!def || def->getNumRegions() || !mlir::isPure(def))
                 return false;
             for (Value operand : def->getOperands())
                 if (!canRematerialize(operand, block))
@@ -955,7 +963,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                 auto targetNode = rewriter.create<arith::ConstantIntOp>(loc, targetNodeIdx, 32);
                 auto cond = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(), arith::CmpIPredicate::eq, rankNode, targetNode);
 
-                rewriter.create<mlir::scf::IfOp>(loc, cond, [&](OpBuilder &ifbuilder, Location loc)
+                auto rankIf = rewriter.create<mlir::scf::IfOp>(loc, cond, [&](OpBuilder &ifbuilder, Location loc)
                 {
                     Block &taskBlock = task->op->getRegion(0).front(); 
                     IRMapping rankMapping = mapping; 
@@ -1062,6 +1070,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                     }
 
                     ifbuilder.create<mlir::scf::YieldOp>(loc); });
+                if (!task->isGPU())
+                    rankIf->setAttr("dhir.local_cpu_region", rewriter.getUnitAttr());
             }
 
             return success();
@@ -1083,12 +1093,40 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
         // broadcast decision was never computed for.  It lets the broadcast site
         // ask the position-specific question (hasReaderAfterLoop) instead of
         // trusting a fact derived at the producer's in-loop position.
+        auto createAxisSubview = [&](Value buffer, int64_t partitionDim,
+                                     Value start, Value size) -> Value {
+            auto type = cast<MemRefType>(buffer.getType());
+            SmallVector<OpFoldResult> offsets, sizes, strides;
+            for (int64_t d = 0; d < type.getRank(); ++d)
+            {
+                if (d == partitionDim)
+                {
+                    offsets.push_back(start);
+                    sizes.push_back(size);
+                }
+                else
+                {
+                    offsets.push_back(rewriter.getIndexAttr(0));
+                    sizes.push_back(type.isDynamicDim(d)
+                        ? OpFoldResult(rewriter.create<memref::DimOp>(
+                              loc, buffer, d))
+                        : OpFoldResult(rewriter.getIndexAttr(
+                              type.getDimSize(d))));
+                }
+                strides.push_back(rewriter.getIndexAttr(1));
+            }
+            return rewriter.create<memref::SubViewOp>(
+                loc, buffer, offsets, sizes, strides);
+        };
+
         using EndpointList = llvm::SmallVectorImpl<std::pair<TaskOpInfo *, size_t>>;
         auto emitLevelSync = [&](const std::vector<TaskOpInfo *> &level,
                                  Block *hoistedOutOf,
                                  const EndpointList *endpointOnly = nullptr,
-                                 Operation *deferredAfterLoop =
-                                     nullptr) -> LogicalResult
+                                 Operation *deferredAfterLoop = nullptr,
+                                 const llvm::DenseSet<Value> *forceBroadcastBases =
+                                     nullptr,
+                                 bool allowEndpointDefer = true) -> LogicalResult
         {
             llvm::SmallVector<Value> toBroadcast;
 
@@ -1099,7 +1137,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                 if (Value cached = rematerialized.lookup(value))
                     return cached;
                 Operation *def = value.getDefiningOp();
-                if (!def || !mlir::isPure(def))
+                if (!def || def->getNumRegions() || !mlir::isPure(def))
                     return Value();
                 IRMapping operandMap;
                 for (Value operand : def->getOperands())
@@ -1155,32 +1193,6 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                         loc, staticRange[1]);
                 }
                 return range;
-            };
-
-            auto createAxisSubview = [&](Value buffer, int64_t partitionDim,
-                                         Value start, Value size) -> Value {
-                auto type = cast<MemRefType>(buffer.getType());
-                SmallVector<OpFoldResult> offsets, sizes, strides;
-                for (int64_t d = 0; d < type.getRank(); ++d)
-                {
-                    if (d == partitionDim)
-                    {
-                        offsets.push_back(start);
-                        sizes.push_back(size);
-                    }
-                    else
-                    {
-                        offsets.push_back(rewriter.getIndexAttr(0));
-                        sizes.push_back(type.isDynamicDim(d)
-                            ? OpFoldResult(rewriter.create<memref::DimOp>(
-                                  loc, buffer, d))
-                            : OpFoldResult(rewriter.getIndexAttr(
-                                  type.getDimSize(d))));
-                    }
-                    strides.push_back(rewriter.getIndexAttr(1));
-                }
-                return rewriter.create<memref::SubViewOp>(
-                    loc, buffer, offsets, sizes, strides);
             };
 
             auto emitNeighborTransfer = [&](int senderNode, int receiverNode,
@@ -1534,6 +1546,13 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                     }
 
                     // Combine shard partials using the validated reduction descriptor (legacy SUM if unset).
+                    Value origWriteBase =
+                        writeIndex < taskOp.getActualBuffer().size()
+                            ? getMemRefAccess(taskOp.getActualBuffer()[writeIndex]).baseMemRef
+                            : getMemRefAccess(writeOp).baseMemRef;
+                    bool forceAliasSync = forceBroadcastBases && origWriteBase &&
+                                          forceBroadcastBases->contains(origWriteBase);
+
                     if (llvm::is_contained(partialReduceWriteIdx, (int64_t)writeIndex))
                     {
                         Value actualOut = syncValue(
@@ -1568,6 +1587,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                                 loc, mlir::TypeRange{}, isReduceRoot, true);
                             OpBuilder thenBuilder = recvIf.getThenBodyBuilder(rewriter.getListener());
                             Value incoming = createMirrorBuffer(thenBuilder, loc, buffer);
+                            if (!incoming)
+                                return taskOp.emitError(
+                                    "partialReduce receive buffer requires an identity layout");
                             thenBuilder.create<mlir::mpi::RecvOp>(
                                 loc, retVal, incoming, tag.getResult(),
                                 reduceOwnerRank, comm->getResult(0));
@@ -1586,8 +1608,16 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
 
                         BoolAttr reduceBroadcast =
                             mlir::dyn_cast<mlir::BoolAttr>(taskOp->getAttr("needBroadcast"));
-                        if (reduceBroadcast && reduceBroadcast.getValue())
+                        if (forceAliasSync ||
+                            (reduceBroadcast && reduceBroadcast.getValue())) {
+                            auto actualTy = dyn_cast<MemRefType>(actualOut.getType());
+                            if (!actualTy || !actualTy.getLayout().isIdentity() ||
+                                actualOut.getDefiningOp<memref::SubViewOp>())
+                                return taskOp.emitError(
+                                    "cannot broadcast partialReduce output through a subview "
+                                    "or non-identity layout");
                             toBroadcast.push_back(actualOut);
+                        }
                         continue;
                     }
 
@@ -1624,11 +1654,12 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                                                 ownership.kind)
                                          << " (" << ownership.reason << ")\n";
 
-                        if (planned.elide)
+                        if (planned.elide && !forceAliasSync)
                             continue; // Private, or a later matching writer owes the gather.
 
-                        if (ownership.kind ==
-                            mlir::dhir::OwnershipKind::RetainOwnedShard)
+                        if (!forceAliasSync &&
+                            ownership.kind ==
+                                mlir::dhir::OwnershipKind::RetainOwnedShard)
                         {
                             Value ownedLogical =
                                 writeIndex < taskOp.getActualBuffer().size()
@@ -1644,7 +1675,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                                 // the final version.  Skip gather and
                                 // broadcast, as before.
                                 continue;
-                            if (!hoistedOutOf &&
+                            if (!hoistedOutOf && allowEndpointDefer &&
                                 deferEndpointGather(task, writeIndex))
                                 // Elided here, assembled once after the loop.
                                 continue;
@@ -1850,7 +1881,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                     BoolAttr needBroadcast = mlir::dyn_cast<mlir::BoolAttr>(taskOp->getAttr("needBroadcast"));
                     bool wantBroadcast =
                         (needBroadcast && needBroadcast.getValue()) ||
-                        ownership.needsAllRanksBroadcast;
+                        ownership.needsAllRanksBroadcast || forceAliasSync;
 
                     // ...but both of those were decided at the PRODUCER's
                     // position, inside the loop.  When this sync has been
@@ -1992,29 +2023,6 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                 return {rewriter.create<arith::ConstantIndexOp>(loc, sr[0]),
                         rewriter.create<arith::ConstantIndexOp>(loc, sr[1])};
             };
-            auto axisSubview = [&](Value buffer, int64_t dim, Value start,
-                                   Value size) -> Value {
-                auto type = cast<MemRefType>(buffer.getType());
-                SmallVector<OpFoldResult> offsets, sizes, strides;
-                for (int64_t d = 0; d < type.getRank(); ++d)
-                {
-                    if (d == dim)
-                    {
-                        offsets.push_back(start);
-                        sizes.push_back(size);
-                    }
-                    else
-                    {
-                        offsets.push_back(rewriter.getIndexAttr(0));
-                        sizes.push_back(type.isDynamicDim(d)
-                            ? OpFoldResult(rewriter.create<memref::DimOp>(loc, buffer, d))
-                            : OpFoldResult(rewriter.getIndexAttr(type.getDimSize(d))));
-                    }
-                    strides.push_back(rewriter.getIndexAttr(1));
-                }
-                return rewriter.create<memref::SubViewOp>(loc, buffer, offsets,
-                                                          sizes, strides);
-            };
             auto neighborTransfer = [&](int senderNode, int receiverNode,
                                         Value sendView, Value recvView) {
                 Value sIdx = rewriter.create<arith::ConstantIndexOp>(loc, senderNode);
@@ -2119,8 +2127,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                     auto range = taskRange(owner);
                     Value chunk = rewriter.create<arith::SubIOp>(
                         loc, range.second, range.first);
-                    Value slab = axisSubview(baseBuffer, pair.partitionDim,
-                                             range.first, chunk);
+                    Value slab = createAxisSubview(baseBuffer, pair.partitionDim,
+                                                   range.first, chunk);
                     Value ownerIdx = rewriter.create<arith::ConstantIndexOp>(
                         loc, *ownerNode);
                     Value ownerRank = rewriter.create<memref::LoadOp>(
@@ -2231,8 +2239,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                         Value start = rewriter.create<arith::SubIOp>(
                             loc, lr.second, width);
                         neighborTransfer(pair.rightNode - 1, pair.rightNode,
-                                         axisSubview(baseBuffer, pair.partitionDim, start, width),
-                                         axisSubview(baseBuffer, pair.partitionDim, start, width));
+                                         createAxisSubview(baseBuffer, pair.partitionDim, start, width),
+                                         createAxisSubview(baseBuffer, pair.partitionDim, start, width));
                     }
                     // Transfer right neighbor's lower boundary rows into left neighbor's upper ghost region.
                     if (pair.leftHaloRight > 0)
@@ -2241,8 +2249,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                             loc, pair.leftHaloRight);
                         Value start = rr.first;
                         neighborTransfer(pair.rightNode, pair.rightNode - 1,
-                                         axisSubview(baseBuffer, pair.partitionDim, start, width),
-                                         axisSubview(baseBuffer, pair.partitionDim, start, width));
+                                         createAxisSubview(baseBuffer, pair.partitionDim, start, width),
+                                         createAxisSubview(baseBuffer, pair.partitionDim, start, width));
                     }
                 };
 
@@ -2273,25 +2281,146 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
         // Emit level `levelIdx` here. Its sync follows immediately unless the
         // level is slab-local across the rebuilt loop we are inside, in which
         // case the enclosing frame collects it and emits it once after the loop.
-        auto emitLevelOrDefer = [&](size_t levelIdx) -> LogicalResult
+        auto emitLevelOrDefer = [&](size_t levelIdx,
+                                    bool allowDefer = true) -> LogicalResult
         {
             const std::vector<TaskOpInfo *> &level =
                 dependencyGraph.levelVector[levelIdx];
-            // In resident-stencil loops, exchange input ghost rows inline
-            // before running task bodies for the iteration.
+            // Exchange input ghost rows inline for resident-stencil loops.
             if (!deferFrames.empty() && deferFrames.back().resident)
                 if (failed(emitStencilInputHalo(level,
                                                 deferFrames.back().originalLoop)))
                     return failure();
             if (failed(emitLevelBodies(level)))
                 return failure();
-            if (!deferFrames.empty() &&
+            if (allowDefer && !deferFrames.empty() &&
                 canHoistLevelSync(level, deferFrames.back()))
             {
                 deferFrames.back().levels.push_back(levelIdx);
                 return success();
             }
-            return emitLevelSync(level, /*hoistedOutOf=*/nullptr);
+            return emitLevelSync(level, /*hoistedOutOf=*/nullptr,
+                                 /*endpointOnly=*/nullptr,
+                                 /*deferredAfterLoop=*/nullptr,
+                                 /*forceBroadcastBases=*/nullptr,
+                                 /*allowEndpointDefer=*/allowDefer);
+        };
+
+        auto emitGuardedGroup = [&](const EmissionGroupPlan &plan) -> LogicalResult
+        {
+            SmallVector<std::pair<Value, Value>> mappedPairs;
+            bool allMapped = true;
+            for (auto [a, b] : plan.guardPairs)
+            {
+                Value ma = mapping.lookupOrNull(a);
+                Value mb = mapping.lookupOrNull(b);
+                if (!ma || !mb ||
+                    !mlir::dhir::supportsRuntimeDisjointLayout(ma) ||
+                    !mlir::dhir::supportsRuntimeDisjointLayout(mb))
+                {
+                    allMapped = false;
+                    break;
+                }
+                mappedPairs.emplace_back(ma, mb);
+            }
+            llvm::DenseSet<Value> guardBases;
+            for (auto [a, b] : plan.guardPairs)
+            {
+                guardBases.insert(a);
+                guardBases.insert(b);
+            }
+            if (!allMapped)
+            {
+                for (size_t ci = 0; ci < plan.conservativeLevels.size(); ++ci)
+                {
+                    const auto &consLvl = plan.conservativeLevels[ci];
+                    const llvm::DenseSet<Value> *syncBases =
+                        (!deferFrames.empty() || ci + 1 < plan.conservativeLevels.size())
+                            ? &guardBases
+                            : nullptr;
+                    if (failed(emitLevelBodies(consLvl)) ||
+                        failed(emitLevelSync(consLvl, /*hoistedOutOf=*/nullptr,
+                                             /*endpointOnly=*/nullptr,
+                                             /*deferredAfterLoop=*/nullptr,
+                                             syncBases)))
+                        return failure();
+                }
+                return success();
+            }
+
+            Value valid = RuntimeMemoryGuards::buildDisjointOrEmptyCondition(
+                rewriter, loc, mappedPairs);
+            auto slotType = MemRefType::get({1}, rewriter.getI32Type());
+            Value local = rewriter.create<memref::AllocOp>(loc, slotType);
+            Value agreed = rewriter.create<memref::AllocOp>(loc, slotType);
+            Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+            Value vote = rewriter.create<arith::ExtUIOp>(
+                loc, rewriter.getI32Type(), valid);
+            rewriter.create<memref::StoreOp>(loc, vote, local, ValueRange{zero});
+            rewriter.create<mpi::AllReduceOp>(
+                loc, Type(), local, agreed, mpi::MPI_ReductionOpEnum::MPI_MIN,
+                comm->getResult(0));
+            Value decision =
+                rewriter.create<memref::LoadOp>(loc, agreed, ValueRange{zero});
+            rewriter.create<memref::DeallocOp>(loc, local);
+            rewriter.create<memref::DeallocOp>(loc, agreed);
+            Value safe = rewriter.create<arith::CmpIOp>(
+                loc, arith::CmpIPredicate::ne, decision,
+                rewriter.create<arith::ConstantIntOp>(loc, 0, 32));
+
+            llvm::errs() << "[depGraph] emitted rank-agreed alias guard around "
+                            "parallel emission group ("
+                         << plan.optimisticLevels.size() << " opt / "
+                         << plan.conservativeLevels.size() << " cons levels)\n";
+
+            LogicalResult thenRes = success(), elseRes = success();
+            auto branch = rewriter.create<scf::IfOp>(
+                loc, safe,
+                [&](OpBuilder &tb, Location tloc) {
+                    OpBuilder::InsertionGuard ig(rewriter);
+                    rewriter.setInsertionPointToEnd(tb.getInsertionBlock());
+                    for (size_t li : plan.optimisticLevels)
+                        if (failed(emitLevelOrDefer(li, /*allowDefer=*/false)))
+                        {
+                            thenRes = failure();
+                            break;
+                        }
+                    tb.create<scf::YieldOp>(tloc);
+                },
+                [&](OpBuilder &eb, Location eloc) {
+                    OpBuilder::InsertionGuard ig(rewriter);
+                    rewriter.setInsertionPointToEnd(eb.getInsertionBlock());
+                    for (size_t ci = 0; ci < plan.conservativeLevels.size(); ++ci)
+                    {
+                        const auto &consLvl = plan.conservativeLevels[ci];
+                        const llvm::DenseSet<Value> *syncBases =
+                            (!deferFrames.empty() ||
+                             ci + 1 < plan.conservativeLevels.size())
+                                ? &guardBases
+                                : nullptr;
+                        if (!deferFrames.empty() && deferFrames.back().resident &&
+                            failed(emitStencilInputHalo(
+                                consLvl, deferFrames.back().originalLoop)))
+                        {
+                            elseRes = failure();
+                            break;
+                        }
+                        if (failed(emitLevelBodies(consLvl)) ||
+                            failed(emitLevelSync(consLvl, /*hoistedOutOf=*/nullptr,
+                                                 /*endpointOnly=*/nullptr,
+                                                 /*deferredAfterLoop=*/nullptr,
+                                                 syncBases,
+                                                 /*allowEndpointDefer=*/false)))
+                        {
+                            elseRes = failure();
+                            break;
+                        }
+                    }
+                    eb.create<scf::YieldOp>(eloc);
+                });
+            branch->setAttr("dhir.rankAgreedGuard", rewriter.getUnitAttr());
+            rewriter.setInsertionPointAfter(branch);
+            return success(succeeded(thenRes) && succeeded(elseRes));
         };
         // Emit a block in program order. Setup operations are ordinary SSA
         // definitions, not a module-wide prologue: moving a pure definition
@@ -2339,6 +2468,31 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                     // only in topological order so B cannot run first.
                     while (nextLevelToEmit < dependencyGraph.levelVector.size() &&
                            levelTasksRemaining[nextLevelToEmit] == 0) {
+                        auto git = levelToGuardedGroup.find(nextLevelToEmit);
+                        if (git != levelToGuardedGroup.end()) {
+                            const EmissionGroupPlan &plan =
+                                dependencyGraph.guardedGroups[git->second];
+                            bool allReady = true;
+                            for (size_t li : plan.optimisticLevels)
+                                if (levelTasksRemaining[li] != 0) {
+                                    allReady = false;
+                                    break;
+                                }
+                            if (!allReady)
+                                break;
+                            if (plan.optimisticLevels.front() != nextLevelToEmit ||
+                                plan.optimisticLevels.back() !=
+                                    nextLevelToEmit + plan.optimisticLevels.size() - 1) {
+                                bodyOp.emitError("guarded emission group levels are not contiguous");
+                                return failure();
+                            }
+                            for (size_t li : plan.optimisticLevels)
+                                levelEmitted[li] = true;
+                            if (failed(emitGuardedGroup(plan)))
+                                return failure();
+                            nextLevelToEmit += plan.optimisticLevels.size();
+                            continue;
+                        }
                         levelEmitted[nextLevelToEmit] = true;
                         if (failed(emitLevelOrDefer(nextLevelToEmit)))
                             return failure();
@@ -2510,17 +2664,17 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp>
                             SmallVector<Value> yieldValues;
                             for (Value value : oldYield.getOperands())
                                 yieldValues.push_back(mapping.lookupOrDefault(value));
-                            if (auto existing = dyn_cast_or_null<mlir::scf::YieldOp>(
-                                    newBlock.getTerminator()))
+                            if (auto existing =
+                                    newBlock.empty()
+                                        ? mlir::scf::YieldOp()
+                                        : dyn_cast<mlir::scf::YieldOp>(
+                                              &newBlock.back()))
                             {
                                 existing->setOperands(yieldValues);
                             }
                             else
                             {
-                                // IfOp's block-creating builder leaves fresh
-                                // regions unterminated, and emitBody may end in
-                                // a collective or an empty branch, so never
-                                // assume a source yield was cloned.
+                                // Inspect back() safely: empty blocks have no terminator under NDEBUG.
                                 rewriter.setInsertionPointToEnd(&newBlock);
                                 rewriter.create<mlir::scf::YieldOp>(loc,
                                                                      yieldValues);

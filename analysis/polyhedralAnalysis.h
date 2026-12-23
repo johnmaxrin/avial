@@ -18,11 +18,7 @@ namespace mlir
         int checkLoopDependence(mlir::affine::AffineForOp op, int depth)
         {
             // Check for dependence in this loop nest.
-            llvm::SmallVector<mlir::Operation *, 4> forLoopOpVector;
             llvm::SmallVector<mlir::Operation *, 4> memOpVector;
-
-            op.walk<mlir::WalkOrder::PreOrder>([&](mlir::affine::AffineForOp op)
-                                               { forLoopOpVector.push_back(op); });
 
             op.walk<mlir::WalkOrder::PreOrder>([&](mlir::affine::AffineLoadOp op)
                                                {
@@ -34,22 +30,23 @@ namespace mlir
                 memOpVector.push_back(op);
             });
 
-            affine::FlatAffineValueConstraints constraints;
-            affine::getIndexSet(forLoopOpVector, &constraints);
-                                            
-
             llvm::errs() << "---- Checking Loop Dependence ----\n";
             for (int i = 0; i < memOpVector.size(); ++i)
             {
                 for (int j = 0; j < memOpVector.size(); ++j)
                 {
-                    if (i == j)
-                        continue;
                     mlir::affine::MemRefAccess src(memOpVector[i]); // src
-                    mlir::affine::MemRefAccess dst(memOpVector[j]); // src
+                    mlir::affine::MemRefAccess dst(memOpVector[j]); // dst
+                    // Skip only RAR self-checks; stores can carry WAW self-dependences.
+                    if (!src.isStore() && !dst.isStore())
+                        continue;
 
+                    // Let MLIR derive per-pair domain constraints from each access's nest.
                     SmallVector<mlir::affine::DependenceComponent, 2> comps;
-                    mlir::affine::DependenceResult res = mlir::affine::checkMemrefAccessDependence(src, dst, depth, &constraints, &comps);
+                    mlir::affine::DependenceResult res =
+                        mlir::affine::checkMemrefAccessDependence(
+                            src, dst, depth, /*dependenceConstraints=*/nullptr,
+                            &comps);
 
                     for(auto comp: comps)
                         llvm::errs() << "(" <<comp.lb<<", "<<comp.ub<<")\n";

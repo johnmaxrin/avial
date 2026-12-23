@@ -1,0 +1,23 @@
+{
+  "cluster": {
+    "world_size": 2,
+    "node_ids": [
+      "node0",
+      "node1"
+    ]
+  },
+  "nodes": {
+    "node0": {
+      "cpu_arch": "x86_64",
+      "gpus": [],
+      "cost": 1.0,
+      "bandwidth": 1.0
+    },
+    "node1": {
+      "cpu_arch": "x86_64",
+      "gpus": [],
+      "cost": 1.0,
+      "bandwidth": 1.0
+    }
+  }
+}

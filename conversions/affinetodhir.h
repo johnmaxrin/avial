@@ -62,12 +62,6 @@ namespace mlir
                        std::optional<int64_t>(1);
             }
 
-            bool sameIndices(ValueRange lhs, ValueRange rhs)
-            {
-                return lhs.size() == rhs.size() &&
-                       std::equal(lhs.begin(), lhs.end(), rhs.begin());
-            }
-
             // Checks whether `value` reads the accumulator modified by `store`.
             bool dependsOnAccumulator(Value value, mlir::memref::StoreOp store,
                                       llvm::SmallPtrSetImpl<Operation *> &seen)
@@ -294,6 +288,10 @@ namespace mlir
                 llvm::SmallPtrSet<Operation *, 8> rmwLoads;
                 for (size_t i = 0; i < stores.size(); ++i) {
                     if (!storeAccesses[i]) {
+                        auto mt = dyn_cast<MemRefType>(
+                            stores[i].getMemRef().getType());
+                        if (!mt || !mt.getLayout().isIdentity())
+                            return false;
                         auto rmwLoad = isAdditiveReadModifyWrite(stores[i], aliases);
                         if (!rmwLoad)
                             return false;
@@ -373,52 +371,26 @@ namespace mlir
             // but the gather slices the raw [s,e) — wrong bytes.  Not fixable
             // with SUM partialReduce (disjoint overwrites, not adds), so leave
             // such loops unpartitioned (serially correct, like spmv/histo).
+            // Rejects affine stores whose IV coefficient is not 1 or whose offset is nonzero.
             bool hasScaledFlatSlabStore(mlir::affine::AffineForOp loop)
             {
                 Value iv = loop.getInductionVar();
-                bool scaled = false;
+                mlir::dhir::ArrayPartitioningAnalysis part(loop, iv);
+                bool unsupported = false;
                 loop.walk([&](mlir::affine::AffineStoreOp store) {
+                    if (unsupported)
+                        return;
                     auto memrefTy = dyn_cast<MemRefType>(store.getMemRef().getType());
-                    if (!memrefTy || memrefTy.getRank() != 1)
+                    if (!memrefTy)
                         return;
-                    auto operands = store.getMapOperands();
-                    int ivPos = -1;
-                    for (int k = 0; k < (int)operands.size(); ++k)
-                        if (operands[k] == iv) { ivPos = k; break; }
-                    if (ivPos < 0)
+                    if (!llvm::is_contained(store.getMapOperands(), iv) &&
+                        part.getDimensionForIV(store, iv) < 0)
                         return;
-                    AffineMap map = store.getAffineMap();
-                    if (map.getNumResults() != 1)
-                        return;
-                    AffineExpr expr = map.getResult(0);
-                    unsigned numDims = map.getNumDims();
-                    AffineExpr ivExpr =
-                        (ivPos < (int)numDims)
-                            ? getAffineDimExpr(ivPos, loop.getContext())
-                            : getAffineSymbolExpr(ivPos - numDims, loop.getContext());
-                    std::function<int64_t(AffineExpr, int64_t)> coeff =
-                        [&](AffineExpr node, int64_t mult) -> int64_t {
-                        if (node == ivExpr)
-                            return mult;
-                        if (auto bin = dyn_cast<AffineBinaryOpExpr>(node)) {
-                            if (bin.getKind() == AffineExprKind::Add)
-                                return coeff(bin.getLHS(), mult) +
-                                       coeff(bin.getRHS(), mult);
-                            if (bin.getKind() == AffineExprKind::Mul) {
-                                if (auto rc = dyn_cast<AffineConstantExpr>(bin.getRHS());
-                                    rc && bin.getLHS() == ivExpr)
-                                    return mult * rc.getValue();
-                                if (auto lc = dyn_cast<AffineConstantExpr>(bin.getLHS());
-                                    lc && bin.getRHS() == ivExpr)
-                                    return mult * lc.getValue();
-                            }
-                        }
-                        return 0;
-                    };
-                    if (coeff(expr, 1) != 1)
-                        scaled = true;
+                    auto exact = part.getUnitStrideDimensionAndOffset(store, iv);
+                    if (!exact || exact->second != 0)
+                        unsupported = true;
                 });
-                return scaled;
+                return unsupported;
             }
 
             bool isStencilLoop(Operation *loop, Value iv,
@@ -590,23 +562,8 @@ namespace mlir
                 for (auto forOp : independentLoops)
                 {
                     auto insouts = InsOutsAnalysis::getInsandOut(forOp);
-
-                    bool isStencil = false;
-
-                    mlir::dhir::ArrayPartitioningAnalysis analysis(forOp.getOperation(), forOp.getInductionVar());
-                    for (Value in : insouts[0])
-                    {
-                        auto info = analysis.analyzeArray(in);
-                        if (info.haloLeft > 0 || info.haloRight > 0)
-                            isStencil = true;
-                    }
-
-                    for (Value out : insouts[1])
-                    {
-                        auto info = analysis.analyzeArray(out);
-                        if (info.haloLeft > 0 || info.haloRight > 0)
-                            isStencil = true;
-                    }
+                    bool isStencil = isStencilLoop(
+                        forOp.getOperation(), forOp.getInductionVar(), insouts);
 
                     builder.setInsertionPoint(forOp);
                     auto replicateOp = builder.create<mlir::dhir::ReplicateOp>(forOp.getLoc(), insouts[0], insouts[1]);
@@ -769,11 +726,38 @@ namespace mlir
                 return nullptr;
             }
 
-            // Attempts to fission outer into one loop per output group.
-            bool tryDistributeOutputOwnedNest(mlir::affine::AffineForOp outer)
+            void collectTopLevelAffineFors(
+                func::FuncOp funcOp,
+                llvm::SmallVectorImpl<mlir::affine::AffineForOp> &out)
+            {
+                if (funcOp.isExternal())
+                    return;
+                for (auto &op : funcOp.getBody().front().getOperations())
+                {
+                    if (auto forOp = mlir::dyn_cast<mlir::affine::AffineForOp>(&op))
+                        out.push_back(forOp);
+                    else if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(&op);
+                             ifOp && ifOp->hasAttr("dhir.rankAgreedGuard"))
+                        for (auto &inner : ifOp.thenBlock()->getOperations())
+                            if (auto forOp =
+                                    mlir::dyn_cast<mlir::affine::AffineForOp>(&inner))
+                                out.push_back(forOp);
+                }
+            }
+
+            // Attempts to fission outer into one loop per output group; records MayAlias guards.
+            bool tryDistributeOutputOwnedNest(
+                mlir::affine::AffineForOp outer,
+                bool canEmitMpiGuard,
+                llvm::SmallVectorImpl<mlir::affine::AffineForOp> *createdOut = nullptr,
+                llvm::SmallVectorImpl<std::pair<mlir::Value, mlir::Value>> *guardsOut = nullptr)
             {
                 if (outer.getStepAsInt() != 1 || outer.getNumRegionIterArgs() != 0)
                     return false;
+                for (Operation *p = outer; p; p = p->getParentOp())
+                    if (p->hasAttr("dhir.serialReplicated") ||
+                        p->hasAttr("dhir.rankAgreedGuard"))
+                        return false;
 
                 // Group body operations into nested loops and runs of non-loop ops.
                 llvm::SmallVector<llvm::SmallVector<mlir::Operation *>> groups;
@@ -798,10 +782,10 @@ namespace mlir
                         groups.push_back({&op});
                         continue;
                     }
-                    // Only reorder affine accesses and side-effect-free operations.
+                    // Only reorder affine accesses and pure (non-trapping) ops.
                     if (!mlir::isa<mlir::affine::AffineLoadOp,
                                    mlir::affine::AffineStoreOp>(&op) &&
-                        (op.getNumRegions() != 0 || !mlir::isMemoryEffectFree(&op)))
+                        (op.getNumRegions() != 0 || !mlir::isPure(&op)))
                         return false;
                     run.push_back(&op);
                 }
@@ -864,13 +848,39 @@ namespace mlir
                 if (unsupported)
                     return false;
 
-                // Disallow aliased memrefs with distinct coordinate systems.
-                for (auto &lhs : accesses)
-                    for (auto &rhs : accesses)
-                        if (lhs.first != rhs.first &&
-                            mlir::dhir::viewRoot(lhs.first) ==
-                                mlir::dhir::viewRoot(rhs.first))
+                // Do not fission nests the classifier can already partition as a whole.
+                mlir::affine::AffineForOp top = enclosingTopLevelAffineFor(outer);
+                if (!top || alreadyReplicated(top))
+                    return false;
+
+                // Reject definite aliases; defer unresolved cross-group MayAlias pairs to runtime guards.
+                mlir::AliasAnalysis aliases(outer->getParentOp());
+                llvm::SmallVector<std::pair<mlir::Value, mlir::Value>> neededGuards;
+                auto accessItems = accesses.getArrayRef();
+                for (unsigned i = 0; i < accessItems.size(); ++i)
+                    for (unsigned j = i + 1; j < accessItems.size(); ++j)
+                    {
+                        mlir::Value a = accessItems[i].first;
+                        mlir::Value b = accessItems[j].first;
+                        if (!written.count(a) && !written.count(b))
+                            continue;
+                        if (touchedBy[a].size() == 1 && touchedBy[b].size() == 1 &&
+                            *touchedBy[a].begin() == *touchedBy[b].begin())
+                            continue;
+                        auto sep = mlir::dhir::disjointStorage(aliases, a, b);
+                        if (sep.isProven())
+                            continue;
+                        if (sep.status == mlir::dhir::ProofStatus::Disproven ||
+                            !canEmitMpiGuard ||
+                            !mlir::dhir::supportsRuntimeDisjointMemRef(a, top) ||
+                            !mlir::dhir::supportsRuntimeDisjointMemRef(b, top))
                             return false;
+                        auto pair = std::make_pair(a, b);
+                        auto rev = std::make_pair(b, a);
+                        if (!llvm::is_contained(neededGuards, pair) &&
+                            !llvm::is_contained(neededGuards, rev))
+                            neededGuards.push_back(pair);
+                    }
 
                 // Legality: Fission is valid if shared written buffers are indexed
                 // by the distributed loop IV on dimension 0, confining dependencies
@@ -898,7 +908,7 @@ namespace mlir
                             op->walk([&](mlir::Operation *nested) {
                                 if (affineMemRef(nested)) memory[g].push_back(nested);
                                 else if (!mlir::isa<mlir::affine::AffineForOp>(nested) &&
-                                         (nested->getNumRegions() || !mlir::isMemoryEffectFree(nested)))
+                                         (nested->getNumRegions() || !mlir::isPure(nested)))
                                     closed = false;
                             });
                     if (!closed) return false;
@@ -910,11 +920,6 @@ namespace mlir
                                     if (!mlir::dhir::noForwardDependence(src, dst, outer, aliases).isProven())
                                         return false;
                 }
-
-                // Do not fission nests the classifier can already partition as a whole.
-                mlir::affine::AffineForOp top = enclosingTopLevelAffineFor(outer);
-                if (!top || alreadyReplicated(top))
-                    return false;
 
                 // Clone outer for each group and prune ops belonging to other groups.
                 mlir::OpBuilder builder(outer);
@@ -932,6 +937,18 @@ namespace mlir
                             dead.push_back(&op);
                     for (mlir::Operation *op : llvm::reverse(dead))
                         op->erase();
+                    if (createdOut)
+                        createdOut->push_back(clone);
+                }
+                if (guardsOut)
+                {
+                    for (auto pair : neededGuards)
+                    {
+                        auto rev = std::make_pair(pair.second, pair.first);
+                        if (!llvm::is_contained(*guardsOut, pair) &&
+                            !llvm::is_contained(*guardsOut, rev))
+                            guardsOut->push_back(pair);
+                    }
                 }
                 outer.erase();
                 llvm::errs() << "Distributed an output-owned loop nest into "
@@ -939,9 +956,19 @@ namespace mlir
                 return true;
             }
 
-            // Distributes output-owned nests innermost-first until convergence.
+            // Distributes output-owned nests innermost-first; emits one alias guard per top-level group after convergence.
             void distributeOutputOwnedNests(mlir::Operation *module)
             {
+                auto devices = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
+                bool canEmitMpiGuard = devices && !devices.empty();
+                struct FissionGroup {
+                    llvm::SmallVector<mlir::Operation *> roots;
+                    llvm::SmallVector<std::pair<mlir::Value, mlir::Value>> guards;
+                    mlir::Operation *fallback = nullptr;
+                };
+                llvm::SmallVector<FissionGroup> groups;
+                llvm::DenseMap<mlir::Operation *, unsigned> rootToGroup;
+
                 const unsigned kMaxRounds = 16;
                 for (unsigned round = 0; round < kMaxRounds; ++round)
                 {
@@ -950,13 +977,92 @@ namespace mlir
                         [&](mlir::affine::AffineForOp loop) { loops.push_back(loop); });
                     bool changed = false;
                     for (mlir::affine::AffineForOp loop : loops)
-                        if (tryDistributeOutputOwnedNest(loop))
+                    {
+                        mlir::affine::AffineForOp top = enclosingTopLevelAffineFor(loop);
+                        if (!top)
+                            continue;
+                        mlir::Operation *snapshot = nullptr;
+                        unsigned gid = 0;
+                        auto it = rootToGroup.find(top.getOperation());
+                        if (it == rootToGroup.end())
+                            snapshot = top->clone();
+                        else
+                            gid = it->second;
+
+                        llvm::SmallVector<mlir::affine::AffineForOp> created;
+                        llvm::SmallVector<std::pair<mlir::Value, mlir::Value>> guards;
+                        if (!tryDistributeOutputOwnedNest(loop, canEmitMpiGuard,
+                                                          &created, &guards))
                         {
-                            changed = true;
-                            break; // Rescan after IR modification.
+                            if (snapshot)
+                                snapshot->erase();
+                            continue;
                         }
+                        if (snapshot)
+                        {
+                            gid = groups.size();
+                            groups.emplace_back();
+                            groups[gid].roots.push_back(top.getOperation());
+                            groups[gid].fallback = snapshot;
+                            rootToGroup[top.getOperation()] = gid;
+                        }
+                        auto &group = groups[gid];
+                        if (loop == top)
+                        {
+                            rootToGroup.erase(top.getOperation());
+                            auto pos = llvm::find(group.roots, top.getOperation());
+                            if (pos != group.roots.end())
+                            {
+                                size_t idx = pos - group.roots.begin();
+                                group.roots.erase(pos);
+                                for (auto c : created)
+                                {
+                                    group.roots.insert(group.roots.begin() + idx++,
+                                                       c.getOperation());
+                                    rootToGroup[c.getOperation()] = gid;
+                                }
+                            }
+                        }
+                        for (auto pair : guards)
+                        {
+                            auto rev = std::make_pair(pair.second, pair.first);
+                            if (!llvm::is_contained(group.guards, pair) &&
+                                !llvm::is_contained(group.guards, rev))
+                                group.guards.push_back(pair);
+                        }
+                        changed = true;
+                        break; // Rescan after IR modification.
+                    }
                     if (!changed)
-                        return;
+                        break;
+                }
+
+                for (auto &group : groups)
+                {
+                    if (group.guards.empty() || group.roots.empty())
+                    {
+                        if (group.fallback)
+                            group.fallback->erase();
+                        continue;
+                    }
+                    mlir::IRRewriter rewriter(module->getContext());
+                    mlir::Operation *first = group.roots.front();
+                    rewriter.setInsertionPoint(first);
+                    mlir::Value safe = emitRankAgreedAliasGuard(
+                        rewriter, first->getLoc(), group.guards);
+                    auto branch = rewriter.create<mlir::scf::IfOp>(
+                        first->getLoc(), safe, /*withElseRegion=*/true);
+                    branch->setAttr("dhir.rankAgreedGuard",
+                                    rewriter.getUnitAttr());
+                    for (mlir::Operation *root : group.roots)
+                        root->moveBefore(branch.thenBlock()->getTerminator());
+                    branch.elseBlock()->getOperations().insert(
+                        branch.elseBlock()->getTerminator()->getIterator(),
+                        group.fallback);
+                    group.fallback->setAttr("dhir.serialReplicated",
+                                            rewriter.getUnitAttr());
+                    llvm::errs() << "[fission] emitted rank-agreed alias guard "
+                                    "outside fissioned loop group\n";
                 }
             }
 
@@ -964,20 +1070,14 @@ namespace mlir
             Value emitRankAgreedAliasGuard(
                 IRRewriter &rewriter, Location loc,
                 ArrayRef<std::pair<Value, Value>> pairs) {
-                RuntimeMemoryGuards guards(rewriter, loc);
-                llvm::MapVector<Value, RuntimeMemoryGuards::GuardedSpan> spans;
-                for (auto [a, b] : pairs) {
-                    if (!spans.count(a)) spans[a] = guards.guardedSpan(a);
-                    if (!spans.count(b)) spans[b] = guards.guardedSpan(b);
-                }
-                for (auto [a, b] : pairs)
-                    guards.disjointOrEmpty(spans[a], spans[b]);
+                Value valid = RuntimeMemoryGuards::buildDisjointOrEmptyCondition(
+                    rewriter, loc, pairs);
                 auto slotType = MemRefType::get({1}, rewriter.getI32Type());
                 Value local = rewriter.create<memref::AllocOp>(loc, slotType);
                 Value agreed = rewriter.create<memref::AllocOp>(loc, slotType);
                 Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
                 Value vote = rewriter.create<arith::ExtUIOp>(
-                    loc, rewriter.getI32Type(), guards.valid);
+                    loc, rewriter.getI32Type(), valid);
                 rewriter.create<memref::StoreOp>(loc, vote, local, ValueRange{zero});
                 Value world = rewriter.create<mpi::CommWorldOp>(
                     loc, mpi::CommType::get(rewriter.getContext()));
@@ -998,11 +1098,7 @@ namespace mlir
             {
                 llvm::SmallVector<mlir::affine::AffineForOp> topLevel;
                 module->walk<mlir::WalkOrder::PreOrder>([&](func::FuncOp funcOp) {
-                    if (funcOp.isExternal())
-                        return;
-                    for (auto &op : funcOp.getBody().front().getOperations())
-                        if (auto forOp = mlir::dyn_cast<mlir::affine::AffineForOp>(&op))
-                            topLevel.push_back(forOp);
+                    collectTopLevelAffineFors(funcOp, topLevel);
                 });
                 llvm::SmallVector<mlir::affine::AffineForOp> remaining = topLevel;
                 if (remaining.empty())
@@ -1419,13 +1515,12 @@ namespace mlir
                     if (mlir::isa<func::FuncOp>(op))
                     {
                         auto funcOp = mlir::dyn_cast<func::FuncOp>(op);
-                        Block &blck = funcOp.getBody().front();
+                        llvm::SmallVector<mlir::affine::AffineForOp> affineRoots;
+                        collectTopLevelAffineFors(funcOp, affineRoots);
 
-                        for (auto &op : blck.getOperations())
+                        for (mlir::affine::AffineForOp forOp : affineRoots)
                         {
-                            if (mlir::isa<affine::AffineForOp>(op))
                             {
-                                mlir::affine::AffineForOp forOp = mlir::dyn_cast<mlir::affine::AffineForOp>(op);
                                 
                                 // Check dependence at depth 1 (outer loop)
                                 int outerDep = checkLoopDependence(forOp, 1);
@@ -1565,20 +1660,8 @@ namespace mlir
                 {
                     affine::AffineForOp forOp = mlir::dyn_cast<affine::AffineForOp>(op);
                     auto insouts = InsOutsAnalysis::getInsandOut(forOp);
-
-                    bool isStencil = false;
-                    mlir::dhir::ArrayPartitioningAnalysis analysis(
-                        forOp.getOperation(), forOp.getInductionVar());
-                    for (Value in : insouts[0])
-                    {
-                        auto info = analysis.analyzeArray(in);
-                        isStencil |= info.haloLeft > 0 || info.haloRight > 0;
-                    }
-                    for (Value out : insouts[1])
-                    {
-                        auto info = analysis.analyzeArray(out);
-                        isStencil |= info.haloLeft > 0 || info.haloRight > 0;
-                    }
+                    bool isStencil = isStencilLoop(
+                        forOp.getOperation(), forOp.getInductionVar(), insouts);
 
                     builder.setInsertionPoint(forOp);
                     auto replicateOp = builder.create<mlir::dhir::ReplicateOp>(forOp.getLoc(), insouts[0], insouts[1]);

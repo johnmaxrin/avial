@@ -6,6 +6,7 @@
 #include "runtimeMemoryGuards.h"
 #include "analysis/localWorkshareAnalysis.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -36,8 +37,10 @@ inline std::optional<int64_t> constant(Value v) {
 }
 
 inline bool outside(Value v, Operation *root) {
-  if (Operation *def = v.getDefiningOp()) return !root->isAncestor(def);
-  return !root->isAncestor(cast<BlockArgument>(v).getOwner()->getParentOp());
+  Operation *owner = v.getDefiningOp();
+  if (auto arg = dyn_cast<BlockArgument>(v))
+    owner = arg.getOwner()->getParentOp();
+  return owner && !root->isAncestor(owner);
 }
 
 // Affine lowering often introduces side-effect-free definitions between loop
@@ -323,10 +326,33 @@ struct LocalWorksharePass : impl::LocalWorksharePassBase<LocalWorksharePass> {
     getOperation()->walk([&](scf::ParallelOp op) { candidates.push_back(op); });
     IRRewriter b(&getContext());
     for (auto op : candidates) {
-      auto task = op->getParentOfType<dhir::TaskOp>();
-      auto target = task ? dyn_cast<TargetDeviceSpecAttr>(task.getTarget()) : TargetDeviceSpecAttr();
-      auto gpus = target ? dyn_cast_or_null<IntegerAttr>(getDeviceAttribute(target, "gpu_count")) : IntegerAttr();
-      if (!gpus || gpus.getInt() != 0) continue;
+      bool alreadyGuarded = false;
+      bool isCpuRegion = false;
+      bool isGpuRegion = false;
+      for (Operation *p = op; p; p = p->getParentOp()) {
+        if (p->hasAttr("dhir.local_workshare_general_guard") ||
+            p->hasAttr("dhir.local_workshare_general")) {
+          alreadyGuarded = true;
+          break;
+        }
+        if (isa<gpu::GPUModuleOp, gpu::LaunchOp>(p)) {
+          isGpuRegion = true;
+          break;
+        }
+        if (p->hasAttr("dhir.local_cpu_region")) {
+          isCpuRegion = true;
+          break;
+        }
+        if (auto task = dyn_cast<dhir::TaskOp>(p)) {
+          auto target = dyn_cast<TargetDeviceSpecAttr>(task.getTarget());
+          auto gpus = target ? dyn_cast_or_null<IntegerAttr>(
+                                   getDeviceAttribute(target, "gpu_count"))
+                             : IntegerAttr();
+          isCpuRegion = (gpus && gpus.getInt() == 0);
+          break;
+        }
+      }
+      if (alreadyGuarded || isGpuRegion || !isCpuRegion) continue;
       auto plan = analyzeLocalWorkshare(op);
       if (plan.proof.isProven())
         for (Value mem : llvm::concat<Value>(plan.memory.reads, plan.memory.writes))

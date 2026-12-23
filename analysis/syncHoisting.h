@@ -81,7 +81,9 @@ namespace mlir
         inline bool isViewFormingOp(mlir::Operation *op)
         {
             return mlir::isa<mlir::memref::SubViewOp, mlir::memref::CastOp,
+                             mlir::memref::MemorySpaceCastOp,
                              mlir::memref::ReinterpretCastOp,
+                             mlir::memref::ReshapeOp,
                              mlir::memref::ExpandShapeOp,
                              mlir::memref::CollapseShapeOp,
                              mlir::memref::TransposeOp,

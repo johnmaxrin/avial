@@ -141,22 +141,6 @@ namespace mlir
             return sliced;
         }
 
-        // Returns the (offset, size) slice of a subview along `dim`, or nullopt
-        // if `v` is not a SubViewOp or `dim` is out of bounds.
-        inline std::optional<std::pair<mlir::OpFoldResult, mlir::OpFoldResult>>
-        subviewRangeOnDim(mlir::Value v, int64_t dim)
-        {
-            auto sv = mlir::dyn_cast_or_null<mlir::memref::SubViewOp>(
-                v.getDefiningOp());
-            if (!sv || dim < 0)
-                return std::nullopt;
-            llvm::SmallVector<mlir::OpFoldResult> offsets = sv.getMixedOffsets();
-            llvm::SmallVector<mlir::OpFoldResult> sizes = sv.getMixedSizes();
-            if (dim >= (int64_t)offsets.size() || dim >= (int64_t)sizes.size())
-                return std::nullopt;
-            return std::make_pair(offsets[dim], sizes[dim]);
-        }
-
         inline mlir::Attribute taskPlacement(mlir::Operation *op)
         {
             if (auto taskOp = mlir::dyn_cast_or_null<mlir::dhir::TaskOp>(op))

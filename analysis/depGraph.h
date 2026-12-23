@@ -8,6 +8,9 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "includes/dhirOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "analysis/accessProof.h"
+#include "analysis/scheduleAlias.h"
+#include "mlir/Analysis/AliasAnalysis.h"
 #include "includes/utils.h"
 
 #include <functional>
@@ -184,36 +187,62 @@ MemRefAccess getMemRefAccess(mlir::Value val)
   return access;
 }
 
-// Helper function to check if two memory accesses conflict
-bool memoryAccessesConflict(mlir::Value val1, mlir::Value val2)
+enum class ConflictKind
+{
+  None,
+  GuardedMayAlias,
+  Hard
+};
+
+// Classifies memory conflict; returns GuardedMayAlias when unresolved MayAlias
+// pairs can be checked via a rank-agreed guard.
+inline ConflictKind classifyMemoryAccessConflict(
+    mlir::Value val1, mlir::Value val2, mlir::AliasAnalysis *aliases = nullptr,
+    bool allowGuardedMayAlias = false,
+    llvm::SmallVectorImpl<std::pair<mlir::Value, mlir::Value>> *guardPairs =
+        nullptr)
 {
   MemRefAccess access1 = getMemRefAccess(val1);
   MemRefAccess access2 = getMemRefAccess(val2);
 
-  // Check if they refer to the same base array
   if (access1.baseMemRef != access2.baseMemRef)
-    return false;
+  {
+    if (!aliases)
+      return ConflictKind::Hard;
+    auto sep = mlir::dhir::disjointStorage(*aliases, access1.baseMemRef,
+                                           access2.baseMemRef);
+    if (sep.isProven())
+      return ConflictKind::None;
+    if (sep.status == mlir::dhir::ProofStatus::Disproven ||
+        !allowGuardedMayAlias ||
+        !mlir::dhir::isSameOrSafeViewOf(val1, access1.baseMemRef) ||
+        !mlir::dhir::isSameOrSafeViewOf(val2, access2.baseMemRef) ||
+        !mlir::dhir::supportsRuntimeDisjointLayout(access1.baseMemRef) ||
+        !mlir::dhir::supportsRuntimeDisjointLayout(access2.baseMemRef))
+      return ConflictKind::Hard;
+    if (guardPairs)
+      guardPairs->emplace_back(access1.baseMemRef, access2.baseMemRef);
+    return ConflictKind::GuardedMayAlias;
+  }
 
-  // Same base array - now check ranges
   if (!access1.isSubview && !access2.isSubview)
-  {
-    // Both access the entire array
-    return true;
-  }
-  else if (!access1.isSubview || !access2.isSubview)
-  {
-    // One is subview, one is full array - they conflict
-    return true;
-  }
-  else
-  {
-    if (!access1.rangeKnown || !access2.rangeKnown)
-      return true;
+    return ConflictKind::Hard;
+  if (!access1.isSubview || !access2.isSubview)
+    return ConflictKind::Hard;
+  if (!access1.rangeKnown || !access2.rangeKnown)
+    return ConflictKind::Hard;
 
-    // Both are subviews - check if ranges overlap
-    return rangesOverlap(access1.offsets, access1.sizes,
-                         access2.offsets, access2.sizes);
-  }
+  return rangesOverlap(access1.offsets, access1.sizes,
+                       access2.offsets, access2.sizes)
+             ? ConflictKind::Hard
+             : ConflictKind::None;
+}
+
+inline bool memoryAccessesConflict(
+    mlir::Value val1, mlir::Value val2, mlir::AliasAnalysis *aliases = nullptr)
+{
+  return classifyMemoryAccessConflict(val1, val2, aliases) !=
+         ConflictKind::None;
 }
 
 
@@ -223,19 +252,33 @@ namespace mlir
   namespace dhir
   {
 
+    struct EmissionGroupPlan
+    {
+      std::vector<size_t> optimisticLevels;
+      std::vector<std::vector<TaskOpInfo *>> conservativeLevels;
+      llvm::SmallVector<std::pair<mlir::Value, mlir::Value>> guardPairs;
+    };
+
     struct DependencyGraph
     {
       std::vector<TaskOpInfo> tasks;
       std::vector<mlir::memref::AllocaOp> allocs;
       std::vector<std::vector<TaskOpInfo *>> levelVector;
-      
-      void build(dhir::ScheduleOp schedule)
+      std::vector<llvm::SmallVector<TaskOpInfo *>> strictDeps;
+      llvm::DenseMap<size_t, llvm::SmallVector<std::pair<mlir::Value, mlir::Value>>>
+          groupGuardPairs;
+      llvm::DenseMap<size_t, EmissionGroupPlan> guardedGroups;
+
+      void build(dhir::ScheduleOp schedule, bool allowGuardedMayAlias = false)
       {
         llvm::errs() << "-- Building task dependency graph\n";
 
         tasks.clear();
         allocs.clear();
         levelVector.clear();
+        strictDeps.clear();
+        groupGuardPairs.clear();
+        guardedGroups.clear();
 
         llvm::DenseMap<mlir::Operation *, size_t> taskEmissionGroups;
         size_t nextEmissionGroup = 0;
@@ -339,18 +382,32 @@ namespace mlir
         llvm::errs() << "Collected " << tasks.size() << " tasks\n";
 
         // Build the dependency graph
-        buildDependencies();
+        buildDependencies(schedule, allowGuardedMayAlias);
       }
       
-      void buildDependencies()
+      void buildDependencies(dhir::ScheduleOp schedule,
+                             bool allowGuardedMayAlias)
       {
         llvm::errs() << "-- Analyzing task dependencies\n";
+        mlir::AliasAnalysis aliases(schedule);
+        aliases.addAnalysisImplementation(
+            mlir::dhir::ScheduleAllocationAliasAnalysis(schedule));
+        strictDeps.assign(tasks.size(), {});
+
+        auto appendUniquePair = [](llvm::SmallVectorImpl<std::pair<mlir::Value, mlir::Value>> &dst,
+                                   mlir::Value a, mlir::Value b) {
+          for (auto [x, y] : dst)
+            if ((x == a && y == b) || (x == b && y == a))
+              return;
+          dst.emplace_back(a, b);
+        };
         
         for (size_t i = 0; i < tasks.size(); ++i)
         {
           for (size_t j = i + 1; j < tasks.size(); ++j)
           {
-            bool depends = false;
+            ConflictKind conflict = ConflictKind::None;
+            llvm::SmallVector<std::pair<mlir::Value, mlir::Value>> pairGuards;
             
             int64_t repIdI = tasks[i].repId;
             int64_t repIdJ = tasks[j].repId;
@@ -363,7 +420,7 @@ namespace mlir
             // work between otherwise independent replicates.
             if (tasks[i].emissionGroup != tasks[j].emissionGroup)
             {
-              depends = true;
+              conflict = ConflictKind::Hard;
               llvm::errs() << "  Different emission groups - preserve program order\n";
             }
             else if (tasks[i].shardGroup && tasks[j].shardGroup &&
@@ -374,14 +431,26 @@ namespace mlir
             }
             else
             {
-              depends = checkMemoryDependency(tasks[i], tasks[j]);
-              if (depends)
-                llvm::errs() << "  Memory dependency detected\n";
+              conflict = checkMemoryDependency(
+                  tasks[i], tasks[j], aliases, allowGuardedMayAlias,
+                  &pairGuards);
+              if (conflict != ConflictKind::None)
+                llvm::errs() << (conflict == ConflictKind::GuardedMayAlias
+                                     ? "  Guarded MayAlias dependency detected\n"
+                                     : "  Memory dependency detected\n");
             }
 
-            if (depends)
+            if (conflict != ConflictKind::None)
             {
-              tasks[j].deps.push_back(&tasks[i]);
+              strictDeps[j].push_back(&tasks[i]);
+              if (conflict == ConflictKind::Hard)
+                tasks[j].deps.push_back(&tasks[i]);
+              else
+              {
+                auto &dst = groupGuardPairs[tasks[i].emissionGroup];
+                for (auto [a, b] : pairGuards)
+                  appendUniquePair(dst, a, b);
+              }
               
               auto nameAttrI = tasks[i].op->getAttrOfType<mlir::StringAttr>("name");
               auto nameAttrJ = tasks[j].op->getAttrOfType<mlir::StringAttr>("name");
@@ -395,79 +464,58 @@ namespace mlir
         }
       }
       
-      bool checkMemoryDependency(TaskOpInfo &taskI, TaskOpInfo &taskJ)
+      ConflictKind checkMemoryDependency(
+          TaskOpInfo &taskI, TaskOpInfo &taskJ, mlir::AliasAnalysis &aliases,
+          bool allowGuardedMayAlias,
+          llvm::SmallVectorImpl<std::pair<mlir::Value, mlir::Value>> *guardPairs)
       {
-        // Check Read-After-Write (RAW): task j reads what task i writes
+        bool sawGuarded = false;
+        auto record = [&](mlir::Value v1, mlir::Value v2,
+                          const char *label) -> bool {
+          ConflictKind kind = classifyMemoryAccessConflict(
+              v1, v2, &aliases, allowGuardedMayAlias, guardPairs);
+          if (kind == ConflictKind::Hard) {
+            llvm::errs() << "    " << label << " dependency detected\n";
+            return true;
+          }
+          if (kind == ConflictKind::GuardedMayAlias)
+            sawGuarded = true;
+          return false;
+        };
+
         for (auto outi : taskI.writes)
-        {
           for (auto inj : taskJ.reads)
-          {
-            if (memoryAccessesConflict(outi, inj))
-            {
-              llvm::errs() << "    RAW dependency detected\n";
-              return true;
-            }
-          }
-        }
+            if (record(outi, inj, "RAW"))
+              return ConflictKind::Hard;
 
-        // Check Write-After-Write (WAW): both tasks write to same/overlapping location
         for (auto outi : taskI.writes)
-        {
           for (auto outj : taskJ.writes)
-          {
-            if (memoryAccessesConflict(outi, outj))
-            {
-              llvm::errs() << "    WAW dependency detected\n";
-              return true;
-            }
-          }
-        }
+            if (record(outi, outj, "WAW"))
+              return ConflictKind::Hard;
 
-        // Check Write-After-Read (WAR): task j writes what task i reads
         for (auto ini : taskI.reads)
-        {
           for (auto outj : taskJ.writes)
-          {
-            if (memoryAccessesConflict(ini, outj))
-            {
-              llvm::errs() << "    WAR dependency detected\n";
-              return true;
-            }
-          }
-        }
-        
-        // A partialReduce combine both reads and writes its actual output
-        // buffer, so treat each reduce target as conflicting with the other
-        // task's reads, writes, and reduce targets (covers RAW/WAR/WAW against
-        // an ordinary producer like tpacf's zeroing, and RMW-vs-RMW between two
-        // reductions into the same buffer).
+            if (record(ini, outj, "WAR"))
+              return ConflictKind::Hard;
+
+        // partialReduce combines read and write their actual output buffers.
         auto conflictsAny = [&](mlir::Value v,
                                 llvm::ArrayRef<mlir::Value> group) {
           for (auto other : group)
-            if (memoryAccessesConflict(v, other))
+            if (record(v, other, "reduction-target"))
               return true;
           return false;
         };
         for (auto ri : taskI.reduceTargets)
-        {
           if (conflictsAny(ri, taskJ.writes) ||
               conflictsAny(ri, taskJ.reads) ||
               conflictsAny(ri, taskJ.reduceTargets))
-          {
-            llvm::errs() << "    reduction-target dependency detected\n";
-            return true;
-          }
-        }
+            return ConflictKind::Hard;
         for (auto rj : taskJ.reduceTargets)
-        {
           if (conflictsAny(rj, taskI.writes) || conflictsAny(rj, taskI.reads))
-          {
-            llvm::errs() << "    reduction-target dependency detected\n";
-            return true;
-          }
-        }
-        
-        return false;
+            return ConflictKind::Hard;
+
+        return sawGuarded ? ConflictKind::GuardedMayAlias : ConflictKind::None;
       }
 
       void printDiGraph()
@@ -602,6 +650,98 @@ namespace mlir
 
           levelVector.push_back(currentLevel);
           level++;
+        }
+
+        // Build conservative fallback schedules for emission groups with guarded edges;
+        // emit a guard only when it exposes additional parallel levels.
+        for (auto &[group, pairs] : groupGuardPairs)
+        {
+          if (pairs.empty())
+            continue;
+          std::vector<size_t> optLevelIds;
+          llvm::DenseSet<TaskOpInfo *> groupSet;
+          for (size_t li = 0; li < levelVector.size(); ++li)
+          {
+            if (!levelVector[li].empty() &&
+                levelVector[li][0]->emissionGroup == group)
+            {
+              optLevelIds.push_back(li);
+              for (TaskOpInfo *t : levelVector[li])
+                groupSet.insert(t);
+            }
+          }
+          if (optLevelIds.empty())
+            continue;
+
+          std::vector<TaskOpInfo *> groupTasks;
+          for (auto &task : tasks)
+            if (groupSet.count(&task))
+              groupTasks.push_back(&task);
+
+          std::map<TaskOpInfo *, int> gInDegree;
+          std::set<TaskOpInfo *> gScheduled;
+          for (size_t idx = 0; idx < tasks.size(); ++idx)
+          {
+            if (!groupSet.count(&tasks[idx]))
+              continue;
+            int deg = 0;
+            for (TaskOpInfo *dep : strictDeps[idx])
+              if (groupSet.count(dep))
+                ++deg;
+            gInDegree[&tasks[idx]] = deg;
+          }
+          std::vector<std::vector<TaskOpInfo *>> consLevels;
+          while (gScheduled.size() < groupTasks.size())
+          {
+            std::vector<TaskOpInfo *> cur;
+            for (TaskOpInfo *t : groupTasks)
+              if (gInDegree[t] == 0 && !gScheduled.count(t))
+                cur.push_back(t);
+            if (cur.empty())
+              break;
+            for (TaskOpInfo *t : cur)
+            {
+              gScheduled.insert(t);
+              for (size_t idx = 0; idx < tasks.size(); ++idx)
+              {
+                if (!groupSet.count(&tasks[idx]) || gScheduled.count(&tasks[idx]))
+                  continue;
+                if (std::find(strictDeps[idx].begin(), strictDeps[idx].end(), t) !=
+                    strictDeps[idx].end())
+                  --gInDegree[&tasks[idx]];
+              }
+            }
+            consLevels.push_back(std::move(cur));
+          }
+
+          bool same = (consLevels.size() == optLevelIds.size());
+          if (same)
+          {
+            for (size_t k = 0; k < consLevels.size() && same; ++k)
+            {
+              const auto &optLvl = levelVector[optLevelIds[k]];
+              if (consLevels[k].size() != optLvl.size())
+              {
+                same = false;
+                break;
+              }
+              llvm::DenseSet<TaskOpInfo *> optSet(optLvl.begin(), optLvl.end());
+              for (TaskOpInfo *t : consLevels[k])
+                if (!optSet.count(t))
+                {
+                  same = false;
+                  break;
+                }
+            }
+          }
+          if (!same)
+          {
+            EmissionGroupPlan plan;
+            plan.optimisticLevels = std::move(optLevelIds);
+            plan.conservativeLevels = std::move(consLevels);
+            plan.guardPairs = pairs;
+            guardedGroups[group] = std::move(plan);
+          }
         }
         
         llvm::errs() << "Scheduling complete: " << level << " levels\n";

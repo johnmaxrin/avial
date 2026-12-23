@@ -101,6 +101,11 @@ PRIVATE
         MPIToLLVMConversion
         MLIRSCFToOpenMP
         MLIRAnalysis
+        MLIRValueBoundsOpInterface
+        MLIRArithValueBoundsOpInterfaceImpl
+        MLIRAffineTransforms
+        MLIRAffineAnalysis
+        MLIRAffineUtils
         MLIRIR
         MLIRParser
         MLIRSupport
@@ -111,6 +116,31 @@ PRIVATE
         MLIRBuiltinToLLVMIRTranslation 
         MLIRLLVMToLLVMIRTranslation
     )
+
+include(CTest)
+if(BUILD_TESTING)
+  add_llvm_executable(dhir-analysis-tests tests/legality/access_proofs.cc)
+  target_link_libraries(dhir-analysis-tests PRIVATE
+    MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect
+    MLIRAffineAnalysis MLIRAffineUtils MLIRAnalysis
+    MLIRArithValueBoundsOpInterfaceImpl MLIRValueBoundsOpInterface)
+  add_test(NAME dhir-access-proofs COMMAND dhir-analysis-tests)
+  add_llvm_executable(dhir-scatter-tests tests/legality/scatter_proofs.cc)
+  target_link_libraries(dhir-scatter-tests PRIVATE
+    MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect
+    MLIRAffineAnalysis MLIRAnalysis
+    MLIRArithValueBoundsOpInterfaceImpl MLIRValueBoundsOpInterface)
+  add_test(NAME dhir-scatter-proofs COMMAND dhir-scatter-tests)
+  add_llvm_executable(dhir-demand-tests tests/legality/buffer_demand.cc)
+  target_link_libraries(dhir-demand-tests PRIVATE
+    MLIRParser MLIRFuncDialect MLIRArithDialect MLIRSCFDialect MLIRAnalysis)
+  add_test(NAME dhir-buffer-demand COMMAND dhir-demand-tests)
+  add_llvm_executable(dhir-workshare-tests tests/legality/workshare_proofs.cc)
+  target_link_libraries(dhir-workshare-tests PRIVATE
+    MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect MLIRAnalysis
+    MLIRArithValueBoundsOpInterfaceImpl MLIRValueBoundsOpInterface)
+  add_test(NAME dhir-workshare-proofs COMMAND dhir-workshare-tests)
+endif()
 
 add_custom_command(
   OUTPUT "${CMAKE_BINARY_DIR}/bin/discovery_floor"
@@ -148,4 +178,3 @@ add_custom_command(
   COMMENT "Building omp_entry binary"
 )
 add_custom_target(omp_entry ALL DEPENDS "${CMAKE_BINARY_DIR}/bin/omp_entry")
-

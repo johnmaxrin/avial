@@ -592,10 +592,21 @@ static FailureOr<MPITransferDescriptor> getTransferDescriptor(
   Value one = rewriter.create<LLVM::ConstantOp>(loc, i32, 1);
   SmallVector<Value> derivedTypePtrs;
   for (int dim = memRefType.getRank() - 1; dim >= 0; --dim) {
+    if (!memRefType.isDynamicDim(dim) &&
+        memRefType.getDimSize(dim) > std::numeric_limits<int32_t>::max()) {
+      mlir::emitError(loc)
+          << "MPI derived datatype dimension count exceeds signed 32-bit limit";
+      return failure();
+    }
     Value dimensionSize = desc.size(rewriter, loc, dim);
     Value dimensionCount =
         rewriter.create<LLVM::TruncOp>(loc, i32, dimensionSize);
     Value strideElements = desc.stride(rewriter, loc, dim);
+    if (!strideElements.getType().isInteger(64)) {
+      mlir::emitError(loc)
+          << "MPI derived datatype byte stride requires 64-bit index type";
+      return failure();
+    }
     Value byteWidth = rewriter.create<LLVM::ConstantOp>(
         loc, strideElements.getType(), *elementBytes);
     Value byteStride =

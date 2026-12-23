@@ -27,17 +27,7 @@ inline bool supportsRuntimeDisjointMemRef(Value value, Operation *scope) {
   if (auto arg = dyn_cast<BlockArgument>(value))
     owner = arg.getOwner()->getParentOp();
   if (!owner || owner == scope || scope->isAncestor(owner)) return false;
-  auto type = dyn_cast<MemRefType>(value.getType());
-  if (!type || !type.getElementType().isIntOrFloat()) return false;
-  unsigned bits = type.getElementType().getIntOrFloatBitWidth();
-  if (bits != 8 && bits != 16 && bits != 32 && bits != 64) return false;
-  if (auto space = type.getMemorySpace()) {
-    auto integer = dyn_cast<IntegerAttr>(space);
-    if (!integer || integer.getInt() != 0) return false;
-  }
-  SmallVector<int64_t> strides;
-  int64_t offset;
-  return succeeded(type.getStridesAndOffset(strides, offset));
+  return supportsRuntimeDisjointLayout(value);
 }
 
 // Analyze a top-level rectangular band without modifying it. Distinct memrefs must

@@ -127,6 +127,20 @@ inline AccessProof equalExpressions(OpFoldResult lhs, OpFoldResult rhs,
 
 } // namespace access_proof_detail
 
+inline bool supportsRuntimeDisjointLayout(Value value) {
+  auto type = dyn_cast<MemRefType>(value.getType());
+  if (!type || !type.getElementType().isIntOrFloat()) return false;
+  unsigned bits = type.getElementType().getIntOrFloatBitWidth();
+  if (bits != 8 && bits != 16 && bits != 32 && bits != 64) return false;
+  if (auto space = type.getMemorySpace()) {
+    auto integer = dyn_cast<IntegerAttr>(space);
+    if (!integer || integer.getInt() != 0) return false;
+  }
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  return succeeded(type.getStridesAndOffset(strides, offset));
+}
+
 // Stateless: ValueBounds constraints are invalidated by IR mutation.
 inline AccessProof equalIndexExpressions(OpFoldResult lhs, OpFoldResult rhs) {
   unsigned budget = 64;
@@ -255,6 +269,29 @@ inline FailureOr<int64_t> accessDisplacement(Operation *op, int64_t axis,
   operands.emplace_back(origin);
   return ValueBoundsConstraintSet::computeConstantBound(
       presburger::BoundType::EQ, ValueBoundsConstraintSet::Variable(map, operands));
+}
+
+// Walks view ops that strictly stay inside their source's byte footprint.
+// Excludes ReinterpretCastOp and ReshapeOp, which can alter bounds/offset.
+inline bool isSameOrSafeViewOf(Value view, Value guarded) {
+  Value cur = view;
+  unsigned steps = 0;
+  while (cur && steps++ < 16) {
+    if (cur == guarded)
+      return true;
+    Operation *def = cur.getDefiningOp();
+    if (!def)
+      return false;
+    if (auto sv = dyn_cast<memref::SubViewOp>(def))
+      cur = sv.getSource();
+    else if (auto cast = dyn_cast<memref::CastOp>(def))
+      cur = cast.getSource();
+    else if (auto msc = dyn_cast<memref::MemorySpaceCastOp>(def))
+      cur = msc.getSource();
+    else
+      return false;
+  }
+  return false;
 }
 
 } // namespace mlir::dhir

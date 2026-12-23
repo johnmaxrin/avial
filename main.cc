@@ -110,8 +110,8 @@ static llvm::cl::opt<bool> upliftWhileToFor(
     "uplift-while-to-for",
     llvm::cl::desc("Rewrite counted scf.while timestep loops to scf.for before "
                    "--affine-to-dhir, so the distribution machinery (which "
-                   "dispatches on scf.for) can reach them; off by default"),
-    llvm::cl::init(false));
+                   "dispatches on scf.for) can reach them; on by default"),
+    llvm::cl::init(true));
 
 static llvm::cl::opt<bool> printUplift(
     "print-uplift",
@@ -155,16 +155,15 @@ static llvm::cl::opt<bool> localHistogram(
                    "disjoint tiles that accumulate into their own histogram row, "
                    "then sum the rows serially before the unchanged MPI combine. "
                    "Integer bin counts only (no float reassociation); the pair "
-                   "dot-product/bin-search order is preserved. Experimental; off "
-                   "by default"),
-    llvm::cl::init(false));
+                   "dot-product/bin-search order is preserved; on by default"),
+    llvm::cl::init(true));
 
 static llvm::cl::opt<bool> localWorkshare(
     "local-workshare",
     llvm::cl::desc("After --lower-replicate, share proven independent local "
                    "rows or column tiles in supported rectangular bands, with "
-                   "runtime layout, alias and profitability guards; off by default."),
-    llvm::cl::init(false));
+                   "runtime layout, alias and profitability guards; on by default."),
+    llvm::cl::init(true));
 
 static llvm::cl::opt<bool> printLocalWorkshare(
     "print-local-workshare-decisions",
@@ -221,7 +220,7 @@ int main(int argc, char *argv[])
     // Configure partition selection policy flags; disabled by default to preserve baseline behavior.
     mlir::dhir::profitabilityFallbackEnabled() = profitabilityFallback;
     mlir::dhir::printDistributionDecisions() = printDistribution;
-    // Thread-level histogram privatization: experimental feature, disabled by default.
+    // Local per-worker histogram parallelism; enabled by default.
     mlir::dhir::localHistogramEnabled() = localHistogram;
     mlir::dhir::printLocalWorkshareDecisions() = printLocalWorkshare;
     
@@ -265,11 +264,7 @@ int main(int argc, char *argv[])
     // context.disableMultithreading();
     // pm.enableIRPrinting();
 
-    // The while-to-for uplift pass executes prior to DHIR conversion passes.
-    // Downstream distribution in dhir-to-mpi operates on scf::ForOp constructs when
-    // establishing deferred synchronization frames for stencil residency; loops framed
-    // as scf::WhileOp cannot participate in deferred communication optimizations.
-    // Disabled by default to avoid altering loop canonicalization without explicit user intent.
+    // Uplift counted scf.while loops before DHIR lowering so deferred sync can reach them.
     if (upliftWhileToFor)
         pm.addPass(mlir::dhir::createUpliftWhileToForPass());
 
@@ -355,8 +350,8 @@ int main(int argc, char *argv[])
     if (lowerReplicate)
     {
         pm.addPass(mlir::dhir::createLowerReplicateOpPass());
-        // Distribute local row iterations across threads where dynamic safety checks pass.
-        if (localWorkshare)
+        // Defer local worksharing until after dhir-to-mpi so distributed planning sees canonical tasks.
+        if (localWorkshare && !dhirToMPI)
             pm.addPass(mlir::dhir::createLocalWorksharePass());
     }
 
@@ -391,6 +386,9 @@ int main(int argc, char *argv[])
         pm.nest<mlir::gpu::GPUModuleOp>().addPass(createUBToLLVMConversionPass());
 
         // Multi-Core Related Passes
+        // Run local worksharing after MPI planning/GPU outlining and before OpenMP lowering.
+        if (localWorkshare)
+            pm.addPass(mlir::dhir::createLocalWorksharePass());
         // Replicate lowering introduces affine.apply while rebasing dynamic
         // shards; lower it before the code enters omp regions.
         pm.addPass(mlir::createLowerAffinePass());

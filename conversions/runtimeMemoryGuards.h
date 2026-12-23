@@ -1,6 +1,7 @@
 #ifndef DHIR_RUNTIME_MEMORY_GUARDS_H
 #define DHIR_RUNTIME_MEMORY_GUARDS_H
 
+#include "analysis/accessProof.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/PatternMatch.h"
@@ -15,17 +16,7 @@ struct RuntimeMemoryGuards {
   Value valid, zero, one;
 
   static bool supports(Value v) {
-    auto t = dyn_cast<MemRefType>(v.getType());
-    if (!t || !t.getElementType().isIntOrFloat()) return false;
-    unsigned bits = t.getElementType().getIntOrFloatBitWidth();
-    if (bits != 8 && bits != 16 && bits != 32 && bits != 64) return false;
-    if (auto space = t.getMemorySpace()) {
-      auto integer = dyn_cast<IntegerAttr>(space);
-      if (!integer || integer.getInt() != 0) return false;
-    }
-    SmallVector<int64_t> strides;
-    int64_t offset;
-    return succeeded(t.getStridesAndOffset(strides, offset));
+    return supportsRuntimeDisjointLayout(v);
   }
 
   RuntimeMemoryGuards(RewriterBase &b, Location loc) : b(b), loc(loc) {
@@ -120,6 +111,20 @@ struct RuntimeMemoryGuards {
         cmp(arith::CmpIPredicate::ule, c.hi, a.lo));
     require(b.create<arith::OrIOp>(loc,
         b.create<arith::OrIOp>(loc, emptyA, emptyC), sep));
+  }
+
+  static Value buildDisjointOrEmptyCondition(
+      RewriterBase &rewriter, Location loc,
+      ArrayRef<std::pair<Value, Value>> pairs) {
+    RuntimeMemoryGuards guards(rewriter, loc);
+    llvm::MapVector<Value, GuardedSpan> spans;
+    for (auto [a, b] : pairs) {
+      if (!spans.count(a)) spans[a] = guards.guardedSpan(a);
+      if (!spans.count(b)) spans[b] = guards.guardedSpan(b);
+    }
+    for (auto [a, b] : pairs)
+      guards.disjointOrEmpty(spans[a], spans[b]);
+    return guards.valid;
   }
 };
 

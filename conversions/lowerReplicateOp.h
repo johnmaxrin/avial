@@ -296,15 +296,13 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
                 outerScfFor = mlir::dyn_cast<mlir::scf::ForOp>(innerOp);
                 foundOuterLoop = true;
 
-                auto constUB = mlir::dyn_cast_or_null<mlir::arith::ConstantIndexOp>(
-                    outerScfFor.getUpperBound().getDefiningOp());
-                auto constLB = mlir::dyn_cast_or_null<mlir::arith::ConstantIndexOp>(
-                    outerScfFor.getLowerBound().getDefiningOp());
+                auto constUB = mlir::getConstantIntValue(outerScfFor.getUpperBound());
+                auto constLB = mlir::getConstantIntValue(outerScfFor.getLowerBound());
 
                 if (constUB && constLB)
                 {
-                    constupperBound = constUB.value();
-                    constlowerBound = constLB.value();
+                    constupperBound = *constUB;
+                    constlowerBound = *constLB;
                 }
                 else
                 {
@@ -316,9 +314,8 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
                     dynUpperVal = outerScfFor.getUpperBound();
                 }
 
-                if (outerScfFor.getStep().getDefiningOp() == nullptr ||
-                    !mlir::isa<mlir::arith::ConstantIndexOp>(outerScfFor.getStep().getDefiningOp()) ||
-                    mlir::cast<mlir::arith::ConstantIndexOp>(outerScfFor.getStep().getDefiningOp()).value() != 1)
+                if (mlir::getConstantIntValue(outerScfFor.getStep()) !=
+                    std::optional<int64_t>(1))
                 {
                     llvm::errs() << "Error: Only unit-step scf.for loops can be partitioned\n";
                     return failure();
@@ -737,50 +734,70 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
             bool sawStore = false;
             bool unsupportedStore = false;
 
-            outerForOp->walk([&](Operation *nestedOp) {
+            auto walkRes = outerForOp->walk([&](Operation *nestedOp) -> WalkResult {
                 Value storedMemref;
                 if (auto store = dyn_cast<mlir::affine::AffineStoreOp>(nestedOp))
                     storedMemref = store.getMemRef();
                 else if (auto store = dyn_cast<mlir::memref::StoreOp>(nestedOp))
                     storedMemref = store.getMemRef();
                 else
-                    return;
+                    return WalkResult::advance();
 
                 if (storedMemref != out)
-                    return;
+                    return WalkResult::advance();
                 sawStore = true;
 
-                // Rank-0 (flat) outputs are gathered whole on dimension 0.
-                // Their store index is the flattened address, so the ramp test
-                // below would demand the IV appear unmultiplied, which is not
-                // the form a flattened 2D/3D kernel produces.  Validate them
-                // with the existing affine analysis instead.
-                SmallVector<Value> indices;
-                if (auto store = dyn_cast<mlir::affine::AffineStoreOp>(nestedOp))
-                    indices.assign(store.getMapOperands().begin(),
-                                   store.getMapOperands().end());
-                else if (auto store = dyn_cast<mlir::memref::StoreOp>(nestedOp))
-                    indices.assign(store.getIndices().begin(),
-                                   store.getIndices().end());
-
                 bool rampSafe = false;
-                for (Value index : indices) {
-                    int64_t coefficient = 0;
-                    if (indexAdvancesWithIV(index, coefficient) && coefficient != 0) {
-                        rampSafe = true;
-                        break;
-                    }
-                }
-                if (!rampSafe) {
-                    mlir::dhir::ArrayPartitioningAnalysis outputAnalysis(
-                        outerForOp, partitionedIV);
+                mlir::dhir::ArrayPartitioningAnalysis outputAnalysis(
+                    outerForOp, partitionedIV);
+                if (auto astore = dyn_cast<mlir::affine::AffineStoreOp>(nestedOp)) {
+                    // Inspect affine maps via ArrayPartitioningAnalysis instead of raw operands.
                     auto access = outputAnalysis.getUnitStrideDimensionAndOffset(
                         nestedOp, partitionedIV);
-                    rampSafe = access && access->first == 0 && access->second == 0;
+                    if (access) {
+                        int64_t expectedDim =
+                            arrayPartitionInfoOutVec[outIdx].strategy !=
+                                    mlir::dhir::ArrayPartitioningInfo::NO_PARTITION
+                                ? arrayPartitionInfoOutVec[outIdx].partitionDimension
+                                : 0;
+                        if (access->second == 0 && access->first == expectedDim)
+                            rampSafe = true;
+                        else if (access->second != 0) {
+                            op.emitError("cannot gather shifted affine store: "
+                                         "offset relative to partitioned IV is nonzero");
+                            return WalkResult::interrupt();
+                        }
+                    } else if (llvm::is_contained(astore.getMapOperands(), partitionedIV) ||
+                               outputAnalysis.getDimensionForIV(nestedOp, partitionedIV) >= 0) {
+                        op.emitError("cannot gather non-unit or compound affine store "
+                                     "addressing the partitioned IV");
+                        return WalkResult::interrupt();
+                    }
+                } else {
+                    SmallVector<Value> indices;
+                    if (auto store = dyn_cast<mlir::memref::StoreOp>(nestedOp))
+                        indices.assign(store.getIndices().begin(),
+                                       store.getIndices().end());
+
+                    for (Value index : indices) {
+                        int64_t coefficient = 0;
+                        if (indexAdvancesWithIV(index, coefficient) && coefficient != 0) {
+                            rampSafe = true;
+                            break;
+                        }
+                    }
+                    if (!rampSafe) {
+                        auto access = outputAnalysis.getUnitStrideDimensionAndOffset(
+                            nestedOp, partitionedIV);
+                        rampSafe = access && access->first == 0 && access->second == 0;
+                    }
                 }
                 if (!rampSafe)
                     unsupportedStore = true;
+                return WalkResult::advance();
             });
+            if (walkRes.wasInterrupted())
+                return failure();
 
             if (!sawStore) {
                 op.emitError("replicate output is never stored to");
@@ -1135,6 +1152,11 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
                 if (!partialReduceOut[i])
                     continue;
                 auto ty = cast<MemRefType>(outsVec[i].getType());
+                if (!ty.getLayout().isIdentity()) {
+                    op.emitError("partialReduce output requires an identity layout; "
+                                 "non-contiguous subview reductions are unsupported");
+                    return failure();
+                }
                 SmallVector<Value> dynSizes;
                 for (unsigned d = 0; d < (unsigned)ty.getRank(); ++d)
                     if (ty.isDynamicDim(d))
@@ -1148,32 +1170,16 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
         // Zero every element of a private buffer.  Emitted as nested loops so it
         // works for any rank and any dynamic extent, and stays inside the
         // memref/scf/arith dialects the rest of this pipeline already lowers.
-        std::function<void(OpBuilder &, Value, unsigned, llvm::SmallVectorImpl<Value> &)>
-            emitZeroFill = [&](OpBuilder &builder, Value memref, unsigned dim,
-                               llvm::SmallVectorImpl<Value> &indices) {
-                auto type = cast<MemRefType>(memref.getType());
-                if (dim == (unsigned)type.getRank())
-                {
+        auto emitZeroFill = [&](OpBuilder &builder, Value memref) {
+            auto type = cast<MemRefType>(memref.getType());
+            mlir::dhir::forEachBufferElement(
+                builder, op.getLoc(), memref, [&](ValueRange indices) {
                     Value zero = builder.create<arith::ConstantOp>(
                         op.getLoc(), builder.getZeroAttr(type.getElementType()));
-                    builder.create<memref::StoreOp>(op.getLoc(), zero, memref, indices);
-                    return;
-                }
-                Value lower = builder.create<arith::ConstantIndexOp>(op.getLoc(), 0);
-                Value upper;
-                if (type.isDynamicDim(dim))
-                    upper = builder.create<memref::DimOp>(op.getLoc(), memref, (int64_t)dim);
-                else
-                    upper = builder.create<arith::ConstantIndexOp>(
-                        op.getLoc(), type.getDimSize(dim));
-                Value step = builder.create<arith::ConstantIndexOp>(op.getLoc(), 1);
-                auto forOp = builder.create<scf::ForOp>(op.getLoc(), lower, upper, step);
-                builder.setInsertionPointToStart(forOp.getBody());
-                indices.push_back(forOp.getInductionVar());
-                emitZeroFill(builder, memref, dim + 1, indices);
-                indices.pop_back();
-                builder.setInsertionPointAfter(forOp);
-            };
+                    builder.create<memref::StoreOp>(op.getLoc(), zero, memref,
+                                                    indices);
+                });
+        };
 
         // Decided once, before any shard is emitted: the legality walk inspects
         // the enclosing loop for accesses to the buffer, and a shard body
@@ -1430,8 +1436,7 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
                         mlir::dhir::fillReductionIdentity(rewriter, op.getLoc(), priv,
                                                         *reductionKinds[reduceIdx]);
                     else {
-                        llvm::SmallVector<Value, 4> zeroIndices;
-                        emitZeroFill(rewriter, priv, 0, zeroIndices);
+                        emitZeroFill(rewriter, priv);
                     }
                 }
             }
@@ -1625,14 +1630,11 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
                 // -- scf.for --
                 if (auto clonedScfFor = mlir::dyn_cast<mlir::scf::ForOp>(cloned))
                 {
-                    auto ubOp = clonedScfFor.getUpperBound().getDefiningOp();
-                    auto lbOp = clonedScfFor.getLowerBound().getDefiningOp();
-
                     // A runtime trip count is expected on the dynamic path:
                     // the shard's bounds are supplied explicitly below.
                     if (!dynamicBounds &&
-                        (!mlir::isa_and_nonnull<mlir::arith::ConstantIndexOp>(ubOp) ||
-                         !mlir::isa_and_nonnull<mlir::arith::ConstantIndexOp>(lbOp)))
+                        (!mlir::getConstantIntValue(clonedScfFor.getUpperBound()) ||
+                         !mlir::getConstantIntValue(clonedScfFor.getLowerBound())))
                     {
                         llvm::errs() << "Error: Not a constant loop bound!\n";
                         return failure();
