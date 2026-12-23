@@ -3,7 +3,7 @@
 // The stack slot MPI_Comm_rank, MPI_Comm_size and MPI_Comm_split write their
 // result to is freed once the result is loaded (stackrestore), so that a query
 // in a loop block (the MPI lowering runs after scf-to-cf) does not take more
-// stack on each iteration (tests/linalg/handwritten/mpi_query_in_loop.mlir).
+// stack on each iteration (tests/shared/runtime/mpi_query_in_loop.mlir).
 // RUN: %dhir_opt %s --convert-scf-to-cf --dhir-convert-mpi-to-llvm | FileCheck %s
 
 // CHECK-LABEL: func.func @f(

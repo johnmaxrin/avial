@@ -4,7 +4,7 @@
 # stops with one error on stderr that gives both numbers. It used to print
 # "Number of ranks != number of nodes" to stdout from every rank, without the
 # numbers, and abort with error code -1.
-# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 2 --config %configs/system_config_3_cpu.json --expect-fail 2> %t.err > %t.out
+# RUN: %run_mpi %S/../../linalg/handwritten/matmul_odd.mlir --driver %S/../../linalg/handwritten/matmul_odd_driver.c --np 2 --config %configs/system_config_3_cpu.json --expect-fail 2> %t.err > %t.out
 # RUN: FileCheck %s --input-file=%t.err
 # RUN: FileCheck %s --check-prefix=OUT --input-file=%t.out --allow-empty
 # CHECK: dhir: 2 MPI ranks, but the cluster config has 3 nodes: run one rank per node

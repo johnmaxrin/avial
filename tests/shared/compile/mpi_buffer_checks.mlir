@@ -1,7 +1,7 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: mpi-lowering
 // The MPI lowering checks at run time what a buffer's type cannot show
-// (tests/linalg/handwritten/mpi_buffer_checks.mlir runs these checks):
+// (tests/shared/runtime/mpi_buffer_checks.mlir runs these checks):
 // - a dynamic shape: its i64 element count must fit MPI's int count; it was
 //   truncated to an i32 unchecked, and the allreduce count check compared the
 //   truncated counts;

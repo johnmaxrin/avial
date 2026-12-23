@@ -1,23 +1,15 @@
 name: Python tools
 
-# The tests of the Python tools (frontends/common, tools/colab) in tests/python, through lit, without LLVM, MPI,
-# torch or a build of the compiler. -Dpython_tools=1 lets lit.cfg.py run in CI without mpirun and FileCheck; the
-# tests that need them, torch (tier 2) or a build come out UNSUPPORTED here and run in linalg-tests.yml and
-# gpu-mock-tests.yml, which run the whole suite.
+# The tests of the Python tools (frontends/common, tools/colab) in tests/python, twice:
+#   no-build   with lit alone, without LLVM, MPI, torch or a build of the compiler. -Dpython_tools=1 lets lit.cfg.py run
+#              in CI without mpirun and FileCheck; the tests that need them come out UNSUPPORTED.
+#   full       all of them, with a build of the compiler, MPI and torch.
 
 on:
   # A pull request that changes only Markdown files runs no tests.
   pull_request:
-    paths:
-      - "frontends/**"
-      - "tools/colab/**"
-      - "tests/python/**"
-      - "tests/tools/**"
-      - "tests/lit.cfg.py"
-      - "tests/linalg/requirements*.txt"
-      - "tests/configs/**"
-      - ".github/workflows/python-tools.yml"
-      - "!**/*.md"
+    paths-ignore:
+      - "**/*.md"
   workflow_dispatch:
 
 permissions:
@@ -28,8 +20,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  python-tool-tests:
-    name: Python tool tests (no compiler build)
+  no-build:
+    name: no compiler build
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     defaults:
@@ -52,3 +44,10 @@ jobs:
 
       - name: lit tests/python
         run: lit -sv tests/python -Dtiers=0 -Dpython_tools=1
+
+  full:
+    uses: ./.github/workflows/lit-suite.yml
+    with:
+      tests: tests/python
+      tiers: "0,1,2"
+      torch: true

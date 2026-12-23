@@ -5,7 +5,7 @@
 # runtime: matmul_odd on a GPU node (rank 0) and two CPU nodes, 3 calls after
 # the reset. Per call, rank 0's GPU task copies A, B and C in and C out (4
 # copies); the CPU ranks make no GPU call. Times are never checked.
-# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 3 --config %config_3_hetero --mock-gpu --gpu-ranks 1 --profile | FileCheck %s
+# RUN: %run_mpi %S/../../linalg/handwritten/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 3 --config %config_3_hetero --mock-gpu --gpu-ranks 1 --profile | FileCheck %s
 # CHECK: GPU memcpy: each copy timed until its stream is synchronized
 # CHECK: | 0 | node0 | GPU | {{.*}} | 12, {{[0-9.]+}} | {{[0-9.]+}} | {{[0-9.]+}} |
 # CHECK: | 1 | node1 | CPU | {{.*}} | 0, 0.000 | 0.000 | {{[0-9.]+}} |

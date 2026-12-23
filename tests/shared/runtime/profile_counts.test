@@ -6,9 +6,9 @@
 # 1x6 floats = 48, 48, 24 B) to rank 0, and every rank passes the final barrier.
 # The driver resets the counters
 # before 3 calls. Times are never checked. The counts are those of 4 CPU nodes, whatever DHIR_CONFIG_KIND is.
-# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 4 --config %config_4_cpu --profile | FileCheck %s
+# RUN: %run_mpi %S/../../linalg/handwritten/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 4 --config %config_4_cpu --profile | FileCheck %s
 # Without the profiler the same driver links (weak symbols) and prints only its timings.
-# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 4 --config %config_4_cpu | FileCheck %s --check-prefix=NOPROF
+# RUN: %run_mpi %S/../../linalg/handwritten/matmul_odd.mlir --driver %S/profile_counts_driver.c --np 4 --config %config_4_cpu | FileCheck %s --check-prefix=NOPROF
 
 # CHECK: | Rank | Node | Type | MPI Send (freq, ms) | MPI Recv (freq, ms) | MPI Barrier (freq, ms) | Other MPI (freq, ms) | MPI Total (ms) | Bytes sent/recv | GPU memcpy (freq, ms) | GPU sync (ms) | Wall (ms) |
 # CHECK: | 0 | {{[^|]+}} | {{[^|]+}} | 0, {{[0-9.]+}} | 0, {{[0-9.]+}} | 3, {{[0-9.]+}} |

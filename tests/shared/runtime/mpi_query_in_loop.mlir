@@ -5,7 +5,7 @@
 // and an alloca there is freed only when the function returns: 3 million
 // iterations took at least 24 MB of stack and overflowed the usual 8 MB limit.
 // The slots are now freed after each call (stacksave/stackrestore; the IR is
-// checked in tests/linalg/compile/mpi_out_param.mlir).
+// checked in tests/shared/compile/mpi_out_param.mlir).
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --skip-mpi-init --lower-to-llvm" %run_mpi %s --driver %S/mpi_query_in_loop_driver.c --np 2 --config %configs/system_config_2_cpu.json | FileCheck %s
 // CHECK: PASS
 

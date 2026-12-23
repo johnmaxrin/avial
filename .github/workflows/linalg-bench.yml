@@ -78,7 +78,7 @@ jobs:
           echo "DHIR_MODEL_CACHE=$RUNNER_TEMP/dhir-models" >> "$GITHUB_ENV"
           echo "BENCH_OUT=$RUNNER_TEMP/bench" >> "$GITHUB_ENV"
 
-      # As in linalg-tests.yml, with Open MPI only.
+      # As in lit-suite.yml, with Open MPI only.
       - name: Add apt.llvm.org and choose the packages
         run: |
           . /etc/os-release

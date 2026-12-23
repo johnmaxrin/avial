@@ -3,8 +3,8 @@ name: GPU path (mock GPU runtime)
 # The GPU path without a GPU. GitHub's runners have none, so programs with GPU tasks link the mock of MLIR's CUDA
 # runtime wrappers (tests/tools/mock_gpu): device memory is unreadable from the host, every GPU call is checked and
 # logged, and kernels do not run, so results are not checked. What runs on a real GPU is checked on Colab
-# (tools/colab/COLAB.md; numbers in tests/linalg/GPU_PERFORMANCE.md). linalg-tests.yml runs the suite on CPU-only
-# clusters.
+# (tools/colab/COLAB.md; numbers in tests/linalg/GPU_PERFORMANCE.md). The workflows that call
+# lit-suite.yml run the suite on CPU-only clusters.
 #
 # Six jobs: three CUDA toolkits, each for the GPU architecture it is used with (DHIR_GPU_ARCH), times two kinds of
 # cluster (DHIR_CONFIG_KIND):
@@ -22,7 +22,7 @@ name: GPU path (mock GPU runtime)
 # touches device memory, a GPU call is wrong (sizes, launch limits, frees) or a device buffer is never freed.
 #
 # The jobs use MPICH: Ubuntu 26.04's Open MPI (5.0.10, PRRTE 3.0.13) segfaults in PMIx on any MPMD launch
-# (`mpirun -np 1 a : -np 1 b`), which the 1 GPU + 2 CPU checks need. linalg-tests.yml runs the CPU suite with both
+# (`mpirun -np 1 a : -np 1 b`), which the 1 GPU + 2 CPU checks need. lit-suite.yml runs the CPU suite with both
 # MPIs, and the Colab kit runs the GPU checks with Colab's Open MPI (4.1.6).
 
 on:

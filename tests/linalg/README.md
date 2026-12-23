@@ -26,9 +26,12 @@ used in two tiers (lit stops with an error if it is).
 lit runs every test under `tests/` but those of the directories `tests/lit.cfg.py` leaves out (`config.excludes`):
 the legacy suites `polybench`, `dhir`, `mixed` and `manual`, which have no RUN lines, and `configs` and `tools`, which
 hold the cluster configs and the test tools.
-- `linalg/`: this suite, the linalg path and the passes and runtime it shares with the affine path (the table above).
+- `linalg/`: this suite, the linalg path from bufferization to a running program (the table above).
 - `affine/compile/` and `affine/runtime/`: the affine path (`--affine-to-dhir`, `--lower-replicate`,
   `--lower-converge`): FileCheck tests (tier 0) and small Polybench kernels run under MPI (tier 1).
+- `shared/compile/` and `shared/runtime/`: what the two paths share, checked without either: the dialect's verifiers,
+  schedules, the MPI and GPU lowering and cluster configs (tier 0), and the lowered MPI ops, hand-written tasks, the
+  runtime and the profiler (tier 1; those that need some program run `linalg/handwritten/matmul_odd.mlir`).
 - `harness/`: the tests of the test tools in `tests/tools`: `env.sh`, `driver_utils.h` and the mock GPU runtime, and of
   how lit reads `DHIR_KERNEL_OPT` and `DHIR_TASK_PARALLEL_MIN_WORK`; and C tests of the runtime libraries (`runtime_hwloc.test`,
   `gpu_module_load.test`).
@@ -50,14 +53,13 @@ To run them alone:
 
 ```sh
 lit -sv tests/python                               # tiers 0-2, with the tools the rest of the suite needs
-lit -sv tests/python -Dtiers=0 -Dpython_tools=1    # what CI's python-tools job runs: lit alone, no build
+lit -sv tests/python -Dtiers=0 -Dpython_tools=1    # what the no-build job of python-tools.yml runs: lit alone
 ```
 
 In CI (`CI` set), lit stops when there is no `mpirun` or no `FileCheck`; `-Dpython_tools=1` lets it run without them,
-and the tests that need them (features `mpi` and `filecheck`) are then UNSUPPORTED. The CI job "Python tool tests (no
-compiler build)" (`.github/workflows/python-tools.yml`) runs that command with only lit installed, on pull requests
-that change the Python tools, their tests, `tests/tools`, `tests/configs`, `lit.cfg.py` or the requirements.
-`linalg-tests.yml` and `gpu-mock-tests.yml` run all of `tests/python` with the rest of the suite.
+and the tests that need them (features `mpi` and `filecheck`) are then UNSUPPORTED. The `no-build` job of
+`.github/workflows/python-tools.yml` runs that command with only lit installed, and its `full` job runs all of
+`tests/python`.
 
 ## Running
 
@@ -66,6 +68,11 @@ cmake -G Ninja -B build -DMLIR_DIR=... -DLLVM_DIR=... && ninja -C build dhir-opt
 python3 -m venv .venv-linalg-tests && .venv-linalg-tests/bin/pip install -r tests/linalg/requirements.txt
 lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 ```
+
+On a pull request, each part of the suite has its own CI workflow, so that a failure shows which part broke:
+`linalg-tests.yml` (`linalg/`), `affine-tests.yml` (`affine/`), `shared-tests.yml` (`shared/` and `harness/`) and
+`python-tools.yml` (`python/`). They call `lit-suite.yml`, which builds the compiler and runs the directories it is
+given; a new directory of tests must be added to one of them.
 
 Tiers 2 and 3 need torch, torchvision and torch-mlir from `requirements.txt` (lit feature `torch`: without them,
 those tests are UNSUPPORTED); tiers 0 and 1 only need `lit`.
@@ -119,8 +126,9 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_PIPELINE`: override the dhir-opt flags. Runtime tests pick their cluster config per test (`--config`,
   default by `DHIR_CONFIG_KIND`, below); `DHIR_CONFIG` only applies to `tools/lower_linalg_to_llvmir.sh`.
 - `DHIR_TASK_PARALLEL_MIN_WORK`: the least work of a loop nest that runs on several OpenMP threads (dhir-opt's
-  `--task-parallel-min-work`; 0: every nest), added to the default `DHIR_PIPELINE`. The tests in `linalg/handwritten`,
-  whose nests are too small to get threads by default, use 0 unless it is set (`handwritten/lit.local.cfg`).
+  `--task-parallel-min-work`; 0: every nest), added to the default `DHIR_PIPELINE`. The tests in `linalg/handwritten`
+  and `shared/runtime`, whose nests are too small to get threads by default, use 0 unless it is set (their
+  `lit.local.cfg`).
 - `DHIR_CONFIG_KIND`: `cpu` (default), `hetero` or `gpu`: the cluster of every runtime test that names no config
   of its own, for its rank count: `configs/system_config_<np>_cpu.json`, the same with one GPU on node0 (rank 0
   sees a GPU, the others do not), or with one GPU on every node, of architecture `DHIR_GPU_ARCH`. Every workload

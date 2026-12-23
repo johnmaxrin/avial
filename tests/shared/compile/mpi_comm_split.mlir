@@ -3,7 +3,7 @@
 // mpi.comm_split's new communicator is loaded at the width of MPI_Comm, then
 // converted to the i64 that carries communicators: a pointer for Open MPI
 // (ptrtoint), an int for MPICH (sext). Loading Open MPI's pointer as an i32
-// kept only its low 32 bits (tests/linalg/handwritten/mpi_comm_split.mlir runs it).
+// kept only its low 32 bits (tests/shared/runtime/mpi_comm_split.mlir runs it).
 // RUN: sed 's/IMPL/OpenMPI/' %s | %dhir_opt --dhir-convert-mpi-to-llvm | FileCheck %s --check-prefix=OMPI
 // RUN: sed 's/IMPL/MPICH/' %s | %dhir_opt --dhir-convert-mpi-to-llvm | FileCheck %s --check-prefix=MPICH
 
