@@ -175,6 +175,24 @@ inline AccessProof shardRegionContains(Value owned, Value needed,
     if (x && n && y && m && *n >= 0 && *m >= 0 && *x <= *y &&
         static_cast<__int128>(*y) + *m <= static_cast<__int128>(*x) + *n)
       continue;
+    if (access_proof_detail::isIndex(ao) && access_proof_detail::isIndex(as) &&
+        access_proof_detail::isIndex(bo) && access_proof_detail::isIndex(bs)) {
+      auto *ctx = a.getContext();
+      auto zero = ValueBoundsConstraintSet::Variable(
+          IntegerAttr::get(IndexType::get(ctx), 0));
+      auto va = ValueBoundsConstraintSet::Variable(ao);
+      auto vn = ValueBoundsConstraintSet::Variable(as);
+      auto vb = ValueBoundsConstraintSet::Variable(bo);
+      auto vm = ValueBoundsConstraintSet::Variable(bs);
+      auto sumMap = AffineMap::get(2, 0, getAffineDimExpr(0, ctx) + getAffineDimExpr(1, ctx));
+      auto endA = ValueBoundsConstraintSet::Variable(sumMap, {va, vn});
+      auto endB = ValueBoundsConstraintSet::Variable(sumMap, {vb, vm});
+      if (ValueBoundsConstraintSet::compare(vn, ValueBoundsConstraintSet::ComparisonOperator::GE, zero) &&
+          ValueBoundsConstraintSet::compare(vm, ValueBoundsConstraintSet::ComparisonOperator::GE, zero) &&
+          ValueBoundsConstraintSet::compare(va, ValueBoundsConstraintSet::ComparisonOperator::LE, vb) &&
+          ValueBoundsConstraintSet::compare(endB, ValueBoundsConstraintSet::ComparisonOperator::LE, endA))
+        continue;
+    }
     return {ProofStatus::Unknown, "unproven-shard-containment"};
   }
   return {ProofStatus::Proven, "contained-shard-region"};
@@ -210,10 +228,15 @@ inline FailureOr<int64_t> accessDisplacement(Operation *op, int64_t axis,
                                             Value iv, OpFoldResult origin) {
   AffineMap map;
   SmallVector<ValueBoundsConstraintSet::Variable> operands;
-  if (auto load = dyn_cast<affine::AffineLoadOp>(op)) {
-    auto access = load.getAffineMap();
+  if (isa<affine::AffineLoadOp, affine::AffineStoreOp>(op)) {
+    auto access = isa<affine::AffineLoadOp>(op)
+        ? cast<affine::AffineLoadOp>(op).getAffineMap()
+        : cast<affine::AffineStoreOp>(op).getAffineMap();
     if (axis < 0 || axis >= int64_t(access.getNumResults())) return failure();
-    for (Value value : load.getMapOperands()) operands.emplace_back(value);
+    ValueRange values = isa<affine::AffineLoadOp>(op)
+        ? cast<affine::AffineLoadOp>(op).getMapOperands()
+        : cast<affine::AffineStoreOp>(op).getMapOperands();
+    for (Value value : values) operands.emplace_back(value);
     auto expr = access.getResult(axis) - getAffineSymbolExpr(access.getNumSymbols(), op->getContext()) -
                 getAffineSymbolExpr(access.getNumSymbols() + 1, op->getContext());
     map = AffineMap::get(access.getNumDims(), access.getNumSymbols() + 2, expr);

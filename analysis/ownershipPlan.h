@@ -54,33 +54,71 @@ class OwnershipTransferPlan {
       if (!isa<scf::IfOp>(p)) return false;
     return scope->isAncestor(op);
   }
+  static bool isLoopLocalPrivate(Operation *taskOp, Value base, Operation *scope) {
+    Operation *def = base.getDefiningOp();
+    if (!def || !isa<memref::AllocOp, memref::AllocaOp>(def)) return false;
+    Operation *allocParent = def->getParentOp();
+    if (!allocParent || allocParent == scope || !scope->isAncestor(allocParent))
+      return false;
+    for (Operation *p = taskOp->getParentOp(); p && p != allocParent; p = p->getParentOp())
+      if (!isa<scf::IfOp>(p)) return false;
+    return allocParent->isAncestor(taskOp);
+  }
   void add(Operation *op, Value buffer, const TaskOpInfo *task = nullptr,
            bool release = false) {
     events[op].push_back(observations.size());
     observations.push_back({buffer, task, release, op});
   }
 
-  // True if base is allocated inside scope and never escapes via views, returns, or opaque ops.
-  bool isPrivate(Value base) const {
+  // True if base is allocated inside bound and never escapes via views, handles, returns, or opaque ops.
+  bool isPrivate(Value base, Operation *escapeScope = nullptr) const {
+    Operation *bound = escapeScope ? escapeScope : scope;
     Operation *def = base.getDefiningOp();
     if (!def || !isa<memref::AllocOp, memref::AllocaOp>(def) ||
-        !scope->isAncestor(def)) return false;
+        !bound->isAncestor(def)) return false;
     SmallVector<Value> work{base};
     llvm::SmallPtrSet<Value, 16> seen;
     while (!work.empty()) {
       Value value = work.pop_back_val();
       if (!seen.insert(value).second) continue;
       for (Operation *user : value.getUsers()) {
-        if (!scope->isAncestor(user)) return false;
+        if (!bound->isAncestor(user)) return false;
         if (isViewFormingOp(user)) {
           for (Value result : user->getResults())
             if (isa<MemRefType>(result.getType())) work.push_back(result);
           continue;
         }
-        if (isa<TaskOp, memref::LoadOp, memref::StoreOp, memref::CopyOp,
-                affine::AffineLoadOp, affine::AffineStoreOp, memref::DimOp,
-                memref::RankOp, memref::DeallocOp>(user)) continue;
-        return false;
+        if (isa<TaskOp, memref::DimOp, memref::RankOp, memref::DeallocOp>(user))
+          continue;
+        if (isa<CallOpInterface>(user) || user->getNumRegions() ||
+            user->hasTrait<OpTrait::ReturnLike>()) return false;
+        if (isMemoryEffectFree(user)) {
+          // Pure ops with results derived from the buffer may escape storage identity.
+          if (user->getNumResults() > 0) return false;
+          continue;
+        }
+        auto mem = dyn_cast<MemoryEffectOpInterface>(user);
+        if (!mem) return false;
+        SmallVector<MemoryEffects::EffectInstance> effects;
+        mem.getEffects(effects);
+        for (const auto &effect : effects) {
+          if (isa<MemoryEffects::Write>(effect.getEffect())) {
+            // Storing the memref handle itself escapes it.
+            if (auto st = dyn_cast<memref::StoreOp>(user)) {
+              if (st.getValue() == value) return false;
+            } else if (auto ast = dyn_cast<affine::AffineStoreOp>(user)) {
+              if (ast.getValue() == value) return false;
+            } else if (effect.getValue() != value &&
+                       llvm::is_contained(user->getOperands(), value)) {
+              bool isStoredVal = true;
+              if (auto cp = dyn_cast<memref::CopyOp>(user))
+                isStoredVal = cp.getTarget() != value;
+              if (isStoredVal) return false;
+            }
+          }
+          if (!isa<MemoryEffects::Read, MemoryEffects::Write, MemoryEffects::Free>(
+                  effect.getEffect())) return false;
+        }
       }
     }
     return true;
@@ -200,7 +238,7 @@ class OwnershipTransferPlan {
     return last;
   }
 
-  // Require matching placements and exact regions across the entire producer group.
+  // Require matching placements and covering regions across the entire producer group.
   bool matchingWriter(const TaskOpInfo &producer, unsigned index,
                       const TaskOpInfo &later, unsigned write) const {
     unsigned oldCount = 0, newCount = 0;
@@ -213,9 +251,20 @@ class OwnershipTransferPlan {
       if (write >= owner.actualBuffer.size() || write >= owner.writes.size() ||
           baseOf(owner.actualBuffer[write]) != base ||
           partitionDim(owner, write) != partitionDim(producer, index) ||
-          !outputs.find(owner.op)->second[write].ownership.needsRootGather ||
-          !sameOwner(producer, index, {owner.writes[write], &owner}, true))
+          !outputs.find(owner.op)->second[write].ownership.needsRootGather)
         return false;
+      bool covered = false;
+      for (const auto &pOwner : graph.tasks) {
+        if (!sameGroup(producer, pOwner) ||
+            taskPlacement(pOwner.op) != taskPlacement(owner.op) ||
+            index >= pOwner.writes.size() || index >= pOwner.actualBuffer.size())
+          continue;
+        if (baseOf(pOwner.actualBuffer[index]) == base &&
+            shardRegionContains(owner.writes[write], pOwner.writes[index],
+                                /*requireEqual=*/false).isProven())
+          covered = true;
+      }
+      if (!covered) return false;
     }
     return oldCount == newCount;
   }
@@ -244,7 +293,16 @@ public:
     aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
     DominanceInfo dominance(scope);
     for (const auto &task : graph.tasks) {
-      if (!ordinary(task) || !outsideLoops(task.op, scope)) continue;
+      if (!ordinary(task)) continue;
+      bool topLevel = outsideLoops(task.op, scope);
+      if (!topLevel) {
+        // Also allow loop-local private temporaries allocated in the same loop body.
+        bool anyLoopLocal = false;
+        for (unsigned index = 0; index < task.writes.size() && index < task.actualBuffer.size(); ++index)
+          if (Value base = baseOf(task.actualBuffer[index]))
+            anyLoopLocal |= isLoopLocalPrivate(task.op, base, scope);
+        if (!anyLoopLocal) continue;
+      }
       Operation *end = groupEnd(task);
       if (!end) continue;
       auto *state = solver.lookupState<BufferDemandState>(solver.getProgramPointAfter(end));
@@ -253,7 +311,10 @@ public:
         if (index >= task.actualBuffer.size() || partitionDim(task, index) < 0) continue;
         Value base = baseOf(task.actualBuffer[index]);
         if (!base || baseOf(task.writes[index]) != base) continue;
-        bool privateBuffer = isPrivate(base), ordered = true;
+        bool loopLocal = !topLevel && isLoopLocalPrivate(task.op, base, scope);
+        if (!topLevel && !loopLocal) continue;
+        Operation *escapeScope = loopLocal ? base.getDefiningOp()->getParentOp() : nullptr;
+        bool privateBuffer = isPrivate(base, escapeScope), ordered = true;
         // Skip if any task observation has an unresolved alias to another buffer.
         for (const auto &use : observations)
           if (use.task && (!use.buffer ||

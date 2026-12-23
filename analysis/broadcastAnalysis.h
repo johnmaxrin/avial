@@ -13,6 +13,7 @@
 #include <algorithm>
 #include "arrayPartitionAnalysis.h"
 #include "accessProof.h"
+#include "syncHoisting.h"
 
 #include "includes/dhirOps.h"
 #include "includes/dhirDialect.h"
@@ -190,61 +191,6 @@ namespace mlir
                 return best;
             }
 
-            static bool isViewLike(mlir::Operation *op)
-            {
-                return mlir::isa<mlir::memref::SubViewOp, mlir::memref::CastOp,
-                                 mlir::memref::ReinterpretCastOp,
-                                 mlir::memref::ExpandShapeOp,
-                                 mlir::memref::CollapseShapeOp,
-                                 mlir::memref::TransposeOp,
-                                 mlir::memref::ViewOp>(op);
-            }
-
-            // `root` plus every view derived from it: a load through a subview
-            // reads the underlying buffer just as much as a direct load does.
-            static void collectAliases(mlir::Value root,
-                                       llvm::SmallVectorImpl<mlir::Value> &aliases)
-            {
-                aliases.push_back(root);
-                for (unsigned i = 0; i < aliases.size(); ++i)
-                    for (mlir::Operation *user : aliases[i].getUsers())
-                        if (isViewLike(user))
-                            for (mlir::Value res : user->getResults())
-                                if (mlir::isa<mlir::MemRefType>(res.getType()) &&
-                                    !llvm::is_contained(aliases, res))
-                                    aliases.push_back(res);
-            }
-
-            // Does `op` read the *contents* of `v`?  Stores and the ops that
-            // only inspect metadata do not; a view does not (its own users are
-            // visited separately as aliases); anything else holding the buffer
-            // is assumed to read it.
-            static bool readsBuffer(mlir::Operation *op, mlir::Value v)
-            {
-                if (auto load = mlir::dyn_cast<mlir::memref::LoadOp>(op))
-                    return load.getMemRef() == v;
-                if (auto load = mlir::dyn_cast<mlir::affine::AffineLoadOp>(op))
-                    return load.getMemRef() == v;
-                if (auto copy = mlir::dyn_cast<mlir::memref::CopyOp>(op))
-                    return copy.getSource() == v;
-                if (mlir::isa<mlir::memref::StoreOp, mlir::affine::AffineStoreOp>(op))
-                    return false;
-                if (isViewLike(op))
-                    return false;
-                if (mlir::isa<mlir::memref::DimOp, mlir::memref::DeallocOp,
-                              mlir::memref::AllocOp, mlir::memref::AllocaOp>(op))
-                    return false;
-                // A replicate's own operand list is a declaration, not a read;
-                // its body is visited on its own and handled by the shard
-                // contract below.
-                if (mlir::isa<mlir::dhir::ReplicateOp>(op))
-                    return false;
-                for (mlir::Value operand : op->getOperands())
-                    if (operand == v)
-                        return true;
-                return false;
-            }
-
             static bool insideReplicate(mlir::Operation *op)
             {
                 for (mlir::Operation *p = op->getParentOp(); p; p = p->getParentOp())
@@ -300,8 +246,7 @@ namespace mlir
             // run after this one?
             bool hasLaterUndistributedReader(mlir::Value memref)
             {
-                llvm::SmallVector<mlir::Value> aliases;
-                collectAliases(memref, aliases);
+                llvm::SmallVector<mlir::Value> aliases = aliasSetOf(memref);
 
                 mlir::Operation *scope = analysisScope(replicateOp);
                 if (!scope)
@@ -311,11 +256,15 @@ namespace mlir
                 scope->walk([&](mlir::Operation *op) {
                     if (found)
                         return mlir::WalkResult::interrupt();
-                    if (insideReplicate(op))
+                    if (mlir::isa<mlir::dhir::ReplicateOp>(op) ||
+                        insideReplicate(op) ||
+                        inMutuallyExclusiveRankAgreedBranch(
+                            replicateOp, op, scope))
                         return mlir::WalkResult::advance();
                     bool reads = false;
                     for (mlir::Value alias : aliases)
-                        if (readsBuffer(op, alias))
+                        if (opReadsMemref(op, alias,
+                                          /*includeCopyTarget=*/false))
                         {
                             reads = true;
                             break;
@@ -429,12 +378,6 @@ namespace mlir
                 return bounds;
             }
 
-            // Shared symbolic equality proof used by ownership analysis.
-            static bool sameExtent(Value a, Value b)
-            {
-                return equalIndexExpressions(a, b).isProven();
-            }
-
             // True when the producer's shard is exactly the slab each consumer
             // reads: both partition the buffer, same axis, no halo, provably
             // identical loop bounds.  Anything unknown returns false (broadcast).
@@ -456,9 +399,12 @@ namespace mlir
                     return false;
                 if (!producerBounds.known || !consumerBounds.known)
                     return false;
-                return sameExtent(producerBounds.lb, consumerBounds.lb) &&
-                       sameExtent(producerBounds.ub, consumerBounds.ub) &&
-                       sameExtent(producerBounds.step, consumerBounds.step);
+                return equalIndexExpressions(producerBounds.lb,
+                                               consumerBounds.lb).isProven() &&
+                       equalIndexExpressions(producerBounds.ub,
+                                               consumerBounds.ub).isProven() &&
+                       equalIndexExpressions(producerBounds.step,
+                                               consumerBounds.step).isProven();
             }
         };
 

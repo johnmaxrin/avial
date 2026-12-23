@@ -58,7 +58,8 @@ struct RuntimeMemoryGuards {
     for (int64_t d = t.getRank() - 1; d >= 0; --d) {
       Value size = i64(md.getSizes()[d]), stride = i64(md.getStrides()[d]);
       require(cmp(arith::CmpIPredicate::sgt, size, zero));
-      require(cmp(arith::CmpIPredicate::sge, stride, extent));
+      require(cmp(arith::CmpIPredicate::sge, stride, zero));
+      require(cmp(arith::CmpIPredicate::uge, stride, extent));
       Value last = b.create<arith::SubIOp>(loc, size, one);
       extent = add(mul(last, stride), extent);
     }
@@ -72,6 +73,53 @@ struct RuntimeMemoryGuards {
     require(b.create<arith::OrIOp>(loc,
         cmp(arith::CmpIPredicate::ule, a.second, c.first),
         cmp(arith::CmpIPredicate::ule, c.second, a.first)));
+  }
+
+  // Empty-safe span: zero-sized regions are vacuously disjoint without stride injectivity.
+  struct GuardedSpan {
+    Value lo, hi, nonEmpty;
+  };
+  GuardedSpan guardedSpan(Value v) {
+    auto t = cast<MemRefType>(v.getType());
+    auto md = b.create<memref::ExtractStridedMetadataOp>(loc, v);
+    Value offset = i64(md.getOffset());
+    require(cmp(arith::CmpIPredicate::sge, offset, zero));
+    Value nonEmpty = b.create<arith::ConstantIntOp>(loc, 1, 1);
+    SmallVector<Value> sizes, strides;
+    for (int64_t d = 0; d < t.getRank(); ++d) {
+      Value size = i64(md.getSizes()[d]);
+      require(cmp(arith::CmpIPredicate::sge, size, zero));
+      nonEmpty = b.create<arith::AndIOp>(
+          loc, nonEmpty, cmp(arith::CmpIPredicate::sgt, size, zero));
+      sizes.push_back(size);
+      strides.push_back(i64(md.getStrides()[d]));
+    }
+    Value extent = one;
+    for (int64_t d = t.getRank() - 1; d >= 0; --d) {
+      Value size = b.create<arith::SelectOp>(loc, nonEmpty, sizes[d], one);
+      Value stride = b.create<arith::SelectOp>(loc, nonEmpty, strides[d], extent);
+      require(cmp(arith::CmpIPredicate::sge, stride, zero));
+      require(cmp(arith::CmpIPredicate::uge, stride, extent));
+      Value last = b.create<arith::SubIOp>(loc, size, one);
+      extent = add(mul(last, stride), extent);
+    }
+    Value safeOffset = b.create<arith::SelectOp>(loc, nonEmpty, offset, zero);
+    Value safeExtent = b.create<arith::SelectOp>(loc, nonEmpty, extent, zero);
+    Value bytes = b.create<arith::ConstantIntOp>(
+        loc, t.getElementType().getIntOrFloatBitWidth() / 8, 64);
+    Value ptr = i64(b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, v));
+    Value lo = add(ptr, mul(safeOffset, bytes));
+    return {lo, add(lo, mul(safeExtent, bytes)), nonEmpty};
+  }
+  void disjointOrEmpty(GuardedSpan a, GuardedSpan c) {
+    Value oneBit = b.create<arith::ConstantIntOp>(loc, 1, 1);
+    Value emptyA = b.create<arith::XOrIOp>(loc, a.nonEmpty, oneBit);
+    Value emptyC = b.create<arith::XOrIOp>(loc, c.nonEmpty, oneBit);
+    Value sep = b.create<arith::OrIOp>(loc,
+        cmp(arith::CmpIPredicate::ule, a.hi, c.lo),
+        cmp(arith::CmpIPredicate::ule, c.hi, a.lo));
+    require(b.create<arith::OrIOp>(loc,
+        b.create<arith::OrIOp>(loc, emptyA, emptyC), sep));
   }
 };
 

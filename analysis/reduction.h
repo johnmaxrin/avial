@@ -91,28 +91,96 @@ struct MemoryReduction {
   Value contribution;
 };
 
+struct MatchedCombiner {
+  IntegerReductionKind kind;
+  Operation *op;
+  Value lhs, rhs;
+  SmallVector<Operation *, 2> ops;
+};
+
+inline std::optional<MatchedCombiner> matchIntegerCombiner(Operation *op) {
+  if (auto kind = integerCombiner(op))
+    return MatchedCombiner{*kind, op, op->getOperand(0), op->getOperand(1), {op}};
+  auto select = dyn_cast_or_null<arith::SelectOp>(op);
+  if (!select || !isa<IntegerType>(select.getType())) return std::nullopt;
+  auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!cmp || !cmp->hasOneUse() || cmp->getBlock() != select->getBlock())
+    return std::nullopt;
+  Value t = select.getTrueValue(), f = select.getFalseValue();
+  Value a = cmp.getLhs(), b = cmp.getRhs();
+  bool ordered = (t == a && f == b);
+  bool swapped = (t == b && f == a);
+  if (!ordered && !swapped) return std::nullopt;
+  std::optional<IntegerReductionKind> kind;
+  switch (cmp.getPredicate()) {
+  case arith::CmpIPredicate::slt:
+  case arith::CmpIPredicate::sle:
+    kind = ordered ? IntegerReductionKind::MinS : IntegerReductionKind::MaxS;
+    break;
+  case arith::CmpIPredicate::sgt:
+  case arith::CmpIPredicate::sge:
+    kind = ordered ? IntegerReductionKind::MaxS : IntegerReductionKind::MinS;
+    break;
+  case arith::CmpIPredicate::ult:
+  case arith::CmpIPredicate::ule:
+    kind = ordered ? IntegerReductionKind::MinU : IntegerReductionKind::MaxU;
+    break;
+  case arith::CmpIPredicate::ugt:
+  case arith::CmpIPredicate::uge:
+    kind = ordered ? IntegerReductionKind::MaxU : IntegerReductionKind::MinU;
+    break;
+  default:
+    return std::nullopt;
+  }
+  return MatchedCombiner{*kind, select, a, b, {cmp, select}};
+}
+
+inline bool interveningOpDisjoint(Operation *between, Value target,
+                                  AliasAnalysis *aliases) {
+  if (isMemoryEffectFree(between)) return true;
+  if (!aliases) return false;
+  auto mem = dyn_cast<MemoryEffectOpInterface>(between);
+  if (!mem || between->getNumRegions()) return false;
+  SmallVector<MemoryEffects::EffectInstance> effects;
+  mem.getEffects(effects);
+  for (const auto &effect : effects) {
+    // Only possibly-aliasing writes/frees or opaque ops invalidate the snapshot.
+    if (isa<MemoryEffects::Allocate, MemoryEffects::Read>(effect.getEffect()))
+      continue;
+    Value value = effect.getValue();
+    if (!value || !isa<MemRefType>(value.getType()) ||
+        !disjointStorage(*aliases, value, target).isProven())
+      return false;
+  }
+  return true;
+}
+
 // Matches a single same-cell update; callers must verify surrounding effects/accesses.
-inline std::optional<MemoryReduction> matchIntegerReduction(memref::StoreOp store) {
+inline std::optional<MemoryReduction>
+matchIntegerReduction(memref::StoreOp store, AliasAnalysis *aliases = nullptr) {
   Operation *op = store.getValue().getDefiningOp();
-  auto kind = integerCombiner(op);
-  if (!kind || !op->hasOneUse()) return std::nullopt;
+  auto matched = matchIntegerCombiner(op);
+  if (!matched || !op->hasOneUse()) return std::nullopt;
   auto sameCell = [&](Value value) -> memref::LoadOp {
     auto load = value.getDefiningOp<memref::LoadOp>();
     if (!load || load.getMemRef() != store.getMemRef() ||
         load.getIndices().size() != store.getIndices().size() ||
-        !load->hasOneUse() || load->getBlock() != store->getBlock() ||
+        load->getBlock() != store->getBlock() ||
         op->getBlock() != store->getBlock() || !load->isBeforeInBlock(op) ||
         !op->isBeforeInBlock(store)) return {};
+    for (OpOperand &use : load->getUses())
+      if (!llvm::is_contained(matched->ops, use.getOwner())) return {};
     for (auto [a, b] : llvm::zip(load.getIndices(), store.getIndices()))
       if (!equalIndexExpressions(a, b).isProven()) return {};
     for (Operation *between = load->getNextNode(); between != store;
          between = between->getNextNode())
-      if (!isMemoryEffectFree(between)) return {};
+      if (!interveningOpDisjoint(between, store.getMemRef(), aliases)) return {};
     return load;
   };
-  auto lhs = sameCell(op->getOperand(0)), rhs = sameCell(op->getOperand(1));
+  auto lhs = sameCell(matched->lhs), rhs = sameCell(matched->rhs);
   if (bool(lhs) == bool(rhs)) return std::nullopt;
-  return MemoryReduction{*kind, store, lhs ? lhs : rhs, op->getOperand(lhs ? 1 : 0)};
+  return MemoryReduction{matched->kind, store, lhs ? lhs : rhs,
+                         lhs ? matched->rhs : matched->lhs};
 }
 
 struct IntegerReductionTarget {

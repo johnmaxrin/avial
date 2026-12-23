@@ -18,12 +18,32 @@ struct AffineBandPlan {
   SmallVector<affine::AffineForOp> loops;
   SmallVector<unsigned> permutation;
   SmallVector<Value> outputs;
+  SmallVector<std::pair<Value, Value>> runtimeDisjoint;
   unsigned parallelLoops = 0;
 };
 
-// Analyze a top-level rectangular band without modifying it. Distinct memrefs
-// must be proven non-aliasing before dependence checks; self-dependences are included.
-inline AffineBandPlan analyzeAffineBand(affine::AffineForOp outer) {
+inline bool supportsRuntimeDisjointMemRef(Value value, Operation *scope) {
+  Operation *owner = value.getDefiningOp();
+  if (auto arg = dyn_cast<BlockArgument>(value))
+    owner = arg.getOwner()->getParentOp();
+  if (!owner || owner == scope || scope->isAncestor(owner)) return false;
+  auto type = dyn_cast<MemRefType>(value.getType());
+  if (!type || !type.getElementType().isIntOrFloat()) return false;
+  unsigned bits = type.getElementType().getIntOrFloatBitWidth();
+  if (bits != 8 && bits != 16 && bits != 32 && bits != 64) return false;
+  if (auto space = type.getMemorySpace()) {
+    auto integer = dyn_cast<IntegerAttr>(space);
+    if (!integer || integer.getInt() != 0) return false;
+  }
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  return succeeded(type.getStridesAndOffset(strides, offset));
+}
+
+// Analyze a top-level rectangular band without modifying it. Distinct memrefs must
+// be non-aliasing (or recorded in runtimeDisjoint when allowed); self-dependences included.
+inline AffineBandPlan analyzeAffineBand(affine::AffineForOp outer,
+                                        bool allowRuntimeDisjoint = false) {
   AffineBandPlan plan;
   affine::getPerfectlyNestedLoops(plan.loops, outer);
   auto refuse = [&](llvm::StringLiteral reason) {
@@ -46,28 +66,44 @@ inline AffineBandPlan analyzeAffineBand(affine::AffineForOp outer) {
   }
 
   SmallVector<affine::MemRefAccess> accesses;
-  for (Operation &op : plan.loops.back().getBody()->without_terminator()) {
+  bool supportedBody = true;
+  plan.loops.back().getBody()->walk([&](Operation *op) {
     if (isa<affine::AffineLoadOp, affine::AffineStoreOp>(op)) {
-      accesses.emplace_back(&op);
+      accesses.emplace_back(op);
       auto type = cast<MemRefType>(accesses.back().memref.getType());
       if (!type.getLayout().isIdentity())
-        return refuse("unsupported-access-layout");
+        supportedBody = false;
       if (accesses.back().isStore() &&
           !llvm::is_contained(plan.outputs, accesses.back().memref))
         plan.outputs.push_back(accesses.back().memref);
-    } else if (op.getNumRegions() || !isMemoryEffectFree(&op)) {
-      return refuse("unsupported-body-effect-or-region");
+    } else if (isa<affine::AffineForOp, affine::AffineIfOp,
+                   affine::AffineYieldOp>(op)) {
+      return;
+    } else if (op->getNumRegions() || !isMemoryEffectFree(op)) {
+      supportedBody = false;
     }
-  }
+  });
+  if (!supportedBody)
+    return refuse("unsupported-body-effect-or-region");
   if (plan.outputs.empty())
     return refuse("no-written-output");
 
   AliasAnalysis aliases(outer->getParentOp());
   for (const auto &src : accesses)
     for (const auto &dst : accesses)
-      if ((src.isStore() || dst.isStore()) && src.memref != dst.memref &&
-          !disjointStorage(aliases, src.memref, dst.memref).isProven())
-        return refuse("unproven-storage-independence");
+      if ((src.isStore() || dst.isStore()) && src.memref != dst.memref) {
+        auto sep = disjointStorage(aliases, src.memref, dst.memref);
+        if (sep.isProven()) continue;
+        if (sep.status == ProofStatus::Disproven || !allowRuntimeDisjoint ||
+            !supportsRuntimeDisjointMemRef(src.memref, outer) ||
+            !supportsRuntimeDisjointMemRef(dst.memref, outer))
+          return refuse("unproven-storage-independence");
+        auto pair = std::make_pair(src.memref, dst.memref);
+        auto rev = std::make_pair(dst.memref, src.memref);
+        if (!llvm::is_contained(plan.runtimeDisjoint, pair) &&
+            !llvm::is_contained(plan.runtimeDisjoint, rev))
+          plan.runtimeDisjoint.push_back(pair);
+      }
 
   SmallVector<bool> parallel(plan.loops.size(), true);
   for (const auto &src : accesses) {
@@ -82,10 +118,10 @@ inline AffineBandPlan analyzeAffineBand(affine::AffineForOp outer) {
           return refuse("unknown-affine-dependence");
         if (result.value == affine::DependenceResult::NoDependence)
           continue;
-        if (components.size() != plan.loops.size())
+        if (components.size() < plan.loops.size())
           return refuse("incomplete-dependence-components");
-        for (auto [i, component] : llvm::enumerate(components))
-          if (component.lb != 0 || component.ub != 0)
+        for (unsigned i = 0; i < plan.loops.size(); ++i)
+          if (components[i].lb != 0 || components[i].ub != 0)
             parallel[i] = false;
       }
     }

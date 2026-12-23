@@ -45,6 +45,63 @@ class ResidentStencilPlan {
     return succeeded(eq) && *eq;
   }
 
+  // Proves an unconditional full-buffer fill covering [0, dimSize(d)) on all dims.
+  static bool isFullFieldFillLoop(scf::ForOp root, Value field,
+                                  AliasAnalysis &aliases,
+                                  ArrayRef<Value> fields) {
+    auto type = dyn_cast<MemRefType>(field.getType());
+    if (!type || type.getRank() < 1) return false;
+    SmallVector<scf::ForOp> nest;
+    SmallVector<Value> ivs;
+    scf::ForOp cur = root;
+    while (cur) {
+      if (!cur.getInitArgs().empty() || cur.getUnsignedCmp() ||
+          getConstantIntValue(cur.getLowerBound()) != std::optional<int64_t>(0) ||
+          getConstantIntValue(cur.getStep()) != std::optional<int64_t>(1))
+        return false;
+      int64_t d = nest.size();
+      if (d >= type.getRank()) return false;
+      auto eq = ValueBoundsConstraintSet::areEqual(
+          ValueBoundsConstraintSet::Variable(cur.getUpperBound()),
+          ValueBoundsConstraintSet::Variable(field, d));
+      if (failed(eq) || !*eq) return false;
+      nest.push_back(cur);
+      ivs.push_back(cur.getInductionVar());
+      scf::ForOp next;
+      bool bad = false;
+      for (Operation &op : cur.getBody()->without_terminator()) {
+        if (auto inner = dyn_cast<scf::ForOp>(op)) {
+          if (next) { bad = true; break; }
+          next = inner;
+        } else if (d + 1 < type.getRank() &&
+                   (op.getNumRegions() || !isMemoryEffectFree(&op))) {
+          bad = true; break;
+        }
+      }
+      if (bad) return false;
+      cur = next;
+    }
+    if (int64_t(nest.size()) != type.getRank()) return false;
+    bool sawStore = false, ok = true;
+    for (Operation &op : nest.back().getBody()->without_terminator()) {
+      if (auto st = dyn_cast<memref::StoreOp>(op)) {
+        if (st.getMemRef() != field || st.getIndices().size() != ivs.size()) {
+          ok = false; break;
+        }
+        for (auto [idx, iv] : llvm::zip(st.getIndices(), ivs))
+          if (idx != iv) ok = false;
+        sawStore = true;
+      } else if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+        for (Value f : fields)
+          if (!disjointStorage(aliases, f, baseOf(ld.getMemRef())).isProven())
+            ok = false;
+      } else if (op.getNumRegions() || !isMemoryEffectFree(&op)) {
+        ok = false;
+      }
+    }
+    return ok && sawStore;
+  }
+
   bool analyze(scf::ForOp loop) {
     if (!loop.getInitArgs().empty() || loop.getUnsignedCmp() ||
         getConstantIntValue(loop.getStep()) != std::optional<int64_t>(1) ||
@@ -63,7 +120,7 @@ class ResidentStencilPlan {
     aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
     for (Value a : fields) {
       auto type = dyn_cast<MemRefType>(a.getType());
-      if (!type || !type.getLayout().isIdentity() || type.getRank() < 1 || type.getRank() > 3 ||
+      if (!type || !type.getLayout().isIdentity() || type.getRank() < 1 ||
           !isInvariantAcrossLoop(a, loop)) return false;
       for (Value b : fields)
         if (a != b && !disjointStorage(aliases, a, b).isProven()) return false;
@@ -88,7 +145,9 @@ class ResidentStencilPlan {
         return false;
       for (auto [index, write] : llvm::enumerate(info->writes)) {
         auto slab = getSlabRegion(write, dims[index]);
-        if (!slab || slab->axis != 0 || slab->base != info->actualBuffer[index] ||
+        if (!slab || slab->axis < 0 ||
+            slab->axis >= cast<MemRefType>(slab->base.getType()).getRank() ||
+            slab->base != info->actualBuffer[index] ||
             !ids.count(slab->base) ||
             !matchesRange(*slab, task)) return false;
         auto &known = owners[slab->base][node];
@@ -209,7 +268,18 @@ class ResidentStencilPlan {
         if (loop->isAncestor(op)) serialObservation = true;
         return WalkResult::skip();
       }
-      if (isa<scf::ForOp, scf::IfOp>(op)) return WalkResult::advance();
+      if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+        if (!loop->isAncestor(op) && forOp != loop) {
+          for (Value field : fields) {
+            if (isFullFieldFillLoop(forOp, field, aliases, fields.getArrayRef())) {
+              events[forOp].initialize.push_back(ids[field]);
+              return WalkResult::skip();
+            }
+          }
+        }
+        return WalkResult::advance();
+      }
+      if (isa<scf::IfOp>(op)) return WalkResult::advance();
       if (isa<TaskOp, CallOpInterface>(op)) { invalidate(op); return WalkResult::skip(); }
       if (auto memory = dyn_cast<MemoryEffectOpInterface>(op)) {
         SmallVector<MemoryEffects::EffectInstance> effects;
@@ -231,10 +301,16 @@ class ResidentStencilPlan {
       return WalkResult::advance();
     });
     if (serialObservation) return false;
+    // Entry memref args start replicated; fresh local allocs start uninitialized.
+    SmallVector<unsigned> entryValid;
+    for (Value field : fields)
+      if (auto arg = dyn_cast<BlockArgument>(field);
+          arg && arg.getOwner() == &scope->getRegion(0).front())
+        entryValid.push_back(ids[field]);
     DataFlowSolver solver(DataFlowConfig().setInterprocedural(false));
     solver.load<dataflow::DeadCodeAnalysis>();
     solver.load<dataflow::SparseConstantPropagation>();
-    solver.load<BufferValidityAnalysis>(events);
+    solver.load<BufferValidityAnalysis>(events, entryValid);
     if (failed(solver.initializeAndRun(scope))) return false;
     for (const auto *task : tasks) {
       auto *before = solver.lookupState<BufferValidityState>(solver.getProgramPointBefore(task->op));

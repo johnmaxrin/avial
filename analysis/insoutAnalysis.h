@@ -1,3 +1,5 @@
+#pragma once
+
 // Create a new analysis for getting the ins and outs of a task;
 // We will only worry about the global objects for now;
 // We will only worry about the loads and stores ops for now;

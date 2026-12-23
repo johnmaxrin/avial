@@ -157,56 +157,11 @@ namespace mlir
             return std::make_pair(offsets[dim], sizes[dim]);
         }
 
-        // Shared structural and symbolic ValueBounds equality proof; Unknown requires a transfer.
-        inline bool sameIndexExpr(mlir::OpFoldResult a, mlir::OpFoldResult b)
-        {
-            return equalIndexExpressions(a, b).isProven();
-        }
-
-        // Checks whether two subviews cover structurally equivalent ranges along `dim`.
-        inline bool sameShardRangeOnDim(mlir::Value a, mlir::Value b,
-                                       int64_t dim)
-        {
-            auto rangeA = subviewRangeOnDim(a, dim);
-            auto rangeB = subviewRangeOnDim(b, dim);
-            if (!rangeA || !rangeB)
-                return false;
-            return sameIndexExpr(rangeA->first, rangeB->first) &&
-                   sameIndexExpr(rangeA->second, rangeB->second);
-        }
-
         inline mlir::Attribute taskPlacement(mlir::Operation *op)
         {
             if (auto taskOp = mlir::dyn_cast_or_null<mlir::dhir::TaskOp>(op))
                 return taskOp.getTarget();
             return mlir::Attribute();
-        }
-
-        // Checks if `op` reads the underlying contents of `v` rather than merely
-        // constructing an alias view or querying shape metadata. Mirrors broadcastAnalysis
-        // so that unpartitioned consumer detection remains consistent across the compiler.
-        inline bool opReadsMemref(mlir::Operation *op, mlir::Value v)
-        {
-            if (auto load = mlir::dyn_cast<mlir::memref::LoadOp>(op))
-                return load.getMemRef() == v;
-            if (auto load = mlir::dyn_cast<mlir::affine::AffineLoadOp>(op))
-                return load.getMemRef() == v;
-            if (auto copy = mlir::dyn_cast<mlir::memref::CopyOp>(op))
-                return copy.getSource() == v || copy.getTarget() == v;
-            if (mlir::isa<mlir::memref::StoreOp, mlir::affine::AffineStoreOp>(op))
-                return false;
-            if (mlir::isa<mlir::memref::SubViewOp, mlir::memref::CastOp,
-                          mlir::memref::ReinterpretCastOp, mlir::memref::ViewOp,
-                          mlir::memref::ExpandShapeOp,
-                          mlir::memref::CollapseShapeOp,
-                          mlir::memref::TransposeOp, mlir::memref::DimOp,
-                          mlir::memref::AllocOp, mlir::memref::AllocaOp,
-                          mlir::memref::DeallocOp>(op))
-                return false;
-            for (mlir::Value operand : op->getOperands())
-                if (operand == v)
-                    return true;
-            return false;
         }
 
         inline bool isInsideTask(mlir::Operation *op)
@@ -236,7 +191,8 @@ namespace mlir
         // executing OUTSIDE of any TaskOp. Such operations run redundantly on all ranks
         // and require full buffer contents. Unresolved operations conservatively return true.
         inline bool hasUndistributedReaderIn(mlir::Operation *scope,
-                                             mlir::Value base)
+                                             mlir::Value base,
+                                             mlir::Operation *origin = nullptr)
         {
             if (!scope)
                 return true;
@@ -245,6 +201,8 @@ namespace mlir
                 if (found)
                     return mlir::WalkResult::interrupt();
                 if (mlir::isa<mlir::dhir::TaskOp>(op) || isInsideTask(op))
+                    return mlir::WalkResult::advance();
+                if (inMutuallyExclusiveRankAgreedBranch(origin, op, scope))
                     return mlir::WalkResult::advance();
                 for (mlir::Value operand : op->getOperands())
                 {
@@ -267,7 +225,8 @@ namespace mlir
         inline bool hasUndistributedReader(mlir::Operation *producerOp,
                                            mlir::Value base)
         {
-            return hasUndistributedReaderIn(ownershipScope(producerOp), base);
+            return hasUndistributedReaderIn(ownershipScope(producerOp), base,
+                                            producerOp);
         }
 
         // Returns the enclosing ScheduleOp or FuncOp defining the compiled scope.
@@ -458,7 +417,8 @@ namespace mlir
                     // If no corresponding producer shard exists on this device or ranges differ,
                     // communication across ranks is required.
                     if (!ownerView ||
-                        !sameShardRangeOnDim(r, ownerView, partitionDim))
+                        !shardRegionContains(ownerView, r,
+                                             /*requireEqual=*/true).isProven())
                     {
                         anyCrossOwner = true;
                         return;
@@ -625,8 +585,9 @@ namespace mlir
         // by code executing on all ranks. Uses alias analysis via getMemRefAccess.
         // Returns false if readers cannot be conclusively established, ensuring
         // conservative retention of distribution.
-        inline bool hasReplicatedReaderPreLowering(mlir::Operation *scope,
-                                                   mlir::Value base)
+        inline bool hasReplicatedReaderPreLowering(
+            mlir::Operation *scope, mlir::Value base,
+            mlir::Operation *origin = nullptr)
         {
             if (!scope || !base)
                 return false; // Precondition unverified; retain distribution.
@@ -636,6 +597,8 @@ namespace mlir
                     return mlir::WalkResult::interrupt();
                 if (mlir::isa<mlir::dhir::TaskOp, mlir::dhir::ReplicateOp>(op) ||
                     isInsideDistributedRegion(op))
+                    return mlir::WalkResult::advance();
+                if (inMutuallyExclusiveRankAgreedBranch(origin, op, scope))
                     return mlir::WalkResult::advance();
                 for (mlir::Value operand : op->getOperands())
                 {
@@ -898,7 +861,7 @@ namespace mlir
             for (mlir::Value out : outs)
             {
                 mlir::Value base = getMemRefAccess(out).baseMemRef;
-                if (!base || !hasReplicatedReaderPreLowering(scope, base))
+                if (!base || !hasReplicatedReaderPreLowering(scope, base, region))
                 {
                     keep.reason = "an output has no proven replicated reader; "
                                   "its shard may not need materializing";

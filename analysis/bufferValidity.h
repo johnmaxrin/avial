@@ -62,18 +62,23 @@ public:
 class BufferValidityAnalysis
     : public dataflow::DenseForwardDataFlowAnalysis<BufferValidityState> {
   const ValidityEvents &events;
+  llvm::SmallSet<unsigned, 8> initialValid;
   void transfer(Operation *op, const BufferValidityState &before, BufferValidityState *after) {
     auto found = events.find(op);
     propagateIfChanged(after, after->mergeTransfer(before,
         found == events.end() ? nullptr : &found->second));
   }
 public:
-  BufferValidityAnalysis(DataFlowSolver &solver, const ValidityEvents &events)
-      : DenseForwardDataFlowAnalysis(solver), events(events) {}
+  BufferValidityAnalysis(DataFlowSolver &solver, const ValidityEvents &events,
+                         llvm::ArrayRef<unsigned> entryValid = {})
+      : DenseForwardDataFlowAnalysis(solver), events(events) {
+    for (unsigned id : entryValid) initialValid.insert(id);
+  }
   void setToEntryState(BufferValidityState *state) override {
-    bool changed = !state->ready || !state->valid.empty();
+    bool changed = !state->ready || state->valid != initialValid || !state->dirty.empty();
     state->ready = true;
-    state->valid.clear();
+    state->valid = initialValid;
+    state->dirty.clear();
     propagateIfChanged(state, changed ? ChangeResult::Change : ChangeResult::NoChange);
   }
   LogicalResult visitOperation(Operation *op, const BufferValidityState &before,

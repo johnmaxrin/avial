@@ -72,17 +72,22 @@ inline LocalWorksharePlan analyzeLocalWorkshare(scf::ParallelOp outer) {
     body = loop.getBody();
   }
   if (plan.inner.empty()) return refuse("recognition:no-inner-band");
-  plan.tileSize = plan.inner.size() == 1 ? 64 : 1;
+  bool hasNestedLoopBelowFront = false;
+  plan.inner.front().getBody()->walk([&](Operation *op) {
+    if (isa<scf::ForOp, scf::WhileOp>(op)) hasNestedLoopBelowFront = true;
+  });
+  plan.tileSize = (plan.inner.size() == 1 && !hasNestedLoopBelowFront) ? 64 : 1;
   plan.memory = summarizeScalarAccesses(outer, [&](Operation *op) {
-    return isa<scf::IfOp>(op) || llvm::any_of(plan.inner, [&](scf::ForOp loop) {
-      return loop == op;
-    });
+    if (isa<scf::IfOp>(op)) return true;
+    if (op == plan.inner.front()) return true;
+    // Nested scf.for loops move intact with the (outer, inner.front) point.
+    return isa<scf::ForOp>(op) && plan.inner.front()->isProperAncestor(op);
   });
   if (!plan.memory.proof.isProven()) return refuse("proof:unsupported-effect-or-region");
   if (plan.memory.writes.empty()) return refuse("recognition:no-output");
   if (plan.memory.accesses.size() > 256) return refuse("proof:access-budget");
   for (const auto &access : plan.memory.accesses) {
-    if (!plan.inner.back()->isAncestor(access.op)) return refuse("proof:effectful-header");
+    if (!plan.inner.front()->isAncestor(access.op)) return refuse("proof:effectful-header");
     if (!definedOutsideBand(access.memref, outer)) return refuse("proof:iteration-local-storage");
   }
 

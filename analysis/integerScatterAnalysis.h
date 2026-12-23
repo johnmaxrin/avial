@@ -50,11 +50,14 @@ inline IntegerScatterPlan analyzeIntegerScatter(
   if (!summary.proof.isProven())
     return refuse("unsupported-scatter-effect");
 
+  AliasAnalysis aliases(loop->getParentOp());
   for (const ScalarAccess &access : accesses) {
     if (!access.writes || !histograms.contains(access.memref))
       continue;
-    auto store = cast<memref::StoreOp>(access.op);
-    auto reduction = matchIntegerReduction(store);
+    auto store = dyn_cast<memref::StoreOp>(access.op);
+    if (!store)
+      return refuse("unsupported-scatter-op");
+    auto reduction = matchIntegerReduction(store, &aliases);
     if (!reduction)
       return refuse("unsupported-scatter-combiner");
     auto target = llvm::find_if(plan.reductions, [&](const auto &target) {
@@ -73,7 +76,6 @@ inline IntegerScatterPlan analyzeIntegerScatter(
         !reductionLoads.contains(access.op))
       return refuse("observed-accumulator-state");
 
-  AliasAnalysis aliases(loop->getParentOp());
   for (Value written : writes) {
     if (!scatterValueDefinedOutside(written, loop))
       return refuse("iteration-local-buffer");

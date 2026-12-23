@@ -5,6 +5,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdlib>
@@ -120,6 +121,75 @@ namespace mlir
             if (!llvm::is_contained(aliases, buffer))
                 aliases.push_back(buffer);
             return aliases;
+        }
+
+        // True if `op` reads memref contents rather than forming a view or querying metadata.
+        inline bool opReadsMemref(mlir::Operation *op, mlir::Value v,
+                                  bool includeCopyTarget = true)
+        {
+            if (auto load = mlir::dyn_cast<mlir::memref::LoadOp>(op))
+                return load.getMemRef() == v;
+            if (auto load = mlir::dyn_cast<mlir::affine::AffineLoadOp>(op))
+                return load.getMemRef() == v;
+            if (auto copy = mlir::dyn_cast<mlir::memref::CopyOp>(op))
+                return copy.getSource() == v ||
+                       (includeCopyTarget && copy.getTarget() == v);
+            if (mlir::isa<mlir::memref::StoreOp, mlir::affine::AffineStoreOp>(op))
+                return false;
+            if (isViewFormingOp(op))
+                return false;
+            if (auto meta = mlir::dyn_cast<
+                    mlir::memref::ExtractStridedMetadataOp>(op))
+                return !meta.getBaseBuffer().use_empty();
+            if (mlir::isa<mlir::memref::DimOp, mlir::memref::RankOp,
+                          mlir::memref::ExtractAlignedPointerAsIndexOp,
+                          mlir::memref::AllocOp, mlir::memref::AllocaOp,
+                          mlir::memref::DeallocOp>(op))
+                return false;
+            for (mlir::Value operand : op->getOperands())
+                if (operand == v)
+                    return true;
+            return false;
+        }
+
+        // True if candidate is in the opposite branch of a non-loop-nested rank-agreed scf.if.
+        inline bool inMutuallyExclusiveRankAgreedBranch(
+            mlir::Operation *origin, mlir::Operation *candidate,
+            mlir::Operation *scope)
+        {
+            if (!origin || !candidate || !scope)
+                return false;
+            for (mlir::Operation *p = origin; p && p != scope;
+                 p = p->getParentOp())
+            {
+                auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(p);
+                if (!ifOp || !ifOp->hasAttr("dhir.rankAgreedGuard") ||
+                    ifOp.getElseRegion().empty())
+                    continue;
+                bool inLoop = false;
+                for (mlir::Operation *anc = ifOp->getParentOp(); anc;
+                     anc = anc->getParentOp())
+                {
+                    if (mlir::isa<mlir::LoopLikeOpInterface>(anc))
+                    {
+                        inLoop = true;
+                        break;
+                    }
+                }
+                if (inLoop)
+                    continue;
+                bool origInThen = ifOp.getThenRegion().isAncestor(
+                    origin->getParentRegion());
+                bool origInElse = ifOp.getElseRegion().isAncestor(
+                    origin->getParentRegion());
+                bool candInThen = ifOp.getThenRegion().isAncestor(
+                    candidate->getParentRegion());
+                bool candInElse = ifOp.getElseRegion().isAncestor(
+                    candidate->getParentRegion());
+                if ((origInThen && candInElse) || (origInElse && candInThen))
+                    return true;
+            }
+            return false;
         }
 
         // Checks whether `value` is defined within `container` or any of its nested regions.
@@ -278,13 +348,12 @@ namespace mlir
                     accesses = isAlias(st.getMemRef());
                 else if (auto cp = mlir::dyn_cast<mlir::memref::CopyOp>(op))
                     accesses = isAlias(cp.getSource()) || isAlias(cp.getTarget());
-                else if (mlir::isa<mlir::memref::SubViewOp, mlir::memref::CastOp,
-                                   mlir::memref::ReinterpretCastOp,
-                                   mlir::memref::ExpandShapeOp,
-                                   mlir::memref::CollapseShapeOp,
-                                   mlir::memref::TransposeOp,
-                                   mlir::memref::ViewOp,
-                                   mlir::memref::DimOp, mlir::memref::RankOp,
+                else if (isViewFormingOp(op) ||
+                         (mlir::isa<mlir::memref::ExtractStridedMetadataOp>(op) &&
+                          mlir::cast<mlir::memref::ExtractStridedMetadataOp>(op)
+                              .getBaseBuffer().use_empty()) ||
+                         mlir::isa<mlir::memref::DimOp, mlir::memref::RankOp,
+                                   mlir::memref::ExtractAlignedPointerAsIndexOp,
                                    mlir::memref::AllocOp, mlir::memref::AllocaOp,
                                    mlir::memref::DeallocOp,
                                    mlir::dhir::ReplicateOp>(op))

@@ -30,11 +30,9 @@ namespace local_workshare {
 // prior to executing the optimized schedule.
 
 inline std::optional<int64_t> constant(Value v) {
-  auto op = v.getDefiningOp<arith::ConstantOp>();
-  if (!op) return std::nullopt;
-  auto a = dyn_cast<IntegerAttr>(op.getValue());
-  if (!a || a.getValue().getBitWidth() > 64) return std::nullopt;
-  return a.getValue().getSExtValue();
+  if (auto t = dyn_cast<IntegerType>(v.getType()); t && t.getWidth() > 64)
+    return std::nullopt;
+  return getConstantIntValue(v);
 }
 
 inline bool outside(Value v, Operation *root) {
@@ -64,95 +62,6 @@ inline Value hoist(Value v, Operation *root, IRRewriter &b, IRMapping &map) {
   }
   b.clone(*def, map);
   return map.lookup(v);
-}
-
-// Matches loop bodies containing only side-effect-free header computations
-// followed by exactly one nested loop.
-inline scf::ForOp innerLoop(Block *body) {
-  scf::ForOp result;
-  for (Operation &op : body->without_terminator()) {
-    if (auto loop = dyn_cast<scf::ForOp>(op)) {
-      if (result || loop.getNumResults()) return {};
-      result = loop;
-    } else if (result || op.getNumRegions() || !isPure(&op)) {
-      return {};
-    }
-  }
-  return result;
-}
-
-struct Nest {
-  scf::ParallelOp outer;
-  scf::ForOp row, column;
-  SmallVector<Value> reads, writes;
-};
-
-inline std::optional<Nest> analyze(scf::ParallelOp outer) {
-  auto task = outer->getParentOfType<dhir::TaskOp>();
-  if (outer.getNumLoops() != 1 || outer.getNumResults() ||
-      constant(outer.getStep()[0]) != 1 || !task) return std::nullopt;
-  auto target = dyn_cast<TargetDeviceSpecAttr>(task.getTarget());
-  auto gpus = target ? dyn_cast_or_null<IntegerAttr>(getDeviceAttribute(target, "gpu_count")) : IntegerAttr();
-  if (!gpus || gpus.getInt() != 0) return std::nullopt;
-  auto row = innerLoop(outer.getBody());
-  auto col = row ? innerLoop(row.getBody()) : scf::ForOp();
-  if (!col || constant(row.getStep()) != 1 || constant(col.getStep()) != 1)
-    return std::nullopt;
-  for (Value v : {row.getLowerBound(), row.getUpperBound(), row.getStep(),
-                  col.getLowerBound(), col.getUpperBound(), col.getStep()})
-    if (!canHoist(v, outer)) return std::nullopt;
-
-  llvm::SetVector<Value> reads, writes;
-  SmallVector<memref::StoreOp> stores;
-  bool legal = true;
-  outer.getBody()->walk([&](Operation *op) {
-    if (auto st = dyn_cast<memref::StoreOp>(op)) {
-      writes.insert(st.getMemRef()); stores.push_back(st);
-    } else if (auto ld = dyn_cast<memref::LoadOp>(op)) {
-      reads.insert(ld.getMemRef());
-    } else if (op->getNumRegions()) {
-      if (!isa<scf::ForOp, scf::IfOp>(op)) legal = false;
-      // Arbitrary nested loops and reductions violate the canonical 3-D nest structure.
-      if (auto f = dyn_cast<scf::ForOp>(op))
-        if (f != row && f != col) legal = false;
-    } else if (!isMemoryEffectFree(op)) legal = false;
-  });
-  if (!legal || stores.empty()) return std::nullopt;
-  SmallVector<Value> ivs{outer.getInductionVars()[0], row.getInductionVar(),
-                         col.getInductionVar()};
-  for (auto st : stores) {
-    if (st.getIndices().size() != 3 || st.getIndices()[2] != ivs[2])
-      return std::nullopt;
-    for (Value iv : ivs)
-      if (llvm::count(st.getIndices(), iv) != 1) return std::nullopt;
-    // Individual store injectivity is insufficient to ensure race-free execution:
-    // multiple stores targeting the same memory reference must share identical
-    // affine indexing maps. Inter-buffer aliasing across distinct memrefs is
-    // subsequently validated via dynamic runtime guards.
-    for (auto other : stores)
-      if (st.getMemRef() == other.getMemRef() &&
-          !llvm::equal(st.getIndices(), other.getIndices())) return std::nullopt;
-  }
-  for (Value w : writes) if (reads.contains(w)) return std::nullopt;
-  for (Value v : llvm::concat<const Value>(reads.getArrayRef(), writes.getArrayRef())) {
-    auto t = dyn_cast<MemRefType>(v.getType());
-    if (!t || t.getRank() != 3 ||
-        !t.getElementType().isIntOrFloat() ||
-        !outside(v, outer))
-      return std::nullopt;
-    // Ensure element bitwidth aligns precisely with ABI allocation size to avoid
-    // misinterpreting padded or non-standard scalar types (e.g., i24 or f80).
-    unsigned bits = t.getElementType().getIntOrFloatBitWidth();
-    if (bits != 8 && bits != 16 && bits != 32 && bits != 64) return std::nullopt;
-    if (Attribute space = t.getMemorySpace()) {
-      auto integer = dyn_cast<IntegerAttr>(space);
-      if (!integer || integer.getInt() != 0) return std::nullopt;
-    }
-    SmallVector<int64_t> strides;
-    int64_t offset;
-    if (failed(t.getStridesAndOffset(strides, offset))) return std::nullopt;
-  }
-  return Nest{outer, row, col, reads.takeVector(), writes.takeVector()};
 }
 
 using Guards = RuntimeMemoryGuards;
@@ -251,7 +160,9 @@ inline void normalizeColumns(scf::ForOp col, IRRewriter &b) {
         !branch.elseBlock()->without_terminator().empty()) continue;
     bool pure = true;
     for (Operation &op : branch.thenBlock()->without_terminator())
-      if (&op != ld.getOperation() && (op.getNumRegions() || !isPure(&op))) pure = false;
+      if (&op != ld.getOperation() &&
+          (op.getNumRegions() || !isPure(&op) || !isSpeculatable(&op)))
+        pure = false;
     if (!pure) continue;
     int changed = -1;
     for (unsigned d = 0; d < ld.getIndices().size(); ++d)
@@ -312,88 +223,6 @@ inline void normalizeColumns(scf::ForOp col, IRRewriter &b) {
     }
   }
   b.eraseOp(col);
-}
-
-inline void transform(Nest n, IRRewriter &b) {
-  auto outer = n.outer;
-  Location loc = outer.getLoc();
-  b.setInsertionPoint(outer);
-  IRMapping hm;
-  Value rowLB = hoist(n.row.getLowerBound(), outer, b, hm);
-  Value rowUB = hoist(n.row.getUpperBound(), outer, b, hm);
-  Value colLB = hoist(n.column.getLowerBound(), outer, b, hm);
-  Value colUB = hoist(n.column.getUpperBound(), outer, b, hm);
-  Value step = b.create<arith::ConstantIndexOp>(loc, 1);
-  Guards g(b, loc);
-  llvm::MapVector<Value, std::pair<Value, Value>> spans;
-  for (Value v : llvm::concat<Value>(n.reads, n.writes))
-    if (!spans.count(v)) spans[v] = g.span(v);
-  auto disjoint = [&](Value a, Value c) {
-    auto x = spans[a], y = spans[c];
-    g.require(b.create<arith::OrIOp>(loc,
-        g.cmp(arith::CmpIPredicate::ule, x.second, y.first),
-        g.cmp(arith::CmpIPredicate::ule, y.second, x.first)));
-  };
-  for (Value w : n.writes) for (Value r : n.reads) disjoint(w, r);
-  for (unsigned i = 0; i < n.writes.size(); ++i)
-    for (unsigned j = i + 1; j < n.writes.size(); ++j) disjoint(n.writes[i], n.writes[j]);
-  Value safe = g.valid;
-  Value points = g.one;
-  for (auto bounds : {std::make_pair(outer.getLowerBound()[0], outer.getUpperBound()[0]),
-                      std::make_pair(rowLB, rowUB), std::make_pair(colLB, colUB)}) {
-    Value extent = b.create<arith::SubIOp>(loc, bounds.second, bounds.first);
-    Value count = g.i64(b.create<arith::MaxSIOp>(loc, extent,
-        b.create<arith::ConstantIndexOp>(loc, 0)));
-    points = g.mul(points, count);
-  }
-  Value large = g.cmp(arith::CmpIPredicate::uge, points,
-      b.create<arith::ConstantIntOp>(loc, 4096, 64));
-  // Dynamic extent overflow triggers fallback to the original schedule,
-  // guaranteeing semantic preservation without perturbing the iteration domain.
-  safe = b.create<arith::AndIOp>(loc, safe, g.valid);
-  // For tall, narrow iteration spaces where the outer dimension already provides
-  // higher concurrency than the row domain, preserve the existing schedule to
-  // prevent concurrency degradation.
-  Value rowExtent = b.create<arith::SubIOp>(loc, rowUB, rowLB);
-  Value outerExtent = b.create<arith::SubIOp>(loc, outer.getUpperBound()[0],
-                                             outer.getLowerBound()[0]);
-  safe = b.create<arith::AndIOp>(loc, safe,
-      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, rowExtent, outerExtent));
-  auto guard = b.create<scf::IfOp>(loc, safe, true);
-  guard->setAttr("dhir.local_workshare_guard", b.getUnitAttr());
-  b.setInsertionPointToStart(guard.elseBlock());
-  b.clone(*outer);
-  b.setInsertionPointToStart(guard.thenBlock());
-  auto sizeGuard = b.create<scf::IfOp>(loc, large, true);
-  b.setInsertionPointToStart(sizeGuard.elseBlock());
-  auto serial = b.create<scf::ForOp>(loc, outer.getLowerBound()[0],
-                                    outer.getUpperBound()[0], step);
-  b.setInsertionPointToStart(serial.getBody());
-  IRMapping serialMap; serialMap.map(outer.getInductionVars()[0], serial.getInductionVar());
-  for (Operation &op : outer.getBody()->without_terminator()) b.clone(op, serialMap);
-
-  b.setInsertionPointToStart(sizeGuard.thenBlock());
-  auto rows = b.create<scf::ParallelOp>(loc, ValueRange{rowLB}, ValueRange{rowUB},
-                                      ValueRange{step});
-  rows->setAttr("dhir.local_rows", b.getUnitAttr());
-  b.setInsertionPointToStart(rows.getBody());
-  auto layers = b.create<scf::ForOp>(loc, outer.getLowerBound()[0],
-                                    outer.getUpperBound()[0], step);
-  b.setInsertionPointToStart(layers.getBody());
-  IRMapping map;
-  map.map(outer.getInductionVars()[0], layers.getInductionVar());
-  map.map(n.row.getInductionVar(), rows.getInductionVars()[0]);
-  for (Operation &op : outer.getBody()->without_terminator()) {
-    if (&op == n.row.getOperation()) break;
-    b.clone(op, map);
-  }
-  scf::ForOp newColumn;
-  for (Operation &op : n.row.getBody()->without_terminator()) {
-    auto *clone = b.clone(op, map);
-    if (&op == n.column.getOperation()) newColumn = cast<scf::ForOp>(clone);
-  }
-  normalizeColumns(newColumn, b);
-  b.eraseOp(outer);
 }
 
 inline void transformGeneral(LocalWorksharePlan &plan, IRRewriter &b) {
@@ -464,8 +293,24 @@ inline void transformGeneral(LocalWorksharePlan &plan, IRRewriter &b) {
     workerIV = columns.getInductionVar();
   }
   mapping.map(plan.inner.front().getInductionVar(), workerIV);
-  for (Operation &op : plan.inner.front().getBody()->without_terminator())
-    b.clone(op, mapping);
+  scf::ForOp newColumn;
+  for (Operation &op : plan.inner.front().getBody()->without_terminator()) {
+    auto *cloned = b.clone(op, mapping);
+    if (plan.inner.size() == 2 && &op == plan.inner[1].getOperation())
+      newColumn = cast<scf::ForOp>(cloned);
+  }
+  // Preserve branchless column peeling for clean 3-D bands with no read-after-write.
+  if (newColumn && plan.inner.size() == 2) {
+    bool readsWritten = llvm::any_of(plan.memory.writes, [&](Value w) {
+      return llvm::is_contained(plan.memory.reads, w);
+    });
+    bool nestedLoop = false;
+    newColumn.getBody()->walk([&](Operation *op) {
+      if (isa<scf::ForOp, scf::WhileOp>(op)) nestedLoop = true;
+    });
+    if (!readsWritten && !nestedLoop)
+      normalizeColumns(newColumn, b);
+  }
   b.eraseOp(outer);
 }
 } // namespace local_workshare
@@ -478,12 +323,6 @@ struct LocalWorksharePass : impl::LocalWorksharePassBase<LocalWorksharePass> {
     getOperation()->walk([&](scf::ParallelOp op) { candidates.push_back(op); });
     IRRewriter b(&getContext());
     for (auto op : candidates) {
-      if (auto nest = local_workshare::analyze(op)) {
-        if (printLocalWorkshareDecisions()) llvm::errs() << "[local-workshare] accepted legacy rows\n";
-        local_workshare::transform(*nest, b);
-        getOperation()->setAttr("dhir.local_workshare_optimized", b.getUnitAttr());
-        continue;
-      }
       auto task = op->getParentOfType<dhir::TaskOp>();
       auto target = task ? dyn_cast<TargetDeviceSpecAttr>(task.getTarget()) : TargetDeviceSpecAttr();
       auto gpus = target ? dyn_cast_or_null<IntegerAttr>(getDeviceAttribute(target, "gpu_count")) : IntegerAttr();

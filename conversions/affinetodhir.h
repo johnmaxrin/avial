@@ -30,8 +30,11 @@
 #include "analysis/affineBandAnalysis.h"
 #include "analysis/accessDependence.h"
 #include "analysis/integerScatterAnalysis.h"
+#include "analysis/sccDistribution.h"
+#include "conversions/runtimeMemoryGuards.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Affine/Transforms/Passes.h"
+#include "mlir/Dialect/MPI/IR/MPI.h"
 #include "mlir/IR/IRMapping.h"
 
 #include <string>
@@ -55,8 +58,8 @@ namespace mlir
 
             bool isUnitStep(mlir::scf::ForOp loop)
             {
-                auto step = loop.getStep().getDefiningOp<mlir::arith::ConstantIndexOp>();
-                return step && step.value() == 1;
+                return mlir::getConstantIntValue(loop.getStep()) ==
+                       std::optional<int64_t>(1);
             }
 
             bool sameIndices(ValueRange lhs, ValueRange rhs)
@@ -72,38 +75,72 @@ namespace mlir
                 Operation *def = value.getDefiningOp();
                 if (!def || !seen.insert(def).second)
                     return false;
+                if (def->getNumRegions() != 0)
+                    return true;
                 if (auto load = dyn_cast<mlir::memref::LoadOp>(def))
-                    if (load.getMemRef() == store.getMemRef() &&
-                        sameIndices(load.getIndices(), store.getIndices()))
-                        return true;
+                    if (load.getMemRef() == store.getMemRef())
+                    {
+                        bool mayMatch = load.getIndices().size() !=
+                                        store.getIndices().size();
+                        if (!mayMatch) {
+                            mayMatch = true;
+                            for (auto [a, b] : llvm::zip(load.getIndices(),
+                                                         store.getIndices()))
+                                if (mlir::dhir::equalIndexExpressions(a, b).status ==
+                                    mlir::dhir::ProofStatus::Disproven) {
+                                    mayMatch = false;
+                                    break;
+                                }
+                        }
+                        if (mayMatch)
+                            return true;
+                    }
                 for (Value operand : def->getOperands())
                     if (dependsOnAccumulator(operand, store, seen))
                         return true;
                 return false;
             }
 
-            bool isAdditiveReadModifyWrite(mlir::memref::StoreOp store)
+            mlir::memref::LoadOp isAdditiveReadModifyWrite(
+                mlir::memref::StoreOp store, mlir::AliasAnalysis &aliases)
             {
                 Operation *def = store.getValue().getDefiningOp();
-                if (!def || !isa<mlir::arith::AddFOp, mlir::arith::AddIOp>(def))
-                    return false;
-                if (def->getNumOperands() != 2)
-                    return false;
+                if (!def || !isa<mlir::arith::AddFOp>(def))
+                    return {};
+                if (def->getNumOperands() != 2 ||
+                    def->getBlock() != store->getBlock() ||
+                    !def->isBeforeInBlock(store))
+                    return {};
 
                 for (unsigned side = 0; side < 2; ++side)
                 {
                     auto load = def->getOperand(side)
                                     .getDefiningOp<mlir::memref::LoadOp>();
                     if (!load || load.getMemRef() != store.getMemRef() ||
-                        !sameIndices(load.getIndices(), store.getIndices()))
+                        load.getIndices().size() != store.getIndices().size() ||
+                        load->getBlock() != store->getBlock() ||
+                        !load->isBeforeInBlock(def))
+                        continue;
+                    bool sameCell = true;
+                    for (auto [a, b] : llvm::zip(load.getIndices(),
+                                                 store.getIndices()))
+                        if (!mlir::dhir::equalIndexExpressions(a, b).isProven()) {
+                            sameCell = false;
+                            break;
+                        }
+                    if (!sameCell)
+                        continue;
+                    bool cleanBetween = true;
+                    for (Operation *between = load->getNextNode();
+                         between != store; between = between->getNextNode())
+                        if (!mlir::dhir::interveningOpDisjoint(
+                                between, store.getMemRef(), &aliases)) {
+                            cleanBetween = false;
+                            break;
+                        }
+                    if (!cleanBetween)
                         continue;
 
-                    // The other operand represents this iteration's contribution. A valid
-                    // sum reduction requires it to be independent of the running accumulator.
-                    // An update like `a += a * (i+1)` matches the addition shape but forms
-                    // an ordered recurrence: initializing remote shards with identity (0)
-                    // discards the incoming state they rely on, so the sum of partials
-                    // diverges from sequential execution (120 sequentially vs 6 on 2 ranks).
                     llvm::SmallPtrSet<Operation *, 8> seen;
                     if (dependsOnAccumulator(def->getOperand(1 - side), store, seen))
                     {
@@ -112,9 +149,9 @@ namespace mlir
                                         "treating it as a sum\n";
                         continue;
                     }
-                    return true;
+                    return load;
                 }
-                return false;
+                return {};
             }
 
             // A loop whose IV is unused repeats one computation every
@@ -128,10 +165,12 @@ namespace mlir
                 return loop.getInductionVar().use_empty();
             }
 
-            // SCF lacks the affine dependence test below.  Accept only the
-            // common kernel shape: overwrites advance with the IV; other
-            // writes must be additive read-modify-write reductions.
-            bool isScfLoopIndependent(mlir::scf::ForOp loop)
+            // Proves SCF loop independence using shared access/alias/slice proofs.
+            // Unresolved MayAlias pairs are recorded in runtimeDisjoint when allowed.
+            bool isScfLoopIndependent(
+                mlir::scf::ForOp loop,
+                SmallVectorImpl<std::pair<Value, Value>> *runtimeDisjoint = nullptr,
+                bool allowRuntimeDisjoint = false)
             {
                 if (!loop.getInitArgs().empty() || !isUnitStep(loop))
                     return false;
@@ -145,34 +184,76 @@ namespace mlir
 
                 Value iv = loop.getInductionVar();
                 mlir::dhir::ArrayPartitioningAnalysis analysis(loop, iv);
-                llvm::SmallVector<mlir::memref::LoadOp> loads;
+                auto summary = mlir::dhir::summarizeScalarAccesses(
+                    loop, [](Operation *op) {
+                        return isa<mlir::scf::ForOp, mlir::scf::IfOp,
+                                   mlir::scf::WhileOp>(op);
+                    });
+                if (!summary.proof.isProven())
+                    return false;
+                llvm::SmallVector<mlir::dhir::ScalarAccess> loads;
                 llvm::SmallVector<mlir::memref::StoreOp> stores;
-                loop.walk([&](mlir::memref::LoadOp load) { loads.push_back(load); });
-                loop.walk([&](mlir::memref::StoreOp store) { stores.push_back(store); });
+                for (const auto &access : summary.accesses) {
+                    if (isa<mlir::memref::CopyOp>(access.op) ||
+                        isa<mlir::affine::AffineStoreOp>(access.op))
+                        return false;
+                    if (auto store = dyn_cast<mlir::memref::StoreOp>(access.op))
+                        stores.push_back(store);
+                    else if (isa<mlir::memref::LoadOp,
+                                 mlir::affine::AffineLoadOp>(access.op))
+                        loads.push_back(access);
+                    else
+                        return false;
+                }
 
                 if (stores.empty())
                     return false;
 
-                // New integer combiners require a whole-loop proof with static disjointness
-                // and identity layouts before authorizing MPI distribution.
+                auto isSupportedMpiIntWidth = [](Type t) {
+                    auto it = dyn_cast<IntegerType>(t);
+                    if (!it) return false;
+                    unsigned w = it.getWidth();
+                    return w == 8 || w == 16 || w == 32 || w == 64;
+                };
+
                 llvm::SmallPtrSet<Value, 4> integerTargets;
-                bool newCombiner = false;
                 for (auto store : stores) {
                     if (analysis.getUnitStrideDimensionAndOffset(store, iv)) continue;
                     if (isa<IntegerType>(store.getValue().getType())) {
+                        if (!isSupportedMpiIntWidth(store.getValue().getType()))
+                            return false;
                         integerTargets.insert(store.getMemRef());
-                        auto kind = integerCombiner(store.getValue().getDefiningOp());
-                        if (!kind) return false;
-                        newCombiner |= *kind != IntegerReductionKind::Add;
+                        auto matched = matchIntegerCombiner(
+                            store.getValue().getDefiningOp());
+                        if (!matched) return false;
                     }
                 }
-                if (newCombiner) {
+                if (!integerTargets.empty()) {
                     auto plan = analyzeIntegerScatter(loop, integerTargets);
-                    if (!plan.proof.isProven() || !plan.runtimeDisjoint.empty()) {
+                    if (!plan.proof.isProven()) {
                         llvm::errs() << "Integer reduction distribution refused: "
-                                     << (plan.proof.isProven() ? "unproven storage separation"
-                                                               : plan.proof.reason) << "\n";
+                                     << plan.proof.reason << "\n";
                         return false;
+                    }
+                    if (!plan.runtimeDisjoint.empty()) {
+                        if (!allowRuntimeDisjoint || !runtimeDisjoint) {
+                            llvm::errs() << "Integer reduction distribution refused: "
+                                            "unproven storage separation\n";
+                            return false;
+                        }
+                        for (auto [a, b] : plan.runtimeDisjoint) {
+                            if (!mlir::dhir::supportsRuntimeDisjointMemRef(a, loop) ||
+                                !mlir::dhir::supportsRuntimeDisjointMemRef(b, loop) ||
+                                !RuntimeMemoryGuards::supports(a) ||
+                                !RuntimeMemoryGuards::supports(b))
+                                return false;
+                        }
+                        for (auto pair : plan.runtimeDisjoint) {
+                            auto rev = std::make_pair(pair.second, pair.first);
+                            if (!llvm::is_contained(*runtimeDisjoint, pair) &&
+                                !llvm::is_contained(*runtimeDisjoint, rev))
+                                runtimeDisjoint->push_back(pair);
+                        }
                     }
                     for (const auto &target : plan.reductions)
                         if (!cast<MemRefType>(target.buffer.getType()).getLayout().isIdentity())
@@ -184,50 +265,106 @@ namespace mlir
                     return true;
                 }
 
-                for (mlir::memref::StoreOp store : stores)
-                {
-                    auto storeAccess = analysis.getUnitStrideDimensionAndOffset(store, iv);
-                    if (!storeAccess)
-                    {
-                        if (!isAdditiveReadModifyWrite(store))
-                            return false;
-                        continue;
-                    }
-                    if (storeAccess->second != 0)
+                mlir::AliasAnalysis aliases(loop->getParentOp());
+                SmallVector<std::pair<Value, Value>> neededGuards;
+                auto recordAlias = [&](Value a, Value b) -> bool {
+                    if (a == b) return true;
+                    auto sep = mlir::dhir::disjointStorage(aliases, a, b);
+                    if (sep.isProven()) return true;
+                    if (sep.status == mlir::dhir::ProofStatus::Disproven ||
+                        !allowRuntimeDisjoint || !runtimeDisjoint ||
+                        !mlir::dhir::supportsRuntimeDisjointMemRef(a, loop) ||
+                        !mlir::dhir::supportsRuntimeDisjointMemRef(b, loop) ||
+                        !RuntimeMemoryGuards::supports(a) ||
+                        !RuntimeMemoryGuards::supports(b))
                         return false;
+                    auto pair = std::make_pair(a, b);
+                    auto rev = std::make_pair(b, a);
+                    if (!llvm::is_contained(neededGuards, pair) &&
+                        !llvm::is_contained(neededGuards, rev))
+                        neededGuards.push_back(pair);
+                    return true;
+                };
 
-                    // An in-place load from another iteration's slice is a real
-                    // loop-carried dependence, not a stencil input halo.
-                    for (mlir::memref::LoadOp load : loads)
-                    {
-                        if (load.getMemRef() == store.getMemRef())
-                        {
-                            auto loadAccess =
-                                analysis.getUnitStrideDimensionAndOffset(load, iv);
-                            if (!loadAccess ||
-                                loadAccess->first != storeAccess->first ||
-                                loadAccess->second != storeAccess->second)
+                SmallVector<std::optional<std::pair<int64_t, int64_t>>> storeAccesses;
+                for (mlir::memref::StoreOp store : stores)
+                    storeAccesses.push_back(
+                        analysis.getUnitStrideDimensionAndOffset(store, iv));
+
+                llvm::SmallPtrSet<Operation *, 8> rmwLoads;
+                for (size_t i = 0; i < stores.size(); ++i) {
+                    if (!storeAccesses[i]) {
+                        auto rmwLoad = isAdditiveReadModifyWrite(stores[i], aliases);
+                        if (!rmwLoad)
+                            return false;
+                        rmwLoads.insert(rmwLoad);
+                    } else if (storeAccesses[i]->second != 0) {
+                        return false;
+                    }
+                    for (size_t j = i; j < stores.size(); ++j) {
+                        if (stores[i].getMemRef() != stores[j].getMemRef()) {
+                            if (!recordAlias(stores[i].getMemRef(),
+                                             stores[j].getMemRef()))
                                 return false;
                             continue;
                         }
-                        // Distinct SSA values can still alias the same underlying memory.
-                        // A subview or cast does not yield independent storage: with
-                        // `V = memref.cast A`, `V[i] = A[i-1] + 1` is a true loop-carried
-                        // dependence that naive SSA inequality checks miss entirely.
-                        // Because accesses are expressed in differing coordinate frames,
-                        // direct index comparison is invalid — refuse partitioning.
-                        if (mlir::dhir::viewRoot(load.getMemRef()) ==
-                            mlir::dhir::viewRoot(store.getMemRef()))
-                        {
-                            llvm::errs() << "SCF loop load and store alias the "
-                                            "same allocation through a view; not "
-                                            "partitioning it\n";
+                        if (bool(storeAccesses[i]) != bool(storeAccesses[j]))
                             return false;
+                        if (storeAccesses[i]) {
+                            auto mt = dyn_cast<MemRefType>(
+                                stores[i].getMemRef().getType());
+                            if (!mt || !mt.getLayout().isIdentity())
+                                return false;
+                            if (!mlir::dhir::disjointIterationSlices(
+                                     stores[i].getIndices(),
+                                     stores[j].getIndices(), iv).isProven())
+                                return false;
                         }
                     }
                 }
 
-                llvm::errs() << "SCF loop is conservatively independent\n";
+                for (size_t i = 0; i < stores.size(); ++i) {
+                    mlir::memref::StoreOp store = stores[i];
+                    for (const auto &load : loads) {
+                        if (load.memref == store.getMemRef()) {
+                            if (!storeAccesses[i]) {
+                                if (!rmwLoads.contains(load.op))
+                                    return false;
+                                continue;
+                            }
+                            auto mt = dyn_cast<MemRefType>(load.memref.getType());
+                            if (!mt || !mt.getLayout().isIdentity())
+                                return false;
+                            if (isa<mlir::affine::AffineLoadOp>(load.op) &&
+                                !cast<mlir::affine::AffineLoadOp>(load.op)
+                                     .getAffineMap().isIdentity())
+                                return false;
+                            auto loadAccess =
+                                analysis.getUnitStrideDimensionAndOffset(
+                                    load.op, iv);
+                            if (!loadAccess ||
+                                loadAccess->first != storeAccesses[i]->first ||
+                                loadAccess->second != storeAccesses[i]->second)
+                                return false;
+                            continue;
+                        }
+                        if (!recordAlias(load.memref, store.getMemRef()))
+                            return false;
+                    }
+                }
+
+                if (runtimeDisjoint) {
+                    for (auto pair : neededGuards) {
+                        auto rev = std::make_pair(pair.second, pair.first);
+                        if (!llvm::is_contained(*runtimeDisjoint, pair) &&
+                            !llvm::is_contained(*runtimeDisjoint, rev))
+                            runtimeDisjoint->push_back(pair);
+                    }
+                }
+
+                llvm::errs() << "SCF loop is conservatively independent"
+                             << (neededGuards.empty() ? "\n"
+                                 : " (requires rank-agreed alias guard)\n");
                 return true;
             }
 
@@ -337,95 +474,63 @@ namespace mlir
                 ++repId;
             }
 
-            // Helper function to check if a loop is independent (considering only its own iterations)
-            // This checks the loop in isolation, not in the context of parent loops
-            bool isLoopIndependent(mlir::affine::AffineForOp loop)
+            // Checks loop independence at its actual nesting depth using affine dependence and AA.
+            bool isLoopIndependent(
+                mlir::affine::AffineForOp loop,
+                SmallVectorImpl<std::pair<Value, Value>> *runtimeDisjoint = nullptr)
             {
-                llvm::SmallVector<mlir::Operation *, 4> memOpVector;
-                bool hasInvariantStore = false;
-                Value iv = loop.getInductionVar();
-                mlir::dhir::ArrayPartitioningAnalysis analysis(loop.getOperation(), loop.getInductionVar());
-
-                // Collect only memory operations directly within this loop
-                // Do NOT walk into nested loops - we only care about this loop's own dependencies
-                loop.getBody()->walk([&](mlir::Operation *op)
-                                     {
-                    if (mlir::isa<mlir::affine::AffineStoreOp>(op)) {
-                        memOpVector.push_back(op);
-                        // A memory operation is owned by the loop body block,
-                        // not directly by the AffineForOp.  Compare the
-                        // nearest enclosing loop so invariant stores in this
-                        // loop are actually rejected while nested-loop stores
-                        // remain part of the nested loop's analysis.
-                        if (op->getParentOfType<mlir::affine::AffineForOp>() == loop) {
-                            if (analysis.getDimensionForIV(op, iv) == -1) {
-                                hasInvariantStore = true;
-                            }
-                        }
-                    }
-                    else if (mlir::isa<mlir::affine::AffineLoadOp>(op)) {
-                        memOpVector.push_back(op);
-                    } });
-
-                if (hasInvariantStore) {
-                    llvm::errs() << "Loop contains invariant store (reduction) - cannot parallelize\n";
+                if (loop.getNumRegionIterArgs() != 0)
                     return false;
-                }
 
-                // Check for loop-carried dependencies at this loop's level only
-                llvm::SmallVector<mlir::Operation *, 4> forLoopOpVector;
-                forLoopOpVector.push_back(loop.getOperation());
+                llvm::SmallVector<mlir::Operation *, 8> memOpVector;
+                bool supported = true;
+                loop.getBody()->walk([&](mlir::Operation *op) {
+                    if (mlir::isa<mlir::affine::AffineStoreOp,
+                                  mlir::affine::AffineLoadOp>(op)) {
+                        memOpVector.push_back(op);
+                    } else if (mlir::isa<mlir::affine::AffineForOp,
+                                         mlir::affine::AffineIfOp,
+                                         mlir::affine::AffineYieldOp>(op)) {
+                        return;
+                    } else if (op->getNumRegions() || !mlir::isMemoryEffectFree(op)) {
+                        supported = false;
+                    }
+                });
+                if (!supported || memOpVector.empty())
+                    return false;
 
-                affine::FlatAffineValueConstraints constraints;
-                affine::getIndexSet(forLoopOpVector, &constraints);
-
-                llvm::errs() << "---- Checking Inner Loop Independence (Isolated) ----\n";
-
-                for (int i = 0; i < memOpVector.size(); ++i)
-                {
-                    for (int j = 0; j < memOpVector.size(); ++j)
-                    {
-                        if (i == j)
+                mlir::AliasAnalysis aliases(loop->getParentOp());
+                for (mlir::Operation *src : memOpVector) {
+                    for (mlir::Operation *dst : memOpVector) {
+                        auto proof = mlir::dhir::noForwardDependence(
+                            src, dst, loop, aliases);
+                        if (proof.isProven()) continue;
+                        mlir::affine::MemRefAccess a(src), b(dst);
+                        if (a.memref != b.memref &&
+                            proof.status == mlir::dhir::ProofStatus::Unknown &&
+                            runtimeDisjoint &&
+                            mlir::dhir::supportsRuntimeDisjointMemRef(a.memref, loop) &&
+                            mlir::dhir::supportsRuntimeDisjointMemRef(b.memref, loop)) {
+                            auto pair = std::make_pair(a.memref, b.memref);
+                            auto rev = std::make_pair(b.memref, a.memref);
+                            if (!llvm::is_contained(*runtimeDisjoint, pair) &&
+                                !llvm::is_contained(*runtimeDisjoint, rev))
+                                runtimeDisjoint->push_back(pair);
                             continue;
-
-                        mlir::affine::MemRefAccess src(memOpVector[i]);
-                        mlir::affine::MemRefAccess dst(memOpVector[j]);
-                        SmallVector<mlir::affine::DependenceComponent, 2> comps;
-
-                        mlir::affine::DependenceResult res =
-                            mlir::affine::checkMemrefAccessDependence(src, dst, 1, &constraints, &comps);
-
-                        if (res.value == mlir::affine::DependenceResult::HasDependence)
-                        {
-                            if (comps.size() > 0)
-                            {
-                                auto &comp = comps[0];
-                                if (!(comp.lb == 0 && comp.ub == 0))
-                                {
-                                    llvm::errs() << "Loop carries dependence (isolated check)\n";
-                                    llvm::errs() << "---- End Checking Inner Loop Independence ----\n";
-                                    return false; // Has loop-carried dependence
-                                }
-                            }
                         }
-                        else if (res.value == mlir::affine::DependenceResult::Failure)
-                        {
-                            llvm::errs() << "Dependence check failed - assuming dependent\n";
-                            llvm::errs() << "---- End Checking Inner Loop Independence ----\n";
-                            return false; // Conservative: assume dependent
-                        }
+                        return false;
                     }
                 }
-
-                llvm::errs() << "No loop-carried dependence found - loop is independent!\n";
-                llvm::errs() << "---- End Checking Inner Loop Independence ----\n";
-                return true; // No loop-carried dependence
+                return true;
             }
 
             // Helper function to wrap independent loops with ReplicateOp
-            void wrapIndependentLoopsInConverge(mlir::affine::AffineForOp outerLoop,
-                                                mlir::OpBuilder &builder,
-                                                int &repId)
+            void wrapIndependentLoopsInConverge(
+                mlir::affine::AffineForOp outerLoop,
+                mlir::OpBuilder &builder,
+                int &repId,
+                bool allowRuntimeDisjoint = false,
+                SmallVectorImpl<std::pair<Value, Value>> *outerGuards = nullptr)
             {
                 llvm::SmallVector<mlir::affine::AffineForOp> allInnerLoops;
 
@@ -439,7 +544,7 @@ namespace mlir
                     }
                 }
 
-                // Now check each inner loop for independence (in isolation)
+                // Check each inner loop for independence at its actual nesting depth.
                 llvm::SmallVector<mlir::affine::AffineForOp> independentLoops;
                 for (auto innerLoop : allInnerLoops)
                 {
@@ -452,10 +557,30 @@ namespace mlir
                         llvm::errs() << "Inner loop carries iter_args; not wrapping in ReplicateOp\n";
                         continue;
                     }
-                    if (isLoopIndependent(innerLoop))
-                    {
-                        independentLoops.push_back(innerLoop);
+                    SmallVector<std::pair<Value, Value>> loopGuards;
+                    auto *guardSink = (allowRuntimeDisjoint && outerGuards) ? &loopGuards : nullptr;
+                    if (!isLoopIndependent(innerLoop, guardSink))
+                        continue;
+                    bool guardsOk = true;
+                    for (auto [a, b] : loopGuards) {
+                        if (!mlir::dhir::supportsRuntimeDisjointMemRef(a, outerLoop) ||
+                            !mlir::dhir::supportsRuntimeDisjointMemRef(b, outerLoop) ||
+                            !RuntimeMemoryGuards::supports(a) ||
+                            !RuntimeMemoryGuards::supports(b)) {
+                            guardsOk = false;
+                            break;
+                        }
                     }
+                    if (!guardsOk) continue;
+                    if (outerGuards) {
+                        for (auto pair : loopGuards) {
+                            auto rev = std::make_pair(pair.second, pair.first);
+                            if (!llvm::is_contained(*outerGuards, pair) &&
+                                !llvm::is_contained(*outerGuards, rev))
+                                outerGuards->push_back(pair);
+                        }
+                    }
+                    independentLoops.push_back(innerLoop);
                 }
 
                 llvm::errs() << "Found " << independentLoops.size()
@@ -835,94 +960,41 @@ namespace mlir
                 }
             }
 
-            // Interchanges a perfect 2-deep affine loop nest when an outer reduction loop
-            // encloses a parallel per-output loop, exposing the parallel loop at the outermost
-            // level for ReplicateOp partitioning. Returns true if interchange was performed.
-            bool tryHoistParallelReductionNest(mlir::affine::AffineForOp outer)
-            {
-                // Verify that the nest is a perfect 2-deep affine nest.
-                mlir::affine::AffineForOp inner;
-                int bodyOps = 0;
-                for (mlir::Operation &op : outer.getBody()->without_terminator())
-                {
-                    ++bodyOps;
-                    inner = mlir::dyn_cast<mlir::affine::AffineForOp>(&op);
+            // Emits a rank-agreed byte-interval disjointness guard via MPI_Allreduce(MPI_MIN).
+            Value emitRankAgreedAliasGuard(
+                IRRewriter &rewriter, Location loc,
+                ArrayRef<std::pair<Value, Value>> pairs) {
+                RuntimeMemoryGuards guards(rewriter, loc);
+                llvm::MapVector<Value, RuntimeMemoryGuards::GuardedSpan> spans;
+                for (auto [a, b] : pairs) {
+                    if (!spans.count(a)) spans[a] = guards.guardedSpan(a);
+                    if (!spans.count(b)) spans[b] = guards.guardedSpan(b);
                 }
-                if (bodyOps != 1 || !inner || !isInnermostAffineFor(inner))
-                    return false;
-
-                // Require unit steps and ensure neither loop carries region iter_args.
-                if (outer.getStepAsInt() != 1 || inner.getStepAsInt() != 1)
-                    return false;
-                if (outer.getNumRegionIterArgs() != 0 ||
-                    inner.getNumRegionIterArgs() != 0)
-                    return false;
-
-                // Require rectangular loop bounds independent of the outer induction variable.
-                for (mlir::Value v : inner.getLowerBoundOperands())
-                    if (!outer.isDefinedOutsideOfLoop(v))
-                        return false;
-                for (mlir::Value v : inner.getUpperBoundOperands())
-                    if (!outer.isDefinedOutsideOfLoop(v))
-                        return false;
-
-                // Verify that inner operations access memory strictly through affine loads/stores
-                // without side effects.
-                llvm::SmallVector<mlir::Value, 8> accessed;
-                llvm::SmallVector<mlir::Value, 4> stored;
-                for (mlir::Operation &op : inner.getBody()->without_terminator())
-                {
-                    if (auto load = mlir::dyn_cast<mlir::affine::AffineLoadOp>(&op))
-                    {
-                        accessed.push_back(load.getMemRef());
-                        continue;
-                    }
-                    if (auto store = mlir::dyn_cast<mlir::affine::AffineStoreOp>(&op))
-                    {
-                        accessed.push_back(store.getMemRef());
-                        stored.push_back(store.getMemRef());
-                        continue;
-                    }
-                    if (op.getNumRegions() != 0 || !mlir::isMemoryEffectFree(&op))
-                        return false;
-                }
-
-                // Verify that all accesses to stored buffers share the same underlying view root
-                // to prevent undetected aliasing across subviews.
-                for (mlir::Value s : stored)
-                    for (mlir::Value a : accessed)
-                        if (a != s && mlir::dhir::viewRoot(a) == mlir::dhir::viewRoot(s))
-                            return false;
-
-                // Verify loop-carried dependences: depth 1 (outer) must carry a reduction dependence,
-                // while depth 2 (inner) must be dependence-free.
-                if (checkLoopDependence(outer, 1) != 1)
-                    return false;
-                if (checkLoopDependence(outer, 2) != 0)
-                    return false;
-
-                // Ensure the loop interchange preserves all dependences.
-                llvm::SmallVector<mlir::affine::AffineForOp, 2> nest = {outer,
-                                                                        inner};
-                llvm::SmallVector<unsigned, 2> perm = {1, 0};
-                if (!mlir::affine::isValidLoopInterchangePermutation(nest, perm))
-                {
-                    llvm::errs() << "Reduction-over-parallel nest found but "
-                                    "interchange is dependence-illegal; leaving "
-                                    "it unchanged\n";
-                    return false;
-                }
-
-                mlir::affine::interchangeLoops(outer, inner);
-                llvm::errs() << "Interchanged reduction/parallel loop nest: "
-                                "hoisted the parallel per-output loop above the "
-                                "reduction loop for partitioning\n";
-                return true;
+                for (auto [a, b] : pairs)
+                    guards.disjointOrEmpty(spans[a], spans[b]);
+                auto slotType = MemRefType::get({1}, rewriter.getI32Type());
+                Value local = rewriter.create<memref::AllocOp>(loc, slotType);
+                Value agreed = rewriter.create<memref::AllocOp>(loc, slotType);
+                Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+                Value vote = rewriter.create<arith::ExtUIOp>(
+                    loc, rewriter.getI32Type(), guards.valid);
+                rewriter.create<memref::StoreOp>(loc, vote, local, ValueRange{zero});
+                Value world = rewriter.create<mpi::CommWorldOp>(
+                    loc, mpi::CommType::get(rewriter.getContext()));
+                rewriter.create<mpi::AllReduceOp>(
+                    loc, Type(), local, agreed,
+                    mpi::MPI_ReductionOpEnum::MPI_MIN, world);
+                Value decision = rewriter.create<memref::LoadOp>(
+                    loc, agreed, ValueRange{zero});
+                rewriter.create<memref::DeallocOp>(loc, local);
+                rewriter.create<memref::DeallocOp>(loc, agreed);
+                return rewriter.create<arith::CmpIOp>(
+                    loc, arith::CmpIPredicate::ne, decision,
+                    rewriter.create<arith::ConstantIntOp>(loc, 0, 32));
             }
 
-            // Interchanges qualifying reduction-over-parallel nests across the module
-            // before loops are classified into Replicate, Converge, or Task operations.
-            LogicalResult hoistParallelReductionNests(mlir::Operation *module)
+            // Interchanges qualifying top-level affine bands before classification.
+            LogicalResult hoistParallelReductionNests(mlir::Operation *module, int &repId)
             {
                 llvm::SmallVector<mlir::affine::AffineForOp> topLevel;
                 module->walk<mlir::WalkOrder::PreOrder>([&](func::FuncOp funcOp) {
@@ -932,12 +1004,12 @@ namespace mlir
                         if (auto forOp = mlir::dyn_cast<mlir::affine::AffineForOp>(&op))
                             topLevel.push_back(forOp);
                 });
-                llvm::SmallVector<mlir::affine::AffineForOp> remaining;
-                for (auto forOp : topLevel)
-                    if (!tryHoistParallelReductionNest(forOp))
-                        remaining.push_back(forOp);
+                llvm::SmallVector<mlir::affine::AffineForOp> remaining = topLevel;
                 if (remaining.empty())
                     return success();
+
+                auto devices = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
+                bool canEmitMpiGuard = devices && !devices.empty();
 
                 // Raise a scratch clone so global raising does not perturb SCF scatter matchers.
                 IRMapping toScratch;
@@ -965,7 +1037,7 @@ namespace mlir
                     };
                     auto candidate = cast<affine::AffineForOp>(
                         toScratch.lookup(original.getOperation()));
-                    auto plan = analyzeAffineBand(candidate);
+                    auto plan = analyzeAffineBand(candidate, canEmitMpiGuard);
                     if (!plan.proof.isProven()) {
                         trace(plan.proof.reason);
                         continue;
@@ -986,6 +1058,23 @@ namespace mlir
                     }
                     if (!supported) {
                         trace("unsupported-transfer-layout");
+                        continue;
+                    }
+
+                    SmallVector<std::pair<Value, Value>> mappedGuards;
+                    for (auto [a, b] : plan.runtimeDisjoint) {
+                        Value origA = toOriginal.lookupOrNull(a);
+                        Value origB = toOriginal.lookupOrNull(b);
+                        if (!origA || !origB ||
+                            !RuntimeMemoryGuards::supports(origA) ||
+                            !RuntimeMemoryGuards::supports(origB)) {
+                            supported = false;
+                            break;
+                        }
+                        mappedGuards.push_back({origA, origB});
+                    }
+                    if (!supported) {
+                        trace("unsupported-runtime-alias-guard");
                         continue;
                     }
 
@@ -1011,517 +1100,297 @@ namespace mlir
 
                     trace(plan.proof.reason);
                     affine::permuteLoops(plan.loops, plan.permutation);
-                    OpBuilder builder(original);
-                    // Map only captures so Region::cloneInto allocates fresh IV block args.
-                    builder.clone(*plan.loops[newRoot], mapping);
+                    if (mappedGuards.empty()) {
+                        OpBuilder builder(original);
+                        // Map only captures so Region::cloneInto allocates fresh IV block args.
+                        builder.clone(*plan.loops[newRoot], mapping);
+                    } else {
+                        if (hasScaledFlatSlabStore(plan.loops[newRoot])) {
+                            trace("scaled-flat-slab");
+                            continue;
+                        }
+                        IRRewriter rewriter(original.getContext());
+                        rewriter.setInsertionPoint(original);
+                        Value safe = emitRankAgreedAliasGuard(
+                            rewriter, original.getLoc(), mappedGuards);
+                        auto branch = rewriter.create<scf::IfOp>(
+                            original.getLoc(), safe, /*withElseRegion=*/true);
+                        branch->setAttr("dhir.rankAgreedGuard",
+                                        rewriter.getUnitAttr());
+                        rewriter.setInsertionPointToStart(branch.thenBlock());
+                        auto permuted = cast<affine::AffineForOp>(
+                            rewriter.clone(*plan.loops[newRoot], mapping));
+                        auto io = InsOutsAnalysis::getInsandOut(permuted);
+                        bool isStencil = isStencilLoop(
+                            permuted, permuted.getInductionVar(), io);
+                        auto replicate = rewriter.create<dhir::ReplicateOp>(
+                            original.getLoc(), io[0], io[1]);
+                        replicate->setAttr("replicateID",
+                                           rewriter.getI64IntegerAttr(repId++));
+                        replicate->setAttr(
+                            "pattern",
+                            rewriter.getStringAttr(
+                                isStencil ? "stencil" : "default"));
+                        Block *repBlock = rewriter.createBlock(&replicate.getBodyRegion());
+                        permuted->moveBefore(repBlock, repBlock->end());
+                        rewriter.setInsertionPointToEnd(repBlock);
+                        rewriter.create<dhir::YieldOp>(original.getLoc());
+                        rewriter.setInsertionPointToStart(branch.elseBlock());
+                        Operation *fallback = rewriter.clone(*original);
+                        fallback->setAttr("dhir.serialReplicated",
+                                          rewriter.getUnitAttr());
+                    }
                     original.erase();
                     llvm::errs() << "Interchanged affine band ("
                                  << plan.loops.size() << " loops): exposed "
                                  << plan.parallelLoops
-                                 << " outer parallel dimension(s)\n";
+                                 << " outer parallel dimension(s)"
+                                 << (mappedGuards.empty() ? "\n"
+                                     : " with rank-agreed alias guard\n");
                 }
                 return success();
             }
-            // ================= kmeans loop fission =====================
-            //
-            // kmeans' per-iteration point loop mixes two kinds of work:
-            //   (A) ASSIGNMENT   membership[i] = argmin_c dist(point i, center c)
-            //                    delta += (membership[i] changed)
-            //       each point's result depends only on that point, so which
-            //       rank computes it is irrelevant -- bit-exact at any P.
-            //   (B) ACCUMULATION new_centers[membership[i]][:] += feature[i][:]
-            //                    new_centers_len[membership[i]] += 1
-            //       a data-dependent f32 scatter-add.  Distributing it makes it
-            //       a cross-rank partialReduce, which REASSOCIATES the f32 sum;
-            //       the reassociated centroids feed the convergence argmin, so
-            //       the trajectory diverges (this is why the whole-loop
-            //       distribution was reverted).
-            //
-            // Fission the loop into (A) and (B).  (A) is wrapped in a
-            // ReplicateOp and distributed over point slices; (B) is left a bare
-            // serial scf.for that runs REPLICATED on every rank over the full
-            // point range, reading the membership that (A) produced (gathered
-            // to all ranks by (A)'s forceBroadcast).  Because every rank runs
-            // the identical full accumulation in point order, (B) reproduces
-            // the reference's f32 order bit-for-bit at any P.
-            //
-            // The whole thing is driven by IR structure, no kernel name:
-            //   * the loop carries only sum-reduction iter_args (the delta);
-            //   * it has an IV-slab store of a value V into an integer array M
-            //     (membership[i] = V);
-            //   * it has data-dependent additive-RMW scatter store(s) whose
-            //     address depends on the outer IV ONLY through V -- so (B) can
-            //     recover the address by loading M[i] instead of recomputing V.
 
-            // Does `root` transitively read `target`?  Used to reject an ordered
-            // recurrence (`a += a*k`) masquerading as a sum.
-            
-            bool valueReadsValue(mlir::Value root, mlir::Value target,
-                                 llvm::SmallPtrSetImpl<mlir::Operation *> &seen)
-            {
-                if (root == target)
-                    return true;
-                mlir::Operation *def = root.getDefiningOp();
-                if (!def || !seen.insert(def).second)
-                    return false;
-                if (def->getNumRegions() != 0)
-                    return true; // a captured read we do not trace; assume yes
-                for (mlir::Value o : def->getOperands())
-                    if (valueReadsValue(o, target, seen))
-                        return true;
-                return false;
-            }
-            // Is `v` `carried` plus a contribution independent of `carried`?
-            // Accepts `carried`, a bare add, and a single-result scf.if each of
-            // whose arms is `carried` or such an add (conditional increment).
-            bool isSumReductionOfCarried(mlir::Value v, mlir::Value carried)
-            {
-                if (v == carried)
-                    return true;
-                mlir::Operation *def = v.getDefiningOp();
-                if (!def)
-                    return false;
-                if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(def))
-                {
-                    if (ifOp->getNumResults() != 1 ||
-                        ifOp.getThenRegion().empty() ||
-                        ifOp.getElseRegion().empty())
+            bool trySCCSplitLoop(mlir::scf::ForOp loop, int &repId,
+                                 bool canEmitMpiGuard) {
+                for (Operation *p = loop; p; p = p->getParentOp())
+                    if (p->hasAttr("dhir.serialReplicated") ||
+                        isa<mlir::dhir::ReplicateOp, mlir::dhir::ConvergeOp>(p))
                         return false;
-                    for (mlir::Region *r :
-                         {&ifOp.getThenRegion(), &ifOp.getElseRegion()})
-                    {
-                        auto y = mlir::dyn_cast<mlir::scf::YieldOp>(
-                            r->front().getTerminator());
-                        if (!y || y.getNumOperands() != 1 ||
-                            !isSumReductionOfCarried(y.getOperand(0), carried))
+
+                auto plan = mlir::dhir::analyzeSCCDistribution(loop, canEmitMpiGuard);
+                if (!plan.proof.isProven()) return false;
+
+                for (auto [a, b] : plan.runtimeDisjoint)
+                    if (!RuntimeMemoryGuards::supports(a) ||
+                        !RuntimeMemoryGuards::supports(b))
+                        return false;
+
+                // Ensure every output memref fits downstream replicate partition views.
+                {
+                    llvm::SmallPtrSet<Value, 8> indepWrites;
+                    for (Operation *op : plan.independentOps) {
+                        op->walk([&](Operation *nested) {
+                            if (auto st = dyn_cast<memref::StoreOp>(nested))
+                                indepWrites.insert(st.getMemRef());
+                            else if (auto cp = dyn_cast<memref::CopyOp>(nested))
+                                indepWrites.insert(cp.getTarget());
+                        });
+                    }
+                    for (Value w : indepWrites) {
+                        auto mt = dyn_cast<MemRefType>(w.getType());
+                        if (!mt || !mt.getLayout().isIdentity() ||
+                            mt.getRank() < 1 || mt.getRank() > 3)
                             return false;
                     }
-                    return true;
-                }
-                if (mlir::isa<mlir::arith::AddFOp, mlir::arith::AddIOp>(def) &&
-                    def->getNumOperands() == 2)
-                {
-                    for (unsigned s = 0; s < 2; ++s)
-                    {
-                        if (def->getOperand(s) != carried)
-                            continue;
-                        llvm::SmallPtrSet<mlir::Operation *, 16> seen;
-                        if (valueReadsValue(def->getOperand(1 - s), carried, seen))
-                            continue; // ordered recurrence, not a sum
-                        return true;
-                    }
-                }
-                return false;
-            }
-
-            // For a sum-reduction carry, is the contribution added to `carried`
-            // available OUTSIDE the reduction op (so a `select` built before the
-            // loop yield can reference it)?  Rejects a contribution defined
-            // inside a conditional arm.  Validation only, no mutation.
-            bool carryContributionIsHoistable(mlir::Value yielded,
-                                               mlir::Value carried)
-            {
-                if (yielded == carried)
-                    return true;
-                mlir::Operation *def = yielded.getDefiningOp();
-                if (!def)
-                    return false;
-                auto addContribHoistable = [&](mlir::Value av,
-                                               mlir::Operation *scope) -> bool {
-                    if (av == carried)
-                        return true; // pass-through, contributes 0
-                    auto ad = av.getDefiningOp();
-                    if (!ad ||
-                        !mlir::isa<mlir::arith::AddFOp, mlir::arith::AddIOp>(ad) ||
-                        ad->getNumOperands() != 2)
+                    if (!indepWrites.empty() &&
+                        getConstantIntValue(loop.getLowerBound()) !=
+                            std::optional<int64_t>(0))
                         return false;
-                    for (unsigned s = 0; s < 2; ++s)
-                        if (ad->getOperand(s) == carried)
-                        {
-                            mlir::Value c = ad->getOperand(1 - s);
-                            mlir::Operation *cd = c.getDefiningOp();
-                            return !cd || !scope || !scope->isAncestor(cd);
+                    if (!indepWrites.empty()) {
+                        mlir::dhir::ArrayPartitioningAnalysis partAnalysis(
+                            loop, loop.getInductionVar());
+                        llvm::DenseMap<Value, int64_t> writeAxes;
+                        for (Operation *op : plan.independentOps) {
+                            bool ok = true;
+                            op->walk([&](Operation *nested) {
+                                if (isa<memref::CopyOp>(nested)) {
+                                    ok = false;
+                                    return;
+                                }
+                                if (auto st = dyn_cast<memref::StoreOp>(nested)) {
+                                    Value w = st.getMemRef();
+                                    auto acc =
+                                        partAnalysis.getUnitStrideDimensionAndOffset(
+                                            st.getOperation(),
+                                            loop.getInductionVar());
+                                    if (!acc || acc->second != 0) {
+                                        ok = false;
+                                        return;
+                                    }
+                                    auto it = writeAxes.find(w);
+                                    if (it == writeAxes.end())
+                                        writeAxes[w] = acc->first;
+                                    else if (it->second != acc->first)
+                                        ok = false;
+                                }
+                            });
+                            if (!ok) return false;
                         }
-                    return false;
-                };
-                if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(def))
-                {
-                    for (mlir::Region *r :
-                         {&ifOp.getThenRegion(), &ifOp.getElseRegion()})
-                    {
-                        auto y = mlir::dyn_cast<mlir::scf::YieldOp>(
-                            r->front().getTerminator());
-                        if (!y || !addContribHoistable(y.getOperand(0), ifOp))
-                            return false;
+                        for (Operation *op : plan.independentOps) {
+                            bool ok = true;
+                            op->walk([&](memref::LoadOp ld) {
+                                auto it = writeAxes.find(ld.getMemRef());
+                                if (it == writeAxes.end()) return;
+                                auto acc =
+                                    partAnalysis.getUnitStrideDimensionAndOffset(
+                                        ld.getOperation(),
+                                        loop.getInductionVar());
+                                if (!acc || acc->first != it->second ||
+                                    acc->second != 0)
+                                    ok = false;
+                            });
+                            if (!ok) return false;
+                        }
                     }
-                    return true;
                 }
-                return addContribHoistable(yielded, nullptr);
-            }
 
-            // Build the SSA value V such that `yielded == carried + V`, inserting
-            // any needed ops at `b`'s insertion point.  Mirror of the check above;
-            // only called after it succeeded.
-            mlir::Value buildCarryContribution(mlir::OpBuilder &b,
-                                               mlir::Location loc,
-                                               mlir::Value yielded,
-                                               mlir::Value carried)
-            {
-                mlir::Type ty = carried.getType();
-                auto zero = [&]() -> mlir::Value {
-                    if (mlir::isa<mlir::FloatType>(ty))
-                        return b.create<mlir::arith::ConstantOp>(
-                            loc, b.getFloatAttr(ty, 0.0));
-                    return b.create<mlir::arith::ConstantOp>(
-                        loc, b.getIntegerAttr(ty, 0));
+                auto storageTypeOf = [&](Type t) -> Type {
+                    if (t.isF32() || t.isF64() || t.isInteger(8) ||
+                        t.isInteger(16) || t.isInteger(32) || t.isInteger(64))
+                        return t;
+                    if (t.isInteger(1)) return IntegerType::get(t.getContext(), 8);
+                    if (t.isIndex()) return IntegerType::get(t.getContext(), 64);
+                    return {};
                 };
-                auto addContrib = [&](mlir::Value av) -> mlir::Value {
-                    if (av == carried)
-                        return zero();
-                    auto ad = av.getDefiningOp();
-                    for (unsigned s = 0; s < 2; ++s)
-                        if (ad->getOperand(s) == carried)
-                            return ad->getOperand(1 - s);
-                    return zero();
+                SmallVector<Type> storageTypes;
+                for (Value v : plan.materializedValues) {
+                    Type st = storageTypeOf(v.getType());
+                    if (!st) return false;
+                    storageTypes.push_back(st);
+                }
+
+                IRRewriter rewriter(loop.getContext());
+                Location loc = loop.getLoc();
+                rewriter.setInsertionPoint(loop);
+
+                auto emitSplit = [&]() -> scf::ForOp {
+                    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+                    Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+                    Value diff = rewriter.create<arith::SubIOp>(
+                        loc, loop.getUpperBound(), loop.getLowerBound());
+                    Value count = rewriter.create<arith::MaxSIOp>(loc, diff, zero);
+
+                    SmallVector<Value> buffers;
+                    for (Type st : storageTypes) {
+                        auto memType = MemRefType::get({ShapedType::kDynamic}, st);
+                        buffers.push_back(
+                            rewriter.create<memref::AllocOp>(loc, memType, ValueRange{count}));
+                    }
+
+                    auto mapLoop = rewriter.create<scf::ForOp>(loc, zero, count, one);
+                    rewriter.setInsertionPointToStart(mapLoop.getBody());
+                    IRMapping mapMapping;
+                    Value origIV = rewriter.create<arith::AddIOp>(
+                        loc, mapLoop.getInductionVar(), loop.getLowerBound());
+                    mapMapping.map(loop.getInductionVar(), origIV);
+                    for (Operation *op : plan.independentOps)
+                        rewriter.clone(*op, mapMapping);
+                    for (auto [buf, val] : llvm::zip(buffers, plan.materializedValues)) {
+                        Value v = mapMapping.lookupOrDefault(val);
+                        Type st = cast<MemRefType>(buf.getType()).getElementType();
+                        if (v.getType().isInteger(1))
+                            v = rewriter.create<arith::ExtUIOp>(loc, st, v);
+                        else if (v.getType().isIndex())
+                            v = rewriter.create<arith::IndexCastOp>(loc, st, v);
+                        rewriter.create<memref::StoreOp>(
+                            loc, v, buf, ValueRange{mapLoop.getInductionVar()});
+                    }
+
+                    auto io = InsOutsAnalysis::getInsandOut(mapLoop);
+                    rewriter.setInsertionPoint(mapLoop);
+                    auto replicate = rewriter.create<mlir::dhir::ReplicateOp>(
+                        loc, io[0], io[1]);
+                    replicate->setAttr("replicateID",
+                                       rewriter.getI64IntegerAttr(repId++));
+                    replicate->setAttr("pattern", rewriter.getStringAttr("default"));
+                    replicate->setAttr("forceBroadcast", rewriter.getUnitAttr());
+                    Block *repBlock = rewriter.createBlock(&replicate.getBodyRegion());
+                    mapLoop->moveBefore(repBlock, repBlock->end());
+                    rewriter.setInsertionPointToEnd(repBlock);
+                    rewriter.create<mlir::dhir::YieldOp>(loc);
+
+                    rewriter.setInsertionPointAfter(replicate);
+                    auto foldLoop = rewriter.create<scf::ForOp>(
+                        loc, loop.getLowerBound(), loop.getUpperBound(),
+                        loop.getStep(), loop.getInitArgs());
+                    foldLoop->setAttr("dhir.serialReplicated", rewriter.getUnitAttr());
+                    if (!foldLoop.getBody()->empty() &&
+                        foldLoop.getBody()->back().hasTrait<OpTrait::IsTerminator>())
+                        foldLoop.getBody()->back().erase();
+                    rewriter.setInsertionPointToStart(foldLoop.getBody());
+                    IRMapping foldMapping;
+                    foldMapping.map(loop.getInductionVar(), foldLoop.getInductionVar());
+                    for (auto [oldArg, newArg] : llvm::zip(
+                             loop.getRegionIterArgs(), foldLoop.getRegionIterArgs()))
+                        foldMapping.map(oldArg, newArg);
+                    Value idx = rewriter.create<arith::SubIOp>(
+                        loc, foldLoop.getInductionVar(), loop.getLowerBound());
+                    for (auto [val, buf] : llvm::zip(plan.materializedValues, buffers)) {
+                        Value loaded = rewriter.create<memref::LoadOp>(
+                            loc, buf, ValueRange{idx}).getResult();
+                        if (val.getType().isInteger(1))
+                            loaded = rewriter.create<arith::TruncIOp>(
+                                loc, val.getType(), loaded);
+                        else if (val.getType().isIndex())
+                            loaded = rewriter.create<arith::IndexCastOp>(
+                                loc, val.getType(), loaded);
+                        foldMapping.map(val, loaded);
+                    }
+                    for (Operation *op : plan.cyclicOps)
+                        rewriter.clone(*op, foldMapping);
+                    rewriter.clone(*loop.getBody()->getTerminator(), foldMapping);
+
+                    rewriter.setInsertionPointAfter(foldLoop);
+                    for (Value buf : buffers)
+                        rewriter.create<memref::DeallocOp>(loc, buf);
+                    return foldLoop;
                 };
-                if (yielded == carried)
-                    return zero();
-                if (auto ifOp =
-                        mlir::dyn_cast<mlir::scf::IfOp>(yielded.getDefiningOp()))
-                {
-                    auto yt = mlir::cast<mlir::scf::YieldOp>(
-                        ifOp.getThenRegion().front().getTerminator());
-                    auto ye = mlir::cast<mlir::scf::YieldOp>(
-                        ifOp.getElseRegion().front().getTerminator());
-                    mlir::Value tv = addContrib(yt.getOperand(0));
-                    mlir::Value ev = addContrib(ye.getOperand(0));
-                    return b.create<mlir::arith::SelectOp>(loc, ifOp.getCondition(),
-                                                           tv, ev);
-                }
-                return addContrib(yielded);
-            }
 
-            // Rewrite every iter_arg of `loop` (all already verified to be
-            // hoistable sum reductions) into a 1-element memref so the loop has
-            // no SSA carry and the accumulator store becomes an IV-invariant
-            // additive read-modify-write -- which the existing partitioner treats
-            // as a partialReduce.  For an exact integer count (the delta) the
-            // cross-rank sum is exact, so this is safe to distribute.
-            void demoteReductionCarriers(mlir::scf::ForOp loop)
-            {
-                auto yieldOp =
-                    mlir::cast<mlir::scf::YieldOp>(loop.getBody()->getTerminator());
-                mlir::Location loc = loop.getLoc();
-                auto funcOp = loop->getParentOfType<mlir::func::FuncOp>();
-                mlir::OpBuilder entry(&funcOp.getBody().front(),
-                                      funcOp.getBody().front().begin());
-                mlir::Value zeroIdx =
-                    entry.create<mlir::arith::ConstantIndexOp>(loc, 0);
-
-                unsigned n = loop.getNumRegionIterArgs();
-                llvm::SmallVector<mlir::Value> accs;
-                for (unsigned i = 0; i < n; ++i)
-                {
-                    auto ty = mlir::MemRefType::get(
-                        {1}, loop.getRegionIterArg(i).getType());
-                    accs.push_back(
-                        entry.create<mlir::memref::AllocOp>(loc, ty));
-                }
-                // Re-seed before the loop (inside any enclosing while iteration).
-                mlir::OpBuilder before(loop);
-                for (unsigned i = 0; i < n; ++i)
-                    before.create<mlir::memref::StoreOp>(
-                        loc, loop.getInitArgs()[i], accs[i],
-                        mlir::ValueRange{zeroIdx});
-
-                // Normalise each carry to a direct additive RMW on its buffer.
-                mlir::OpBuilder atYield(yieldOp);
-                llvm::SmallVector<mlir::Value> newTotals;
-                for (unsigned i = 0; i < n; ++i)
-                {
-                    mlir::Value contrib = buildCarryContribution(
-                        atYield, loc, yieldOp.getOperand(i),
-                        loop.getRegionIterArg(i));
-                    mlir::Value cur = atYield.create<mlir::memref::LoadOp>(
-                        loc, accs[i], mlir::ValueRange{zeroIdx});
-                    mlir::Value tot =
-                        mlir::isa<mlir::FloatType>(cur.getType())
-                            ? atYield
-                                  .create<mlir::arith::AddFOp>(loc, cur, contrib)
-                                  .getResult()
-                            : atYield
-                                  .create<mlir::arith::AddIOp>(loc, cur, contrib)
-                                  .getResult();
-                    newTotals.push_back(tot);
-                }
-                // Load the running total at the top for in-body readers.
-                mlir::OpBuilder body(loop.getBody(), loop.getBody()->begin());
-                for (unsigned i = 0; i < n; ++i)
-                {
-                    mlir::Value ld = body.create<mlir::memref::LoadOp>(
-                        loc, accs[i], mlir::ValueRange{zeroIdx});
-                    loop.getRegionIterArg(i).replaceAllUsesWith(ld);
-                }
-                for (unsigned i = 0; i < n; ++i)
-                    atYield.create<mlir::memref::StoreOp>(
-                        loc, newTotals[i], accs[i], mlir::ValueRange{zeroIdx});
-
-                // Rebuild the loop with no iter_args and move the body across.
-                mlir::OpBuilder at(loop);
-                auto newLoop = at.create<mlir::scf::ForOp>(
-                    loc, loop.getLowerBound(), loop.getUpperBound(),
-                    loop.getStep());
-                newLoop.getBody()->getTerminator()->erase();
-                newLoop.getBody()->getOperations().splice(
-                    newLoop.getBody()->end(), loop.getBody()->getOperations());
-                loop.getInductionVar().replaceAllUsesWith(
-                    newLoop.getInductionVar());
-                auto movedYield = mlir::cast<mlir::scf::YieldOp>(
-                    newLoop.getBody()->getTerminator());
-                mlir::OpBuilder(movedYield).create<mlir::scf::YieldOp>(loc);
-                movedYield->erase();
-
-                at.setInsertionPointAfter(newLoop);
-                for (unsigned i = 0; i < n; ++i)
-                {
-                    mlir::Value ld = at.create<mlir::memref::LoadOp>(
-                        loc, accs[i], mlir::ValueRange{zeroIdx});
-                    loop.getResult(i).replaceAllUsesWith(ld);
+                if (plan.runtimeDisjoint.empty()) {
+                    scf::ForOp foldLoop = emitSplit();
+                    loop.replaceAllUsesWith(foldLoop.getResults());
+                } else {
+                    Value safe = emitRankAgreedAliasGuard(
+                        rewriter, loc, plan.runtimeDisjoint);
+                    auto branch = rewriter.create<scf::IfOp>(
+                        loc, loop.getResultTypes(), safe, /*withElseRegion=*/true);
+                    branch->setAttr("dhir.rankAgreedGuard",
+                                    rewriter.getUnitAttr());
+                    if (!branch.thenBlock()->empty() &&
+                        branch.thenBlock()->back().hasTrait<OpTrait::IsTerminator>())
+                        branch.thenBlock()->back().erase();
+                    if (!branch.elseBlock()->empty() &&
+                        branch.elseBlock()->back().hasTrait<OpTrait::IsTerminator>())
+                        branch.elseBlock()->back().erase();
+                    rewriter.setInsertionPointToStart(branch.thenBlock());
+                    scf::ForOp foldLoop = emitSplit();
+                    rewriter.setInsertionPointToEnd(branch.thenBlock());
+                    rewriter.create<scf::YieldOp>(loc, foldLoop.getResults());
+                    rewriter.setInsertionPointToStart(branch.elseBlock());
+                    auto fallback = cast<scf::ForOp>(rewriter.clone(*loop));
+                    fallback->setAttr("dhir.serialReplicated", rewriter.getUnitAttr());
+                    rewriter.create<scf::YieldOp>(loc, fallback.getResults());
+                    loop.replaceAllUsesWith(branch.getResults());
                 }
                 loop.erase();
-                funcOp.walk([&](mlir::func::ReturnOp ret) {
-                    mlir::OpBuilder atRet(ret);
-                    for (mlir::Value acc : accs)
-                        atRet.create<mlir::memref::DeallocOp>(loc, acc);
-                });
-            }
-
-            // Is `target` used (transitively) to compute `v`?
-            bool valueDependsOn(mlir::Value v, mlir::Value target,
-                                llvm::SmallPtrSetImpl<mlir::Operation *> &seen)
-            {
-                if (v == target)
-                    return true;
-                mlir::Operation *def = v.getDefiningOp();
-                if (!def || !seen.insert(def).second)
-                    return false;
-                for (mlir::Value o : def->getOperands())
-                    if (valueDependsOn(o, target, seen))
-                        return true;
-                return false;
-            }
-            
-            // Does `v` reach `iv` WITHOUT passing through `stop`?  `stop` is
-            // treated as a leaf (cut point).  Used to prove a scatter address
-            // depends on the outer IV only through the assigned value V.
-            bool reachesIVExcept(mlir::Value v, mlir::Value iv, mlir::Value stop,
-                                 llvm::SmallPtrSetImpl<mlir::Operation *> &seen)
-            {
-                if (v == stop)
-                    return false;
-                if (v == iv)
-                    return true;
-                mlir::Operation *def = v.getDefiningOp();
-                if (!def || !seen.insert(def).second)
-                    return false;
-                for (mlir::Value o : def->getOperands())
-                    if (reachesIVExcept(o, iv, stop, seen))
-                        return true;
-                return false;
-            }
-
-            // Try to fission `loop` into a distributable assignment nest and a
-            // serial-replicated scatter-accumulation nest.  Returns true iff it
-            // transformed the IR.  Performs NO mutation unless every guard holds.
-            bool tryFissionScatterAccumulation(mlir::scf::ForOp loop)
-            {
-                if (!isUnitStep(loop) || loop.getNumRegionIterArgs() == 0)
-                    return false;
-                if (loop.getInductionVar().use_empty())
-                    return false;
-                for (mlir::Operation *p = loop->getParentOp(); p;
-                     p = p->getParentOp())
-                    if (auto c = mlir::dyn_cast<mlir::scf::ForOp>(p);
-                        c && !c.getInitArgs().empty())
-                        return false;
-
-                mlir::Value iv = loop.getInductionVar();
-                auto yieldOp = mlir::cast<mlir::scf::YieldOp>(
-                    loop.getBody()->getTerminator());
-
-                // (1) every carry is a hoistable sum reduction (the delta), and
-                //     it escapes only into its own reduction chain + the yield.
-                for (unsigned i = 0; i < loop.getNumRegionIterArgs(); ++i)
-                {
-                    mlir::Value carried = loop.getRegionIterArg(i);
-                    if (!isSumReductionOfCarried(yieldOp.getOperand(i), carried) ||
-                        !carryContributionIsHoistable(yieldOp.getOperand(i),
-                                                      carried))
-                        return false;
-                    for (mlir::Operation *u : carried.getUsers())
-                        if (mlir::isa<mlir::memref::StoreOp>(u))
-                            return false; // prefix-sum shape: not partitionable
-                }
-
-                // (2) classify every store as an IV-slab overwrite or a
-                //     data-dependent additive-RMW scatter.  Anything else -> bail.
-                mlir::dhir::ArrayPartitioningAnalysis analysis(loop, iv);
-                llvm::SmallVector<mlir::memref::StoreOp> slabStores, scatterStores;
-                bool bad = false;
-                loop.walk([&](mlir::memref::StoreOp s) {
-                    auto acc = analysis.getUnitStrideDimensionAndOffset(s, iv);
-                    if (acc)
-                    {
-                        if (acc->second != 0)
-                            bad = true;
-                        else
-                            slabStores.push_back(s);
-                    }
-                    else if (isAdditiveReadModifyWrite(s))
-                        scatterStores.push_back(s);
-                    else
-                        bad = true;
-                });
-                if (bad || slabStores.empty() || scatterStores.empty())
-                    return false;
-
-                // (3) find the assignment store V -> M[iv] (M integer) such that
-                //     every scatter address depends on V and reaches the outer IV
-                //     only through V.
-                mlir::memref::StoreOp membershipStore;
-                mlir::Value Varg;
-                for (mlir::memref::StoreOp s : slabStores)
-                {
-                    auto memTy = mlir::cast<mlir::MemRefType>(s.getMemRef().getType());
-                    if (!memTy.getElementType().isIntOrIndex())
-                        continue;
-                    mlir::Value cand = s.getValue();
-                    bool ok = true;
-                    for (mlir::memref::StoreOp sc : scatterStores)
-                    {
-                        bool usesV = false, escapes = false;
-                        for (mlir::Value idx : sc.getIndices())
-                        {
-                            llvm::SmallPtrSet<mlir::Operation *, 32> s1, s2;
-                            if (valueDependsOn(idx, cand, s1))
-                                usesV = true;
-                            if (reachesIVExcept(idx, iv, cand, s2))
-                                escapes = true;
-                        }
-                        if (!usesV || escapes)
-                        {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (ok)
-                    {
-                        membershipStore = s;
-                        Varg = cand;
-                        break;
-                    }
-                }
-                if (!membershipStore)
-                    return false;
-
-                // __FISSION_TRANSFORM__
-                mlir::Block *bodyBlk = loop.getBody();
-                auto liftTop = [&](mlir::Operation *op) -> mlir::Operation * {
-                    while (op->getBlock() != bodyBlk)
-                        op = op->getParentOp();
-                    return op;
-                };
-
-                // Move-set: top-level body ops that feed ONLY the scatter path.
-                // Seed with the top-level op containing each scatter store; grow
-                // to any op all of whose result users are in/under the move-set.
-                // The assignment value V's defining op (the argmin nest) is never
-                // moved -- the scatter nest recovers V by loading M[i] instead.
-                llvm::SmallPtrSet<mlir::Operation *, 16> moveSet;
-                for (mlir::memref::StoreOp sc : scatterStores)
-                    moveSet.insert(liftTop(sc));
-                mlir::Operation *vargDef = Varg.getDefiningOp();
-                bool grew = true;
-                while (grew)
-                {
-                    grew = false;
-                    for (mlir::Operation &o : bodyBlk->without_terminator())
-                    {
-                        if (moveSet.count(&o) || &o == vargDef ||
-                            o.getNumResults() == 0 ||
-                            mlir::isa<mlir::memref::StoreOp>(o))
-                            continue;
-                        bool anyUse = false, allInMove = true;
-                        for (mlir::Value r : o.getResults())
-                            for (mlir::Operation *u : r.getUsers())
-                            {
-                                anyUse = true;
-                                if (!moveSet.count(liftTop(u)))
-                                    allInMove = false;
-                            }
-                        if (anyUse && allInMove)
-                        {
-                            moveSet.insert(&o);
-                            grew = true;
-                        }
-                    }
-                }
-
-                // Build Nest B after the loop: a bare serial scf.for over the
-                // full range that loads membership and replays the scatter path.
-                mlir::OpBuilder b(loop);
-                b.setInsertionPointAfter(loop);
-                auto nestB = b.create<mlir::scf::ForOp>(
-                    loop.getLoc(), loop.getLowerBound(), loop.getUpperBound(),
-                    loop.getStep());
-                b.setInsertionPointToStart(nestB.getBody());
-                mlir::Value memLoad = b.create<mlir::memref::LoadOp>(
-                    loop.getLoc(), membershipStore.getMemRef(),
-                    mlir::ValueRange{nestB.getInductionVar()});
-                mlir::IRMapping map;
-                map.map(iv, nestB.getInductionVar());
-                map.map(Varg, memLoad);
-                for (mlir::Operation &o : bodyBlk->without_terminator())
-                    if (moveSet.count(&o))
-                        b.clone(o, map);
-                nestB->setAttr("dhir.serialReplicated", b.getUnitAttr());
-
-                // Prune the moved ops out of Nest A (reverse program order).
-                llvm::SmallVector<mlir::Operation *> toErase;
-                for (mlir::Operation &o : bodyBlk->without_terminator())
-                    if (moveSet.count(&o))
-                        toErase.push_back(&o);
-                for (auto it = toErase.rbegin(); it != toErase.rend(); ++it)
-                    (*it)->erase();
-
-                // Nest A now carries only the assignment + delta; demote the
-                // delta carry so the loop partitions and distributes.
-                llvm::errs() << "Fissioned scatter-accumulation loop: assignment "
-                                "nest distributes, accumulation nest kept "
-                                "serial-replicated\n";
-                demoteReductionCarriers(loop);
+                llvm::errs() << "[scc-distribute] separated acyclic work from cyclic loop"
+                             << (plan.runtimeDisjoint.empty() ? "\n"
+                                 : " with rank-agreed alias guard\n");
                 return true;
             }
 
-            void fissionScatterAccumulationLoops(mlir::Operation *module)
-            {
-                for (unsigned round = 0; round < 8; ++round)
-                {
+            void sccDistributeLoops(mlir::Operation *module, int &repId,
+                                    ArrayRef<mlir::Operation *> skipAncestors) {
+                auto devices = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
+                bool canEmitMpiGuard = devices && !devices.empty();
+                for (unsigned round = 0; round < 8; ++round) {
                     llvm::SmallVector<mlir::scf::ForOp> loops;
-                    module->walk<mlir::WalkOrder::PreOrder>(
-                        [&](mlir::scf::ForOp l) {
-                            if (!l.getInitArgs().empty())
-                                loops.push_back(l);
-                        });
+                    module->walk<mlir::WalkOrder::PreOrder>([&](mlir::scf::ForOp l) {
+                        for (Operation *parent = l->getParentOp(); parent;
+                             parent = parent->getParentOp())
+                            if (llvm::is_contained(skipAncestors, parent))
+                                return;
+                        loops.push_back(l);
+                    });
                     bool changed = false;
-                    for (mlir::scf::ForOp l : loops)
-                        if (tryFissionScatterAccumulation(l))
-                        {
+                    for (mlir::scf::ForOp l : loops) {
+                        if (trySCCSplitLoop(l, repId, canEmitMpiGuard)) {
                             changed = true;
-                            break; // handles are stale; re-collect
+                            break;
                         }
-                    if (!changed)
-                        return;
+                    }
+                    if (!changed) return;
                 }
             }
 
@@ -1534,17 +1403,12 @@ namespace mlir
                 // Expose outer parallelism (loop interchange) before the nests
                 // are classified into Replicate/Converge/Task.
                 // Distribute multi-output loop nests before interchange and partitioning.
+                int repId = 1;
                 distributeOutputOwnedNests(module);
-                if (failed(hoistParallelReductionNests(module))) {
+                if (failed(hoistParallelReductionNests(module, repId))) {
                     signalPassFailure();
                     return;
                 }
-
-                // Split a loop that mixes distributable assignment with a
-                // reassociation-sensitive scatter-accumulation (kmeans): the
-                // assignment nest is distributed, the accumulation nest is kept
-                // serial-replicated so its f32 sum keeps the reference order.
-                fissionScatterAccumulationLoops(module);
 
                 llvm::SmallVector<mlir::Operation *, 4> toReplicateVector;
                 llvm::SmallVector<mlir::Operation *, 4> toConvergeVector;
@@ -1608,14 +1472,24 @@ namespace mlir
                                         }
                                     });
 
-                                    // Check if any inner loop is parallelizable
+                                    auto devices = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
+                                    bool canGuard = devices && !devices.empty();
                                     bool hasParallelizableInner = false;
                                     for (auto innerLoop : innerLoops)
                                     {
-                                        if (isLoopIndependent(innerLoop))
+                                        SmallVector<std::pair<Value, Value>> pairs;
+                                        if (isLoopIndependent(innerLoop, canGuard ? &pairs : nullptr))
                                         {
-                                            hasParallelizableInner = true;
-                                            break;
+                                            bool ok = true;
+                                            for (auto [a, b] : pairs)
+                                                ok &= mlir::dhir::supportsRuntimeDisjointMemRef(a, forOp) &&
+                                                      mlir::dhir::supportsRuntimeDisjointMemRef(b, forOp) &&
+                                                      RuntimeMemoryGuards::supports(a) &&
+                                                      RuntimeMemoryGuards::supports(b);
+                                            if (ok) {
+                                                hasParallelizableInner = true;
+                                                break;
+                                            }
                                         }
                                     }
                                     
@@ -1687,7 +1561,6 @@ namespace mlir
                 }
                 
                 // Create ReplicateOp for fully parallelizable loops
-                int repId = 1;
                 for (auto op : toReplicateVector)
                 {
                     affine::AffineForOp forOp = mlir::dyn_cast<affine::AffineForOp>(op);
@@ -1732,13 +1605,17 @@ namespace mlir
                 // carried values define iteration state (including ping-pong
                 // buffers), and DHIR has no contract for cloning or swapping
                 // that state across shards.
-                llvm::SmallVector<mlir::scf::ForOp> scfCandidates;
+                auto devicesAttr = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
+                bool canGuardScf = devicesAttr && !devicesAttr.empty();
+                struct ScfCandidate {
+                    mlir::scf::ForOp loop;
+                    SmallVector<std::pair<Value, Value>> guards;
+                };
+                llvm::SmallVector<ScfCandidate> scfCandidates;
                 module->walk<mlir::WalkOrder::PreOrder>([&](mlir::scf::ForOp loop) {
-                    // A fissioned scatter-accumulation nest (and anything nested
-                    // in it) must stay serial-replicated -- never partition it,
-                    // or its f32 scatter-add would reassociate across ranks.
                     for (Operation *p = loop; p; p = p->getParentOp())
-                        if (p->hasAttr("dhir.serialReplicated"))
+                        if (p->hasAttr("dhir.serialReplicated") ||
+                            isa<mlir::dhir::ReplicateOp>(p))
                             return;
                     for (Operation *parent = loop->getParentOp(); parent;
                          parent = parent->getParentOp())
@@ -1756,26 +1633,136 @@ namespace mlir
                             return;
                     }
 
-                    for (mlir::scf::ForOp selected : scfCandidates)
-                        if (selected->isProperAncestor(loop))
+                    for (const auto &selected : scfCandidates)
+                        if (selected.loop->isProperAncestor(loop))
                             return;
 
-                    if (isScfLoopIndependent(loop))
-                        scfCandidates.push_back(loop);
+                    SmallVector<std::pair<Value, Value>> guards;
+                    if (isScfLoopIndependent(loop, &guards, canGuardScf))
+                        scfCandidates.push_back({loop, std::move(guards)});
                 });
 
-                for (mlir::scf::ForOp loop : scfCandidates)
-                    wrapScfLoop(loop, builder, repId);
+                // Hoist rank-agreed alias guards above enclosing serial loops when safe.
+                llvm::MapVector<Operation *, SmallVector<std::pair<Value, Value>>> hoistedGuards;
+                llvm::DenseMap<Operation *, Operation *> savedFallbacks;
+                for (auto &cand : scfCandidates) {
+                    if (cand.guards.empty())
+                        continue;
+                    Operation *hoistRoot = nullptr;
+                    for (Operation *parent = cand.loop->getParentOp(); parent;
+                         parent = parent->getParentOp()) {
+                        if (!isa<scf::ForOp, scf::WhileOp>(parent)) continue;
+                        if (parent->hasAttr("dhir.serialReplicated") ||
+                            isa<mlir::dhir::ReplicateOp>(parent))
+                            break;
+                        bool hasPriorTransform = false;
+                        parent->walk([&](Operation *nested) {
+                            if (isa<mlir::dhir::ReplicateOp,
+                                    mlir::dhir::ConvergeOp>(nested) ||
+                                nested->hasAttr("dhir.rankAgreedGuard")) {
+                                hasPriorTransform = true;
+                                return WalkResult::interrupt();
+                            }
+                            return WalkResult::advance();
+                        });
+                        if (hasPriorTransform) break;
+                        bool allOutside = llvm::all_of(cand.guards, [&](auto pair) {
+                            return mlir::dhir::supportsRuntimeDisjointMemRef(pair.first, parent) &&
+                                   mlir::dhir::supportsRuntimeDisjointMemRef(pair.second, parent) &&
+                                   RuntimeMemoryGuards::supports(pair.first) &&
+                                   RuntimeMemoryGuards::supports(pair.second);
+                        });
+                        if (!allOutside) break;
+                        hoistRoot = parent;
+                    }
+                    Operation *guardTarget = hoistRoot ? hoistRoot : cand.loop.getOperation();
+                    auto &list = hoistedGuards[guardTarget];
+                    for (auto pair : cand.guards) {
+                        auto rev = std::make_pair(pair.second, pair.first);
+                        if (!llvm::is_contained(list, pair) &&
+                            !llvm::is_contained(list, rev))
+                            list.push_back(pair);
+                    }
+                }
+                // Snapshot unmodified fallbacks before wrapping any SCF loop.
+                for (auto &kv : hoistedGuards)
+                    savedFallbacks[kv.first] = kv.first->clone();
+                for (auto &cand : scfCandidates)
+                    wrapScfLoop(cand.loop, builder, repId);
+                for (auto &kv : hoistedGuards) {
+                    Operation *root = kv.first;
+                    Operation *fallback = savedFallbacks[root];
+                    Operation *thenOp = root;
+                    if (auto rep = dyn_cast<mlir::dhir::ReplicateOp>(root->getParentOp());
+                        rep && rep.getBodyRegion().front().getOperations().size() == 2 &&
+                        &rep.getBodyRegion().front().front() == root)
+                        thenOp = rep;
+                    IRRewriter guardRewriter(thenOp->getContext());
+                    guardRewriter.setInsertionPoint(thenOp);
+                    Value safe = emitRankAgreedAliasGuard(
+                        guardRewriter, thenOp->getLoc(), kv.second);
+                    auto branch = guardRewriter.create<scf::IfOp>(
+                        thenOp->getLoc(), thenOp->getResultTypes(), safe,
+                        /*withElseRegion=*/true);
+                    branch->setAttr("dhir.rankAgreedGuard",
+                                    guardRewriter.getUnitAttr());
+                    if (!branch.thenBlock()->empty() &&
+                        branch.thenBlock()->back().hasTrait<OpTrait::IsTerminator>())
+                        branch.thenBlock()->back().erase();
+                    if (!branch.elseBlock()->empty() &&
+                        branch.elseBlock()->back().hasTrait<OpTrait::IsTerminator>())
+                        branch.elseBlock()->back().erase();
+                    thenOp->moveBefore(branch.thenBlock(), branch.thenBlock()->end());
+                    guardRewriter.setInsertionPointToEnd(branch.thenBlock());
+                    if (thenOp->getNumResults() > 0)
+                        guardRewriter.create<scf::YieldOp>(
+                            thenOp->getLoc(), thenOp->getResults());
+                    else
+                        guardRewriter.create<scf::YieldOp>(thenOp->getLoc());
+                    branch.elseBlock()->getOperations().insert(
+                        branch.elseBlock()->end(), fallback);
+                    fallback->setAttr("dhir.serialReplicated",
+                                      guardRewriter.getUnitAttr());
+                    guardRewriter.setInsertionPointToEnd(branch.elseBlock());
+                    if (fallback->getNumResults() > 0)
+                        guardRewriter.create<scf::YieldOp>(
+                            thenOp->getLoc(), fallback->getResults());
+                    else
+                        guardRewriter.create<scf::YieldOp>(thenOp->getLoc());
+                    if (thenOp->getNumResults() > 0) {
+                        for (auto [oldRes, newRes] :
+                             llvm::zip(thenOp->getResults(), branch.getResults()))
+                            oldRes.replaceUsesWithIf(newRes, [&](OpOperand &use) {
+                                return !branch->isProperAncestor(use.getOwner());
+                            });
+                    }
+                    llvm::errs() << "[scf-guard] emitted rank-agreed alias guard"
+                                 << (thenOp == root ? " outside enclosing loop\n"
+                                                    : " around SCF replicate\n");
+                }
+
+                // Split remaining mixed loops without perturbing affine Replicate/Converge candidates.
+                SmallVector<mlir::Operation *> sccSkip;
+                sccSkip.append(toReplicateVector.begin(), toReplicateVector.end());
+                sccSkip.append(toConvergeVector.begin(), toConvergeVector.end());
+                sccDistributeLoops(module, repId, sccSkip);
 
                 // Create ConvergeOp for loops with dependencies
+                auto devices = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
+                bool canEmitMpiGuard = devices && !devices.empty();
                 int taskId = 1;
                 for (auto op : toConvergeVector)
                 {
                     affine::AffineForOp forOp = mlir::dyn_cast<affine::AffineForOp>(op);
 
-                    // FIRST: Wrap independent inner loops with ReplicateOp
-                    // This must be done BEFORE creating ConvergeOp
-                    wrapIndependentLoopsInConverge(forOp, builder, repId);
+                    IRRewriter guardRewriter(forOp.getContext());
+                    guardRewriter.setInsertionPoint(forOp);
+                    Operation *savedFallback = canEmitMpiGuard ? forOp->clone() : nullptr;
+
+                    // Wrap independent inner loops before creating ConvergeOp.
+                    SmallVector<std::pair<Value, Value>> convergeGuards;
+                    wrapIndependentLoopsInConverge(
+                        forOp, builder, repId, canEmitMpiGuard, &convergeGuards);
 
                     // NOW: Create the ConvergeOp and move the outer loop into it
                     auto insouts = InsOutsAnalysis::getInsandOut(forOp);
@@ -1790,6 +1777,26 @@ namespace mlir
                     forOp->moveBefore(newBlock, newBlock->end());
                     builder.setInsertionPointToEnd(newBlock);
                     builder.create<mlir::dhir::YieldOp>(builder.getUnknownLoc());
+
+                    if (!convergeGuards.empty() && savedFallback &&
+                        convergeOp->getNumResults() == 0) {
+                        guardRewriter.setInsertionPoint(convergeOp);
+                        Value safe = emitRankAgreedAliasGuard(
+                            guardRewriter, convergeOp.getLoc(), convergeGuards);
+                        auto branch = guardRewriter.create<scf::IfOp>(
+                            convergeOp.getLoc(), safe, /*withElseRegion=*/true);
+                        branch->setAttr("dhir.rankAgreedGuard",
+                                        guardRewriter.getUnitAttr());
+                        convergeOp->moveBefore(branch.thenBlock()->getTerminator());
+                        branch.elseBlock()->getOperations().insert(
+                            branch.elseBlock()->getTerminator()->getIterator(),
+                            savedFallback);
+                        savedFallback->setAttr("dhir.serialReplicated",
+                                               guardRewriter.getUnitAttr());
+                        llvm::errs() << "[converge] emitted rank-agreed alias guard outside loop\n";
+                    } else if (savedFallback) {
+                        savedFallback->erase();
+                    }
 
                     ++taskId;
                 }

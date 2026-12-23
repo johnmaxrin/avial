@@ -794,9 +794,10 @@ struct ConvertReplicateOp : public OpConversionPattern<mlir::dhir::ReplicateOp>
                 // Keep legacy SUM for existing outputs; require uniform descriptors for new algebras.
                 bool allMatched = true, newKind = false;
                 std::optional<mlir::dhir::IntegerReductionKind> kind;
+                mlir::AliasAnalysis aliases(op->getParentOp());
                 outerForOp->walk([&](memref::StoreOp store) {
                     if (store.getMemRef() != out) return;
-                    auto update = mlir::dhir::matchIntegerReduction(store);
+                    auto update = mlir::dhir::matchIntegerReduction(store, &aliases);
                     if (!update) { allMatched = false; return; }
                     newKind |= update->kind != mlir::dhir::IntegerReductionKind::Add;
                     if (kind && *kind != update->kind) allMatched = false;

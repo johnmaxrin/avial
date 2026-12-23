@@ -19,7 +19,9 @@ def ConvertAffineToDhirPass : Pass<"affine-to-dhir">{
   let summary = "Affine Dialects to DHIR";
 
   let dependentDialects = ["mlir::dhir::DhirDialect", 
-  "mlir::affine::AffineDialect", "mlir::DLTIDialect"];
+  "mlir::affine::AffineDialect", "mlir::DLTIDialect",
+  "mlir::mpi::MPIDialect", "mlir::scf::SCFDialect",
+  "mlir::memref::MemRefDialect", "mlir::arith::ArithDialect"];
 
 }
 
