@@ -103,6 +103,8 @@ $py frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --threa
   not, since spinning threads would then take the CPUs other ranks need. The summary has it for each run.
 - `DHIR_TASK_PARALLEL_MIN_WORK=N`, if set, compiles with `--task-parallel-min-work=N`, the least work of a loop nest that
   runs on several threads; the summary has it. Run bench.py once per value (each with its own `--out`) to compare several.
+- `DHIR_DISTRIBUTE_MIN_WORK=N`, if set, compiles with `--distribute-min-work=N`, the work that takes as long as one message
+  between the ranks: an op is split if that saves more than its messages cost (0: every op that can be). The summary has it.
 - To time one thread per rank against the compiler's own threading, compile with
   `DHIR_PIPELINE="... --task-parallel-loops=false"` (see `tests/tools/env.sh`).
 

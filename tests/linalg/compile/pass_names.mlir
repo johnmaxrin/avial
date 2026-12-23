@@ -2,7 +2,7 @@
 // DHIR-CATEGORY: cli-dlti
 // The passes behind dhir-pipeline run on their own under their registered names.
 
-// RUN: %dhir_opt %s --dhir-attach-topology=config=%config_4_cpu --convert-affine-to-dhir --lower-affine --convert-std-to-dhir --dhir-lower-replicate --dhir-lower-converge -o %t.passes.mlir
+// RUN: %dhir_opt %s --dhir-attach-topology=config=%config_4_cpu --convert-affine-to-dhir --lower-affine --convert-std-to-dhir --dhir-lower-replicate --dhir-parallelize-tasks --dhir-lower-converge -o %t.passes.mlir
 // RUN: %dhir_opt %s --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline="affine-to-dhir std-to-dhir lower-replicate lower-converge" -o %t.pipeline.mlir
 // RUN: diff %t.passes.mlir %t.pipeline.mlir
 // dhir-pipeline's linalg-to-dhir stage: convert-linalg-to-dhir, dhir-parallelize-tasks, convert-linalg-to-loops.

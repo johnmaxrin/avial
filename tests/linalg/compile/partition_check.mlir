@@ -1,7 +1,7 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: partition-check
 // Exact chunking, unpartitioned fallbacks, broadcast flags and pure-init skipping.
-// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
 
 // CHECK-LABEL: func.func @matmul_fill
 // CHECK-NOT: "dhir.task"
@@ -79,14 +79,25 @@ func.func @unpart_dynamic(%a: memref<?x4xf32>, %b: memref<?x4xf32>) {
   return
 }
 
-#id = affine_map<(i, j) -> (i, j)>
-#map_out = affine_map<(i, j) -> (j)>
+// A single sum cannot be split over the nodes.
 // CHECK-LABEL: func.func @unpart_reduction
 // CHECK: "dhir.task"
 // CHECK: name = "unpartitioned"
 // CHECK-SAME: partitioned = false
 // CHECK-NOT: "dhir.task"
-func.func @unpart_reduction(%in: memref<4x4xf32>, %out: memref<4xf32>) {
+func.func @unpart_reduction(%in: memref<4x4xf32>, %out: memref<f32>) {
+  linalg.reduce { arith.addf } ins(%in : memref<4x4xf32>) outs(%out : memref<f32>) dimensions = [0, 1]
+  return
+}
+
+#id = affine_map<(i, j) -> (i, j)>
+#map_out = affine_map<(i, j) -> (j)>
+// Each node sums some of the columns.
+// CHECK-LABEL: func.func @column_sums
+// CHECK: memref.subview %arg0[0, 0] [4, 1] [1, 1]
+// CHECK-COUNT-4: partitioned = true
+// CHECK-NOT: "dhir.task"
+func.func @column_sums(%in: memref<4x4xf32>, %out: memref<4xf32>) {
   linalg.generic {indexing_maps = [#id, #map_out], iterator_types = ["reduction", "parallel"]}
       ins(%in : memref<4x4xf32>) outs(%out : memref<4xf32>) {
   ^bb0(%x: f32, %acc: f32):
@@ -97,12 +108,11 @@ func.func @unpart_reduction(%in: memref<4x4xf32>, %out: memref<4xf32>) {
 }
 
 #map_tr = affine_map<(i, j) -> (j, i)>
-// CHECK-LABEL: func.func @unpart_transpose_map
-// CHECK: "dhir.task"
-// CHECK: name = "unpartitioned"
-// CHECK-SAME: partitioned = false
+// CHECK-LABEL: func.func @transpose_map
+// CHECK: memref.subview %arg0[0, 0] [4, 1] [1, 1]
+// CHECK-COUNT-4: partitioned = true
 // CHECK-NOT: "dhir.task"
-func.func @unpart_transpose_map(%in: memref<4x4xf32>, %out: memref<4x4xf32>) {
+func.func @transpose_map(%in: memref<4x4xf32>, %out: memref<4x4xf32>) {
   linalg.generic {indexing_maps = [#id, #map_tr], iterator_types = ["parallel", "parallel"]}
       ins(%in : memref<4x4xf32>) outs(%out : memref<4x4xf32>) {
   ^bb0(%x: f32, %y: f32):

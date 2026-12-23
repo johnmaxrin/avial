@@ -14,6 +14,7 @@
 //            [--std-to-dhir] [--lower-replicate] [--lower-converge]
 //            [--dhir-to-mpi] [--lower-to-llvm] [--emit-mpi-init]
 //            [--task-parallel-loops[=false]] [--task-parallel-min-work=N]
+//            [--distribute-min-work=N]
 //            [--mpi-impl=openmpi|mpich] [--gpu-binary-format=isa|bin|fatbin]
 //
 // Its stage flags select stages of dhir-pipeline, which always run in the order
@@ -98,10 +99,21 @@ StringRef getGpuBinaryFormatName(GpuBinaryFormat format) {
 /// The description of --task-parallel-min-work and of dhir-pipeline's option.
 StringRef getTaskParallelMinWorkDesc() {
   static const std::string desc =
-      "With task-parallel-loops, the least work of a loop nest that runs on "
-      "several OpenMP threads: its iterations times the ops in its body, a "
-      "math function counting as 16 (0: every nest; default: " +
+      "With task-parallel-loops, the least work of a loop nest in a task that "
+      "runs on several OpenMP threads: its iterations times the ops in its "
+      "body, a math function counting as 16 (0: every nest; default: " +
       std::to_string(dhir::ParallelizeTasksPassOptions().minWork) + ")";
+  return desc;
+}
+
+/// The description of --distribute-min-work and of dhir-pipeline's option.
+StringRef getDistributeMinWorkDesc() {
+  static const std::string desc =
+      "With linalg-to-dhir, the work (as for task-parallel-min-work) that "
+      "takes as long as one message between the nodes: an op is split over the "
+      "nodes if that saves more than its messages cost (0: split every op that "
+      "can be; default: " +
+      std::to_string(dhir::ConvertLinalgToDhirPassOptions().minWork) + ")";
   return desc;
 }
 
@@ -134,11 +146,14 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
       llvm::cl::desc("Emit MPI_Init inside lowered schedule functions (by "
                      "default the caller initializes MPI)"),
       llvm::cl::init(false)};
+  Option<int64_t> distributeMinWork{
+      *this, "distribute-min-work", llvm::cl::desc(getDistributeMinWorkDesc()),
+      llvm::cl::init(dhir::ConvertLinalgToDhirPassOptions().minWork)};
   Option<bool> taskParallelLoops{
       *this, "task-parallel-loops",
-      llvm::cl::desc("With linalg-to-dhir, lower the linalg ops inside tasks "
-                     "to parallel loops, which run on several OpenMP threads "
-                     "(false: sequential loops)"),
+      llvm::cl::desc("With linalg-to-dhir or lower-replicate, run the loops "
+                     "inside tasks on several OpenMP threads (false: "
+                     "sequential loops)"),
       llvm::cl::init(true)};
   Option<int64_t> taskParallelMinWork{
       *this, "task-parallel-min-work",
@@ -426,12 +441,16 @@ void warnAboutIgnoredOptions(const DhirPipelineOptions &options) {
       llvm::errs() << "warning: " << option.ArgStr << " has no effect without "
                    << stageName << "\n";
   };
-  warnUnless(options.linalgToDhir, options.taskParallelLoops,
-             options.taskParallelLoops.hasValue(), "linalg-to-dhir");
-  warnUnless(options.linalgToDhir && options.taskParallelLoops,
-             options.taskParallelMinWork,
-             options.taskParallelMinWork.hasValue(),
-             options.linalgToDhir ? "task-parallel-loops" : "linalg-to-dhir");
+  bool makesLoops = options.linalgToDhir || options.lowerReplicate;
+  warnUnless(makesLoops, options.taskParallelLoops,
+             options.taskParallelLoops.hasValue(),
+             "linalg-to-dhir or lower-replicate");
+  warnUnless(
+      makesLoops && options.taskParallelLoops, options.taskParallelMinWork,
+      options.taskParallelMinWork.hasValue(),
+      makesLoops ? "task-parallel-loops" : "linalg-to-dhir or lower-replicate");
+  warnUnless(options.linalgToDhir, options.distributeMinWork,
+             options.distributeMinWork.hasValue(), "linalg-to-dhir");
   warnUnless(options.dhirToMpi, options.emitMpiInit,
              options.emitMpiInit.hasValue(), "dhir-to-mpi");
   warnUnless(options.lowerToLlvm, options.gpuBinaryFormat,
@@ -441,16 +460,20 @@ void warnAboutIgnoredOptions(const DhirPipelineOptions &options) {
 void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
   warnAboutIgnoredOptions(options);
 
+  dhir::ParallelizeTasksPassOptions parallelOptions;
+  parallelOptions.minWork = options.taskParallelMinWork;
+  parallelOptions.parallelLoops = options.taskParallelLoops;
+
   if (options.affineToDhir) {
     pm.addPass(dhir::createConvertAffineToDhirPass());
     pm.addPass(createLowerAffinePass());
   }
 
   if (options.linalgToDhir) {
-    pm.addPass(dhir::createConvertLinalgToDhirPass());
+    dhir::ConvertLinalgToDhirPassOptions linalgOptions;
+    linalgOptions.minWork = options.distributeMinWork;
+    pm.addPass(dhir::createConvertLinalgToDhirPass(linalgOptions));
     if (options.taskParallelLoops) {
-      dhir::ParallelizeTasksPassOptions parallelOptions;
-      parallelOptions.minWork = options.taskParallelMinWork;
       pm.addPass(dhir::createParallelizeTasksPass(parallelOptions));
     }
     pm.addPass(createConvertLinalgToLoopsPass());
@@ -458,8 +481,11 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
 
   if (options.stdToDhir)
     pm.addPass(dhir::createConvertStdToDhirPass());
-  if (options.lowerReplicate)
+  if (options.lowerReplicate) {
     pm.addPass(dhir::createLowerReplicateOpPass());
+    // It gives every task a parallel loop, however small.
+    pm.addPass(dhir::createParallelizeTasksPass(parallelOptions));
+  }
   if (options.lowerConverge)
     pm.addPass(dhir::createLowerConvergeOpPass());
 
@@ -575,14 +601,18 @@ llvm::cl::opt<bool> skipMpiInit(
     llvm::cl::cat(legacyCategory));
 llvm::cl::opt<bool> taskParallelLoops(
     "task-parallel-loops",
-    llvm::cl::desc("With --linalg-to-dhir, lower the linalg ops inside tasks "
-                   "to parallel loops, which run on several OpenMP threads "
-                   "(default; =false: sequential loops)"),
+    llvm::cl::desc("With --linalg-to-dhir or --lower-replicate, run the loops "
+                   "inside tasks on several OpenMP threads (default; =false: "
+                   "sequential loops)"),
     llvm::cl::init(true), llvm::cl::cat(legacyCategory));
 llvm::cl::opt<int64_t>
     taskParallelMinWork("task-parallel-min-work",
                         llvm::cl::desc(getTaskParallelMinWorkDesc()),
                         llvm::cl::cat(legacyCategory));
+llvm::cl::opt<int64_t>
+    distributeMinWork("distribute-min-work",
+                      llvm::cl::desc(getDistributeMinWorkDesc()),
+                      llvm::cl::cat(legacyCategory));
 llvm::cl::opt<std::string>
     mpiImpl("mpi-impl",
             llvm::cl::desc("MPI implementation for lowering: openmpi or mpich "
@@ -607,6 +637,7 @@ bool anyLegacyStageFlag() {
          skipMpiInit || !mpiImpl.empty() ||
          taskParallelLoops.getNumOccurrences() ||
          taskParallelMinWork.getNumOccurrences() ||
+         distributeMinWork.getNumOccurrences() ||
          gpuBinaryFormat.getNumOccurrences();
 }
 
@@ -635,6 +666,8 @@ void buildLegacyPipeline(OpPassManager &pm, StringRef config) {
     options.taskParallelLoops = taskParallelLoops;
   if (taskParallelMinWork.getNumOccurrences())
     options.taskParallelMinWork = taskParallelMinWork;
+  if (distributeMinWork.getNumOccurrences())
+    options.distributeMinWork = distributeMinWork;
   if (gpuBinaryFormat.getNumOccurrences())
     options.gpuBinaryFormat = gpuBinaryFormat;
   buildDhirPipeline(pm, options);

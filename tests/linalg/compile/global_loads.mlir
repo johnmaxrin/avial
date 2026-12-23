@@ -6,8 +6,8 @@
 // two were taken for different buffers: the tasks ran at the same time, without
 // a broadcast between them.
 // tests/linalg/handwritten/global_loop_store.mlir runs such a program end to end.
-// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --linalg-to-dhir | FileCheck %s --check-prefix=TASKS
-// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --mpi-impl=openmpi --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s
+// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=TASKS
+// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --mpi-impl=openmpi --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s
 
 memref.global "private" @state : memref<8xf32> = dense<0.0>
 memref.global "private" @other : memref<8xf32> = dense<0.0>

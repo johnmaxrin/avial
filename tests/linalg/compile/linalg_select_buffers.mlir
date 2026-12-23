@@ -3,7 +3,7 @@
 // Buffers picked by an arith.select or an scf.if are looked through: an op that
 // reads one of several constant globals runs on every rank, as if it read one of
 // them, and an output that is one of several buffers nothing reads is dead.
-// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
 
 memref.global "private" constant @w0 : memref<4x6xf32> = dense<1.0>
 memref.global "private" constant @w1 : memref<4x6xf32> = dense<2.0>
@@ -42,7 +42,7 @@ func.func @one_mutable(%c: i1, %out: memref<6x4xf32>) {
 
 // The indices go to %p or %q, which only deallocs use afterwards.
 // CHECK-LABEL: func.func @dead(
-// CHECK-COUNT-4: deadOutputs = array<i64: 1>
+// CHECK-COUNT-4: localOutputs = array<i64: 1>
 func.func @dead(%x: memref<6x8xf32>, %vals: memref<6xf32>, %c: i1) {
   %p = memref.alloc() : memref<6xi64>
   %q = memref.alloc() : memref<6xi64>
@@ -68,7 +68,7 @@ func.func @dead(%x: memref<6x8xf32>, %vals: memref<6xf32>, %c: i1) {
 
 // %q, which the indices may have gone to, is read through another select.
 // CHECK-LABEL: func.func @read_through_select(
-// CHECK-NOT:     deadOutputs
+// CHECK-NOT:     localOutputs
 // CHECK:         return
 func.func @read_through_select(%x: memref<6x8xf32>, %vals: memref<6xf32>, %out: memref<6xi64>, %c: i1) {
   %p = memref.alloc() : memref<6xi64>

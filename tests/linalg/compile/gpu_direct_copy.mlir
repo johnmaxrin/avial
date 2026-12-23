@@ -5,9 +5,9 @@
 // through a host copy. An output of which the task writes every element without
 // reading any is not copied to the device. Before, every buffer went through a
 // host copy, both ways, and every output was copied in.
-// RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir | FileCheck %s --check-prefix=TASKS
-// RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s
-// RUN: %dhir_opt %s %config_2_gpu --mpi-impl=mpich --gpu-binary-format=isa --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm | FileCheck %s --check-prefix=LLVM
+// RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=TASKS
+// RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s
+// RUN: %dhir_opt %s %config_2_gpu --mpi-impl=mpich --gpu-binary-format=isa --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi --lower-to-llvm | FileCheck %s --check-prefix=LLVM
 
 // TASKS-LABEL: func.func @rows(
 // TASKS-COUNT-2: overwrittenOutputs = array<i64: 0>

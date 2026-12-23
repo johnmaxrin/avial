@@ -2,18 +2,18 @@
 // DHIR-CATEGORY: linalg-partitioning (buffers written only in an op's body)
 // What an op's body writes is an output of its task, or the other nodes would not receive it; and since the part each
 // node would write is unknown, the op is not distributed.
-// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir | FileCheck %s
+// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
 
 #id = affine_map<(i) -> (i)>
 
 func.func private @opaque(memref<8xf32>, f32)
 func.func private @scalar(f32) -> f32
 
-// A store. The lookup after it reads all of %side on every node, so it is broadcast.
+// A store. The op after it reads its rows of %side on every node, so %side is broadcast; the caller gets %o from node 0.
 // CHECK-LABEL: func.func @store(
 // CHECK-SAME:    %[[A:[^:]*]]: memref<8xf32>, %[[O:[^:]*]]: memref<8xf32>, %[[SIDE:[^:]*]]: memref<8xf32>
 // CHECK:         "dhir.task"(%[[A]], %[[O]], %[[SIDE]], %[[O]], %[[SIDE]])
-// CHECK-SAME:      <{name = "unpartitioned", needBroadcast = true, operandSegmentSizes = array<i32: 1, 2, 2>
+// CHECK-SAME:      <{broadcastOutputs = array<i64: 1>, name = "unpartitioned", needBroadcast = false, operandSegmentSizes = array<i32: 1, 2, 2>
 // CHECK-SAME:      partitioned = false
 // CHECK:           memref.store
 // CHECK-COUNT-4: partitioned = true

@@ -3,7 +3,7 @@
 // Every output of a task is communicated: a two-output linalg.generic (row max
 // and its argmax) split over 4 nodes gathers both outputs' rows, and gives them
 // to every node when a later op reads them whole.
-// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
 
 #in = affine_map<(d0, d1) -> (d0, d1)>
 #row = affine_map<(d0, d1) -> (d0)>

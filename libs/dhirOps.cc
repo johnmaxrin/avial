@@ -117,7 +117,8 @@ LogicalResult mlir::dhir::TaskOp::verify() {
 
   // Lists of outputs, each once, by index.
   for (auto [name, attr] :
-       {std::pair<StringRef, Attribute>{"deadOutputs", getDeadOutputsAttr()},
+       {std::pair<StringRef, Attribute>{"localOutputs", getLocalOutputsAttr()},
+        {"broadcastOutputs", getBroadcastOutputsAttr()},
         {"overwrittenOutputs", getOverwrittenOutputsAttr()}}) {
     if (!attr)
       continue;
@@ -132,6 +133,17 @@ LogicalResult mlir::dhir::TaskOp::verify() {
                << "'" << name << "' has output " << index << " twice";
     }
   }
+
+  auto localOutputs =
+      cast_or_null<DenseI64ArrayAttr>(Attribute(getLocalOutputsAttr()));
+  auto broadcastOutputs =
+      cast_or_null<DenseI64ArrayAttr>(Attribute(getBroadcastOutputsAttr()));
+  if (localOutputs && broadcastOutputs)
+    for (int64_t index : localOutputs.asArrayRef())
+      if (llvm::is_contained(broadcastOutputs.asArrayRef(), index))
+        return emitOpError() << "has output " << index
+                             << " in both 'localOutputs' and "
+                                "'broadcastOutputs'";
 
   // Read with getSignlessIntValue by the passes.
   if (Attribute repId = (*this)->getAttr("repId"))

@@ -6,7 +6,7 @@
 // MPI_Comm_size on every call.
 // RUN: split-file %s %t
 // RUN: %dhir_opt %t/no_bcast.mlir %configs/system_config_1_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=NONE --implicit-check-not=mpi.comm_size
-// RUN: %dhir_opt %t/bcast.mlir %configs/system_config_4_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=BCAST --implicit-check-not=mpi.comm_size
+// RUN: %dhir_opt %t/bcast.mlir %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=BCAST --implicit-check-not=mpi.comm_size
 
 // One load of the rank-node maps (memref<1xi32>): the rank's node.
 // NONE-LABEL: func.func @add(

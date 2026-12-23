@@ -90,14 +90,45 @@ def ConvertAffineToDhirPass : Pass<"convert-affine-to-dhir", "::mlir::ModuleOp">
 
 }
 
+// Measured; see the pass's description.
+defvar defaultDistributeMinWork = "32768";
+
 def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp"> {
   let summary = "Split linalg ops on memrefs into dhir.tasks across the "
                 "cluster's devices";
   let description = [{
     A task on a GPU node gets the GPU's target; dhir-map-gpu-tasks and
     dhir-to-mpi turn its body into a GPU kernel.
+
+    What an op writes is sent on only to the nodes that need more of it than
+    they wrote themselves: to node 0, or to every node.
+
+    An op is split over the nodes, or runs on node 0 alone, or, outside loops
+    and if it uses only what every node can compute, on every node (large ops
+    only on clusters without GPUs): whichever costs least, counting its work and
+    the messages for what it writes and reads. An op whose rows cannot be sent,
+    as its output has gaps, runs on node 0 if they would have to be. Work is
+    counted as by dhir-parallelize-tasks. A message costs `min-work`, and as
+    much again for every 32 KiB that a node receives.
+
+    The default comes from measurements on one machine, a laptop's Core
+    i3-1115G4 (2 cores) with Open MPI 5, where the ranks share memory: a
+    collective of up to 4 KiB takes 0.5 to 2 us on two ranks and 0.6 to 3.4 us
+    on four, and one of 1 MiB 45 to 240 us on four, while an addition of 32768
+    units of work takes 3 us. Messages between machines are slower, which was
+    not measured, so on a cluster the default is probably too low: it splits
+    ops that would run faster on one node. What node 0 has at the end does not
+    depend on it; the other nodes may have less of an argument that an op
+    writes.
   }];
 
+  let options = [
+    Option<"minWork", "min-work", "int64_t", defaultDistributeMinWork,
+           !strconcat("The work that takes as long as one message between the "
+                      "nodes; an op is split if that saves more than its "
+                      "messages cost (0: every op that can be split is; "
+                      "default: ", defaultDistributeMinWork, ")")>
+  ];
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::linalg::LinalgDialect"];
 }
 
@@ -145,6 +176,15 @@ def ParallelizeTasksPass : Pass<"dhir-parallelize-tasks", "::mlir::ModuleOp"> {
     stay parallel, and the others become scf.for, which is vectorized where a
     collapsed OpenMP loop is not.
 
+    The same threshold holds for the scf.parallel loops that a task on a node
+    without GPUs already has, such as those that dhir-lower-replicate makes from
+    affine loops, but not for ones with reductions: a smaller one becomes
+    scf.for, with the scf.parallel loops inside it. The loops inside it count
+    with their trip counts, and as large only if those are not constant.
+
+    With `parallel-loops=false`, linalg ops are left to linalg-to-loops, and
+    those scf.parallel loops become scf.for whatever their work.
+
     The threshold is set at compile time: with this option, or with
     task-parallel-min-work of dhir-pipeline and dhir-opt's original interface.
     Its default comes from measurements on one machine, a laptop's Core
@@ -165,7 +205,10 @@ def ParallelizeTasksPass : Pass<"dhir-parallelize-tasks", "::mlir::ModuleOp"> {
            !strconcat("Least work of a loop nest that runs on several OpenMP "
                       "threads: its iterations times the ops in its body, a "
                       "math function counting as 16 (0: every nest; default: ",
-                      defaultMinWork, ")")>
+                      defaultMinWork, ")")>,
+    Option<"parallelLoops", "parallel-loops", "bool", "true",
+           "Lower to loops that run on several OpenMP threads; if false, make "
+           "the parallel loops that tasks have already sequential">
   ];
   let dependentDialects = ["mlir::scf::SCFDialect",
                            "mlir::affine::AffineDialect",

@@ -5,8 +5,8 @@
 // buffer-deallocation-pipeline emits a dealloc_helper function, which
 // std-to-dhir keeps as a plain function that every rank calls. Both lower to
 // LLVM. dealloc_branches.mlir runs the same functions.
-// RUN: %dhir_opt %s --dhir-bufferize --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline="linalg-to-dhir std-to-dhir dhir-to-mpi emit-mpi-init=false" | FileCheck %s
-// RUN: %dhir_opt %s --dhir-bufferize --dhir-attach-topology="config=%config_4_cpu mpi-impl=openmpi" --dhir-pipeline="linalg-to-dhir std-to-dhir dhir-to-mpi emit-mpi-init=false lower-to-llvm" | FileCheck %s --check-prefix=LLVM
+// RUN: %dhir_opt %s --dhir-bufferize --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline="linalg-to-dhir distribute-min-work=0 std-to-dhir dhir-to-mpi emit-mpi-init=false" | FileCheck %s
+// RUN: %dhir_opt %s --dhir-bufferize --dhir-attach-topology="config=%config_4_cpu mpi-impl=openmpi" --dhir-pipeline="linalg-to-dhir distribute-min-work=0 std-to-dhir dhir-to-mpi emit-mpi-init=false lower-to-llvm" | FileCheck %s --check-prefix=LLVM
 
 // CHECK-LABEL: func.func @pick(
 // CHECK:         %[[BASE:[^,]*]], {{.*}} = memref.extract_strided_metadata

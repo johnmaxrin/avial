@@ -2,22 +2,23 @@
 // DHIR-CATEGORY: multi-output
 // An output that nothing reads after the op that writes it (here the indices
 // of a row max whose values alone are used, as torch-mlir emits for softmax)
-// is neither gathered nor broadcast. One that is read later, or that the
-// function returns through an argument, still is.
-// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir | FileCheck %s --check-prefix=TASKS
-// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s
+// is neither gathered nor broadcast. One of which a later op reads more on some
+// node than that node wrote, or that the function returns through an argument,
+// still is.
+// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=TASKS
+// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s
 
 #in = affine_map<(d0, d1) -> (d0, d1)>
 #row = affine_map<(d0, d1) -> (d0)>
 #col = affine_map<(d0, d1) -> (d1)>
 
 // TASKS-LABEL: func.func @dead_indices(
-// TASKS-COUNT-4: deadOutputs = array<i64: 1>
+// TASKS-COUNT-4: localOutputs = array<i64: 1>
 // TASKS-LABEL: func.func @read_later(
-// TASKS-NOT:     deadOutputs
+// TASKS-NOT:     localOutputs
 // TASKS-LABEL: func.func @dead_indices_bcast(
-// TASKS-COUNT-4: deadOutputs = array<i64: 1>
-// TASKS-NOT:     deadOutputs
+// TASKS-COUNT-4: localOutputs = array<i64: 1>
+// TASKS-NOT:     localOutputs
 
 // Only the values' rows go to rank 0.
 // CHECK-LABEL: func.func @dead_indices(
@@ -46,11 +47,11 @@ func.func @dead_indices(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
   return
 }
 
-// The indices are copied out afterwards, so they are gathered (and broadcast,
-// as the copy reads them whole on every rank).
+// The indices are copied out afterwards, which reads them whole on every rank,
+// so all ranks get them. The values, which only the caller reads, go to rank 0.
 // CHECK-LABEL: func.func @read_later(
 // CHECK:         memref.extract_aligned_pointer_as_index %{{.*}} : memref<6xf32,
-// CHECK:         call @dhir_comm_allgather(
+// CHECK:         call @dhir_comm_gather(
 // CHECK:         memref.extract_aligned_pointer_as_index %{{.*}} : memref<6xi64,
 // CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.copy

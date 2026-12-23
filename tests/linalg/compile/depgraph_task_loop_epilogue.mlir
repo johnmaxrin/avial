@@ -5,14 +5,16 @@
 // communication, and those after the task loop run after it: a fill after the
 // task, and the deallocs dhir-bufferize adds for a buffer allocated in or
 // before the loop.
-// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s --check-prefix=FILL
-// RUN: %dhir_opt %s --dhir-bufferize | %dhir_opt - %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --distribute-min-work=0 --dhir-to-mpi --skip-mpi-init | FileCheck %s --check-prefix=FILL
+// RUN: %dhir_opt %s --dhir-bufferize | %dhir_opt - %config_4_cpu --std-to-dhir --linalg-to-dhir --distribute-min-work=0 --dhir-to-mpi --skip-mpi-init | FileCheck %s
 
-// The fill runs in the loop, after the communication: its two loops close,
-// then the task loop, then the function ends.
+// The fill runs in the loop, after the last node's task (whose output it
+// overwrites, so there is nothing to send): its two loops close, then the task
+// loop, then the function ends.
 // FILL-LABEL: func.func @fill_after_task(
 // FILL:         scf.for
-// FILL:           call @dhir_comm_gather(
+// FILL-COUNT-4:   scf.if
+// FILL-NOT:       {{scf.if|call @dhir_comm}}
 // FILL:           memref.store %cst, %arg2
 // FILL-NEXT:    }
 // FILL-NEXT:    }
@@ -25,7 +27,7 @@
 // CHECK-LABEL: func.func @alloc_in_loop(
 // CHECK:         scf.for
 // CHECK-NEXT:      %[[T:.*]] = memref.alloc()
-// CHECK:           call @dhir_comm_gather(
+// CHECK-COUNT-8:   scf.if
 // CHECK:           call @dhir_comm_gather(
 // CHECK:           memref.dealloc %[[T]]
 // CHECK-NEXT:    }

@@ -1,8 +1,11 @@
 #include "conversions/parallelizeTasks.h"
 
+#include "analysis/opCost.h"
+
 #include "includes/dhirOps.h"
 #include "includes/utils.h"
 
+#include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -15,8 +18,6 @@
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "llvm/Support/MathExtras.h"
 
-#include <limits>
-
 namespace mlir {
 namespace dhir {
 
@@ -28,41 +29,68 @@ namespace {
 /// Enough iterations to share out evenly between the threads of a node.
 constexpr int64_t kMaxParallelIterations = 256;
 
-/// An amount of work; dynamic shapes and loops in a body count as kLarge.
-constexpr int64_t kLarge = std::numeric_limits<int64_t>::max();
-
 static bool onGpuNode(TaskOp task) {
   auto target = task->getAttrOfType<TargetDeviceSpecAttr>("target");
   return target && deviceHasGpus(target);
 }
 
-/// What one iteration of the op costs: one for each op of its body, the
-/// terminator included, which stands for the store, and more for a math
-/// function, which is a call to libm or a long instruction sequence. The loads
-/// of the operands are not counted.
-static int64_t getBodyCost(linalg::LinalgOp op) {
-  constexpr int64_t kMathFunctionCost = 16;
-  int64_t cost = 0;
-  WalkResult loops = op.getBlock()->walk([&](Operation *nested) {
-    if (isa<LoopLikeOpInterface>(nested))
-      return WalkResult::interrupt();
-    if (isa<math::AbsFOp, math::AbsIOp, math::CopySignOp, math::FmaOp>(nested))
-      cost += 1;
-    else if (isa_and_nonnull<math::MathDialect>(nested->getDialect()))
-      cost += kMathFunctionCost;
-    else
-      cost += 1;
-    return WalkResult::advance();
-  });
-  return loops.wasInterrupted() ? kLarge : cost;
+/// How often the body of `loop` runs, or ShapedType::kDynamic.
+static int64_t getTripCount(Operation *loop) {
+  auto trips = [](OpFoldResult lb, OpFoldResult ub, OpFoldResult step) {
+    std::optional<int64_t> first = getConstantIntValue(lb);
+    std::optional<int64_t> end = getConstantIntValue(ub);
+    std::optional<int64_t> by = getConstantIntValue(step);
+    if (!first || !end || !by || *by <= 0)
+      return ShapedType::kDynamic;
+    return std::max<int64_t>(0, llvm::divideCeilSigned(*end - *first, *by));
+  };
+  if (auto loopOp = dyn_cast<scf::ForOp>(loop))
+    return trips(loopOp.getLowerBound(), loopOp.getUpperBound(),
+                 loopOp.getStep());
+  if (auto loopOp = dyn_cast<affine::AffineForOp>(loop))
+    return affine::getConstantTripCount(loopOp).value_or(ShapedType::kDynamic);
+  auto loopOp = dyn_cast<scf::ParallelOp>(loop);
+  if (!loopOp)
+    return ShapedType::kDynamic;
+  int64_t product = 1;
+  for (auto [lb, ub, step] : llvm::zip_equal(
+           loopOp.getLowerBound(), loopOp.getUpperBound(), loopOp.getStep())) {
+    int64_t count = trips(lb, ub, step);
+    if (ShapedType::isDynamic(count) ||
+        llvm::MulOverflow(product, count, product))
+      return ShapedType::kDynamic;
+  }
+  return product;
 }
 
-/// `cost` times the trip counts, or kLarge if one is dynamic.
-static int64_t getWork(ArrayRef<int64_t> tripCounts, int64_t cost) {
-  for (int64_t trips : tripCounts)
-    if (ShapedType::isDynamic(trips) || llvm::MulOverflow(cost, trips, cost))
-      return kLarge;
-  return cost;
+/// The work of a loop nest, in the units of getBodyCost: a store counts, but no
+/// load or constant, and nothing that only computes indices. A memref.copy
+/// counts as a store of each element.
+static int64_t getLoopWork(Operation *loop) {
+  int64_t work = 0;
+  for (Region &region : loop->getRegions())
+    for (Operation &op : region.getOps()) {
+      int64_t cost = 0;
+      if (op.getNumRegions() > 0)
+        cost = isa<LoopLikeOpInterface, scf::IfOp, affine::AffineIfOp>(op)
+                   ? getLoopWork(&op)
+                   : kLargeWork;
+      else if (isa<CallOpInterface>(op))
+        cost = kLargeWork;
+      else if (auto copy = dyn_cast<memref::CopyOp>(op)) {
+        auto type = dyn_cast<MemRefType>(copy.getSource().getType());
+        cost = type ? getWork(type.getShape(), 1) : kLargeWork;
+      } else if (!op.hasTrait<OpTrait::IsTerminator>() &&
+                 !isa<memref::LoadOp, affine::AffineLoadOp, arith::ConstantOp>(
+                     op) &&
+                 (op.getNumResults() == 0 ||
+                  !llvm::all_of(op.getResultTypes(), llvm::IsaPred<IndexType>)))
+        cost = getOpCost(&op);
+      if (cost == kLargeWork || llvm::AddOverflow(work, cost, work))
+        return kLargeWork;
+    }
+  return isa<LoopLikeOpInterface>(loop) ? getWork(getTripCount(loop), work)
+                                        : work;
 }
 
 /// Keeps the outermost `numParallel` dimensions of `op` parallel and turns the
@@ -97,13 +125,26 @@ struct ParallelizeTasksPass
   using ParallelizeTasksPassBase::ParallelizeTasksPassBase;
 
   void runOnOperation() override {
+    if (minWork < 0) {
+      emitError(getOperation().getLoc())
+          << "dhir-parallelize-tasks: min-work (task-parallel-min-work of the "
+             "pipeline) must not be negative, but is "
+          << static_cast<int64_t>(minWork);
+      return signalPassFailure();
+    }
     SmallVector<linalg::LinalgOp> ops;
-    getOperation().walk([&](linalg::LinalgOp op) {
+    // One in the body of another is left to linalg-to-loops.
+    getOperation().walk<WalkOrder::PreOrder>([&](linalg::LinalgOp op) {
       if (op->getParentOfType<TaskOp>())
         ops.push_back(op);
+      return WalkResult::skip();
     });
 
     IRRewriter rewriter(&getContext());
+    if (failed(makeSmallLoopsSequential(rewriter)))
+      return signalPassFailure();
+    if (!parallelLoops)
+      return;
     for (linalg::LinalgOp op : ops) {
       bool onGpu = onGpuNode(op->getParentOfType<TaskOp>());
 
@@ -165,6 +206,36 @@ struct ParallelizeTasksPass
         iterations = getWork(ranges[first + numParallel], iterations);
       splitParallelLoop(rewriter, outermost, std::max(numParallel, 1u));
     }
+  }
+
+private:
+  /// The parallel loops that the tasks have already, such as those
+  /// dhir-lower-replicate makes.
+  LogicalResult makeSmallLoopsSequential(RewriterBase &rewriter) {
+    SmallVector<scf::ParallelOp> small;
+    getOperation().walk<WalkOrder::PreOrder>([&](scf::ParallelOp loop) {
+      auto task = loop->getParentOfType<TaskOp>();
+      if (!task || onGpuNode(task))
+        return WalkResult::skip();
+      auto around = loop->getParentOfType<scf::ParallelOp>();
+      bool inSmall = around && llvm::is_contained(small, around);
+      if (loop.getNumReductions() == 0 &&
+          (inSmall || !parallelLoops || getLoopWork(loop) < minWork)) {
+        small.push_back(loop);
+        // Each of its iterations would now start the threads of the loops
+        // inside it, which do even less work.
+        return WalkResult::advance();
+      }
+      // The loops inside it start no threads of their own.
+      return WalkResult::skip();
+    });
+    // The inner ones first: converting a loop may replace those inside it.
+    for (scf::ParallelOp loop : llvm::reverse(small)) {
+      rewriter.setInsertionPoint(loop);
+      if (failed(scf::parallelForToNestedFors(rewriter, loop)))
+        return loop.emitOpError("cannot be turned into sequential loops");
+    }
+    return success();
   }
 };
 

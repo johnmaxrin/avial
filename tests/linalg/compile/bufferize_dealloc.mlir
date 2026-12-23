@@ -4,8 +4,8 @@
 // allocates; the frees survive DHIR's lowering, and DHIR's own rank-node maps
 // live on the stack.
 // RUN: %dhir_opt %s --dhir-bufferize | FileCheck %s --check-prefix=BUF
-// RUN: %dhir_opt %s --dhir-bufferize --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline="linalg-to-dhir std-to-dhir dhir-to-mpi emit-mpi-init=false" | FileCheck %s --check-prefix=MPI
-// RUN: %dhir_opt %s --dhir-bufferize --dhir-attach-topology="config=%config_4_cpu mpi-impl=openmpi" --dhir-pipeline="linalg-to-dhir std-to-dhir dhir-to-mpi emit-mpi-init=false lower-to-llvm" | FileCheck %s --check-prefix=LLVM
+// RUN: %dhir_opt %s --dhir-bufferize --dhir-attach-topology=config=%config_4_cpu --dhir-pipeline="linalg-to-dhir distribute-min-work=0 std-to-dhir dhir-to-mpi emit-mpi-init=false" | FileCheck %s --check-prefix=MPI
+// RUN: %dhir_opt %s --dhir-bufferize --dhir-attach-topology="config=%config_4_cpu mpi-impl=openmpi" --dhir-pipeline="linalg-to-dhir distribute-min-work=0 std-to-dhir dhir-to-mpi emit-mpi-init=false lower-to-llvm" | FileCheck %s --check-prefix=LLVM
 
 // BUF-LABEL: func.func @mm_relu(
 // BUF-SAME:      %{{.*}}: memref<16x16xf32{{.*}}>, %{{.*}}: memref<16x16xf32{{.*}}>, %[[OUT:[^:]*]]: memref<16x16xf32>) {
@@ -21,9 +21,7 @@
 // MPI-COUNT-2: memref.alloca() : memref<4xi32>
 // MPI-NOT:     memref.alloc() : memref<4xi32>
 // MPI:         %[[MM2:[a-z_0-9]+]] = memref.alloc() {{.*}}: memref<16x16xf32>
-// MPI-NOT:     {{memref.alloc\(|memref.dealloc}}
-// MPI:         call @dhir_comm_gather(
-// MPI-NOT:     memref.dealloc
+// MPI-NOT:     {{memref.alloc\(|memref.dealloc|call @dhir_comm}}
 // MPI:         %[[RELU2:[a-z_0-9]+]] = memref.alloc() {{.*}}: memref<16x16xf32>
 // MPI-NOT:     memref.dealloc
 // MPI:         call @dhir_comm_allgather(

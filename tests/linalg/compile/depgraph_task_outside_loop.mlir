@@ -2,7 +2,7 @@
 // DHIR-CATEGORY: depgraph-regression
 // Tasks after the task loop: they run once, after the loop, and not in each of its iterations. They read all of %t, so
 // every node must have received it before.
-// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --distribute-min-work=0 --dhir-to-mpi | FileCheck %s
 
 // The first task's rows of %t have 5 products each, the second's of %y have 8.
 // CHECK-LABEL: func.func @task_after_loop

@@ -9,5 +9,14 @@
 // RUN: FileCheck %s --input-file %t.log
 
 // Each op reads the previous one's output: one level per op.
+// The same with only two buffers, each with 500 writers and readers. Before, choosing where the ops run looked at all of
+// them for every op, which took 20 s. Together the ops are worth splitting, unless a message is dear.
+// RUN: %python %S/../../tools/gen_linalg_chain.py 1000 --two-buffers > %t.two.mlir
+// RUN: timeout 10 %dhir_opt %t.two.mlir %config_4_cpu --linalg-to-dhir | FileCheck %s --check-prefix=SPLIT
+// RUN: timeout 10 %dhir_opt %t.two.mlir %config_4_cpu --linalg-to-dhir --distribute-min-work=1000000 | FileCheck %s --check-prefix=NODE0
+// SPLIT-COUNT-4000: partitioned = true
+// NODE0-COUNT-1000: partitioned = false
+// NODE0-NOT:        "dhir.task"
+
 // CHECK: Collected 4000 tasks
 // CHECK: Scheduling complete: 1000 levels

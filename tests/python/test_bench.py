@@ -259,6 +259,14 @@ class Environment(unittest.TestCase):
         self.assertIn("- task-parallel-min-work: as in DHIR_PIPELINE (--lower-to-llvm)",
                       self.block(env={"DHIR_TASK_PARALLEL_MIN_WORK": "4096", "DHIR_PIPELINE": "--lower-to-llvm"}))
 
+    def test_distribute_min_work(self):
+        self.assertIn("- distribute-min-work: dhir-opt's default", self.block())
+        block = self.block(env={"DHIR_DISTRIBUTE_MIN_WORK": "1000"})
+        self.assertIn("- distribute-min-work: 1000 (DHIR_DISTRIBUTE_MIN_WORK)", block)
+        self.assertIn("- task-parallel-min-work: dhir-opt's default", block)
+        self.assertIn("- distribute-min-work: as in DHIR_PIPELINE (--lower-to-llvm)",
+                      self.block(env={"DHIR_DISTRIBUTE_MIN_WORK": "1000", "DHIR_PIPELINE": "--lower-to-llvm"}))
+
     def test_git_cpu_and_mpi(self):
         block = self.block()
         self.assertIn("- git: abc1234", block)

@@ -1,8 +1,8 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: control-flow
 // A pure scf.for beside the tasks must be cloned ahead of them, so that its results are defined where they use them.
-// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s --check-prefix=MPI_IR
-// RUN: %dhir_opt %s %config_4_cpu --mpi-impl=mpich --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --distribute-min-work=0 --dhir-to-mpi --skip-mpi-init | FileCheck %s --check-prefix=MPI_IR
+// RUN: %dhir_opt %s %config_4_cpu --mpi-impl=mpich --std-to-dhir --linalg-to-dhir --distribute-min-work=0 --dhir-to-mpi --skip-mpi-init --lower-to-llvm | FileCheck %s
 
 // MPI_IR-LABEL: func.func @pure_for_index
 // MPI_IR: scf.for

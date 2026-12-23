@@ -4,20 +4,19 @@
 // that uses it, on every rank, and after freeing the buffers whose last use
 // came before. Before, it allocated all of them at the start of the function,
 // so they all existed at once.
-// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s
+// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s
 
 // CHECK-LABEL: func.func @chain(
 // CHECK:         call @buildRankNodeMaps
 // CHECK-NOT:     scf.if
 // CHECK:         %[[T1:.*]] = memref.alloc() : memref<64x64xf32>
 // CHECK-NOT:     memref.alloc()
-// The first add, and its rows to node 0.
+// The first add; each node reads only its own rows of it.
 // CHECK-COUNT-2: scf.if
-// CHECK:         call @dhir_comm_gather
-// CHECK-NOT:     scf.if
+// CHECK-NOT:     {{scf.if|call @dhir_comm}}
 // CHECK:         %[[T2:.*]] = memref.alloc() : memref<64x64xf32>
 // CHECK-COUNT-2: scf.if
-// CHECK:         call @dhir_comm_gather
+// CHECK-NOT:     call @dhir_comm
 // CHECK:         memref.dealloc %[[T1]]
 // CHECK-COUNT-2: scf.if
 // CHECK:         memref.dealloc %[[T2]]

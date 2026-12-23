@@ -2,9 +2,9 @@
 // DHIR-CATEGORY: a node's share of a loop
 // The tasks lower-replicate makes of a split loop: their loops keep the indices of the whole loop, and a task names the
 // rows of a buffer if it uses no others, or else the whole buffer. What they name is what a GPU node copies.
-// RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate | FileCheck %s
-// RUN: %dhir_opt %s %config_4_costs --affine-to-dhir --std-to-dhir --lower-replicate | FileCheck %s --check-prefix=COSTS
-// RUN: %dhir_opt %s %config_2_gpu --affine-to-dhir --std-to-dhir --lower-replicate --dhir-to-mpi --mpi-impl=openmpi | FileCheck %s --check-prefix=GPU
+// RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 | FileCheck %s
+// RUN: %dhir_opt %s %config_4_costs --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 | FileCheck %s --check-prefix=COSTS
+// RUN: %dhir_opt %s %config_2_gpu --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --dhir-to-mpi --mpi-impl=openmpi | FileCheck %s --check-prefix=GPU
 
 // 5 iterations: 0 and 2, 4, 6, 8. The rows of a node end where those of the next one start, and the last ones just after
 // the last iteration.

@@ -6,11 +6,11 @@
 // 1.98), node 0, 100 times slower, got a row.
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: echo '{"cluster": {"world_size": 2, "node_ids": ["slow", "fast"]}, "nodes": {"slow": {"cpu_arch": "x86_64", "gpus": [], "cost": 100}, "fast": {"cpu_arch": "x86_64", "gpus": []}}}' > %t/skewed.json
-// RUN: %dhir_opt %s %t/skewed.json --linalg-to-dhir | FileCheck %s --check-prefix=SKEWED
+// RUN: %dhir_opt %s %t/skewed.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=SKEWED
 // Equal costs: equal fractions, so the earlier nodes get the extra rows (as
 // before).
 // RUN: echo '{"cluster": {"world_size": 3, "node_ids": ["a", "b", "c"]}, "nodes": {"a": {"cpu_arch": "x86_64", "gpus": []}, "b": {"cpu_arch": "x86_64", "gpus": []}, "c": {"cpu_arch": "x86_64", "gpus": []}}}' > %t/equal.json
-// RUN: %dhir_opt %s %t/equal.json --linalg-to-dhir | FileCheck %s --check-prefix=EQUAL
+// RUN: %dhir_opt %s %t/equal.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=EQUAL
 
 // SKEWED-LABEL: func.func @add
 // SKEWED:       "dhir.task"
