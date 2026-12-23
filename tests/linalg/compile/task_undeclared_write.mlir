@@ -1,21 +1,39 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: negative-check
-// Only a task's outputs are sent to the other nodes. affine-to-dhir finds the outputs of a loop in its loads and
-// stores, so what this memref.copy writes is not one: an error on several nodes, where it would be lost; fine on one.
-// RUN: not %dhir_opt %s %configs/system_config_4_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --dhir-to-mpi -o %t.out 2>&1 | FileCheck %s --check-prefix=ERR
-// RUN: %dhir_opt %s %configs/system_config_1_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --dhir-to-mpi | FileCheck %s
+// Only a task's outputs are sent to the other nodes. This task, which can only come from the input, does not list one
+// of the buffers it writes: an error on several nodes, where the write would be lost; fine on one.
+// RUN: split-file %s %t
+// RUN: not %dhir_opt %t/two_nodes.mlir --convert-std-to-dhir --convert-dhir-to-mpi 2>&1 | FileCheck %s --check-prefix=ERR
+// RUN: %dhir_opt %t/one_node.mlir --convert-std-to-dhir --convert-dhir-to-mpi | FileCheck %s
 
 // ERR: error: task writes a buffer of type 'memref<8xf32>' that is not one of its outputs, so the other nodes would not receive it
 
-// CHECK-LABEL: func.func @copy_in_loop(
-// CHECK:         memref.copy
-func.func @copy_in_loop(%a: memref<8xf32>, %o: memref<8xf32>, %side: memref<8xf32>) {
-  affine.for %i = 0 to 8 {
-    %x = affine.load %a[%i] : memref<8xf32>
-    affine.store %x, %o[%i] : memref<8xf32>
-    %from = memref.subview %a[%i] [1] [1] : memref<8xf32> to memref<1xf32, strided<[1], offset: ?>>
-    %to = memref.subview %side[%i] [1] [1] : memref<8xf32> to memref<1xf32, strided<[1], offset: ?>>
-    memref.copy %from, %to : memref<1xf32, strided<[1], offset: ?>> to memref<1xf32, strided<[1], offset: ?>>
+// CHECK-LABEL: func.func @copy_in_task(
+// CHECK-COUNT-2: memref.copy
+
+//--- two_nodes.mlir
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
+#node1 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node1", "gpu_count" = 0 : i32>
+module attributes {dhir.target_devices = [#node0, #node1]} {
+  func.func @copy_in_task(%a: memref<8xf32>, %o: memref<8xf32>, %side: memref<8xf32>) {
+    %t = "dhir.task"(%a, %o, %o) <{operandSegmentSizes = array<i32: 1, 1, 1>, outRanges = array<i64: 0, 8>, target = #node0}> ({
+      memref.copy %a, %o : memref<8xf32> to memref<8xf32>
+      memref.copy %a, %side : memref<8xf32> to memref<8xf32>
+      "dhir.yield"() : () -> ()
+    }) {name = "0", repId = 1 : i64} : (memref<8xf32>, memref<8xf32>, memref<8xf32>) -> !dhir.taskref
+    return
   }
-  return
+}
+
+//--- one_node.mlir
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
+module attributes {dhir.target_devices = [#node0]} {
+  func.func @copy_in_task(%a: memref<8xf32>, %o: memref<8xf32>, %side: memref<8xf32>) {
+    %t = "dhir.task"(%a, %o, %o) <{operandSegmentSizes = array<i32: 1, 1, 1>, outRanges = array<i64: 0, 8>, target = #node0}> ({
+      memref.copy %a, %o : memref<8xf32> to memref<8xf32>
+      memref.copy %a, %side : memref<8xf32> to memref<8xf32>
+      "dhir.yield"() : () -> ()
+    }) {name = "0", repId = 1 : i64} : (memref<8xf32>, memref<8xf32>, memref<8xf32>) -> !dhir.taskref
+    return
+  }
 }

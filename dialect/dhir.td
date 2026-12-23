@@ -150,6 +150,16 @@ def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, Single
     dhir-lower-replicate splits the loop in its body into one task per
     device, by the devices' costs. `reads` and `writes` are the buffers the
     loop reads and writes, in the order it first accesses them.
+
+    The loop's iterations must be independent, and each may write only the row
+    of a buffer that the loop's index picks: a store's first subscript is that
+    index alone, and the buffer has that row in every iteration, whether or not
+    the iteration writes it. Each device then sends the rows of its own
+    iterations. dhir-lower-replicate rejects a loop that surely breaks these
+    rules, but it cannot always tell that iterations are independent.
+
+    `replicateID` tells the replicates of a schedule apart: tasks with the same
+    ID run in parallel. One without it is given a new one.
   }];
   let arguments = (ins
                    Variadic<AnyType>: $reads,

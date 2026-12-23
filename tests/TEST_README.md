@@ -170,8 +170,8 @@ tests/
 The full pipeline consists of these passes:
 
 1. **`--affine-to-dhir`**: Convert Affine dialect to DHIR
-   - Wraps loops in FixedPointOp or ReplicateOp
-   - Analyzes loop dependencies
+   - Wraps loops that can be split over the nodes in ReplicateOp, and time loops around them in ConvergeOp
+   - Leaves other loops as they are: every node runs them whole, and a remark says why
 
 2. **`--std-to-dhir`**: Convert Standard dialect to DHIR
    - Converts standard operations

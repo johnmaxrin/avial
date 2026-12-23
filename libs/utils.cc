@@ -442,16 +442,20 @@ FailureOr<SystemTopology> parseSystemConfig(StringRef configFile,
 FailureOr<SmallVector<DeviceChunk>>
 computeCostBasedChunks(Operation *anchor,
                        ArrayRef<TargetDeviceSpecAttr> devices, int64_t lb,
-                       int64_t ub) {
+                       int64_t ub, int64_t step) {
   if (devices.empty()) {
     anchor->emitError("no target devices to partition over");
     return failure();
   }
-  int64_t total = ub - lb;
-  if (total <= 0) {
+  if (step <= 0) {
+    anchor->emitError("cannot partition a loop whose step is not positive");
+    return failure();
+  }
+  if (ub <= lb) {
     anchor->emitError("cannot partition an empty iteration range");
     return failure();
   }
+  int64_t total = llvm::divideCeil(ub - lb, step);
 
   const size_t n = devices.size();
   SmallVector<double> costs, weights;
@@ -503,9 +507,11 @@ computeCostBasedChunks(Operation *anchor,
   for (size_t i = 0; i < n; ++i) {
     if (sizes[i] <= 0)
       continue;
-    chunks.push_back({cur, cur + sizes[i], devices[i], static_cast<int>(i)});
-    cur += sizes[i];
+    int64_t next = cur + sizes[i] * step;
+    chunks.push_back({cur, next, devices[i], static_cast<int>(i)});
+    cur = next;
   }
+  chunks.back().end = lb + (total - 1) * step + 1;
   return chunks;
 }
 

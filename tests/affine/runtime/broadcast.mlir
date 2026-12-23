@@ -213,3 +213,48 @@ func.func @through_iter_arg(%a: memref<?xf32>, %b: memref<?xf32>, %c: memref<?xf
   }
   return
 }
+
+// The next two read %b[0] without naming %b: a called function reads the global that %b is, and an llvm.load goes
+// through a pointer. The nodes that need the result must have had all of %b before.
+memref.global "private" @doubled : memref<13xf32> = uninitialized
+func.func private @first_doubled(%out: memref<?xf32>) {
+  %c0 = arith.constant 0 : index
+  %g = memref.get_global @doubled : memref<13xf32>
+  %x = memref.load %g[%c0] : memref<13xf32>
+  memref.store %x, %out[%c0] : memref<?xf32>
+  return
+}
+func.func @through_call(%a: memref<?xf32>, %first: memref<?xf32>, %c: memref<?xf32>) {
+  %b = memref.get_global @doubled : memref<13xf32>
+  affine.for %i = 0 to 13 {
+    %x = affine.load %a[%i] : memref<?xf32>
+    %y = arith.addf %x, %x : f32
+    affine.store %y, %b[%i] : memref<13xf32>
+  }
+  func.call @first_doubled(%first) : (memref<?xf32>) -> ()
+  affine.for %i = 0 to 13 {
+    %x = affine.load %a[%i] : memref<?xf32>
+    %f = affine.load %first[0] : memref<?xf32>
+    %y = arith.addf %x, %f : f32
+    affine.store %y, %c[%i] : memref<?xf32>
+  }
+  return
+}
+
+func.func @through_pointer(%a: memref<?xf32>, %b: memref<?xf32>, %c: memref<?xf32>) {
+  affine.for %i = 0 to 13 {
+    %x = affine.load %a[%i] : memref<?xf32>
+    %y = arith.addf %x, %x : f32
+    affine.store %y, %b[%i] : memref<?xf32>
+  }
+  %address = memref.extract_aligned_pointer_as_index %b : memref<?xf32> -> index
+  %int = arith.index_cast %address : index to i64
+  %pointer = llvm.inttoptr %int : i64 to !llvm.ptr
+  %first = llvm.load %pointer : !llvm.ptr -> f32
+  affine.for %i = 0 to 13 {
+    %x = affine.load %a[%i] : memref<?xf32>
+    %y = arith.addf %x, %first : f32
+    affine.store %y, %c[%i] : memref<?xf32>
+  }
+  return
+}

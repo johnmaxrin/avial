@@ -1,8 +1,9 @@
 #pragma once
-// Ins/outs analysis: which memrefs an op reads (ins) and writes (outs),
-// based on load and store ops only.
-//   - getInsandOut(op): every memref loaded or stored inside op. Used by
-//     --affine-to-dhir to build the operands of dhir.replicate/converge.
+// Ins/outs analysis: which memrefs an op reads (ins) and writes (outs).
+//   - getInsandOut(op): every memref from outside op that an op inside it
+//     declares to read or write (MemoryEffectOpInterface), as far as it can be
+//     traced. Used by --affine-to-dhir to build the operands of
+//     dhir.replicate/converge.
 //   - InsOutsAnalysis(scheduleOp): only the schedule's block arguments that
 //     are used by memref.load/store inside it.
 
@@ -12,7 +13,10 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/SetVector.h"
+
+#include "analysis/bodyWrites.h"
 
 #include "includes/dhirOps.h"
 #include "includes/dhirDialect.h"
@@ -74,18 +78,29 @@ struct InsOutsAnalysis {
     llvm::SetVector<mlir::Value> insSet;
     llvm::SetVector<mlir::Value> outsSet;
 
-    op->walk([&](mlir::Operation *nestedOp) {
-      if (auto affineLoad =
-              mlir::dyn_cast<mlir::affine::AffineLoadOp>(nestedOp))
-        insSet.insert(affineLoad.getMemRef());
-      else if (auto affineStore =
-                   mlir::dyn_cast<mlir::affine::AffineStoreOp>(nestedOp))
-        outsSet.insert(affineStore.getMemRef());
-      else if (auto memrefLoad = mlir::dyn_cast<mlir::memref::LoadOp>(nestedOp))
-        insSet.insert(memrefLoad.getMemRef());
-      else if (auto memrefStore =
-                   mlir::dyn_cast<mlir::memref::StoreOp>(nestedOp))
-        outsSet.insert(memrefStore.getMemRef());
+    // A buffer that `op` allocates itself is not listed, nor is a global it
+    // names itself (affine-to-dhir leaves only constant ones in a loop). One it
+    // accesses through a view it makes is listed under the name that `op` takes
+    // it by: the result must be usable as operands of an op around `op`.
+    auto insert = [&](mlir::Value memref, llvm::SetVector<mlir::Value> &set) {
+      llvm::SmallVector<mlir::Value> bases;
+      collectUnderlyingMemRefs(memref, bases, &op->getRegion(0));
+      for (mlir::Value base : bases)
+        if (!op->isAncestor(base.getParentRegion()->getParentOp()))
+          set.insert(base);
+    };
+    op->walk([&](mlir::MemoryEffectOpInterface nestedOp) {
+      llvm::SmallVector<mlir::MemoryEffects::EffectInstance> effects;
+      nestedOp.getEffects(effects);
+      for (const mlir::MemoryEffects::EffectInstance &effect : effects) {
+        mlir::Value value = effect.getValue();
+        if (!value || !mlir::isa<mlir::BaseMemRefType>(value.getType()))
+          continue;
+        if (mlir::isa<mlir::MemoryEffects::Read>(effect.getEffect()))
+          insert(value, insSet);
+        else if (mlir::isa<mlir::MemoryEffects::Write>(effect.getEffect()))
+          insert(value, outsSet);
+      }
     });
 
     // A memref that is both read and written is reported only as a write.

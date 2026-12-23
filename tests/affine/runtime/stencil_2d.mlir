@@ -1,9 +1,7 @@
 // REQUIRES: tier1, mpi
-// XFAIL: *
 // DHIR-CATEGORY: stencil, neighbour reads across task boundaries
 // One sweep of a 2-D stencil: a node needs the rows of %a next to its own.
-// Fails even on 1 rank: the dependence analysis counts two reads of %a as a dependence, so the inner loop is split
-// instead of the outer one.
+// The outer loop is split: its iterations read the same elements of %a, but two reads are no dependence.
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/stencil_2d_driver.c --np 1 --config %configs/system_config_1_cpu.json
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/stencil_2d_driver.c --np 2 --config %configs/system_config_2_cpu.json
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/stencil_2d_driver.c --np 3 --config %configs/system_config_3_cpu.json

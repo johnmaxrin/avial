@@ -25,14 +25,15 @@ namespace dhir {
 // has all of them. Every node must get all of them (a broadcast) unless
 // whatever uses the output later needs only the rows its own node computed.
 
-// The loop a dhir.replicate splits over the nodes. Its bounds alone decide
-// which rows each node gets, so equal bounds mean equal shares.
+// The loop a dhir.replicate splits over the nodes. Its bounds and step alone
+// decide which rows each node gets, so equal ones mean equal shares.
 struct ReplicatedLoop {
   Value iv;
-  int64_t lb, ub;
+  int64_t lb, ub, step;
 };
 
-// Returns nothing if the bounds are not constant; lower-replicate rejects that.
+// Returns nothing if the bounds or the step are not constant; lower-replicate
+// rejects that.
 inline std::optional<ReplicatedLoop> getReplicatedLoop(ReplicateOp op) {
   for (Operation &inner : op.getRegion().front().without_terminator()) {
     if (auto loop = dyn_cast<affine::AffineForOp>(inner)) {
@@ -40,14 +41,15 @@ inline std::optional<ReplicatedLoop> getReplicatedLoop(ReplicateOp op) {
         return std::nullopt;
       return ReplicatedLoop{loop.getInductionVar(),
                             loop.getConstantLowerBound(),
-                            loop.getConstantUpperBound()};
+                            loop.getConstantUpperBound(), loop.getStepAsInt()};
     }
     if (auto loop = dyn_cast<scf::ForOp>(inner)) {
       auto lb = getConstantIntValue(loop.getLowerBound());
       auto ub = getConstantIntValue(loop.getUpperBound());
-      if (!lb || !ub)
+      auto step = getConstantIntValue(loop.getStep());
+      if (!lb || !ub || !step)
         return std::nullopt;
-      return ReplicatedLoop{loop.getInductionVar(), *lb, *ub};
+      return ReplicatedLoop{loop.getInductionVar(), *lb, *ub, *step};
     }
   }
   return std::nullopt;
@@ -108,7 +110,8 @@ inline bool usesOnlyOwnRows(ReplicateOp user, ReplicateOp producer, Value out,
   auto loop = getReplicatedLoop(user);
   auto producerLoop = getReplicatedLoop(producer);
   bool sameShares = loop && producerLoop && loop->lb == producerLoop->lb &&
-                    loop->ub == producerLoop->ub;
+                    loop->ub == producerLoop->ub &&
+                    loop->step == producerLoop->step;
   return !user.getRegion()
               .walk([&](Operation *op) {
                 if (!usesBuffer(op, bases) ||
@@ -148,19 +151,28 @@ inline bool replicateOutputNeedsBroadcast(ReplicateOp producer, Value out) {
       return WalkResult::skip();
     }
     // A dhir.converge lists the buffers its body uses; look at the body.
-    if (!runsLater || isa<ConvergeOp>(op) || !usesBuffer(op, bases) ||
-        isa<ViewLikeOpInterface>(op))
+    if (!runsLater || isa<ConvergeOp>(op) || isa<ViewLikeOpInterface>(op))
+      return WalkResult::advance();
+    // So does a loop or a dhir.task: unless it takes the output itself, the
+    // ops in it decide.
+    if (!usesBuffer(op, bases) &&
+        (isa<TaskOp>(op) || op->hasTrait<OpTrait::HasRecursiveMemoryEffects>()))
       return WalkResult::advance();
 
     // Every node runs the remaining ops in full, so one that may read the
-    // output needs all of it.
+    // output needs all of it. It need not take the output as an operand: a
+    // called function may read a global, and an llvm.load goes through a
+    // pointer that may have been made from any buffer.
     auto effects = getEffectsRecursively(op);
     if (!effects)
       return WalkResult::interrupt();
-    for (const MemoryEffects::EffectInstance &effect : *effects)
+    for (const MemoryEffects::EffectInstance &effect : *effects) {
+      Value value = effect.getValue();
       if (isa<MemoryEffects::Read>(effect.getEffect()) &&
-          (!effect.getValue() || mayAlias(effect.getValue(), bases)))
+          (!value || !isa<BaseMemRefType>(value.getType()) ||
+           mayAlias(value, bases)))
         return WalkResult::interrupt();
+    }
     return WalkResult::advance();
   };
   return scope->walk<WalkOrder::PreOrder>(needsAllRows).wasInterrupted();

@@ -82,8 +82,8 @@ def ConvertStdToDhirPass : Pass<"convert-std-to-dhir", "::mlir::ModuleOp"> {
 
 
 def ConvertAffineToDhirPass : Pass<"convert-affine-to-dhir", "::mlir::ModuleOp"> {
-  let summary = "Wrap affine loop nests in dhir.replicate or dhir.converge, "
-                "by their dependences";
+  let summary = "Wrap affine loops that can be split over the nodes in "
+                "dhir.replicate, and time loops around them in dhir.converge";
 
   let dependentDialects = ["mlir::dhir::DhirDialect", 
   "mlir::affine::AffineDialect", "mlir::DLTIDialect"];
