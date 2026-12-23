@@ -101,6 +101,26 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::linalg::LinalgDialect"];
 }
 
+def FoldConstantTransposesPass
+    : Pass<"dhir-fold-constant-transposes", "::mlir::ModuleOp"> {
+  let summary = "Transpose constant tensors at compile time";
+  let description = [{
+    Replaces a linalg.transpose (or a linalg.generic that only permutes
+    dimensions) of a constant with the transposed constant, on tensors.
+    torch-mlir transposes the weight of every linear layer, which would
+    otherwise be done by every rank on every call. Unlike upstream's
+    populateConstantFoldLinalgOperations, this also folds dense_resource
+    constants, which is how torch-mlir writes weights.
+
+    A constant with another use is left alone: the program would hold it
+    twice. So are elements that are not a whole number of bytes (i1).
+  }];
+  let dependentDialects = ["mlir::arith::ArithDialect"];
+}
+
+// Measured by tests/tools/calibrate_min_work.py; see the pass's description.
+defvar defaultMinWork = "32768";
+
 def ParallelizeTasksPass : Pass<"dhir-parallelize-tasks", "::mlir::ModuleOp"> {
   let summary = "Lower the linalg ops inside dhir.tasks to parallel loops";
   let description = [{
@@ -113,7 +133,40 @@ def ParallelizeTasksPass : Pass<"dhir-parallelize-tasks", "::mlir::ModuleOp"> {
     only the outermost loop gets an OpenMP team. Linalg ops outside tasks are
     left to linalg-to-loops: the dependence graph expects non-task loops to
     be scf.for.
+
+    In tasks on nodes without GPUs, an op whose parallel loop nest does less
+    than `min-work` work is left to linalg-to-loops too, as starting threads
+    would take longer than they save. The work is the product of the trip counts
+    of the loops from the first parallel iterator inwards, times the number of
+    ops in the body (the loads of its operands are not counted), where a math
+    function (math.exp, ...) counts as 16;
+    dynamic shapes and bodies with loops count as large. In a larger nest, only
+    the outermost dimensions that are needed for enough iterations to share out
+    stay parallel, and the others become scf.for, which is vectorized where a
+    collapsed OpenMP loop is not.
+
+    The threshold is set at compile time: with this option, or with
+    task-parallel-min-work of dhir-pipeline and dhir-opt's original interface.
+    Its default comes from measurements on one machine, a laptop's Core
+    i3-1115G4 (2 cores), with kernels compiled at -O2 and two threads, each on
+    a core of its own, that spin while idle (OMP_WAIT_POLICY=active). It is the
+    least power of two at which copies, additions, math.exp and matmuls all
+    gain: an addition of this much work takes 2.4 us instead of 3.0, a matmul
+    4.4 instead of 7.8, while with half of it neither gains anything from the
+    second thread. Threads that sleep while idle take about 8 us to start, which pays
+    only from four (math.exp, matmul) to eight times (copies, additions) this
+    much work. tests/tools/calibrate_min_work.py repeats the measurements. The
+    long-term goal is to find the threshold on the target machine with such
+    microbenchmarks, as part of tuning the cost model, instead of a fixed
+    default.
   }];
+  let options = [
+    Option<"minWork", "min-work", "int64_t", defaultMinWork,
+           !strconcat("Least work of a loop nest that runs on several OpenMP "
+                      "threads: its iterations times the ops in its body, a "
+                      "math function counting as 16 (0: every nest; default: ",
+                      defaultMinWork, ")")>
+  ];
   let dependentDialects = ["mlir::scf::SCFDialect",
                            "mlir::affine::AffineDialect",
                            "mlir::arith::ArithDialect",

@@ -13,7 +13,7 @@
 //   dhir-opt <input> <config.json> [--affine-to-dhir] [--linalg-to-dhir]
 //            [--std-to-dhir] [--lower-replicate] [--lower-converge]
 //            [--dhir-to-mpi] [--lower-to-llvm] [--emit-mpi-init]
-//            [--task-parallel-loops[=false]]
+//            [--task-parallel-loops[=false]] [--task-parallel-min-work=N]
 //            [--mpi-impl=openmpi|mpich] [--gpu-binary-format=isa|bin|fatbin]
 //
 // Its stage flags select stages of dhir-pipeline, which always run in the order
@@ -45,6 +45,7 @@
 #include "conversions/affinetodhir.h"
 #include "conversions/checkDeviceAccess.h"
 #include "conversions/dhirtompi.h"
+#include "conversions/foldConstantTransposes.h"
 #include "conversions/gpuTarget.h"
 #include "conversions/linalgtodhir.h"
 #include "conversions/lowerConvergeOp.h"
@@ -94,6 +95,16 @@ StringRef getGpuBinaryFormatName(GpuBinaryFormat format) {
       clEnumValN(GpuBinaryFormat::Bin, "bin", "cubin (ptxas)"),                \
       clEnumValN(GpuBinaryFormat::Fatbin, "fatbin", "fat binary (ptxas)"))
 
+/// The description of --task-parallel-min-work and of dhir-pipeline's option.
+StringRef getTaskParallelMinWorkDesc() {
+  static const std::string desc =
+      "With task-parallel-loops, the least work of a loop nest that runs on "
+      "several OpenMP threads: its iterations times the ops in its body, a "
+      "math function counting as 16 (0: every nest; default: " +
+      std::to_string(dhir::ParallelizeTasksPassOptions().minWork) + ")";
+  return desc;
+}
+
 struct DhirLowerToLLVMOptions
     : public PassPipelineOptions<DhirLowerToLLVMOptions> {
   Option<GpuBinaryFormat> gpuBinaryFormat{
@@ -129,6 +140,10 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
                      "to parallel loops, which run on several OpenMP threads "
                      "(false: sequential loops)"),
       llvm::cl::init(true)};
+  Option<int64_t> taskParallelMinWork{
+      *this, "task-parallel-min-work",
+      llvm::cl::desc(getTaskParallelMinWorkDesc()),
+      llvm::cl::init(dhir::ParallelizeTasksPassOptions().minWork)};
   Option<GpuBinaryFormat> gpuBinaryFormat{
       *this, "gpu-binary-format", DHIR_GPU_BINARY_FORMAT_DESC,
       llvm::cl::init(GpuBinaryFormat::Isa), DHIR_GPU_BINARY_FORMAT_VALUES};
@@ -138,6 +153,12 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
 /// the LLVM dialect.
 void buildDhirLowerToLLVMPipeline(OpPassManager &pm,
                                   GpuBinaryFormat gpuBinaryFormat) {
+  // convert-dhir-to-mpi emits the same constants, comparisons and views again
+  // for every level and task: without them, there is less to lower and to
+  // compile.
+  pm.addPass(createCanonicalizerPass());
+  pm.addPass(createCSEPass());
+
   // gpu-to-llvm lowers cf.assert, which needs a region that may have several
   // blocks.
   pm.addPass(dhir::createWrapAssertsPass());
@@ -379,10 +400,12 @@ struct DeallocateBuffersPass
   OpPassManager prepare, finish;
 };
 
-/// Bufferizes a tensor-level module for DHIR: function results become
+/// Bufferizes a tensor-level module for DHIR: weights that are transposed are
+/// transposed here, not at run time, function results become
 /// trailing out-params (the calling convention of the generated C drivers),
 /// and every buffer the module allocates is freed after its last use.
 void buildDhirBufferizePipeline(OpPassManager &pm) {
+  pm.addPass(dhir::createFoldConstantTransposesPass());
   bufferization::OneShotBufferizePassOptions bufferizeOptions;
   bufferizeOptions.bufferizeFunctionBoundaries = true;
   pm.addPass(bufferization::createOneShotBufferizePass(bufferizeOptions));
@@ -405,6 +428,10 @@ void warnAboutIgnoredOptions(const DhirPipelineOptions &options) {
   };
   warnUnless(options.linalgToDhir, options.taskParallelLoops,
              options.taskParallelLoops.hasValue(), "linalg-to-dhir");
+  warnUnless(options.linalgToDhir && options.taskParallelLoops,
+             options.taskParallelMinWork,
+             options.taskParallelMinWork.hasValue(),
+             options.linalgToDhir ? "task-parallel-loops" : "linalg-to-dhir");
   warnUnless(options.dhirToMpi, options.emitMpiInit,
              options.emitMpiInit.hasValue(), "dhir-to-mpi");
   warnUnless(options.lowerToLlvm, options.gpuBinaryFormat,
@@ -421,8 +448,11 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
 
   if (options.linalgToDhir) {
     pm.addPass(dhir::createConvertLinalgToDhirPass());
-    if (options.taskParallelLoops)
-      pm.addPass(dhir::createParallelizeTasksPass());
+    if (options.taskParallelLoops) {
+      dhir::ParallelizeTasksPassOptions parallelOptions;
+      parallelOptions.minWork = options.taskParallelMinWork;
+      pm.addPass(dhir::createParallelizeTasksPass(parallelOptions));
+    }
     pm.addPass(createConvertLinalgToLoopsPass());
   }
 
@@ -549,6 +579,10 @@ llvm::cl::opt<bool> taskParallelLoops(
                    "to parallel loops, which run on several OpenMP threads "
                    "(default; =false: sequential loops)"),
     llvm::cl::init(true), llvm::cl::cat(legacyCategory));
+llvm::cl::opt<int64_t>
+    taskParallelMinWork("task-parallel-min-work",
+                        llvm::cl::desc(getTaskParallelMinWorkDesc()),
+                        llvm::cl::cat(legacyCategory));
 llvm::cl::opt<std::string>
     mpiImpl("mpi-impl",
             llvm::cl::desc("MPI implementation for lowering: openmpi or mpich "
@@ -572,6 +606,7 @@ bool anyLegacyStageFlag() {
          lowerConverge || dhirToMpi || lowerToLlvm || emitMpiInit ||
          skipMpiInit || !mpiImpl.empty() ||
          taskParallelLoops.getNumOccurrences() ||
+         taskParallelMinWork.getNumOccurrences() ||
          gpuBinaryFormat.getNumOccurrences();
 }
 
@@ -598,6 +633,8 @@ void buildLegacyPipeline(OpPassManager &pm, StringRef config) {
     options.emitMpiInit = true;
   if (taskParallelLoops.getNumOccurrences())
     options.taskParallelLoops = taskParallelLoops;
+  if (taskParallelMinWork.getNumOccurrences())
+    options.taskParallelMinWork = taskParallelMinWork;
   if (gpuBinaryFormat.getNumOccurrences())
     options.gpuBinaryFormat = gpuBinaryFormat;
   buildDhirPipeline(pm, options);

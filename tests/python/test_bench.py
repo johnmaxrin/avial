@@ -252,6 +252,13 @@ class Environment(unittest.TestCase):
         self.assertIn("- OpenMP wait policy: from the environment; per run below", forced)
         self.assertTrue(any("environment: OMP_WAIT_POLICY=passive, OMP_PROC_BIND=unset" in line for line in forced))
 
+    def test_min_work(self):
+        self.assertIn("- task-parallel-min-work: dhir-opt's default", self.block())
+        self.assertIn("- task-parallel-min-work: 4096 (DHIR_TASK_PARALLEL_MIN_WORK)",
+                      self.block(env={"DHIR_TASK_PARALLEL_MIN_WORK": "4096"}))
+        self.assertIn("- task-parallel-min-work: as in DHIR_PIPELINE (--lower-to-llvm)",
+                      self.block(env={"DHIR_TASK_PARALLEL_MIN_WORK": "4096", "DHIR_PIPELINE": "--lower-to-llvm"}))
+
     def test_git_cpu_and_mpi(self):
         block = self.block()
         self.assertIn("- git: abc1234", block)

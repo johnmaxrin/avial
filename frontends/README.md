@@ -101,6 +101,8 @@ $py frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --threa
 - `OMP_WAIT_POLICY` is chosen per run, unless it is set: `active` when ranks x threads fit the hardware threads
   bench.py may use, so that a small loop does not wait for sleeping threads to wake up, and `passive` when they do
   not, since spinning threads would then take the CPUs other ranks need. The summary has it for each run.
+- `DHIR_TASK_PARALLEL_MIN_WORK=N`, if set, compiles with `--task-parallel-min-work=N`, the least work of a loop nest that
+  runs on several threads; the summary has it. Run bench.py once per value (each with its own `--out`) to compare several.
 - To time one thread per rank against the compiler's own threading, compile with
   `DHIR_PIPELINE="... --task-parallel-loops=false"` (see `tests/tools/env.sh`).
 
