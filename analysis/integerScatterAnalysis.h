@@ -41,26 +41,16 @@ inline IntegerScatterPlan analyzeIntegerScatter(
       step.getInt() != 1)
     return refuse("unsupported-scatter-step-or-carry");
 
-  struct Access { Operation *op; Value memref; SmallVector<Value> indices; bool writes; };
-  SmallVector<Access> accesses;
-  llvm::SetVector<Value> writes;
-  llvm::SmallPtrSet<Operation *, 8> reductionLoads;
-  bool supported = true;
-  loop.getBody()->walk([&](Operation *op) {
-    if (auto load = dyn_cast<memref::LoadOp>(op))
-      accesses.push_back({op, load.getMemRef(), SmallVector<Value>(load.getIndices()), false});
-    else if (auto store = dyn_cast<memref::StoreOp>(op)) {
-      accesses.push_back({op, store.getMemRef(), SmallVector<Value>(store.getIndices()), true});
-      writes.insert(store.getMemRef());
-    } else if (isa<CallOpInterface>(op) ||
-               (!isa<scf::ForOp, scf::IfOp, scf::WhileOp>(op) &&
-                (op->getNumRegions() || !isMemoryEffectFree(op))))
-      supported = false;
+  auto summary = summarizeScalarAccesses(loop, [](Operation *op) {
+    return isa<scf::ForOp, scf::IfOp, scf::WhileOp>(op);
   });
-  if (!supported)
+  const auto &accesses = summary.accesses;
+  const auto &writes = summary.writes;
+  llvm::SmallPtrSet<Operation *, 8> reductionLoads;
+  if (!summary.proof.isProven())
     return refuse("unsupported-scatter-effect");
 
-  for (const Access &access : accesses) {
+  for (const ScalarAccess &access : accesses) {
     if (!access.writes || !histograms.contains(access.memref))
       continue;
     auto store = cast<memref::StoreOp>(access.op);
@@ -78,7 +68,7 @@ inline IntegerScatterPlan analyzeIntegerScatter(
   }
   if (plan.reductions.empty())
     return refuse("no-histogram-update");
-  for (const Access &access : accesses)
+  for (const ScalarAccess &access : accesses)
     if (histograms.contains(access.memref) && !access.writes &&
         !reductionLoads.contains(access.op))
       return refuse("observed-accumulator-state");
@@ -89,10 +79,10 @@ inline IntegerScatterPlan analyzeIntegerScatter(
       return refuse("iteration-local-buffer");
     if (!histograms.contains(written))
       plan.ordinaryWrites.push_back(written);
-    for (const Access &a : accesses) {
+    for (const ScalarAccess &a : accesses) {
       if (a.memref == written) {
         if (histograms.contains(written)) continue;
-        for (const Access &b : accesses)
+        for (const ScalarAccess &b : accesses)
           if (b.memref == written && (a.writes || b.writes) &&
               !disjointIterationSlices(a.indices, b.indices,
                                        loop.getInductionVar()).isProven())

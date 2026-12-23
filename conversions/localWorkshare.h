@@ -4,6 +4,7 @@
 #include "includes/dhirOps.h"
 #include "includes/utils.h"
 #include "runtimeMemoryGuards.h"
+#include "analysis/localWorkshareAnalysis.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -394,6 +395,79 @@ inline void transform(Nest n, IRRewriter &b) {
   normalizeColumns(newColumn, b);
   b.eraseOp(outer);
 }
+
+inline void transformGeneral(LocalWorksharePlan &plan, IRRewriter &b) {
+  auto outer = plan.outer;
+  Location loc = outer.getLoc();
+  b.setInsertionPoint(outer);
+  IRMapping boundsMap;
+  SmallVector<std::pair<Value, Value>> bounds{
+      {outer.getLowerBound()[0], outer.getUpperBound()[0]}};
+  for (auto loop : plan.inner)
+    bounds.push_back({hoist(loop.getLowerBound(), outer, b, boundsMap),
+                      hoist(loop.getUpperBound(), outer, b, boundsMap)});
+  Guards guards(b, loc);
+  llvm::MapVector<Value, std::pair<Value, Value>> spans;
+  for (Value mem : llvm::concat<Value>(plan.memory.reads, plan.memory.writes))
+    if (!spans.count(mem)) spans[mem] = guards.span(mem);
+  for (auto [a, c] : plan.runtimeDisjoint) guards.disjoint(spans[a], spans[c]);
+
+  SmallVector<Value> extents;
+  Value points = guards.one;
+  auto limit = b.create<arith::ConstantIntOp>(loc, INT64_MAX - plan.tileSize, 64);
+  for (auto [lb, ub] : bounds) {
+    Value lo = guards.i64(lb), hi = guards.i64(ub);
+    // Guard subtraction, tiling, and increment overflow; invalid or empty ranges fall back.
+    guards.require(guards.cmp(arith::CmpIPredicate::sge, lo, guards.zero));
+    guards.require(guards.cmp(arith::CmpIPredicate::sge, hi, lo));
+    guards.require(guards.cmp(arith::CmpIPredicate::sle, hi, limit));
+    Value extent = b.create<arith::SubIOp>(loc, hi, lo);
+    extents.push_back(extent);
+    points = guards.mul(points, extent);
+  }
+  Value workers = extents[1];
+  if (plan.tileSize != 1) {
+    auto extra = b.create<arith::ConstantIntOp>(loc, plan.tileSize - 1, 64);
+    auto divisor = b.create<arith::ConstantIntOp>(loc, plan.tileSize, 64);
+    workers = b.create<arith::DivUIOp>(loc, guards.add(workers, extra), divisor);
+  }
+  // Local CPU policy only; fallback preserves the original schedule.
+  guards.require(guards.cmp(arith::CmpIPredicate::ugt, workers, extents[0]));
+  guards.require(guards.cmp(arith::CmpIPredicate::uge, points,
+      b.create<arith::ConstantIntOp>(loc, 4096, 64)));
+  auto branch = b.create<scf::IfOp>(loc, guards.valid, true);
+  branch->setAttr("dhir.local_workshare_general_guard", b.getUnitAttr());
+  b.setInsertionPointToStart(branch.elseBlock());
+  b.clone(*outer);
+  b.setInsertionPointToStart(branch.thenBlock());
+  Value one = b.create<arith::ConstantIndexOp>(loc, 1);
+  Value tileStep = b.create<arith::ConstantIndexOp>(loc, plan.tileSize);
+  auto workersLoop = b.create<scf::ParallelOp>(loc, ValueRange{bounds[1].first},
+      ValueRange{bounds[1].second}, ValueRange{tileStep});
+  workersLoop->setAttr("dhir.local_workshare_general", b.getUnitAttr());
+  b.setInsertionPointToStart(workersLoop.getBody());
+  auto layers = b.create<scf::ForOp>(loc, bounds[0].first, bounds[0].second, one);
+  b.setInsertionPointToStart(layers.getBody());
+  IRMapping mapping;
+  mapping.map(outer.getInductionVars()[0], layers.getInductionVar());
+  for (Operation &op : outer.getBody()->without_terminator()) {
+    if (&op == plan.inner.front().getOperation()) break;
+    b.clone(op, mapping);
+  }
+  Value workerIV = workersLoop.getInductionVars()[0];
+  if (plan.tileSize != 1) {
+    auto end = b.create<arith::MinSIOp>(loc, bounds[1].second,
+        b.create<arith::AddIOp>(loc, workerIV, tileStep));
+    auto columns = b.create<scf::ForOp>(loc, workerIV, end, one);
+    columns->setAttr("dhir.local_column_tile", b.getUnitAttr());
+    b.setInsertionPointToStart(columns.getBody());
+    workerIV = columns.getInductionVar();
+  }
+  mapping.map(plan.inner.front().getInductionVar(), workerIV);
+  for (Operation &op : plan.inner.front().getBody()->without_terminator())
+    b.clone(op, mapping);
+  b.eraseOp(outer);
+}
 } // namespace local_workshare
 
 #define GEN_PASS_DEF_LOCALWORKSHAREPASS
@@ -403,11 +477,29 @@ struct LocalWorksharePass : impl::LocalWorksharePassBase<LocalWorksharePass> {
     SmallVector<scf::ParallelOp> candidates;
     getOperation()->walk([&](scf::ParallelOp op) { candidates.push_back(op); });
     IRRewriter b(&getContext());
-    for (auto op : candidates)
+    for (auto op : candidates) {
       if (auto nest = local_workshare::analyze(op)) {
+        if (printLocalWorkshareDecisions()) llvm::errs() << "[local-workshare] accepted legacy rows\n";
         local_workshare::transform(*nest, b);
         getOperation()->setAttr("dhir.local_workshare_optimized", b.getUnitAttr());
+        continue;
       }
+      auto task = op->getParentOfType<dhir::TaskOp>();
+      auto target = task ? dyn_cast<TargetDeviceSpecAttr>(task.getTarget()) : TargetDeviceSpecAttr();
+      auto gpus = target ? dyn_cast_or_null<IntegerAttr>(getDeviceAttribute(target, "gpu_count")) : IntegerAttr();
+      if (!gpus || gpus.getInt() != 0) continue;
+      auto plan = analyzeLocalWorkshare(op);
+      if (plan.proof.isProven())
+        for (Value mem : llvm::concat<Value>(plan.memory.reads, plan.memory.writes))
+          if (!RuntimeMemoryGuards::supports(mem))
+            plan.proof = {ProofStatus::Unknown, "lowering:unsupported-memory-layout-or-type"};
+      if (printLocalWorkshareDecisions())
+        llvm::errs() << "[local-workshare] " << (plan.proof.isProven() ? "accepted " : "refused ")
+                     << plan.proof.reason << "\n";
+      if (!plan.proof.isProven()) continue;
+      local_workshare::transformGeneral(plan, b);
+      getOperation()->setAttr("dhir.local_workshare_optimized", b.getUnitAttr());
+    }
   }
 };
 } // namespace mlir::dhir

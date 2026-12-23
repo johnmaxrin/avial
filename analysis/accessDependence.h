@@ -5,8 +5,50 @@
 #include "mlir/Dialect/Affine/Analysis/AffineAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "llvm/ADT/SetVector.h"
 
 namespace mlir::dhir {
+
+// Scalar accesses in each named memref's coordinates; predicates are ignored conservatively.
+struct ScalarAccess {
+  Operation *op;
+  Value memref;
+  SmallVector<Value> indices;
+  bool writes;
+};
+
+struct ScalarAccessSummary {
+  AccessProof proof{ProofStatus::Unknown, "unsupported-scalar-effect"};
+  SmallVector<ScalarAccess> accesses;
+  SmallVector<Value> reads, writes;
+};
+
+inline ScalarAccessSummary summarizeScalarAccesses(
+    Operation *scope, llvm::function_ref<bool(Operation *)> supportedRegion) {
+  ScalarAccessSummary summary;
+  llvm::SetVector<Value> reads, writes;
+  bool supported = true;
+  scope->walk([&](Operation *op) {
+    if (op == scope) return;
+    if (auto load = dyn_cast<memref::LoadOp>(op)) {
+      summary.accesses.push_back({op, load.getMemRef(),
+                                 SmallVector<Value>(load.getIndices()), false});
+      reads.insert(load.getMemRef());
+    } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      summary.accesses.push_back({op, store.getMemRef(),
+                                 SmallVector<Value>(store.getIndices()), true});
+      writes.insert(store.getMemRef());
+    } else if (isa<CallOpInterface>(op) ||
+               (op->getNumRegions() ? !supportedRegion(op) : !isMemoryEffectFree(op)))
+      supported = false;
+  });
+  summary.reads = reads.takeVector();
+  summary.writes = writes.takeVector();
+  if (supported)
+    summary.proof = {ProofStatus::Proven, "supported-scalar-effects"};
+  return summary;
+}
 
 // Proves two accesses to the same memref are disjoint across iterations of iv
 // via a shared injective coordinate. Callers verify layout injectivity separately.

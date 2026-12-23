@@ -161,12 +161,14 @@ static llvm::cl::opt<bool> localHistogram(
 
 static llvm::cl::opt<bool> localWorkshare(
     "local-workshare",
-    llvm::cl::desc("After --lower-replicate, let a 3-D rectangular pointwise "
-                   "writer share local rows (retaining the contiguous column "
-                   "loop for SIMD) instead of collapsed-coordinate iteration; "
-                   "storage independence is checked at runtime. The vectorisation "
-                   "payoff needs the -O3 LLVM stage (deferred to a later commit); "
-                   "off by default."),
+    llvm::cl::desc("After --lower-replicate, share proven independent local "
+                   "rows or column tiles in supported rectangular bands, with "
+                   "runtime layout, alias and profitability guards; off by default."),
+    llvm::cl::init(false));
+
+static llvm::cl::opt<bool> printLocalWorkshare(
+    "print-local-workshare-decisions",
+    llvm::cl::desc("Report local worksharing recognition, proof and lowering decisions"),
     llvm::cl::init(false));
 
 static llvm::cl::opt<bool> ompCostModelReport(
@@ -221,6 +223,7 @@ int main(int argc, char *argv[])
     mlir::dhir::printDistributionDecisions() = printDistribution;
     // Thread-level histogram privatization: experimental feature, disabled by default.
     mlir::dhir::localHistogramEnabled() = localHistogram;
+    mlir::dhir::printLocalWorkshareDecisions() = printLocalWorkshare;
     
     mlir::DialectRegistry registry;
     registry.insert<mlir::dhir::DhirDialect, mlir::affine::AffineDialect, mlir::memref::MemRefDialect, mlir::func::FuncDialect, mlir::arith::ArithDialect, mlir::scf::SCFDialect, mlir::DLTIDialect, mlir::gpu::GPUDialect, mlir::math::MathDialect, mlir::LLVM::LLVMDialect>();
