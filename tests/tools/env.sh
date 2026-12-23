@@ -84,8 +84,9 @@ fi
 # Step 2: dhir-opt flags (dhir-opt fixes the pass order; flag order doesn't matter).
 # The generated code does not call MPI_Init (dhir-opt's default): C drivers manage the MPI lifecycle.
 # DHIR_TASK_PARALLEL_MIN_WORK, if set and not empty: the least work of a loop nest that runs on several OpenMP threads
-# (0: every nest; unset: dhir-opt's default). A DHIR_PIPELINE from the environment is taken as it is.
-DHIR_PIPELINE=${DHIR_PIPELINE:-"--mpi-impl=$DHIR_MPI_IMPL --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm${DHIR_TASK_PARALLEL_MIN_WORK:+ --task-parallel-min-work=$DHIR_TASK_PARALLEL_MIN_WORK}"}
+# (0: every nest; unset: dhir-opt's default). DHIR_DISTRIBUTE_MIN_WORK, likewise: the work that takes as long as one
+# message (0: every op that can be split over the nodes is). A DHIR_PIPELINE from the environment is taken as it is.
+DHIR_PIPELINE=${DHIR_PIPELINE:-"--mpi-impl=$DHIR_MPI_IMPL --linalg-to-dhir --std-to-dhir --dhir-to-mpi --lower-to-llvm${DHIR_TASK_PARALLEL_MIN_WORK:+ --task-parallel-min-work=$DHIR_TASK_PARALLEL_MIN_WORK}${DHIR_DISTRIBUTE_MIN_WORK:+ --distribute-min-work=$DHIR_DISTRIBUTE_MIN_WORK}"}
 DHIR_CONFIG=${DHIR_CONFIG:-$TESTS_DIR/configs/system_config_4_cpu.json}
 
 # The sanitizers the build's libraries were compiled with (DHIR_SANITIZERS in its CMake cache), for the programs that

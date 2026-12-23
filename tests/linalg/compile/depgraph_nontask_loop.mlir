@@ -2,7 +2,7 @@
 // DHIR-CATEGORY: depgraph-regression
 // The pure-init linalg.fill after the task loop lowers to a scf.for that is not a task: every node must run it, after
 // the task loop, or the loop's results would replace the zeros.
-// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --distribute-min-work=0 --dhir-to-mpi | FileCheck %s
 
 // CHECK-LABEL: func.func @nontask_loop_with_task_loop
 // CHECK-NOT: memref.store %cst, %arg1

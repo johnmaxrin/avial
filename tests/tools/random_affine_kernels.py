@@ -23,7 +23,8 @@ import sys
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 CONFIGS = os.path.join(os.path.dirname(TOOLS), "configs")
-STAGES = "--affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm"
+STAGES = ("--affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi "
+          "--lower-to-llvm")
 
 # The buffers every kernel takes, and one it may allocate. All values are f32, at first small multiples of 1/4.
 SHAPES = {"a": (12, 5), "b": (12, 5), "c": (12,), "d": (12, 3, 4), "e": (12,), "f": (7, 2, 3, 2), "t": (12, 5)}

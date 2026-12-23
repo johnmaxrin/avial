@@ -3,7 +3,7 @@
 // dhir-to-mpi gives each operand of a GPU task a device buffer, which is freed
 // after the result is copied back, on the rank that runs the task; so is the
 // host buffer of an operand that is not contiguous (here %a).
-// RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
+// RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
 
 // CHECK-LABEL: func.func @add(
 // CHECK:         scf.if

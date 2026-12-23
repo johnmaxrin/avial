@@ -3,10 +3,10 @@
 // After a parallel loop each node has only its own rows. Here something later needs rows another node computed, each
 // time for a different reason, so rank 0 must send them out. Without that, most of them go wrong on 2, 3 or 4 ranks
 // (on 1, the rows happen to be on rank 0, which has them all).
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 1 --config %configs/system_config_1_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 2 --config %configs/system_config_2_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 3 --config %configs/system_config_3_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 4 --config %configs/system_config_4_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 1 --config %configs/system_config_1_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 2 --config %configs/system_config_2_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 3 --config %configs/system_config_3_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/broadcast_driver.c --np 4 --config %configs/system_config_4_cpu.json
 
 // The second loop covers other rows than the first, so each node's share differs.
 func.func @shifted_range(%a: memref<?xf32>, %b: memref<?xf32>, %c: memref<?xf32>) {

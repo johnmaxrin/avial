@@ -1,0 +1,194 @@
+// REQUIRES: tier0
+// DHIR-CATEGORY: linalg-partitioning (which ops may run on every node)
+// Running a small op on every node saves the message for its result, which every node loads here. It is right only if
+// all it uses is the same on every node.
+// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir | FileCheck %s
+// Without GPUs, that holds for a large op as well; with GPUs, their tasks are faster than every node's CPU.
+// RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir | FileCheck %s --check-prefix=GPU
+// RUN: %dhir_opt %s %config_2_mixed --linalg-to-dhir | FileCheck %s --check-prefix=GPU
+
+// Constants, a scalar argument, and a scalar from a buffer that the function computes.
+// CHECK-LABEL: func.func @same_scalars(
+// CHECK-NOT:     "dhir.task"
+// CHECK:         return
+// GPU-LABEL:   func.func @same_scalars(
+// GPU-NOT:       "dhir.task"
+// GPU:           return
+func.func @same_scalars(%s: f32, %first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %half = arith.constant 0.5 : f32
+  %scaled = arith.mulf %s, %half : f32
+  %t = memref.alloc() : memref<8xf32>
+  %u = memref.alloc() : memref<8xf32>
+  linalg.fill ins(%scaled : f32) outs(%t : memref<8xf32>)
+  linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  %x = memref.load %t[%c0] : memref<8xf32>
+  linalg.fill ins(%x : f32) outs(%u : memref<8xf32>)
+  linalg.add ins(%u, %u : memref<8xf32>, memref<8xf32>) outs(%u : memref<8xf32>)
+  %y = memref.load %u[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  memref.dealloc %u : memref<8xf32>
+  return
+}
+
+// CHECK-LABEL: func.func @large(
+// CHECK-NOT:     "dhir.task"
+// CHECK:         return
+// GPU-LABEL:   func.func @large(
+// GPU-COUNT-2:   partitioned = true
+// GPU:           return
+func.func @large(%first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %one = arith.constant 1.0 : f32
+  %t = memref.alloc() : memref<512x512xf32>
+  linalg.fill ins(%one : f32) outs(%t : memref<512x512xf32>)
+  linalg.add ins(%t, %t : memref<512x512xf32>, memref<512x512xf32>) outs(%t : memref<512x512xf32>)
+  %y = memref.load %t[%c0, %c0] : memref<512x512xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<512x512xf32>
+  return
+}
+
+// Only node 0 is sure to have all of an argument.
+// CHECK-LABEL: func.func @reads_argument(
+// CHECK:         needBroadcast = true
+// CHECK:         return
+func.func @reads_argument(%a: memref<8xf32>, %first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %t = memref.alloc() : memref<8xf32>
+  linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  %y = memref.load %t[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  return
+}
+
+// CHECK-LABEL: func.func @reads_copy_of_argument(
+// CHECK:         needBroadcast = true
+// CHECK:         return
+func.func @reads_copy_of_argument(%a: memref<8xf32>, %first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %t = memref.alloc() : memref<8xf32>
+  memref.copy %a, %t : memref<8xf32> to memref<8xf32>
+  linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  %y = memref.load %t[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  return
+}
+
+// Before, a scalar from an argument did not count, whether the op's body uses it, or a fill before the op.
+// CHECK-LABEL: func.func @captures_loaded_scalar(
+// CHECK:         needBroadcast = true
+// CHECK:         return
+#i = affine_map<(i) -> (i)>
+func.func @captures_loaded_scalar(%a: memref<8xf32>, %first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %one = arith.constant 1.0 : f32
+  %x = memref.load %a[%c0] : memref<8xf32>
+  %t = memref.alloc() : memref<8xf32>
+  linalg.fill ins(%one : f32) outs(%t : memref<8xf32>)
+  linalg.generic {indexing_maps = [#i], iterator_types = ["parallel"]} outs(%t : memref<8xf32>) {
+  ^bb0(%o: f32):
+    %m = arith.mulf %o, %x : f32
+    linalg.yield %m : f32
+  }
+  %y = memref.load %t[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  return
+}
+
+// CHECK-LABEL: func.func @filled_with_loaded_scalar(
+// CHECK:         needBroadcast = true
+// CHECK:         return
+func.func @filled_with_loaded_scalar(%a: memref<8xf32>, %first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %x = memref.load %a[%c0] : memref<8xf32>
+  %t = memref.alloc() : memref<8xf32>
+  linalg.fill ins(%x : f32) outs(%t : memref<8xf32>)
+  linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  %y = memref.load %t[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  return
+}
+
+// What a store writes is not traced, nor what a call returns.
+// CHECK-LABEL: func.func @stored_into(
+// CHECK:         needBroadcast = true
+// CHECK:         return
+func.func @stored_into(%s: f32, %first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %one = arith.constant 1.0 : f32
+  %t = memref.alloc() : memref<8xf32>
+  linalg.fill ins(%one : f32) outs(%t : memref<8xf32>)
+  memref.store %s, %t[%c0] : memref<8xf32>
+  linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  %y = memref.load %t[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  return
+}
+
+// CHECK-LABEL: func.func @from_call(
+// CHECK:         needBroadcast = true
+// CHECK:         return
+func.func private @rank() -> f32
+func.func @from_call(%first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %x = func.call @rank() : () -> f32
+  %t = memref.alloc() : memref<8xf32>
+  linalg.fill ins(%x : f32) outs(%t : memref<8xf32>)
+  linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  %y = memref.load %t[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  return
+}
+
+// In a loop, dhir-to-mpi takes no other ops between tasks.
+// CHECK-LABEL: func.func @in_loop(
+// CHECK:         scf.for
+// CHECK:           "dhir.task"
+// CHECK:         return
+func.func @in_loop(%first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c3 = arith.constant 3 : index
+  %one = arith.constant 1.0 : f32
+  %t = memref.alloc() : memref<8xf32>
+  linalg.fill ins(%one : f32) outs(%t : memref<8xf32>)
+  scf.for %i = %c0 to %c3 step %c1 {
+    linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  }
+  %y = memref.load %t[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  return
+}
+
+// The body reads a buffer that the op does not list.
+// CHECK-LABEL: func.func @captures_buffer(
+// CHECK:         "dhir.task"
+// CHECK:         return
+func.func @captures_buffer(%first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %one = arith.constant 1.0 : f32
+  %t = memref.alloc() : memref<8xf32>
+  %u = memref.alloc() : memref<8xf32>
+  linalg.fill ins(%one : f32) outs(%t : memref<8xf32>)
+  linalg.fill ins(%one : f32) outs(%u : memref<8xf32>)
+  linalg.generic {indexing_maps = [#i], iterator_types = ["parallel"]} outs(%t : memref<8xf32>) {
+  ^bb0(%o: f32):
+    %x = memref.load %u[%c0] : memref<8xf32>
+    %m = arith.mulf %o, %x : f32
+    linalg.yield %m : f32
+  }
+  %y = memref.load %t[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  memref.dealloc %u : memref<8xf32>
+  return
+}

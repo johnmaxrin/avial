@@ -4,7 +4,7 @@
 // run between the task that writes %a and the one that reads it, not be hoisted into the prologue as a pure op.
 // tests/linalg/handwritten/loop_store_through_alias.mlir runs the first two end to end (dhir-bufferize would CSE the
 // third's memref.get_global out of the loop).
-// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi --skip-mpi-init | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --distribute-min-work=0 --dhir-to-mpi --skip-mpi-init | FileCheck %s
 
 memref.global "private" @g : memref<16xf32> = dense<0.0>
 

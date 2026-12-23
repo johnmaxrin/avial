@@ -37,7 +37,7 @@ configs and the test tools.
   schedules, the MPI and GPU lowering and cluster configs (tier 0), and the lowered MPI ops, hand-written tasks, the
   runtime and the profiler (tier 1; those that need some program run `linalg/handwritten/matmul_odd.mlir`).
 - `harness/`: the tests of the test tools in `tests/tools`: `env.sh`, `driver_utils.h` and the mock GPU runtime, and of
-  how lit reads `DHIR_KERNEL_OPT` and `DHIR_TASK_PARALLEL_MIN_WORK`; and C tests of the runtime libraries (`runtime_hwloc.test`,
+  how lit reads `DHIR_KERNEL_OPT`, `DHIR_TASK_PARALLEL_MIN_WORK` and `DHIR_DISTRIBUTE_MIN_WORK`; and C tests of the runtime libraries (`runtime_hwloc.test`,
   `gpu_module_load.test`).
 - `python/`: the tests of the Python tools (below).
 
@@ -133,6 +133,9 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
   `--task-parallel-min-work`; 0: every nest), added to the default `DHIR_PIPELINE`. The tests in `linalg/handwritten`
   and `shared/runtime`, whose nests are too small to get threads by default, use 0 unless it is set (their
   `lit.local.cfg`).
+- `DHIR_DISTRIBUTE_MIN_WORK`: the work that takes as long as one message between the nodes (dhir-opt's
+  `--distribute-min-work`; 0: every op that can be split over the nodes is), added in the same way, and 0 in the same
+  tests.
 - `DHIR_CONFIG_KIND`: `cpu` (default), `hetero` or `gpu`: the cluster of every runtime test that names no config
   of its own, for its rank count: `configs/system_config_<np>_cpu.json`, the same with one GPU on node0 (rank 0
   sees a GPU, the others do not), or with one GPU on every node, of architecture `DHIR_GPU_ARCH`. Every workload

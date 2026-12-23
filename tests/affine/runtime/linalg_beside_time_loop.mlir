@@ -2,8 +2,8 @@
 // DHIR-CATEGORY: time loops beside other loops
 // Linalg ops before and after an affine time loop: --linalg-to-dhir makes tasks of them and --affine-to-dhir of the
 // loops in the time loop. Each part reads, in reverse order, what other nodes computed in the part before it.
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/linalg_beside_time_loop_driver.c --np 1 --config %configs/system_config_1_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/linalg_beside_time_loop_driver.c --np 3 --config %configs/system_config_3_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/linalg_beside_time_loop_driver.c --np 1 --config %configs/system_config_1_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/linalg_beside_time_loop_driver.c --np 3 --config %configs/system_config_3_cpu.json
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir 2>/dev/null | FileCheck %s
 
 // CHECK: linalg.add

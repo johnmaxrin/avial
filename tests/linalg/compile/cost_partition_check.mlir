@@ -3,7 +3,7 @@
 // N=10 over costs [0.25, 0.90, 1.5, 0.55] must split into [5, 2, 1, 2]: the
 // shares are [5.27, 1.46, 0.88, 2.39] rows, and the two rows left after the
 // whole parts go to the largest fractions (node2's 0.88, node1's 0.46).
-// RUN: %dhir_opt %s %config_4_costs --linalg-to-dhir | FileCheck %s
+// RUN: %dhir_opt %s %config_4_costs --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
 
 // CHECK-LABEL: func.func @matmul_cost
 // CHECK: name = "0"

@@ -7,7 +7,7 @@
 
 # Many of their loops are split, also ones with bounds known only at run time: on one node, each becomes one task, and
 # `partitioned = false` marks those whose rows are known only at run time.
-# RUN: %dhir_opt %t/seed1/kernels.mlir %configs/system_config_1_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate -o %t.tasks.mlir 2>/dev/null
+# RUN: %dhir_opt %t/seed1/kernels.mlir %configs/system_config_1_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 -o %t.tasks.mlir 2>/dev/null
 # RUN: FileCheck %s --check-prefix=SPLIT --input-file=%t.tasks.mlir
 # RUN: FileCheck %s --check-prefix=RUNTIME --input-file=%t.tasks.mlir
 # SPLIT-COUNT-50: "dhir.task"(

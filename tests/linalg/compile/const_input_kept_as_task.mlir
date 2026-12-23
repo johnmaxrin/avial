@@ -1,11 +1,11 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: partitioning
-// An op that reads a constant global runs on every rank only when it reads
+// Whatever it costs, an op that reads a constant global runs on every rank when it reads
 // nothing else, is outside loops, and writes a buffer the function allocates
 // (const_input_replicated.mlir). Each of these breaks one of those conditions,
 // so it is turned into tasks as before: computing it on every rank would read
 // data that only the owning rank holds, or write a result that is not gathered.
-// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
 
 memref.global "private" constant @w : memref<6x4xf32> = dense<1.0>
 

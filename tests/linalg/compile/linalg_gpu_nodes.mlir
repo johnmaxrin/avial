@@ -7,14 +7,14 @@
 // Input with no linalg op that becomes a task (a fill, or a transpose of a
 // constant global, which run on every rank) is left alone.
 
-// RUN: %dhir_opt %s --split-input-file --dhir-attach-topology=config=%config_2_gpu --convert-linalg-to-dhir | FileCheck %s
-// RUN: %dhir_opt %s --split-input-file --dhir-attach-topology=config=%config_2_mixed --convert-linalg-to-dhir | FileCheck %s
-// RUN: %dhir_opt %s --split-input-file --dhir-attach-topology=config=%config_2_gpu --dhir-pipeline="linalg-to-dhir" | FileCheck %s
-// RUN: %dhir_opt %s --split-input-file %config_2_gpu --linalg-to-dhir | FileCheck %s
+// RUN: %dhir_opt %s --split-input-file --dhir-attach-topology=config=%config_2_gpu --convert-linalg-to-dhir=min-work=0 | FileCheck %s
+// RUN: %dhir_opt %s --split-input-file --dhir-attach-topology=config=%config_2_mixed --convert-linalg-to-dhir=min-work=0 | FileCheck %s
+// RUN: %dhir_opt %s --split-input-file --dhir-attach-topology=config=%config_2_gpu --dhir-pipeline="linalg-to-dhir distribute-min-work=0" | FileCheck %s
+// RUN: %dhir_opt %s --split-input-file %config_2_gpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
 // The whole pipeline: on the all-GPU config both halves of the add are
 // kernels; on the mixed one, only the GPU node's half is.
-// RUN: %dhir_opt %s --split-input-file %config_2_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=GPU2
-// RUN: %dhir_opt %s --split-input-file %config_2_mixed --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=MIXED
+// RUN: %dhir_opt %s --split-input-file %config_2_gpu --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=GPU2
+// RUN: %dhir_opt %s --split-input-file %config_2_mixed --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=MIXED
 
 // CHECK-LABEL: func.func @add(
 // CHECK: "dhir.task"

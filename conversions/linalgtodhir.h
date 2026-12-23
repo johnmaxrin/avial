@@ -44,36 +44,10 @@ static void rebaseLinalgIndex(Operation *tiled, int64_t dim, int64_t offset,
   }
 }
 
-// Whether `op`, or each of its tiles along `parallelDim` (-1 for none), writes
-// every element of its output `init` and reads none of them: the payload does
-// not use the output's value, nor the buffer by itself, and the iterations
-// cover the output.
-static bool overwritesInit(linalg::LinalgOp op, OpOperand &init,
-                           int64_t parallelDim) {
-  if (!isa<MemRefType>(init.get().getType()) ||
-      !op.getMatchingBlockArgument(&init).use_empty())
-    return false;
-  llvm::SetVector<Value> captured;
-  getUsedValuesDefinedAbove(op->getRegion(0), captured);
-  if (captured.contains(init.get()))
-    return false;
-  AffineMap map = op.getMatchingIndexingMap(&init);
-  if (!map.isProjectedPermutation())
-    return false;
-  if (parallelDim >= 0 && getOperandSliceDim(op, init, parallelDim) < 0)
-    return false;
-  // A dimension the output does not have must have an iteration, or nothing is
-  // written.
-  for (auto [dim, extent] : llvm::enumerate(op.getStaticLoopRanges()))
-    if (!map.isFunctionOfDim(dim) &&
-        (ShapedType::isDynamic(extent) || extent == 0))
-      return false;
-  return true;
-}
-
-static LogicalResult lowerLinalgOpToTasks(
-    linalg::LinalgOp op, ArrayRef<TargetDeviceSpecAttr> devices, int64_t repId,
-    const LinalgBroadcastAnalysis &analysis, RewriterBase &rw) {
+static LogicalResult
+lowerLinalgOpToTasks(linalg::LinalgOp op,
+                     ArrayRef<TargetDeviceSpecAttr> devices, int64_t repId,
+                     const LinalgDistribution &distribution, RewriterBase &rw) {
   Location loc = op.getLoc();
   Operation *raw = op.getOperation();
 
@@ -82,48 +56,38 @@ static LogicalResult lowerLinalgOpToTasks(
       return op->emitError(
           "linalg-to-dhir requires bufferized (memref) linalg ops");
 
-  // What the op writes: its outs and the buffers its body stores into. Only a
-  // task's outputs reach the other nodes, so the latter are outputs too. A
-  // body that may write memory it cannot name may write the op's own memref
-  // operands as well.
-  SmallVector<Value> bases(op.getDpsInits().begin(), op.getDpsInits().end());
-  SmallVector<Value> bodyWrites;
-  bool writesUnknown = false;
-  SmallVector<Value> writtenByBody =
-      collectBodyWrites(raw->getRegion(0), &writesUnknown).takeVector();
-  if (writesUnknown)
-    for (Value in : op.getDpsInputs())
-      if (isa<BaseMemRefType>(in.getType()))
-        writtenByBody.push_back(in);
-  for (Value written : writtenByBody) {
-    if (llvm::is_contained(bases, written) ||
-        llvm::is_contained(bodyWrites, written))
-      continue;
+  ArrayRef<Value> bases = distribution.outputs(op);
+  ArrayRef<Value> bodyWrites = bases.drop_front(op.getNumDpsInits());
+  for (Value written : bodyWrites)
     if (!isa<MemRefType>(written.getType()))
       return op->emitError("linalg-to-dhir: the body writes an unranked "
                            "memref, which cannot be sent to the other nodes");
-    bodyWrites.push_back(written);
-  }
-  bases.append(bodyWrites);
 
-  bool needBroadcast = false;
-  for (Value out : bases)
-    if (analysis.outputNeedsBroadcast(op, out))
-      needBroadcast = true;
-  // Outputs nothing reads afterwards (e.g. the indices of a max whose values
-  // alone are used): dhir-to-mpi does not communicate them.
-  SmallVector<int64_t> deadOutputs;
-  for (auto [i, out] : llvm::enumerate(bases))
-    if (linalgOutputIsDead(op, out))
-      deadOutputs.push_back(i);
-  int64_t dp = analysis.parallelDim(op);
+  // Which nodes dhir-to-mpi passes each output on to: none, node 0 or all.
+  using Need = LinalgDistribution::Need;
+  SmallVector<int64_t> localOutputs, broadcastOutputs;
+  for (auto [i, need] : llvm::enumerate(distribution.needs(op))) {
+    if (need == Need::None)
+      localOutputs.push_back(i);
+    else if (need == Need::EveryNode)
+      broadcastOutputs.push_back(i);
+  }
+  bool needBroadcast =
+      !broadcastOutputs.empty() &&
+      broadcastOutputs.size() + localOutputs.size() == bases.size();
+  if (needBroadcast)
+    broadcastOutputs.clear();
+  int64_t dp = distribution.parallelDim(op);
   SmallVector<int64_t> overwrittenOutputs;
   for (auto [i, init] : llvm::enumerate(op.getDpsInitsMutable()))
     if (overwritesInit(op, init, dp))
       overwrittenOutputs.push_back(i);
   auto markOutputs = [&](TaskOp task) {
-    if (!deadOutputs.empty())
-      task->setAttr("deadOutputs", rw.getDenseI64ArrayAttr(deadOutputs));
+    if (!localOutputs.empty())
+      task->setAttr("localOutputs", rw.getDenseI64ArrayAttr(localOutputs));
+    if (!broadcastOutputs.empty())
+      task->setAttr("broadcastOutputs",
+                    rw.getDenseI64ArrayAttr(broadcastOutputs));
     if (!overwrittenOutputs.empty())
       task->setAttr("overwrittenOutputs",
                     rw.getDenseI64ArrayAttr(overwrittenOutputs));
@@ -138,8 +102,8 @@ static LogicalResult lowerLinalgOpToTasks(
     spec.device = devices[0];
     for (OpOperand &opd : raw->getOpOperands())
       (op.isDpsInit(&opd) ? spec.writes : spec.reads).push_back(opd.get());
-    spec.writes.append(bodyWrites);
-    spec.bases = bases;
+    llvm::append_range(spec.writes, bodyWrites);
+    spec.bases = llvm::to_vector(bases);
     spec.outStart = 0;
     spec.outEnd = 0;
     spec.repId = repIdAttr;
@@ -153,6 +117,7 @@ static LogicalResult lowerLinalgOpToTasks(
     return success();
   }
 
+  // The shares that LinalgDistribution took the nodes to have, too.
   int64_t extent = op.getStaticLoopRanges()[dp];
   auto chunksOr = computeCostBasedChunks(raw, devices, 0, extent);
   if (failed(chunksOr))
@@ -178,7 +143,7 @@ static LogicalResult lowerLinalgOpToTasks(
       views.push_back(view);
       (op.isDpsInit(&opd) ? spec.writes : spec.reads).push_back(view);
     }
-    spec.bases = bases;
+    spec.bases = llvm::to_vector(bases);
     spec.outStart = c.start;
     spec.outEnd = c.end;
     spec.repId = repIdAttr;
@@ -214,34 +179,49 @@ struct ConvertLinalgToDhirPass
 
   void runOnOperation() override {
     Operation *module = getOperation();
+    if (minWork < 0) {
+      emitError(module->getLoc())
+          << "convert-linalg-to-dhir: min-work (distribute-min-work of the "
+             "pipeline) must not be negative, but is "
+          << static_cast<int64_t>(minWork);
+      return signalPassFailure();
+    }
 
     auto devicesOr = getTargetDevices(module);
     if (failed(devicesOr))
       return signalPassFailure();
 
     SmallVector<linalg::LinalgOp> ops;
-    module->walk([&](linalg::LinalgOp op) { ops.push_back(op); });
+    // Those in the body of another linalg op run as part of its tasks.
+    module->walk<WalkOrder::PreOrder>([&](linalg::LinalgOp op) {
+      ops.push_back(op);
+      return WalkResult::skip();
+    });
 
     // The analyses see each function as it is before any of its ops is
     // converted.
-    llvm::DenseMap<Operation *, std::unique_ptr<LinalgBroadcastAnalysis>>
-        analyses;
+    llvm::DenseMap<Operation *, std::unique_ptr<LinalgDistribution>>
+        distributions;
     for (linalg::LinalgOp op : ops) {
-      std::unique_ptr<LinalgBroadcastAnalysis> &analysis =
-          analyses[linalgBroadcastScope(op)];
-      if (!analysis)
-        analysis =
-            std::make_unique<LinalgBroadcastAnalysis>(linalgBroadcastScope(op));
+      Operation *scope = linalgDistributionScope(op);
+      std::unique_ptr<LinalgDistribution> &distribution = distributions[scope];
+      if (distribution)
+        continue;
+      auto distributionOr = LinalgDistribution::get(scope, *devicesOr, minWork);
+      if (failed(distributionOr))
+        return signalPassFailure();
+      distribution = std::move(*distributionOr);
     }
 
     IRRewriter rewriter(&getContext());
     int64_t repId = nextRepId(module);
     for (linalg::LinalgOp op : ops) {
-      if (!becomesLinalgTasks(op))
+      const LinalgDistribution &distribution =
+          *distributions[linalgDistributionScope(op)];
+      if (!distribution.becomesTasks(op))
         continue;
 
-      if (failed(lowerLinalgOpToTasks(op, *devicesOr, repId++,
-                                      *analyses[linalgBroadcastScope(op)],
+      if (failed(lowerLinalgOpToTasks(op, *devicesOr, repId++, distribution,
                                       rewriter)))
         return signalPassFailure();
     }

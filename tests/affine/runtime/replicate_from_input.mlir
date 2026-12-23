@@ -2,12 +2,12 @@
 // DHIR-CATEGORY: dhir.replicate in the input
 // A dhir.replicate that affine-to-dhir would not write this way, but that lower-replicate can still split correctly.
 // compile/replicate_body_err.mlir has those it rejects.
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/replicate_from_input_driver.c --np 1 --config %configs/system_config_1_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/replicate_from_input_driver.c --np 2 --config %configs/system_config_2_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/replicate_from_input_driver.c --np 3 --config %configs/system_config_3_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/replicate_from_input_driver.c --np 4 --config %configs/system_config_4_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/replicate_from_input_driver.c --np 4 --config %configs/system_config_4_cpu_with_costs.json
-// RUN: %dhir_opt %s %config_4_cpu --lower-replicate | FileCheck %s
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/replicate_from_input_driver.c --np 1 --config %configs/system_config_1_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/replicate_from_input_driver.c --np 2 --config %configs/system_config_2_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/replicate_from_input_driver.c --np 3 --config %configs/system_config_3_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/replicate_from_input_driver.c --np 4 --config %configs/system_config_4_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/replicate_from_input_driver.c --np 4 --config %configs/system_config_4_cpu_with_costs.json
+// RUN: %dhir_opt %s %config_4_cpu --lower-replicate --task-parallel-min-work=0 | FileCheck %s
 
 module {
   // The second replicate reads what the first wrote, so the two must not get the same ID.

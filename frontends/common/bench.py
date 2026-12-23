@@ -26,8 +26,9 @@ Kernels are compiled with --kernel-opt, else $DHIR_KERNEL_OPT, else the default 
 tests/tools/env.sh. Idle OpenMP threads spin (OMP_WAIT_POLICY=active) when ranks x
 threads fit the CPUs this process may use, and sleep (passive) when they do not,
 unless OMP_WAIT_POLICY is set. DHIR_TASK_PARALLEL_MIN_WORK, if set, is the least work of a loop
-nest that runs on several threads (dhir-opt's --task-parallel-min-work). The summary names
-all three.
+nest that runs on several threads (dhir-opt's --task-parallel-min-work), and
+DHIR_DISTRIBUTE_MIN_WORK the work that takes as long as one message between the ranks
+(--distribute-min-work). The summary names all four.
 """
 import argparse
 import csv
@@ -263,12 +264,12 @@ def mpi_share(prof):
     return sum(shares) / len(shares) if shares else None
 
 
-def min_work(env):
-    """What the summary says of the least work of a loop nest that gets OpenMP threads (tests/tools/env.sh)."""
+def min_work(env, variable):
+    """What the summary says of a threshold that tests/tools/env.sh takes from `variable`."""
     if env.get("DHIR_PIPELINE"):
         return f"as in DHIR_PIPELINE ({env['DHIR_PIPELINE']})"
-    if env.get("DHIR_TASK_PARALLEL_MIN_WORK"):
-        return f"{env['DHIR_TASK_PARALLEL_MIN_WORK']} (DHIR_TASK_PARALLEL_MIN_WORK)"
+    if env.get(variable):
+        return f"{env[variable]} ({variable})"
     return "dhir-opt's default"
 
 
@@ -290,7 +291,8 @@ def environment(args, sha, cpus, mpi, kernel_opt, env):
         f"(affinity: {cpu_list(usable) if usable else 'unknown'}; the host has {os.cpu_count()} hardware threads)",
         f"- MPI: {impl}, {mpi_version} ({mpirun})",
         f"- kernel flags: {kernel_opt.strip() or 'none (unoptimized)'}",
-        f"- task-parallel-min-work: {min_work(env)}",
+        f"- task-parallel-min-work: {min_work(env, 'DHIR_TASK_PARALLEL_MIN_WORK')}",
+        f"- distribute-min-work: {min_work(env, 'DHIR_DISTRIBUTE_MIN_WORK')}",
         f"- OpenMP threads per rank: {args.threads} (OMP_NUM_THREADS per run); environment: " +
         ", ".join(f"{k}={env.get(k, 'unset')}" for k in OMP_ENV),
         f"- OpenMP wait policy: {policy}; per run below",

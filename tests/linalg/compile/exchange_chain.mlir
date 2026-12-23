@@ -5,11 +5,11 @@
 // 0. Before, every node sent its rows to node 0, which then sent the whole
 // buffer to one node after another, and every level ended with a barrier.
 // RUN: split-file %s %t
-// RUN: %dhir_opt %t/chain.mlir %configs/system_config_3_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --implicit-check-not=mpi.barrier --implicit-check-not="mpi.{{send|recv}}"
+// RUN: %dhir_opt %t/chain.mlir %configs/system_config_3_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s --implicit-check-not=mpi.barrier --implicit-check-not="mpi.{{send|recv}}"
 // RUN: %dhir_opt %t/chain.mlir %configs/system_config_1_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=ONE --implicit-check-not=dhir_comm --implicit-check-not="mpi.{{send|recv}}"
-// RUN: %dhir_opt %t/dynamic.mlir %configs/system_config_3_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=DYN --implicit-check-not="mpi.{{send|recv}}"
-// RUN: not %dhir_opt %t/symbol.mlir %configs/system_config_3_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi 2>&1 | FileCheck %s --check-prefix=SYMBOL
-// RUN: not %dhir_opt %t/too_many.mlir %configs/system_config_3_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi 2>&1 | FileCheck %s --check-prefix=MANY
+// RUN: %dhir_opt %t/dynamic.mlir %configs/system_config_3_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=DYN --implicit-check-not="mpi.{{send|recv}}"
+// RUN: not %dhir_opt %t/symbol.mlir %configs/system_config_3_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi 2>&1 | FileCheck %s --check-prefix=SYMBOL
+// RUN: not %dhir_opt %t/too_many.mlir %configs/system_config_3_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi 2>&1 | FileCheck %s --check-prefix=MANY
 
 // 5 rows of 4 on 3 nodes.
 // CHECK-DAG:   llvm.mlir.global internal constant @__dhir_node_counts_8_8_4(dense<[8, 8, 4]> : tensor<3xi64>)

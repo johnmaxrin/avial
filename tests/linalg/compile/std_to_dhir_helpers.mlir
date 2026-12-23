@@ -9,7 +9,7 @@
 // schedule, and a program calling it from one rank deadlocked.
 // An op with a `task` attribute is converted like any other.
 // RUN: %dhir_opt %s --convert-std-to-dhir | FileCheck %s
-// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --mpi-impl=openmpi --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=MPI
+// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --mpi-impl=openmpi --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=MPI
 
 // CHECK-LABEL: func.func @helper(
 // CHECK-NOT:   dhir.schedule

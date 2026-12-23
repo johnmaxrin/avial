@@ -1,7 +1,9 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: negative-check
-// The optional attributes of dhir.task have types, and deadOutputs and
-// overwrittenOutputs hold distinct indices of outputs. Before, dhir-to-mpi took a value of another type
+// The optional attributes of dhir.task have types, and localOutputs,
+// broadcastOutputs and overwrittenOutputs hold distinct indices of outputs. No
+// output is in both of the first two: it would silently not be sent. Before,
+// dhir-to-mpi took a value of another type
 // as absent, so that `needBroadcast = "true"` (a string) meant no broadcast and
 // wrong results on the other nodes, and ignored an index past the outputs.
 // RUN: split-file %s %t
@@ -10,8 +12,10 @@
 // RUN: not %dhir_opt %t/lower.mlir %configs/system_config_2_cpu.json --mpi-impl=openmpi --std-to-dhir --dhir-to-mpi 2>&1 | FileCheck %s --check-prefix=LOWER
 
 // CHECK: "dhir.task"
-// CHECK-SAME: deadOutputs = array<i64: 0>, name = "0", needBroadcast = true
+// CHECK-SAME: localOutputs = array<i64: 0>, name = "0", needBroadcast = true
 // CHECK-SAME: partitioned = false
+// CHECK: func.func @two(
+// CHECK: broadcastOutputs = array<i64: 1>, localOutputs = array<i64: 0>
 // LOWER: error: 'dhir.task' op attribute 'needBroadcast' failed to satisfy constraint: bool attribute
 
 //--- ok.mlir
@@ -19,7 +23,15 @@
 func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
   %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0, partitioned = false}> ({
     "dhir.yield"() : () -> ()
-  }) {name = "0", needBroadcast = true, deadOutputs = array<i64: 0>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  }) {name = "0", needBroadcast = true, localOutputs = array<i64: 0>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  return
+}
+
+// Different outputs may be in the two lists.
+func.func @two(%i: memref<4xf32>, %o: memref<4xf32>, %p: memref<4xf32>) {
+  %t = "dhir.task"(%i, %o, %p) <{operandSegmentSizes = array<i32: 1, 2, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    "dhir.yield"() : () -> ()
+  }) {localOutputs = array<i64: 0>, broadcastOutputs = array<i64: 1>} : (memref<4xf32>, memref<4xf32>, memref<4xf32>) -> !dhir.taskref
   return
 }
 
@@ -80,10 +92,10 @@ func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
 
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
 func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-  // expected-error @below {{'dhir.task' op attribute 'deadOutputs' failed to satisfy constraint: i64 dense array attribute}}
+  // expected-error @below {{'dhir.task' op attribute 'localOutputs' failed to satisfy constraint: i64 dense array attribute}}
   %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
     "dhir.yield"() : () -> ()
-  }) {deadOutputs = [0]} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  }) {localOutputs = [0]} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
   return
 }
 
@@ -91,10 +103,10 @@ func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
 
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
 func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-  // expected-error @below {{'dhir.task' op 'deadOutputs' entry 1 is not the index of one of its 1 outputs}}
+  // expected-error @below {{'dhir.task' op 'localOutputs' entry 1 is not the index of one of its 1 outputs}}
   %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
     "dhir.yield"() : () -> ()
-  }) {deadOutputs = array<i64: 0, 1>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  }) {localOutputs = array<i64: 0, 1>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
   return
 }
 
@@ -102,10 +114,10 @@ func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
 
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
 func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-  // expected-error @below {{'dhir.task' op 'deadOutputs' entry -1 is not the index of one of its 1 outputs}}
+  // expected-error @below {{'dhir.task' op 'localOutputs' entry -1 is not the index of one of its 1 outputs}}
   %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
     "dhir.yield"() : () -> ()
-  }) {deadOutputs = array<i64: -1>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  }) {localOutputs = array<i64: -1>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
   return
 }
 
@@ -113,10 +125,10 @@ func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
 
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
 func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
-  // expected-error @below {{'dhir.task' op 'deadOutputs' has output 0 twice}}
+  // expected-error @below {{'dhir.task' op 'localOutputs' has output 0 twice}}
   %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
     "dhir.yield"() : () -> ()
-  }) {deadOutputs = array<i64: 0, 0>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  }) {localOutputs = array<i64: 0, 0>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
   return
 }
 
@@ -150,5 +162,49 @@ func.func @f(%i: memref<4xf32>, %o: memref<4xf32>) {
   %t = "dhir.task"(%i, %o) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
     "dhir.yield"() : () -> ()
   }) {overwrittenOutputs = array<i64: 0, 0>} : (memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  return
+}
+
+// -----
+
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
+func.func @f(%i: memref<4xf32>, %o: memref<4xf32>, %p: memref<4xf32>) {
+  // expected-error @below {{'dhir.task' op attribute 'broadcastOutputs' failed to satisfy constraint: i64 dense array attribute}}
+  %t = "dhir.task"(%i, %o, %p) <{operandSegmentSizes = array<i32: 1, 2, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    "dhir.yield"() : () -> ()
+  }) {broadcastOutputs = [0]} : (memref<4xf32>, memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  return
+}
+
+// -----
+
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
+func.func @f(%i: memref<4xf32>, %o: memref<4xf32>, %p: memref<4xf32>) {
+  // expected-error @below {{'dhir.task' op 'broadcastOutputs' entry 2 is not the index of one of its 2 outputs}}
+  %t = "dhir.task"(%i, %o, %p) <{operandSegmentSizes = array<i32: 1, 2, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    "dhir.yield"() : () -> ()
+  }) {broadcastOutputs = array<i64: 0, 2>} : (memref<4xf32>, memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  return
+}
+
+// -----
+
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
+func.func @f(%i: memref<4xf32>, %o: memref<4xf32>, %p: memref<4xf32>) {
+  // expected-error @below {{'dhir.task' op 'broadcastOutputs' has output 1 twice}}
+  %t = "dhir.task"(%i, %o, %p) <{operandSegmentSizes = array<i32: 1, 2, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    "dhir.yield"() : () -> ()
+  }) {broadcastOutputs = array<i64: 1, 1>} : (memref<4xf32>, memref<4xf32>, memref<4xf32>) -> !dhir.taskref
+  return
+}
+
+// -----
+
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
+func.func @f(%i: memref<4xf32>, %o: memref<4xf32>, %p: memref<4xf32>) {
+  // expected-error @below {{'dhir.task' op has output 1 in both 'localOutputs' and 'broadcastOutputs'}}
+  %t = "dhir.task"(%i, %o, %p) <{operandSegmentSizes = array<i32: 1, 2, 0>, outRanges = array<i64: 0, 4>, target = #node0}> ({
+    "dhir.yield"() : () -> ()
+  }) {localOutputs = array<i64: 0, 1>, broadcastOutputs = array<i64: 1>} : (memref<4xf32>, memref<4xf32>, memref<4xf32>) -> !dhir.taskref
   return
 }

@@ -4,8 +4,8 @@
 // writes a buffer the function allocates is not turned into a task: like a fill, it runs on every rank, so its
 // result is neither gathered nor broadcast. The consumer's tasks read it locally.
 // An op that reads a mutable global, a function argument, or its own output is a task as before.
-// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir | FileCheck %s --check-prefix=TASKS
-// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi \
+// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=TASKS
+// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi \
 // RUN:   | grep -E 'func.func @|mpi.(send|recv)|call @dhir_comm|mlir.addressof @__dhir_node_counts|constant 24 : i64' | FileCheck %s --check-prefix=COMM
 
 memref.global "private" constant @w : memref<4x6xf32> = dense<[
@@ -30,25 +30,20 @@ memref.global "private" @w_mutable : memref<4x6xf32> = dense<1.0>
 // TASKS-NOT:     "dhir.task"(
 // TASKS:         return
 
-// These are in unpartitioned tasks, as before.
+// These are tasks: 4 for the transpose and 4 for the matmul.
 // TASKS-LABEL: func.func @mutable_weight(
 // TASKS-NOT:     memref.store
-// TASKS:         "dhir.task"(
-// TASKS-SAME:      name = "unpartitioned"
+// TASKS-COUNT-8: "dhir.task"(
 // TASKS-NOT:     "dhir.task"(
-// TASKS:         memref.store %{{.*}} : memref<6x4xf32>
 // TASKS-LABEL: func.func @arg_weight(
 // TASKS-NOT:     memref.store
-// TASKS:         "dhir.task"(
-// TASKS-SAME:      name = "unpartitioned"
+// TASKS-COUNT-8: "dhir.task"(
 // TASKS-NOT:     "dhir.task"(
-// TASKS:         memref.store %{{.*}} : memref<6x4xf32>
 // TASKS-LABEL: func.func @reads_output(
 // TASKS-NOT:     memref.store
-// TASKS:         "dhir.task"(
-// TASKS:         name = "unpartitioned"
+// TASKS-COUNT-12: "dhir.task"(
 // TASKS-NOT:     "dhir.task"(
-// TASKS:         arith.addf
+// TASKS:         return
 
 // The only communication is the gather of the rows of %out (2x4 of each node) to rank 0.
 // COMM-LABEL: func.func @const_weight(
@@ -57,13 +52,15 @@ memref.global "private" @w_mutable : memref<4x6xf32> = dense<1.0>
 // COMM-NEXT:  func.func @const_weight_view(
 // COMM-NEXT:    addressof @__dhir_node_counts_8_8_8_8 :
 // COMM-NEXT:    call @dhir_comm_gather(
-// The transposed mutable or argument weight is computed on rank 0 and sent to the others first.
+// The rows of the transposed mutable or argument weight (2, 2, 1 and 1 of 6) are sent to every rank first.
 // COMM-NEXT:  func.func @mutable_weight(
-// COMM-NEXT:    %[[ALL:.*]] = arith.constant 24 : i64
-// COMM-NEXT:    call @dhir_comm_bcast(%{{.*}}, %{{.*}}, %[[ALL]], %{{.*}})
-// COMM:       func.func @arg_weight(
-// COMM-NEXT:    %[[ALL:.*]] = arith.constant 24 : i64
-// COMM-NEXT:    call @dhir_comm_bcast(%{{.*}}, %{{.*}}, %[[ALL]], %{{.*}})
+// COMM-NEXT:    addressof @__dhir_node_counts_8_8_4_4 :
+// COMM-NEXT:    call @dhir_comm_allgather(
+// COMM-NEXT:    addressof @__dhir_node_counts_8_8_8_8 :
+// COMM-NEXT:    call @dhir_comm_gather(
+// COMM-NEXT:  func.func @arg_weight(
+// COMM-NEXT:    addressof @__dhir_node_counts_8_8_4_4 :
+// COMM-NEXT:    call @dhir_comm_allgather(
 func.func @const_weight(%x: memref<8x6xf32>, %out: memref<8x4xf32>) {
   %w = memref.get_global @w : memref<4x6xf32>
   %wt = memref.alloc() : memref<6x4xf32>

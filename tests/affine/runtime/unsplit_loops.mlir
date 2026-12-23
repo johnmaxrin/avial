@@ -3,11 +3,11 @@
 // Loops that cannot be split over the nodes, because their iterations depend on each other or do not write rows of
 // their own. compile/which_loops_split.mlir shows why for each. Every node must run all of such a loop, with the right
 // data in what it reads, and so have the full result. The last run gives the nodes shares of different sizes.
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/unsplit_loops_driver.c --np 1 --config %configs/system_config_1_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/unsplit_loops_driver.c --np 2 --config %configs/system_config_2_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/unsplit_loops_driver.c --np 3 --config %configs/system_config_3_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/unsplit_loops_driver.c --np 4 --config %configs/system_config_4_cpu.json
-// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/unsplit_loops_driver.c --np 4 --config %configs/system_config_4_cpu_with_costs.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/unsplit_loops_driver.c --np 1 --config %configs/system_config_1_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/unsplit_loops_driver.c --np 2 --config %configs/system_config_2_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/unsplit_loops_driver.c --np 3 --config %configs/system_config_3_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/unsplit_loops_driver.c --np 4 --config %configs/system_config_4_cpu.json
+// RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/unsplit_loops_driver.c --np 4 --config %configs/system_config_4_cpu_with_costs.json
 
 func.func @one_row(%a: memref<?x8xf32>, %b: memref<?x8xf32>) {
   affine.for %i = 0 to 8 {

@@ -709,13 +709,15 @@ static LogicalResult emitLevelCommunication(
     bool toAllNodes = broadcastAttr && broadcastAttr.getValue();
 
     // The region the task wrote of each of its outputs, in output order. Every
-    // one is communicated, except those linalg-to-dhir found nothing reads
-    // afterwards.
-    ArrayRef<int64_t> deadOutputs;
-    if (auto attr = taskOp->getAttrOfType<DenseI64ArrayAttr>("deadOutputs"))
-      deadOutputs = attr.asArrayRef();
+    // one is communicated, except those of which linalg-to-dhir found that each
+    // node has what it needs.
+    auto isIn = [](Attribute list, size_t index) {
+      return list &&
+             llvm::is_contained(cast<DenseI64ArrayAttr>(list).asArrayRef(),
+                                static_cast<int64_t>(index));
+    };
     for (auto [index, write] : llvm::enumerate(task->writes)) {
-      if (llvm::is_contained(deadOutputs, static_cast<int64_t>(index)))
+      if (isIn(taskOp.getLocalOutputsAttr(), index))
         continue;
       Value buffer = mapping.lookupOrNull(write);
       if (!buffer)
@@ -727,7 +729,9 @@ static LogicalResult emitLevelCommunication(
           return failure();
         buffer = *region;
       }
-      regions.push_back({buffer, *node, toAllNodes});
+      regions.push_back(
+          {buffer, *node,
+           toAllNodes || isIn(taskOp.getBroadcastOutputsAttr(), index)});
     }
   }
   return emitRegionExchange(rewriter, loc, cluster, regions);

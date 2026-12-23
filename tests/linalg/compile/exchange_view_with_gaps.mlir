@@ -4,7 +4,7 @@
 // contiguous, but together they are not: each row moves by itself. Before,
 // dhir-to-mpi merged them and then rejected the merged region.
 // RUN: split-file %s %t
-// RUN: %dhir_opt %t/rows.mlir %configs/system_config_3_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s
+// RUN: %dhir_opt %t/rows.mlir %configs/system_config_3_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s
 // RUN: %dhir_opt %t/one_node.mlir %configs/system_config_1_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=ONE --implicit-check-not=dhir_comm --implicit-check-not="mpi.{{send|recv}}"
 
 // CHECK-LABEL: func.func @cols(

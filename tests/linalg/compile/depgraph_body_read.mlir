@@ -3,7 +3,7 @@
 // A task that reads a buffer only in its body (as torch-mlir's interpolate and GroupNorm do, through tensor.extract)
 // depends on the tasks that write it, and the tasks that overwrite it afterwards depend on the reader; so does a task
 // that writes a buffer in its body, even one it takes as an input. The communication after a level ends it.
-// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --std-to-dhir --linalg-to-dhir --dhir-to-mpi | FileCheck %s
+// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --std-to-dhir --linalg-to-dhir --distribute-min-work=0 --dhir-to-mpi | FileCheck %s
 
 #id = affine_map<(i) -> (i)>
 #scalar = affine_map<(i) -> ()>

@@ -1,6 +1,6 @@
 # REQUIRES: tier4, torch, mpi
-# DHIR-CATEGORY: matrix (4 ranks with 2 rows, so two ranks are idle, and with 1 row: a leading dimension of 1 is not
-# split, so every task runs on node 0).
+# DHIR-CATEGORY: matrix (4 ranks with 2 rows, so two ranks are idle, and with 1 row, whose
+# columns are split instead).
 # On CPU nodes whatever DHIR_CONFIG_KIND is. The rows are split by cost, so only the results are checked.
 # RUN: %python %frontends/common/conformance.py --models mlp_wide_b2 --np 4 --config %configs/system_config_4_cpu.json --work %model_cache/matrix --report %t.mlp_wide_b2.np4.md
 # RUN: %python %frontends/common/conformance.py --models mlp_wide_b1 --np 4 --config %configs/system_config_4_cpu.json --work %model_cache/matrix --report %t.mlp_wide_b1.np4.md

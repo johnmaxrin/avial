@@ -73,12 +73,16 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
     Optional attributes:
     - `name`: a label for diagnostics.
     - `needBroadcast`: true if every node needs the outputs; false, the
-      default, if only node 0 does.
+      default, if only node 0 does. The next two make exceptions for some; no
+      output is in both.
+    - `broadcastOutputs`: outputs that every node needs whatever
+      `needBroadcast` says, each once, as indices into `outputs`.
+    - `localOutputs`: the outputs that are not communicated, whatever
+      `needBroadcast` says, each once, as indices into `outputs`: nothing reads
+      them after the task, or each node reads only what it wrote itself.
     - `partitioned`: false if the other nodes receive all of each output, and
       `outRanges` is not read; true, the default, if they receive only the
       region `outRanges` gives.
-    - `deadOutputs`: the outputs that nothing reads after the task, each once,
-      as indices into `outputs`. They are not communicated.
     - `overwrittenOutputs`: the outputs of which the task writes every element
       and reads none first, each once, as indices into `outputs`. On a GPU,
       their contents are not copied to the device before the task.
@@ -94,7 +98,8 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
                    OptionalAttr<VerifiedAttr<StrAttr>>:$name,
                    OptionalAttr<VerifiedAttr<BoolAttr>>:$needBroadcast,
                    OptionalAttr<VerifiedAttr<BoolAttr>>:$partitioned,
-                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$deadOutputs,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$localOutputs,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$broadcastOutputs,
                    OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$overwrittenOutputs
                    );
   let hasVerifier = 1;
