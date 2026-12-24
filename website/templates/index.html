@@ -20,7 +20,7 @@
   <link rel="icon" href="favicon.png?v=5" type="image/png" sizes="64x64">
   <link rel="preload" href="fonts/source-code-pro-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css?v=6">
-  <script defer src="site.js"></script>
+  <script defer src="site.js?v=2"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -30,7 +30,7 @@
       <nav aria-label="Main navigation">
         <a href="#example">Example</a>
         <a href="#contribute">Contribute</a>
-        <a class="repo-link" href="{{ config.extra.repo }}" aria-label="GitHub repository, {{ repository.stars }} {% if repository.stars == 1 %}star{% else %}stars{% endif %}"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .75a11.25 11.25 0 0 0-3.56 21.92c.56.1.77-.24.77-.54v-2.1c-3.13.68-3.8-1.33-3.8-1.33-.51-1.3-1.25-1.65-1.25-1.65-1.03-.7.08-.7.08-.7 1.14.08 1.74 1.17 1.74 1.17 1.01 1.73 2.66 1.23 3.3.94.1-.73.39-1.23.71-1.51-2.5-.28-5.13-1.25-5.13-5.57 0-1.23.44-2.24 1.16-3.03-.12-.29-.5-1.43.1-2.98 0 0 .95-.3 3.09 1.16a10.8 10.8 0 0 1 5.62 0c2.15-1.46 3.1-1.16 3.1-1.16.6 1.55.22 2.69.1 2.98a4.37 4.37 0 0 1 1.16 3.03c0 4.33-2.64 5.28-5.15 5.56.4.35.76 1.03.76 2.08v3.11c0 .3.2.65.78.54A11.25 11.25 0 0 0 12 .75Z"/></svg><span class="repo-label">GitHub</span><span class="repo-stars" aria-hidden="true"><span class="star-symbol">★</span>{{ repository.stars }}</span></a>
+        <a class="repo-link" href="{{ config.extra.repo }}" data-github-stars-url="https://api.github.com/repos/johnmaxrin/avial" aria-label="GitHub repository, {{ repository.stars }} {% if repository.stars == 1 %}star{% else %}stars{% endif %}"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .75a11.25 11.25 0 0 0-3.56 21.92c.56.1.77-.24.77-.54v-2.1c-3.13.68-3.8-1.33-3.8-1.33-.51-1.3-1.25-1.65-1.25-1.65-1.03-.7.08-.7.08-.7 1.14.08 1.74 1.17 1.74 1.17 1.01 1.73 2.66 1.23 3.3.94.1-.73.39-1.23.71-1.51-2.5-.28-5.13-1.25-5.13-5.57 0-1.23.44-2.24 1.16-3.03-.12-.29-.5-1.43.1-2.98 0 0 .95-.3 3.09 1.16a10.8 10.8 0 0 1 5.62 0c2.15-1.46 3.1-1.16 3.1-1.16.6 1.55.22 2.69.1 2.98a4.37 4.37 0 0 1 1.16 3.03c0 4.33-2.64 5.28-5.15 5.56.4.35.76 1.03.76 2.08v3.11c0 .3.2.65.78.54A11.25 11.25 0 0 0 12 .75Z"/></svg><span class="repo-label">GitHub</span><span class="repo-stars" aria-hidden="true"><span class="star-symbol">★</span><span data-star-count>{{ repository.stars }}</span></span></a>
       </nav>
     </div>
   </header>

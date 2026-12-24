@@ -29,7 +29,7 @@ The script builds into `website/public/` and copies only the site's output files
 
 ## Refresh contributors and stars
 
-The Contributors section and header star count use a static snapshot of the repository's public GitHub API data. To refresh the profiles, avatars and stars manually, run:
+The Contributors section uses a static snapshot of public GitHub API data. The header fetches the live star count directly from GitHub on every page load and falls back to the snapshot if the API is unavailable or rate-limited. To refresh the profiles, avatars and stars manually, run:
 
 ```sh
 python3 scripts/update-contributors.py
