@@ -20,7 +20,12 @@ sys.path[:0] = [str(HERE), str(FRONTENDS / "torch"), str(FRONTENDS / "common")]
 import artifacts  # noqa: E402
 import exporting  # noqa: E402  (frontends/torch/exporting.py)
 
-PACKAGES = ("torch", "torchvision", "torch-mlir", "onnx", "onnxscript")  # and those exporting.py names for the model
+# The packages whose versions an export depends on, besides those exporting.py names for the model. onnxscript's constant
+# folding works on onnx-ir's classes.
+PACKAGES = ("torch", "torchvision", "torch-mlir", "onnx", "onnxscript", "onnx-ir")
+# The models imported with import_onnx.py's constant folding: they build the masks of their shifted windows by assigning
+# to slices of a constant, which torch-mlir imports as tm_tensor.scatter, an op DHIR does not have.
+FOLD_CONSTANTS = ("swin_small_cfg", "swin_t")
 
 
 def main():
@@ -56,7 +61,8 @@ def main():
         # Export at the opset the import will use, so that --opset also takes effect below the
         # exporter's default (import_onnx.py only upgrades).
         torch.onnx.export(model, inputs, dynamo=True, opset_version=opset).save(str(onnx_path))
-        mlir = import_onnx.import_onnx(onnx.load(onnx_path), name, opset)
+        mlir = import_onnx.import_onnx(onnx.load(onnx_path), name, opset,
+                                       fold_constants=name in FOLD_CONSTANTS)
         artifacts.write(out, name, mlir, [x.numpy() for x in inputs],
                         [y.numpy() for y in outputs], key, frontend="onnx", opset=opset,
                         seed=args.seed, torch=torch.__version__, onnx=onnx.__version__,

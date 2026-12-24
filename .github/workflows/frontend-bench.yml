@@ -109,6 +109,8 @@ jobs:
           mpi: openmpi
           requirements: ${{ matrix.job.requirements }}
           interpreter: ${{ matrix.job.python }}
+          frontend: ${{ matrix.job.id }}
+          downloads: ${{ matrix.job.downloads }}
 
       # A frontend whose run fails does not stop the others. The repeats take turns, so that a slow spell of the
       # machine hits all frontends.

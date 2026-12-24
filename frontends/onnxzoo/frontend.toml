@@ -1,0 +1,9 @@
+name = "onnxzoo"
+description = "ONNX files made by other tools, from the ONNX Model Zoo, through torch-mlir's ONNX importer"
+exporter = "export.py"
+models_from = ""
+python = "default"
+requirements = "tests/linalg/requirements-heavy.txt"
+probe = ["torch", "torch_mlir", "onnx", "onnxscript", "onnxruntime", "huggingface_hub"]
+uses = ["frontends/onnx/import_onnx.py", "frontends/torch/exporting.py"]
+golden = "onnxruntime"

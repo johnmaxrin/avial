@@ -28,15 +28,15 @@ and may have
   status       "pass" (default) or "unsupported": the model does not work yet, and no test is generated. Then also
   stage          the step that fails, one of STAGES
   diagnostic     the first line of its error
-  checks       table {rtol, atol, reason}: looser tolerances (at most 1e-3) than the exported ones, with the measurement
-               that shows that the reference itself is off by that much; the same in every entry of a model. A
-               hand-written test does not read it: it passes its own to conformance.py. A builder in models.py declares
-               its own with the decorator `checks` instead
+  checks       table {rtol, atol, reason}: other tolerances than the exported ones, the same in every entry of a model.
+               Looser ones (at most 1e-3) need the measurement that shows that the reference itself is off by that much;
+               tighter ones are for outputs whose values are small. A hand-written test does not read it: it passes its
+               own to conformance.py. A builder in models.py declares its own with the decorator `checks` instead
 A model that is a file rather than a builder (ONNX) has, instead of being in MODELS,
   url          where to fetch it, with
   revision     the commit or tag of the repository it is in, and
   sha256       its checksum; and may have
-  size_mb, opset
+  size_mb, opset   the file's, for the reader: no tool uses them
   inputs       list of tables {name, shape, dtype, low, high}: the static shape of an input whose dimensions are
                symbolic in the file, its type, and the range its random values are drawn from. Only name is required
 Such a model must not have the name of a builder in MODELS.
@@ -421,8 +421,8 @@ def write_json(path, rows):
 
 def changed_frontends(registry, changed):
     """The frontends whose tier-4 tests a pull request that changes these files must run: those with a change in their
-    directory, their generated tests or their requirements, or in the Python files of the frontend whose models they
-    export; all of them for a change of SHARED_PATHS."""
+    directory, their generated tests, their requirements or the files their frontend.toml lists in uses, or in the
+    Python files of the frontend whose models they export; all of them for a change of SHARED_PATHS."""
     changed = [f for f in changed if not f.endswith(".md")]
     if any(f.startswith(SHARED_PATHS) for f in changed):
         return set(registry)
@@ -433,8 +433,8 @@ def changed_frontends(registry, changed):
 
     heavy = set()
     for name, fe in registry.items():
-        requirements = frontends.requirements_files(fe)
-        if any(f in requirements or affects(f, fe) for f in changed):
+        files = frontends.requirements_files(fe) | set(fe.uses)
+        if any(f in files or affects(f, fe) for f in changed):
             heavy.add(name)
     return heavy
 
@@ -456,6 +456,13 @@ def pack(models, limit):
     return groups
 
 
+def downloads_digest(models):
+    """What names the cache of the model files that a CI job fetches: a digest of the checksums of the models' files, ""
+    if they have none."""
+    files = sorted({m.sha256 for m in models if m.sha256})
+    return hashlib.sha256(" ".join(files).encode()).hexdigest()[:16] if files else ""
+
+
 def ci_matrix(registry, models, event, changed=(), only=None, tiers=None, pattern=None, max_minutes=40,
               mpis=("openmpi", "mpich"), hetero=False):
     """The jobs that run the generated tests, a list of tables:
@@ -466,7 +473,7 @@ def ci_matrix(registry, models, event, changed=(), only=None, tiers=None, patter
       tests, seconds    how many they are, and the sum of their `seconds`
       requirements, python   as in the frontend's frontend.toml
       mpi               openmpi or mpich: every shard is there once for each of mpis
-      downloads         a digest of the checksums of the model files its tests fetch, "" if they fetch none
+      downloads         the downloads_digest of its models
     A pull request gets tiers 2 and 3 of every frontend and tier 4 of those it changes; the other events get tier 4, or
     the tiers asked for. Tier 5 only runs when asked for, each test in a job of its own.
     With hetero, the jobs run the tests on a cluster with a GPU node instead (_hetero.test), which the others leave
@@ -493,14 +500,13 @@ def ci_matrix(registry, models, event, changed=(), only=None, tiers=None, patter
             for i, (seconds, members) in enumerate(packed, 1):
                 stems = "|".join(sorted(m.test_stem for m in members))
                 job_tiers = [str(t) for t in sorted({m.tier for m in members})]
-                files = sorted(m.sha256 for m in members if m.sha256)
                 for mpi in mpis:
                     jobs.append({
                         "id": f"{name}-tier{'-'.join(job_tiers)}-{i}of{len(packed)}-{mpi}{suffix}",
                         "frontend": name, "tiers": ",".join(job_tiers), "shard": f"{i}/{len(packed)}",
                         "filter": rf"zoo/{name}/({stems}){kind}\.test$", "tests": len(members),
                         "seconds": round(seconds), "requirements": fe.requirements, "python": fe.python, "mpi": mpi,
-                        "downloads": hashlib.sha256(" ".join(files).encode()).hexdigest()[:16] if files else ""})
+                        "downloads": downloads_digest(members)})
     return jobs
 
 
@@ -509,6 +515,7 @@ def bench_matrix(registry, models, only=None):
       id             the frontend whose models they time
       frontends      that one and those that export its models in another way, separated by spaces, if they have any
       requirements, python   as in their frontend.toml
+      downloads      the downloads_digest of the models they time
     Frontends of the same models that also have the same requirements and interpreter share a job, so that their timings
     come from one machine. One with other requirements or another interpreter has a job of its own, and its timings do
     not compare with those of the others."""
@@ -516,11 +523,15 @@ def bench_matrix(registry, models, only=None):
     for m in select(models, only, bench=True):
         if m.status == "pass":
             fe = registry[m.frontend]
-            groups.setdefault((fe.models_from or fe.name, fe.requirements, fe.python), set()).add(fe.name)
+            groups.setdefault((fe.models_from or fe.name, fe.requirements, fe.python), []).append(m)
     families = [family for family, _, _ in groups]
-    return [{"id": family if families.count(family) == 1 else f"{family}-{'-'.join(sorted(names))}",
-             "frontends": " ".join(sorted(names, key=lambda n: (n != family, n))), "requirements": requirements,
-             "python": python} for (family, requirements, python), names in groups.items()]
+    jobs = []
+    for (family, requirements, python), members in groups.items():
+        names = {m.frontend for m in members}
+        jobs.append({"id": family if families.count(family) == 1 else f"{family}-{'-'.join(sorted(names))}",
+                     "frontends": " ".join(sorted(names, key=lambda n: (n != family, n))),
+                     "requirements": requirements, "python": python, "downloads": downloads_digest(members)})
+    return jobs
 
 
 def unsupported_matrix(registry, models, only=None):

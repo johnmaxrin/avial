@@ -352,8 +352,13 @@ class CiMatrix(TempRepo):
                          [("own-own", "own", "own.txt"), ("own-twin", "twin", "requirements.txt")])
         self.edit("twin", "requirements.txt", "own.txt")
         self.assertEqual(jobs(), [{"id": "own", "frontends": "own twin", "requirements": "own.txt",
-                                   "python": "default"}])
+                                   "python": "default", "downloads": ""}])
         self.assertEqual([j["frontends"] for j in jobs(only={"twin"})], ["twin"])
+        self.write("files", {**GOOD, "bench": True, "url": "https://example.org/a", "revision": "abc",
+                             "sha256": "0" * 64})
+        by_hand = {j["frontend"]: j["downloads"] for j in self.matrix("workflow_dispatch", only={"files"}, tiers={2})}
+        self.assertTrue(by_hand["files"])
+        self.assertEqual([j["downloads"] for j in jobs()], [by_hand["files"], ""])
 
     def test_unsupported_matrix(self):
         """Only the unsupported models that fit a small machine; one job for each Python environment."""
@@ -388,8 +393,10 @@ class CiMatrix(TempRepo):
         (self.repo / "sub").mkdir()
         (self.repo / "sub" / "more.txt").write_text("-c limits.txt\n-r ../own.txt\n")
         (self.repo / "sub" / "limits.txt").write_text("")
+        self.edit("twin", "", 'uses = ["frontends/files/export.py"]\n')
         for changed, heavy in (([], set()), (["main.cc"], set()), (["frontends/own/README.md"], set()),
-                               (["frontends/twin/export.py"], {"twin"}), (["tests/linalg/zoo/own/a.test"], {"own"}),
+                               (["frontends/twin/export.py"], {"twin"}), (["frontends/files/export.py"], {"twin"}),
+                               (["tests/linalg/zoo/own/a.test"], {"own"}),
                                (["own.txt"], {"own"}), (["sub/more.txt"], {"own"}), (["sub/limits.txt"], {"own"}),
                                (["frontends/own/models.py"], {"own", "twin"}), (["frontends/own/models.toml"], {"own"}),
                                (["frontends/common/artifacts.py"], {"own", "twin"}),
