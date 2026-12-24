@@ -16,6 +16,7 @@
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-wrap-asserts))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-map-gpu-tasks))" 2>&1 | FileCheck %s
 // RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-convert-mpi-to-llvm))" 2>&1 | FileCheck %s
+// RUN: not %dhir_opt %s --pass-pipeline="builtin.module(func.func(dhir-deallocate-buffers))" 2>&1 | FileCheck %s
 
 // CHECK: restricted to 'builtin.module' on a PassManager intended to run on 'func.func'
 

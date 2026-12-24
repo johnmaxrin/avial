@@ -1,6 +1,6 @@
 // The communication of generated functions. After each level of tasks,
-// dhir-to-mpi (emitRegionExchange in libs/utils.cc) calls these to pass on the
-// regions the tasks wrote, to every node or only to node 0.
+// dhir-to-mpi (emitRegionExchange in libs/mpiExchange.cc) calls these to pass
+// on the regions the tasks wrote, to every node or only to node 0.
 //
 // A region is contiguous: `data` points to its first element, and an element
 // takes `elemBytes` bytes. Where several nodes wrote a part each, their parts

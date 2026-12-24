@@ -42,7 +42,7 @@
 // RUN: not %dhir_opt %s %config_4_cpu --canonicalize 2>&1 | FileCheck %s --check-prefix=MIXED
 // RUN: not %dhir_opt %s %config_4_cpu --mpi-impl=intel 2>&1 | FileCheck %s --check-prefix=LEGACY_BAD_IMPL
 // LEGACY_BAD_IMPL: error: invalid --mpi-impl value 'intel' (expected 'openmpi' or 'mpich')
-// RUN: not %dhir_opt %s --dhir-attach-topology 2>&1 | FileCheck %s --check-prefix=ATTACH_NO_CONFIG
+// RUN: not %dhir_opt %s --dhir-attach-topology 2>&1 | FileCheck %s --check-prefix=NO_CONFIG
 // RUN: not %dhir_opt %s --dhir-attach-topology="config=%config_4_cpu mpi-impl=intel" 2>&1 | FileCheck %s --check-prefix=ATTACH_BAD_IMPL
 
 // --pass-pipeline is refused too, and --dump-pass-pipeline shows the stages.
@@ -70,9 +70,8 @@
 // TENSOR: "dhir.task"
 // TENSOR-NOT: tensor<
 
-// NO_CONFIG: error: stage flags need a cluster config
 // MIXED: error: a cluster config argument and stage flags cannot be combined with --pass-pipeline or pass options
-// ATTACH_NO_CONFIG: error: dhir-attach-topology needs a system config (config=)
+// NO_CONFIG: error: dhir-attach-topology needs a system config (config=, or dhir-opt <input> <config.json> [stage flags])
 // ATTACH_BAD_IMPL: error: invalid mpi-impl 'intel' (expected 'openmpi' or 'mpich')
 
 func.func @mm(%a: tensor<8x4xf32>, %b: tensor<4x6xf32>) -> tensor<8x6xf32> {

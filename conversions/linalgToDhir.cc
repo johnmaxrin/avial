@@ -1,28 +1,24 @@
-#pragma once
+#include "conversions/linalgToDhir.h"
 
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Linalg/IR/Linalg.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/IR/Builders.h"
-#include "mlir/Pass/Pass.h"
-#include "mlir/Transforms/RegionUtils.h"
-
+#include "analysis/linalgPartition.h"
+#include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
-#include "includes/dhirTypes.h"
-#include "includes/utils.h"
-#include "analysis/linalgPartition.h"
+#include "includes/taskBuilder.h"
+#include "includes/workSplit.h"
 
-using namespace mlir;
-using namespace dhir;
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/PatternMatch.h"
 
 namespace mlir {
 namespace dhir {
 
-#define GEN_PASS_DECL_CONVERTLINALGTODHIRPASS
 #define GEN_PASS_DEF_CONVERTLINALGTODHIRPASS
 #include "dialect/Passes.h.inc"
+
+namespace {
 
 // linalg.index is tile-relative after slicing; shift it back to the global
 // index.
@@ -228,5 +224,6 @@ struct ConvertLinalgToDhirPass
   }
 };
 
+} // namespace
 } // namespace dhir
 } // namespace mlir

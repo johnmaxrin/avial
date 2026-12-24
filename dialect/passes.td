@@ -149,6 +149,32 @@ def FoldConstantTransposesPass
   let dependentDialects = ["mlir::arith::ArithDialect"];
 }
 
+def DeallocateBuffersPass
+    : Pass<"dhir-deallocate-buffers", "::mlir::ModuleOp"> {
+  let summary = "Free every buffer the module allocates (buffer-deallocation-"
+                "pipeline, per function), rejecting buffers whose owner is "
+                "unknown";
+  let description = [{
+    The last step of dhir-bufferize: frees every buffer the module allocates
+    after its last use, once it has checked that the module's buffers can all
+    be given an owner. It is buffer-deallocation-pipeline, run function by
+    function: a function that frees buffers itself (memref.dealloc, which that
+    pipeline rejects) is left to do so, with a warning, and the module's other
+    functions are still processed.
+
+    A call that takes a buffer from a declared function is an error, as nothing
+    says who owns the buffer. So is passing a buffer to a function that frees
+    it, if the caller is processed and the buffer may be anything but one of
+    the caller's own arguments: the caller would free it again after the call.
+  }];
+  // Those of ownership-based-buffer-deallocation; the pass adds those of the
+  // pipelines it runs.
+  let dependentDialects = ["mlir::bufferization::BufferizationDialect",
+                           "mlir::arith::ArithDialect",
+                           "mlir::memref::MemRefDialect",
+                           "mlir::scf::SCFDialect"];
+}
+
 // Measured by tests/tools/calibrate_min_work.py; see the pass's description.
 defvar defaultMinWork = "32768";
 

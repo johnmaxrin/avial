@@ -4,7 +4,8 @@
 #include <vector>
 
 // A cluster topology read from a system config JSON (see tests/configs) by
-// parseSystemConfig (libs/utils.cc), which validates every field it fills.
+// parseSystemConfig (libs/clusterConfig.cc), which validates every field it
+// fills.
 
 struct GPUInfo {
   int id;

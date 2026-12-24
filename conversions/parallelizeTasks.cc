@@ -3,7 +3,7 @@
 #include "analysis/opCost.h"
 
 #include "includes/dhirOps.h"
-#include "includes/utils.h"
+#include "includes/clusterConfig.h"
 
 #include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"

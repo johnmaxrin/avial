@@ -1,7 +1,7 @@
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
 #include "includes/dhirTypes.h"
-#include "includes/utils.h"
+#include "includes/clusterConfig.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"

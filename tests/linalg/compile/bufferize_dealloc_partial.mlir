@@ -6,6 +6,8 @@
 // freed. One such function used to make it skip the whole module, so @leaks
 // kept its allocation (tests/linalg/handwritten/dealloc_partial.mlir runs it).
 // RUN: %dhir_opt %s --dhir-bufferize --verify-diagnostics | FileCheck %s
+// Its last pass alone does the same.
+// RUN: %dhir_opt %s --dhir-deallocate-buffers --verify-diagnostics | FileCheck %s
 
 // CHECK-LABEL: func.func @frees(
 // CHECK:         %[[A:.*]] = memref.alloc()
