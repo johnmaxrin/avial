@@ -156,9 +156,16 @@ source = "the torch frontend's swin_small_cfg, through torch.onnx.export"
 upstream = "https://github.com/pytorch/vision"
 tier = 4
 np = [4]
-status = "unsupported"
-stage = "dhir-bufferize"
-diagnostic = "Dialect `tm_tensor' not found for custom op 'tm_tensor.scatter'"
+peak_rss_gb = 0.55
+seconds = 53
+
+[[model]]
+name = "swin_t"
+source = "the torch frontend's swin_t, through torch.onnx.export"
+upstream = "https://github.com/pytorch/vision"
+tier = 5
+np = [4]
+local = false
 
 [[model]]
 name = "reductions"

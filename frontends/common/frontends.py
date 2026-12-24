@@ -8,6 +8,9 @@
                 the one that the environment variable DHIR_PYTHON_<N> (in upper case) names
   requirements  the pip requirements file CI installs for it, from the root of the repository
   probe         the modules its exporter imports; tests/lit.cfg.py checks that its interpreter has them
+  uses          the files outside its directory, from the root of the repository, that its exporter uses; common/ and
+                the Python files of models_from need not be there. A pull request that changes one runs the frontend's
+                tier 4 (default none)
   golden        what computes the expected outputs: torch, onnxruntime or jax (for the reader: the tools only check
                 that it is one of them)
 
@@ -41,6 +44,7 @@ class Frontend:
     exporter: str = "export.py"
     models_from: str = ""
     python: str = "default"
+    uses: tuple = ()
 
     @property
     def script(self):
@@ -74,6 +78,9 @@ def load(path):
             if not isinstance(value, list) or \
                     not all(isinstance(m, str) and all(p.isidentifier() for p in m.split(".")) for m in value):
                 raise bad(f"probe must be a list of module names, not {value!r}")
+        elif name == "uses":
+            if not isinstance(value, list) or not all(isinstance(f, str) for f in value):
+                raise bad(f"uses must be a list of files, not {value!r}")
         elif not isinstance(value, str):
             raise bad(f"{name} must be a string, not {value!r}")
     if data["name"] != path.parent.name or not NAME.fullmatch(data["name"]):
@@ -82,7 +89,8 @@ def load(path):
         raise bad(f"golden is {data['golden']!r}; expected one of {', '.join(GOLDENS)}")
     if not NAME.fullmatch(data.get("python", "default")):
         raise bad(f"python is {data['python']!r}; expected \"default\" or a name of lower-case letters, digits and _")
-    frontend = Frontend(**{**data, "dir": path.parent, "probe": tuple(data["probe"])})
+    frontend = Frontend(**{**data, "dir": path.parent, "probe": tuple(data["probe"]),
+                           "uses": tuple(data.get("uses", ()))})
     if not frontend.script.is_file():
         raise bad(f"no exporter {frontend.script}")
     return frontend
@@ -98,6 +106,9 @@ def discover(root=FRONTENDS):
                                 "frontend with models of its own")
         if not (root.parent / fe.requirements).is_file():
             raise RegistryError(f"{fe.dir / 'frontend.toml'}: no requirements file {fe.requirements}")
+        for file in fe.uses:
+            if not (root.parent / file).is_file():
+                raise RegistryError(f"{fe.dir / 'frontend.toml'}: uses {file!r}, which is not a file of the repository")
     return found
 
 

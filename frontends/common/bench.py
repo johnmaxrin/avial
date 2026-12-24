@@ -438,7 +438,7 @@ def main():
                 prof, bench, top = parse_output(log)
                 notes = []
                 if batch < np:
-                    notes.append(f"batch {batch} < {np} ranks: some ranks idle")
+                    notes.append(f"batch {batch} < {np} ranks")
                 if over:
                     notes.append("oversubscribed")
                 if rc != 0 or not PASS_LINE.search(log) or len(prof) != np or not top:

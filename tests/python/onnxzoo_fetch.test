@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: Python tools (the files frontends/onnxzoo/export.py fetches)
+# RUN: %python -B -m unittest discover -s %S -p test_onnxzoo_fetch.py -v

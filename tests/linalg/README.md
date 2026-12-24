@@ -50,7 +50,7 @@ A test that uses a tool to test the compiler on a model (`generated/blocks/mlp.t
 stays with them.
 - `test_<tool>.py`: unittest tests, run by a `.test` file each (`emit_driver_unit.test`, `bench.test`, `colab_kit.test`,
   ...). Most need only the standard library (tier 0); those that need numpy or torch are tier 2 and need the `torch`
-  feature.
+  feature (`import_onnx.test`, which builds small ONNX models, also `onnx`).
 - `bench_variance.test`, `emit_driver.mlir` and `emit_driver_compiles.test` (tier 0), and `bench_smoke.test` and
   `conformance.test` (tier 2), check what a tool prints or writes with FileCheck. `emit_driver_compiles.test` also
   needs `mpicc`, and the tier-2 ones torch, MPI and the build.
@@ -89,7 +89,8 @@ Every workflow that builds with apt.llvm.org's MLIR installs it, and MPI, with t
 `.github/actions/install-mlir`.
 
 Tiers 2 and 3 need torch, torchvision and torch-mlir from `requirements.txt` (lit feature `torch`: without them,
-those tests are UNSUPPORTED); tiers 0 and 1 only need `lit`.
+those tests are UNSUPPORTED); tiers 0 and 1 only need `lit`. The generated tests of the `onnxzoo` frontend need
+`requirements-heavy.txt` in these tiers too, for ONNX Runtime and the client of the Hugging Face Hub.
 
 The heavier tiers are selected on their own, and need `requirements-heavy.txt`:
 
@@ -122,7 +123,10 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_TEST_OUTPUT`: lit output dir (default `build/lit_output`). Each run's work dir goes under `work/`, and is kept on failure.
 - `DHIR_KEEP_WORK=1`: keep every work dir (bufferized/lowered MLIR, `.ll`, binary).
 - `DHIR_MODEL_CACHE`: export cache of tiers 3-5 and of the generated tests (default `~/.cache/dhir-models`; the generated
-  tests use `<frontend>/<model>` in it). An export is made again when the scripts or the packages that made it change.
+  tests use `<frontend>/<model>` in it). An export is made again when the scripts or the packages that made it change, or
+  the file or the inputs in the manifest entry of a model that is a file.
+- `DHIR_DOWNLOADS`: where the exporters of models that are files (`onnxzoo`) keep what they fetch (default
+  `~/.cache/dhir-downloads`; in `onnxzoo/` there). A file that is missing is fetched again when its model is next exported.
 - `DHIR_PYTHON`: Python for tiers 2-5 (default: the `python3` on `PATH`). `DHIR_PYTHON_<N>`: that of the frontends whose
   `frontend.toml` has `python = "<n>"`.
 - `DHIR_KERNEL_OPT`: compiler flags for the lowered kernel (default `-O2`). `-O0` compiles it without optimization. For
@@ -188,9 +192,9 @@ For timings and per-rank MPI tables (not part of the suite), see "Benchmarking" 
 
 ## Regenerating
 
-Apart from the tests in `zoo/` (below), nothing generated is committed. Models come from the exporters in `frontends/` (see
-`frontends/README.md`), and their C drivers are generated from the entry function's signature by
-`frontends/common/emit_driver.py`:
+Apart from the tests in `zoo/` (below), nothing generated is committed. Models come from the exporters in `frontends/`
+(see `frontends/README.md`), which build them, or, for `onnxzoo`, fetch their files, and their C drivers are generated
+from the entry function's signature by `frontends/common/emit_driver.py`:
 - The hand-written tests of tier 2: exported into the test's `%t` dir on every run.
 - Tiers 3-5 and the generated tests: exported into `DHIR_MODEL_CACHE`, and skipped while the export there is current.
 - `*_onnx` tests take the same models through ONNX (`frontends/onnx/`); they need the `onnx` lit
@@ -225,8 +229,8 @@ of "Known limits" below, which has the hand-written tests that check a limit.
 | dhir-bufferize | `tm_tensor.sort`, from `torch.topk` and `torch.sort` | `topk`, `sort` | torch |
 | dhir-bufferize | `tm_tensor.scan`, from `torch.cumsum` | `cumsum` | torch |
 | dhir-bufferize | `tm_tensor.scatter`, from `scatter_add` and `index_put` | `scatter_add`, `index_put` | torch |
-| dhir-bufferize | `tm_tensor.scatter`, from the assignments that build the shifted windows' mask | `swin_small_cfg` (and `swin_t`, not in the manifest) | onnx |
 | dhir-bufferize | `scf.for` over the steps, with the hidden state as an iteration argument | `gru`, `lstm` | onnx |
+| export | `QLinearAdd` of ONNX Runtime's own operators, whose results have no type for the importer | `resnet50_v1_12_int8` | onnxzoo |
 | lower-to-llvm | 611 linalg ops on 16 ranks: out of memory | `efficientnet_b0_b24` | torch |
 
 ## Known limits found by the model tests

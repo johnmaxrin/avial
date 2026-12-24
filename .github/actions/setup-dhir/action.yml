@@ -33,12 +33,12 @@ inputs:
     description: "The CUDA toolkit whose ptxas, fatbinary and libdevice to fetch, e.g. 13.0; none if empty"
     default: ""
   frontend:
-    description: "The frontend whose model files `downloads` is about"
+    description: "The frontend, or the group of them, whose model files `downloads` is about"
     default: ""
   downloads:
     description: >-
-      A digest of the checksums of the model files the job's exporters fetch (`downloads` of manifest.py ci-matrix), to
-      cache them; nothing is cached if empty
+      A digest of the checksums of the model files the job's exporters fetch (`downloads` of manifest.py ci-matrix and
+      bench-matrix), to cache them; nothing is cached if empty
     default: ""
 
 runs:

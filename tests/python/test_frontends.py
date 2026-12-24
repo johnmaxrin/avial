@@ -60,8 +60,8 @@ class Registry(TempRegistry):
     def test_defaults(self):
         self.add()
         fe = frontends.get("fe", self.root)
-        self.assertEqual((fe.exporter, fe.models_from, fe.python, fe.python_variable, fe.probe),
-                         ("export.py", "", "default", None, ("json",)))
+        self.assertEqual((fe.exporter, fe.models_from, fe.python, fe.python_variable, fe.probe, fe.uses),
+                         ("export.py", "", "default", None, ("json",), ()))
 
     def test_unknown_frontend_names_the_known_ones(self):
         self.add("b_fe")
@@ -81,6 +81,8 @@ class Registry(TempRegistry):
                                 ({"exporter": '"missing.py"'}, "no exporter .*missing.py"),
                                 ({"requirements": '"none.txt"'}, "no requirements file none.txt"),
                                 ({"models_from": '"nowhere"'}, "models_from is 'nowhere'"),
+                                ({"uses": '"requirements.txt"'}, "uses must be a list of files"),
+                                ({"uses": '["requirements.txt", "none.py"]'}, "uses 'none.py', which is not a file"),
                                 ({"description": '"unterminated'}, "frontend.toml: ")):
             with self.subTest(message=message):
                 self.add(**fields)

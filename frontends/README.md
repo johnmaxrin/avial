@@ -10,6 +10,7 @@ frontends/
   torch/models.py         the models export.py knows by name
   onnx/import_onnx.py     ONNX file -> tensor-level MLIR (torch-mlir's ONNX importer)
   onnx/export.py          a torch/models.py model through torch.onnx.export and import_onnx.py
+  onnxzoo/export.py       an ONNX file of the ONNX Model Zoo, with ONNX Runtime's results, through import_onnx.py
   tosa/export.py          a torch/models.py model through torch-mlir's TOSA and MLIR's lowering of it to linalg
   <frontend>/frontend.toml  what the tools need to know of a frontend ("The registry" below)
   <frontend>/models.toml  the models it is tested on ("The manifests" below)
@@ -51,7 +52,9 @@ these files gets the driver and the conformance runs for free, and with a manife
 Float results are compared with `rtol = atol = 1e-4`, integers exactly. A model of `torch/models.py` that needs
 something else declares it with the `checks` decorator: its tolerances, which the golden checks and the driver then
 use, and for indices taken from floats (argmax, topk) the margin by which each row's winners must be ahead, without
-which the export fails.
+which the export fails. A model that is a file declares its tolerances in its manifest entry (`checks`, below):
+the generated tests and `--from-manifest` pass them to the driver, while the export's own checks and `NAME.json` keep the
+defaults.
 
 ## The registry
 
@@ -66,6 +69,8 @@ models_from = "torch"         # the frontend whose models.py it exports in anoth
 python = "default"            # or a lower-case name, e.g. "jax": the exporter runs with the interpreter in $DHIR_PYTHON_JAX
 requirements = "tests/linalg/requirements-heavy.txt"   # what CI installs for it
 probe = ["torch", "torch_mlir"]   # what the exporter imports; without them, its tests are UNSUPPORTED (in CI, an error)
+uses = []                     # files outside its directory that the exporter uses, for CI (default none), such as
+                              # "frontends/onnx/import_onnx.py"; not those of common/ and of models_from
 golden = "torch"              # what computes the expected outputs: torch, onnxruntime or jax. For the reader: no tool uses it
 ```
 
@@ -97,6 +102,8 @@ seconds = 58                  # export, compile and run on that machine; CI pack
 stays in the manifest with `status = "unsupported"`, the `stage` where it stops and the first line of the `diagnostic`; it
 has no test. The entries of one model must have the same `checks`, since `--from-manifest` (below) runs it once for all of
 them. An exporter that downloads model files must keep them in `$DHIR_DOWNLOADS` when it is set: CI caches that directory.
+The cache's key is made of the checksums, and it may also restore files of earlier manifests, so a file's path there must
+depend on its checksum and nothing else.
 
 ```sh
 python3 frontends/common/manifest.py check                       # validates every manifest
@@ -159,13 +166,13 @@ No workflow has to change: CI plans its jobs from the registry and the manifests
 ## CI
 
 - `.github/workflows/frontend-tests.yml` runs the generated tests, packed into jobs of at most 40 minutes of tests
-  (`manifest.py ci-matrix`), with Open MPI and with MPICH: on a pull request tiers 2 and 3 of every frontend, and tier 4 of
-  the frontends it affects: those whose directory, generated tests or requirements it changes, those whose models come from
-  a frontend whose Python files it changes, and all of them if it changes `frontends/common`, `tests/lit.cfg.py`,
-  `tests/configs`, `tests/tools`, an action or the workflow (`.md` files never count); every week all of tier 4, and the
-  tests with a GPU node under the mock GPU runtime; when started by hand, the frontends, tiers and models asked for, the
-  only way to run tier 5. The summary page has one table of all jobs, and each job's log, results and conformance
-  reports are in its `zoo-results-*` artifact.
+  (`manifest.py ci-matrix`), with Open MPI and with MPICH: on a pull request tiers 2 and 3 of every frontend, and tier 4
+  of the frontends it affects: those whose directory, generated tests or requirements it changes, or a file their
+  `frontend.toml` lists in `uses`, those whose models come from a frontend whose Python files it changes, and all of
+  them if it changes `frontends/common`, `tests/lit.cfg.py`, `tests/configs`, `tests/tools`, an action or the workflow
+  (`.md` files never count); every week all of tier 4, and the tests with a GPU node under the mock GPU runtime; when
+  started by hand, the frontends, tiers and models asked for, the only way to run tier 5. The summary page has one table
+  of all jobs, and each job's log, results and conformance reports are in its `zoo-results-*` artifact.
 - `.github/workflows/frontend-bench.yml`, every week or by hand, runs `bench.py --from-manifest --bench-only` for all
   frontends of the same models, on one machine if they share a Python environment, and then compares them with
   `common/bench_compare.py` (each model's time per call through each frontend, and the ratio to the frontend its builder
@@ -182,6 +189,8 @@ and a build of `dhir-opt`.
 
 An exporter needs the packages in the requirements file that its `frontend.toml` names; for `torch`, `onnx` and `tosa`,
 `tests/linalg/requirements.txt` is enough, except for models that take more (`tests/linalg/requirements-heavy.txt`).
+`onnxzoo` needs `requirements-heavy.txt` for every model: ONNX Runtime computes its expected outputs, and the client of the
+Hugging Face Hub fetches its files.
 
 ```sh
 python3 frontends/torch/export.py --model resnet18 --out /tmp/r18
@@ -230,8 +239,10 @@ python3 frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --t
 - Ranks are bound when ranks x threads fit the physical cores (Open MPI `--map-by slot:PE=<threads>
   --bind-to core`, MPICH `-bind-to core:<threads>`), else the hardware threads; otherwise the run is
   unbound and marked oversubscribed. `DHIR_MPIRUN_FLAGS`, if set, goes to mpirun ahead of these
-  flags. Runs where the batch is smaller than the rank count (ResNet-18: batch 5;
-  transformer block: batch 2) are marked, since some ranks then sit idle.
+  flags. Runs where the batch is smaller than the rank count (ResNet-18: batch 5; transformer block:
+  batch 2) are marked: an op is split along the outermost dimension of its output that is larger than 1,
+  and where that is the batch, some ranks get no part of it. With a batch of 1, the next dimension, such
+  as the channels, is split instead.
 - Kernels are compiled with `-O2`, or the flags in `DHIR_KERNEL_OPT` or `--kernel-opt=FLAGS` (e.g.
   `--kernel-opt=-O0`).
 - `OMP_WAIT_POLICY` is chosen per run, unless it is set: `active` when ranks x threads fit the hardware threads
@@ -263,9 +274,14 @@ are shared and vary, and the job is there to measure by how much.
 checked against the same PyTorch outputs, so `conformance.py --frontend onnx` and `--frontend torch`
 give tables that can be compared row by row; their exports go to separate `WORK/<frontend>/` dirs.
 
-For an ONNX file that does not come from `torch/models.py`, `onnx/import_onnx.py model.onnx --name
-NAME -o NAME.mlir` writes the module only; the `.bin` inputs and golden outputs come from whatever
-ran the model. The import upgrades a model below opset 20 (`--opset`) and needs static input shapes.
+For an ONNX file that does not come from `torch/models.py`, `onnx/import_onnx.py model.onnx --name NAME -o NAME.mlir`
+writes the module only; the `.bin` inputs and golden outputs come from whatever ran the model. The import upgrades a
+model below opset 20 (`--opset`) and needs static input shapes: `--fix-dims INPUT=D0,D1,...` gives them to an input
+with symbolic dimensions. `--fold-constants` first computes what depends only on constants, such as shapes and masks.
+The import warns of what would make a wrong or dynamic module: an input that is still not static, shapes that
+contradict each other, and values whose shape cannot be inferred, or only in part. The `onnxzoo` frontend uses the
+import for the files in its manifest, and also makes their inputs and expected outputs; it does not fold constants,
+which none of them needs.
 
 ## Frontend status
 
@@ -275,11 +291,13 @@ that do not work yet. Each frontend's README has the models or says where they a
 | Frontend | Passing | CI-only | Unsupported |
 |----------|---------|---------|-------------|
 | [`torch`](torch/README.md) | 49 | 18 | 6 |
-| [`onnx`](onnx/README.md) | 17 | 0 | 3 |
+| [`onnx`](onnx/README.md) | 18 | 1 | 2 |
+| [`onnxzoo`](onnxzoo/README.md) | 13 | 4 | 1 |
 | [`tosa`](tosa/README.md) | 20 | 1 | 2 |
 
-Eight of the CI-only models have not passed anywhere yet: tier 5 runs only when started by hand. They are `swin_t`,
-`bert_base`, `gpt2_small`, `swin_tiny_timm`, `r3d_18`, `maxvit_t` and `inception_v3` through torch, and `regnet_x_400mf` through TOSA.
+Ten of the CI-only models have not passed anywhere yet: tier 5 runs only when started by hand. They are `swin_t`,
+`bert_base`, `gpt2_small`, `swin_tiny_timm`, `r3d_18`, `maxvit_t` and `inception_v3` through torch, `swin_t` through ONNX,
+`resnet50_v1_12` of `onnxzoo`, and `regnet_x_400mf` through TOSA.
 
 ## Model status of the torch frontend
 

@@ -28,13 +28,18 @@ PyTorch's, so the differences compare with those of the torch frontend.
 | `t5_tiny` | 4 | passes | 5.2e-06 | 0.6 GB | 30 |
 | `qwen3_tiny` | 4 | passes | 1.8e-06 | 0.6 GB | 30 |
 | `reductions` | 2 | passes | 9.5e-07 | 0.5 GB | 10 |
+| `swin_small_cfg` | 4 | passes | 2.1e-06 | 0.6 GB | 50 |
+| `swin_t` | 5 | CI-only, by hand; only its export has run | | | |
 
 ## Unsupported
 
 | Model | Stage | Op / pattern | Diagnostic |
 |-------|-------|--------------|------------|
 | `gru`, `lstm` | dhir-bufferize | an `scf.for` that carries the hidden state as a tensor | `Yield operand #1 is not equivalent to the corresponding iter bbArg` |
-| `swin_small_cfg` | dhir-bufferize | `tm_tensor.scatter` | ``Dialect `tm_tensor' not found for custom op 'tm_tensor.scatter'`` |
 
 ONNX has the recurrent layers as single operators, which torch-mlir's importer turns into a loop over the steps. Through the torch
 and TOSA frontends the steps are unrolled, and both layers pass.
+
+The two Swin models are imported with `import_onnx.py`'s constant folding (`FOLD_CONSTANTS` in `export.py`). Without it, the
+assignments that build the masks of their shifted windows become `tm_tensor.scatter`, which `dhir-opt` does not have.
+`frontends/onnxzoo/README.md` lists the ONNX operators that need `tm_tensor`.
