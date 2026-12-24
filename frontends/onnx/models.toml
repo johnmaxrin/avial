@@ -1,0 +1,20 @@
+# The models of the onnx frontend and their tests; frontends/common/manifest.py describes the fields.
+# The builders are those of frontends/torch/models.py; the inputs and expected outputs are PyTorch's.
+
+[[model]]
+name = "mlp"
+source = "the torch frontend's mlp, through torch.onnx.export"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+bench = true
+test = "tests/linalg/generated/blocks/mlp_onnx.test"
+
+[[model]]
+name = "resnet18"
+source = "the torch frontend's resnet18, through torch.onnx.export"
+upstream = "https://github.com/pytorch/vision"
+tier = 3
+np = [4]
+bench = true
+test = "tests/linalg/models/resnet18_onnx.test"

@@ -10,11 +10,20 @@ frontends/
   torch/models.py         the models export.py knows by name
   onnx/import_onnx.py     ONNX file -> tensor-level MLIR (torch-mlir's ONNX importer)
   onnx/export.py          a torch/models.py model through torch.onnx.export and import_onnx.py
+  tosa/export.py          a torch/models.py model through torch-mlir's TOSA and MLIR's lowering of it to linalg
+  <frontend>/frontend.toml  what the tools need to know of a frontend ("The registry" below)
+  <frontend>/models.toml  the models it is tested on ("The manifests" below)
+  <frontend>/README.md    how it works, its models' status, and what it cannot do yet
   common/artifacts.py     the files an exporter writes, golden-output checks, export cache
   common/emit_driver.py   C driver for a model's entry function, from its signature
   common/conformance.py   models x rank counts: export, compile, run, compare
   common/bench.py         models x rank counts x threads: per-rank MPI tables and timings
   common/bench_variance.py  repeated bench.py runs: mean, min, max and CV of each timing
+  common/bench_compare.py  the timings of the same models through several frontends, side by side
+  common/frontends.py     reads the registry
+  common/manifest.py      reads and checks the manifests, and plans the CI jobs
+  common/gen_tests.py     writes the lit tests of the models in the manifests
+  common/ci_summary.py    one table of the results of those CI jobs
 ```
 
 ## Contract between a frontend and the rest
@@ -30,23 +39,145 @@ A frontend writes, for a model `NAME`, into one directory:
 
 A frontend is a directory `frontends/<frontend>/` with an `export.py` that takes
 `--model NAME --out DIR`, writes the files above into `DIR`, and exits non-zero with an
-`error:` line when it cannot; `conformance.py --frontend <frontend>` runs it so.
+`error:` line when it cannot; `conformance.py --frontend <frontend>` runs it so. Its `frontend.toml` registers it.
 
 The entry function takes and returns only tensors of `f32`, `f64`, `i64`, `i32`, `i16`, `i8` or
 `i1` (stored one byte per element), without encodings, and its name is a C identifier.
 `emit_driver.py` needs only `NAME.mlir`: after bufferization as the tests do it
 (`dhir-opt --dhir-bufferize`), the entry function takes every input and then every result as a
 memref descriptor, which the generated driver passes. A new frontend (ONNX, JAX, ...) that writes
-these files gets the driver and the conformance runs for free.
+these files gets the driver and the conformance runs for free, and with a manifest also tests, CI jobs and benchmarks.
 
 Float results are compared with `rtol = atol = 1e-4`, integers exactly. A model of `torch/models.py` that needs
 something else declares it with the `checks` decorator: its tolerances, which the golden checks and the driver then
 use, and for indices taken from floats (argmax, topk) the margin by which each row's winners must be ahead, without
 which the export fails.
 
+## The registry
+
+Every directory `frontends/<frontend>/` with a `frontend.toml` is a frontend. `conformance.py`, `bench.py`, lit and CI
+know the frontends from there; `common/frontends.py` describes the fields and checks them.
+
+```toml
+name = "tosa"                 # the directory's name
+description = "..."           # one line
+exporter = "export.py"        # the script with the contract's command line (default export.py)
+models_from = "torch"         # the frontend whose models.py it exports in another way; "" if it has its own models
+python = "default"            # or a lower-case name, e.g. "jax": the exporter runs with the interpreter in $DHIR_PYTHON_JAX
+requirements = "tests/linalg/requirements-heavy.txt"   # what CI installs for it
+probe = ["torch", "torch_mlir"]   # what the exporter imports; without them, its tests are UNSUPPORTED (in CI, an error)
+golden = "torch"              # what computes the expected outputs: torch, onnxruntime or jax. For the reader: no tool uses it
+```
+
+A frontend whose packages cannot share the environment of the others has an interpreter of its own (`python = "jax"`). In CI,
+the jobs of that frontend run everything with it, so its requirements file must also have `lit` and `psutil`.
+
+## The manifests
+
+`frontends/<frontend>/models.toml` has one `[[model]]` table for each model, or for each set of rank counts it is tested on, also
+for those with a hand-written test. A frontend without models yet has an empty file.
+
+```toml
+[[model]]
+name = "resnet18"             # names the test; model = "..." if the builder in models.py has another name
+source = "torchvision resnet18(weights=None), through TOSA"
+upstream = "https://github.com/pytorch/vision"
+tier = 3                      # 2 to 5 for a generated test, as it exports a model
+np = [4]                      # rank counts, each with a tests/configs/system_config_<N>_cpu.json
+local = true                  # false: not for a machine with 2 cores and 8 GB (peak_rss_gb over 3, more than 4 ranks, or
+                              # tier 5); --local-only leaves it out
+bench = true                  # frontend-bench.yml times it
+hetero = true                 # also a test on a cluster with a GPU node, under the mock GPU runtime
+peak_rss_gb = 1.64            # the largest process of export, compile and run, on a machine with 2 cores
+seconds = 58                  # export, compile and run on that machine; CI packs its jobs by it
+```
+
+`common/manifest.py` describes all fields: a model's own tolerances (`checks`), the file of a model that is not in a
+`models.py` (`url`, `revision`, `sha256`, ...), and `test`, the path of a hand-written test. A model that does not work yet
+stays in the manifest with `status = "unsupported"`, the `stage` where it stops and the first line of the `diagnostic`; it
+has no test. The entries of one model must have the same `checks`, since `--from-manifest` (below) runs it once for all of
+them. An exporter that downloads model files must keep them in `$DHIR_DOWNLOADS` when it is set: CI caches that directory.
+
+```sh
+python3 frontends/common/manifest.py check                       # validates every manifest
+python3 frontends/common/manifest.py list --frontend torch --tier 4
+python3 frontends/common/conformance.py --from-manifest --frontend tosa --tier 2,3 --local-only --work /tmp/conf --report results.md
+python3 frontends/common/bench.py --from-manifest --bench-only --frontend tosa --work /tmp/bench-work --out /tmp/bench
+```
+
+With `--from-manifest`, `conformance.py` and `bench.py` take the models that pass, and the rank counts, from the manifests
+(`--frontend`, `--tier`, `--filter` and `--local-only` choose among them), and also write their rows as JSON: `conformance.py`
+beside its `--report` file, with the suffix `.json`, and `bench.py` as `summary.json` in `--out`. They name the unsupported
+models they leave out; `conformance.py --from-manifest --unsupported` runs those, and fails unless each still fails as its
+entry says (one that times out or is killed first counts against it too). It does not limit their memory: use `--filter` to
+leave out one that takes too much, such as `efficientnet_b0_b24`, which only fails as recorded under the limit its test sets.
+
+## The generated tests
+
+`common/gen_tests.py` writes a lit test for every model that has no hand-written one, into
+`tests/linalg/zoo/<frontend>/`. They are committed; a test in `tests/python` fails if they are not what the manifests give.
+Other runs of lit leave them out. Two switches select them:
+
+- `-Dzoo=1` adds the generated tests (default 0).
+- `-Dfrontends=torch,onnx` names the frontends whose generated tests run (default `torch,onnx`). lit prints which it leaves
+  out.
+
+```sh
+lit -sv tests/linalg/zoo -Dzoo=1 -Dfrontends=tosa -Dtiers=2,3 -j1
+lit -sv tests/linalg/zoo -Dzoo=1 -Dfrontends=tosa -Dtiers=3 -j1 --filter resnet18
+```
+
+lit does not know which models are too big for a small machine: with `-Dtiers=4` it also runs those with `local = false`.
+To leave them out, select tests with `--filter`, or run the models without lit:
+`conformance.py --from-manifest --frontend FE --tier 4 --local-only`.
+
+## Adding a model
+
+1. Add its builder to the `models.py` of the frontend (`MODELS` must stay one dict literal), or have the exporter find its
+   file by the `url`, `revision` and `sha256` of the entry.
+2. Add a `[[model]]` table to the frontend's `models.toml`; an entry in a frontend with `models_from` takes the same builder
+   through that frontend.
+3. Run it: `conformance.py --from-manifest --frontend FE --filter '^NAME$' --work DIR`. With an empty `DIR`, so that it
+   exports the model, and under GNU time (`/usr/bin/time -v python3 ...`), "Maximum resident set size" is the entry's
+   `peak_rss_gb` (the largest process) and the elapsed time its `seconds`; the `seconds` that `conformance.py` prints leave out
+   the export. Set `local = false` if it does not fit a small machine, or the stage and diagnostic if it does not work.
+4. Run `common/gen_tests.py`, and commit the test with the entry.
+5. Add it to the status in the frontend's README, and count it in "Frontend status" below (a test compares the counts with
+   the manifests); if it does not work, also to "Unsupported models" in `tests/linalg/README.md`.
+
+## Adding a frontend
+
+1. Write `frontends/<frontend>/export.py` (the contract above; `common/artifacts.py` writes the files, checks the expected
+   outputs and skips exports that are current).
+2. Write its `frontend.toml`. New packages go into the requirements file it names.
+3. Write its `models.toml`, as above, and its `README.md`, and add its line to "Frontend status" below.
+4. Add unit tests for what the exporter does beyond calling its framework to `tests/python`.
+
+No workflow has to change: CI plans its jobs from the registry and the manifests.
+
+## CI
+
+- `.github/workflows/frontend-tests.yml` runs the generated tests, packed into jobs of at most 40 minutes of tests
+  (`manifest.py ci-matrix`), with Open MPI and with MPICH: on a pull request tiers 2 and 3 of every frontend, and tier 4 of
+  the frontends it affects: those whose directory, generated tests or requirements it changes, those whose models come from
+  a frontend whose Python files it changes, and all of them if it changes `frontends/common`, `tests/lit.cfg.py`,
+  `tests/configs`, `tests/tools`, an action or the workflow (`.md` files never count); every week all of tier 4, and the
+  tests with a GPU node under the mock GPU runtime; when started by hand, the frontends, tiers and models asked for, the
+  only way to run tier 5. The summary page has one table of all jobs, and each job's log, results and conformance
+  reports are in its `zoo-results-*` artifact.
+- `.github/workflows/frontend-bench.yml`, every week or by hand, runs `bench.py --from-manifest --bench-only` for all
+  frontends of the same models, on one machine if they share a Python environment, and then compares them with
+  `common/bench_compare.py` (each model's time per call through each frontend, and the ratio to the frontend its builder
+  belongs to). It checks results, never timings.
+- The hand-written model tests run in `linalg-tests.yml` and `linalg-heavy-tests.yml`, and the tools' tests in
+  `python-tools.yml`.
+
+Both workflows set a job up with `.github/actions/setup-dhir`: MLIR and MPI, a Python environment, and a build of `dhir-opt`.
+
 ## Usage
 
-The exports need the Python packages in `tests/linalg/requirements.txt`, as the tier-2 and tier-3 tests do.
+An exporter needs the packages in the requirements file that its `frontend.toml` names; for `torch`, `onnx` and `tosa`,
+`tests/linalg/requirements.txt` is enough, except for models that take more (`tests/linalg/requirements-heavy.txt`).
 
 ```sh
 python3 frontends/torch/export.py --model resnet18 --out /tmp/r18
@@ -56,8 +187,8 @@ bash tests/tools/build_and_run_mpi.sh /tmp/r18/resnet18.mlir --driver /tmp/r18/d
 python3 frontends/common/conformance.py --models mlp,resnet18,transformer_block --np 4,8 --work /tmp/conf --report results.md
 ```
 
-`export.py` always writes linalg on tensors, torch-mlir's `linalg-on-tensors` output type: the DHIR pipeline takes
-no other one.
+Every exporter writes linalg on tensors, the only input the DHIR pipeline takes; `torch/export.py` gets it as torch-mlir's
+`linalg-on-tensors` output type.
 
 ## Benchmarking
 
@@ -79,7 +210,8 @@ python3 frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --t
 ```
 
 - Each model is exported once into the model cache (`--cache`, default `$DHIR_MODEL_CACHE` or
-  `~/.cache/dhir-models`, as the tier-3 tests do), compiled once per rank count with the PMPI profiler
+  `~/.cache/dhir-models`, as the tier-3 tests do; with `--from-manifest` in `<frontend>/<model>` there, as the generated tests
+  do), compiled once per rank count with the PMPI profiler
   (`tests/tools/build_and_run_mpi.sh --profile --build-only`) and the config
   `tests/configs/system_config_<N>_cpu.json` (1, 2, 3, 4, 6, 8, 16, 32 and 64 ranks), and run once per
   thread count with `OMP_NUM_THREADS`.
@@ -131,7 +263,18 @@ For an ONNX file that does not come from `torch/models.py`, `onnx/import_onnx.py
 NAME -o NAME.mlir` writes the module only; the `.bin` inputs and golden outputs come from whatever
 ran the model. The import upgrades a model below opset 20 (`--opset`) and needs static input shapes.
 
-## Model status
+## Frontend status
+
+Entries of each manifest: those that pass and fit a small machine, those that pass with `local = false`, which CI runs, and those
+that do not work yet. Each frontend's README has the models or says where they are; `common/manifest.py list` prints them all.
+
+| Frontend | Passing | CI-only | Unsupported |
+|----------|---------|---------|-------------|
+| [`torch`](torch/README.md) | 19 | 9 | 2 |
+| [`onnx`](onnx/README.md) | 2 | 0 | 0 |
+| [`tosa`](tosa/README.md) | 5 | 0 | 0 |
+
+## Model status of the torch frontend
 
 | Model | Status |
 |-------|--------|

@@ -1,0 +1,297 @@
+# The models of the torch frontend and their tests; frontends/common/manifest.py describes the fields.
+# peak_rss_gb and seconds are those of tests/linalg/README.md (seconds: export, compile and run together).
+
+[[model]]
+name = "mlp"
+source = "two torch.nn.Linear layers with a ReLU between them, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+bench = true
+test = "tests/linalg/generated/blocks/mlp.test"
+
+[[model]]
+name = "argmax_head"
+source = "the mlp, then torch.argmax over each row, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+test = "tests/linalg/generated/blocks/argmax_head.test"
+
+[[model]]
+name = "max_dim"
+source = "torch.max over each row, values and indices, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+test = "tests/linalg/generated/blocks/max_dim.test"
+
+[[model]]
+name = "resnet18"
+source = "torchvision resnet18(weights=None), 64 x 64 images"
+upstream = "https://github.com/pytorch/vision"
+tier = 3
+np = [4]
+bench = true
+test = "tests/linalg/models/resnet18.test"
+
+[[model]]
+name = "transformer_block"
+source = "torch.nn layers: embedding, MultiheadAttention and a GELU MLP with LayerNorm, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 3
+np = [4]
+bench = true
+test = "tests/linalg/models/transformer_block.test"
+
+[[model]]
+name = "resnet18_224"
+source = "torchvision resnet18(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 2.4
+seconds = 107
+test = "tests/linalg/models/resnet18_224.test"
+
+[[model]]
+name = "mobilenet_v2"
+source = "torchvision mobilenet_v2(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 1.5
+seconds = 78
+test = "tests/linalg/models/mobilenet_v2.test"
+
+[[model]]
+name = "mobilenet_v3_small"
+source = "torchvision mobilenet_v3_small(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 1.5
+seconds = 58
+test = "tests/linalg/models/mobilenet_v3_small.test"
+
+[[model]]
+name = "efficientnet_b0"
+source = "torchvision efficientnet_b0(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 2.2
+seconds = 117
+test = "tests/linalg/models/efficientnet_b0.test"
+
+[[model]]
+name = "regnet_x_400mf"
+source = "torchvision regnet_x_400mf(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 2.6
+seconds = 123
+test = "tests/linalg/models/regnet_x_400mf.test"
+
+[[model]]
+name = "lraspp_mbv3"
+source = "torchvision lraspp_mobilenet_v3_large(weights=None, num_classes=8)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 2.6
+seconds = 112
+test = "tests/linalg/models/lraspp_mbv3.test"
+
+[[model]]
+name = "deeplabv3_mbv3"
+source = "torchvision deeplabv3_mobilenet_v3_large(weights=None, num_classes=8, aux_loss=False)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+local = false
+peak_rss_gb = 3.1
+seconds = 194
+test = "tests/linalg/models/deeplabv3_mbv3.test"
+
+[[model]]
+name = "convnext_small_cfg"
+source = "torchvision ConvNeXt, three stages of two blocks"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 0.5
+seconds = 23
+test = "tests/linalg/models/convnext_small_cfg.test"
+
+[[model]]
+name = "vit_tiny"
+source = "torchvision VisionTransformer, 6 layers of width 192, 64 x 64 images"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 1.3
+seconds = 62
+test = "tests/linalg/models/vit_tiny.test"
+
+[[model]]
+name = "norm_zoo"
+source = "torch.nn convolutions, each with another normalization layer, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [4]
+peak_rss_gb = 0.5
+seconds = 7
+test = "tests/linalg/models/norm_zoo.test"
+
+[[model]]
+name = "convt_decoder"
+source = "torch.nn: a small U-Net with ConvTranspose2d, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [4]
+peak_rss_gb = 0.5
+seconds = 8
+test = "tests/linalg/models/convt_decoder.test"
+
+[[model]]
+name = "mlp_wide"
+source = "torch.nn: Linear(1024, 4096), ReLU, Linear(4096, 1024), 96 rows"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [4]
+peak_rss_gb = 1.4
+seconds = 36
+test = "tests/linalg/models/mlp_wide.test"
+
+[[model]]
+name = "mlp_wide_b12"
+source = "the mlp_wide with 12 rows"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [3, 4, 6, 8]
+local = false
+test = "tests/linalg/models/matrix/mlp_wide_b12.test"
+
+[[model]]
+name = "mlp_wide_b10"
+source = "the mlp_wide with 10 rows"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [3, 4, 6, 8]
+local = false
+test = "tests/linalg/models/matrix/mlp_wide_b10.test"
+
+[[model]]
+name = "mlp_wide_b2"
+source = "the mlp_wide with 2 rows"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [4]
+test = "tests/linalg/models/matrix/mlp_wide_small_batch.test"
+
+[[model]]
+name = "mlp_wide_b1"
+source = "the mlp_wide with 1 row"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [4]
+test = "tests/linalg/models/matrix/mlp_wide_small_batch.test"
+
+[[model]]
+name = "vit_tiny_np3_np4"
+model = "vit_tiny"
+source = "the vit_tiny on other rank counts"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [3, 4]
+test = "tests/linalg/models/matrix/vit_tiny_b12_np3_np4.test"
+
+[[model]]
+name = "vit_tiny_np6"
+model = "vit_tiny"
+source = "the vit_tiny on other rank counts"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [6]
+local = false
+test = "tests/linalg/models/matrix/vit_tiny_b12_np6.test"
+
+[[model]]
+name = "vit_tiny_np8"
+model = "vit_tiny"
+source = "the vit_tiny on other rank counts"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [8]
+local = false
+test = "tests/linalg/models/matrix/vit_tiny_b12_np8.test"
+
+[[model]]
+name = "resnet50_224"
+source = "torchvision resnet50(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 5
+np = [4]
+local = false
+peak_rss_gb = 5.6
+seconds = 310
+test = "tests/linalg/models/resnet50_224.test"
+
+[[model]]
+name = "vit_b16_224"
+source = "torchvision vit_b_16(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 5
+np = [4]
+local = false
+peak_rss_gb = 5.5
+seconds = 651
+test = "tests/linalg/models/vit_b16_224.test"
+
+[[model]]
+name = "convnext_tiny"
+source = "torchvision convnext_tiny(weights=None, layer_scale=1.0)"
+upstream = "https://github.com/pytorch/vision"
+tier = 5
+np = [4]
+local = false
+peak_rss_gb = 3.6
+seconds = 229
+test = "tests/linalg/models/convnext_tiny.test"
+
+[[model]]
+name = "swin_t"
+source = "torchvision swin_t(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 5
+np = [4]
+local = false
+test = "tests/linalg/models/swin_t.test"
+status = "unsupported"
+stage = "export"
+diagnostic = "Heterogeneous lists are not supported"
+
+[[model]]
+name = "resnet18_224_b32"
+source = "torchvision resnet18(weights=None), 32 images"
+upstream = "https://github.com/pytorch/vision"
+tier = 5
+np = [16]
+local = false
+peak_rss_gb = 3.6
+seconds = 247
+test = "tests/linalg/models/resnet18_224_b32.test"
+
+[[model]]
+name = "efficientnet_b0_b24"
+source = "torchvision efficientnet_b0(weights=None), 24 images"
+upstream = "https://github.com/pytorch/vision"
+tier = 5
+np = [16]
+local = false
+test = "tests/linalg/models/efficientnet_b0_b24.test"
+status = "unsupported"
+stage = "lower-to-llvm"
+diagnostic = "LLVM ERROR: out of memory"

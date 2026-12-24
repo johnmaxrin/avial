@@ -1,0 +1,8 @@
+name = "torch"
+description = "PyTorch models through torch-mlir's FX importer"
+exporter = "export.py"
+models_from = ""
+python = "default"
+requirements = "tests/linalg/requirements-heavy.txt"
+probe = ["torch", "torchvision", "torch_mlir"]
+golden = "torch"

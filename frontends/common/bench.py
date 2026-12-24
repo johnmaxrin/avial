@@ -3,9 +3,11 @@
 
   bench.py --models mlp,resnet18 --np 1,2,4 --threads 1,2 --iters 10 --warmup 2 \\
            --work DIR --out RESULTS
+  bench.py --from-manifest --bench-only [--frontend FE] [--tier N] [--local-only] [--filter REGEX] ...
 
 For each model: export it once (frontends/<frontend>/export.py into the model
-cache, as the tests do), generate a benchmark driver (emit_driver.py --bench),
+cache, as the tests do, with the interpreter its frontend.toml names), generate
+a benchmark driver (emit_driver.py --bench),
 then for each rank count compile it once with the PMPI profiler
 (tests/tools/build_and_run_mpi.sh --profile --build-only, with that count's
 tests/configs/system_config_<N>_cpu.json), and run it under mpirun once per
@@ -21,6 +23,11 @@ threads -> per-call time (the slowest rank's mean), first call, speedup over
 Ranks are bound when ranks x threads fit the physical cores (else the
 hardware threads); otherwise the run is oversubscribed and unbound, and the
 summary says so. All ranks run on this host.
+
+--from-manifest takes the models from the frontends' manifests (manifest.py), with
+--bench-only those they mark for timing, and their rank counts unless --np is
+given. It exports to <cache>/<frontend>/<model>, as the tests generated from the
+manifests do, and also writes RESULTS/summary.json, one table per run.
 
 Kernels are compiled with --kernel-opt, else $DHIR_KERNEL_OPT, else the default of
 tests/tools/env.sh. Idle OpenMP threads spin (OMP_WAIT_POLICY=active) when ranks x
@@ -43,6 +50,7 @@ import shlex
 import subprocess
 import sys
 
+import manifest  # same directory; standard library only
 from conformance import REPO, RUN_MPI, first_reason, run
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -206,6 +214,12 @@ def kernel_flags(flag=None):
                           stdout=subprocess.PIPE, text=True, check=True, timeout=60).stdout
 
 
+def cache_dir(frontend, model):
+    """Where the model cache keeps an export: where the tests of tests/linalg/models look for those of the torch and
+    onnx frontends, and <frontend>/<model>, as conformance.py has it, for the others."""
+    return {"torch": model, "onnx": f"{model}_onnx"}.get(frontend, f"{frontend}/{model}")
+
+
 # --- tables ------------------------------------------------------------------
 
 def fnum(x, digits=3):
@@ -308,9 +322,10 @@ def environment(args, sha, cpus, mpi, kernel_opt, env):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--models", required=True, help="comma-separated model names")
-    ap.add_argument("--frontend", default="torch", choices=("torch", "onnx"))
-    ap.add_argument("--np", default="1,2,4", help="comma-separated rank counts (default 1,2,4)")
+    ap.add_argument("--models", help="comma-separated model names (required without --from-manifest)")
+    ap.add_argument("--frontend", help="directory under frontends/ (default: torch; with --from-manifest: all)")
+    ap.add_argument("--np", help="comma-separated rank counts (default: 1,2,4; with --from-manifest: those of "
+                    "each entry)")
     ap.add_argument("--threads", default="1", help="comma-separated OpenMP threads per rank")
     ap.add_argument("--iters", type=int, default=10, help="timed calls per run (default 10)")
     ap.add_argument("--warmup", type=int, default=2, help="untimed calls first (default 2)")
@@ -326,11 +341,15 @@ def main():
                     help="compiler flags for the kernels, e.g. --kernel-opt=-O0 (with the '='; default: "
                     "$DHIR_KERNEL_OPT, else that of tests/tools/env.sh, -O2)")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds per step")
+    manifest.add_selection(ap)
+    ap.add_argument("--bench-only", action="store_true",
+                    help="with --from-manifest: only the models it marks with bench = true")
     args = ap.parse_args()
-    nps, threads = csv_list(args.np, "np"), csv_list(args.threads, "threads")
+    runs = manifest.runs(ap, args, [1, 2, 4], args.bench_only)
+    threads = csv_list(args.threads, "threads")
     if args.iters <= 0 or args.warmup < 0:
         sys.exit("bench.py: error: --iters must be positive and --warmup non-negative")
-    for np in nps:
+    for np in dict.fromkeys(np for r in runs for np in r.np):
         if not (REPO / "tests" / "configs" / f"system_config_{np}_cpu.json").is_file():
             sys.exit(f"bench.py: error: no tests/configs/system_config_{np}_cpu.json for --np {np}")
     args.out.mkdir(parents=True, exist_ok=True)
@@ -344,45 +363,51 @@ def main():
     except (OSError, subprocess.SubprocessError) as e:
         sys.exit(f"bench.py: error: cannot read the kernel flags from tests/tools/env.sh: {e}")
     user_flags = shlex.split(os.environ.get("DHIR_MPIRUN_FLAGS", ""))
-    exporter = REPO / "frontends" / args.frontend / "export.py"
-    summary, failed = [], False
+    summary, results, failed = [], [], False
 
     print("| model | frontend | ranks | threads | status | per call (ms) | binding |")
     print("|---|---|---|---|---|---|---|", flush=True)
 
     def record(model, np, t, status, batch="", per_call="", first="", share=None, bind="",
-               notes="", policy=""):
+               notes="", policy="", seconds=0.0, reason="", log=""):
         nonlocal failed
         failed |= status != "PASS"
-        summary.append(summary_row(model, args.frontend, np, t, status, batch, per_call, first, share, bind,
+        notes = "; ".join(filter(None, (notes, reason)))
+        summary.append(summary_row(model, frontend.name, np, t, status, batch, per_call, first, share, bind,
                                    notes, policy))
-        print(f"| {model} | {args.frontend} | {np} | {t} | {status} | {fnum(per_call)} | "
+        results.append({"frontend": frontend.name, "model": model, "np": np, "threads": t, "status": status,
+                        "diff": manifest.worst_diff(re.findall(r"max abs diff (\S+)", log)),
+                        "seconds": round(seconds, 1), "reason": reason, "per_call_ms": per_call or None,
+                        "first_call_ms": first or None})
+        print(f"| {model} | {frontend.name} | {np} | {t} | {status} | {fnum(per_call)} | "
               f"{bind} |",
               flush=True)
 
-    for model in args.models.split(","):
-        export_dir = args.cache / (model if args.frontend == "torch" else f"{model}_onnx")
+    for frontend, python, model, nps, tolerances, _ in runs:
+        export_dir = args.cache / (f"{frontend.name}/{model}" if args.from_manifest else cache_dir(frontend.name, model))
         print(f"bench.py: exporting {model} to {export_dir}", file=sys.stderr, flush=True)
-        rc, log, _ = run([sys.executable, str(exporter), "--model", model,
-                          "--out", str(export_dir)], args.timeout)
+        rc, log, secs = run([python, str(frontend.script), "--model", model, "--out", str(export_dir)], args.timeout)
+        reason = first_reason(log)
+        if rc == 0 and not (export_dir / f"{model}.json").is_file():
+            rc, reason = 1, f"the exporter wrote no {model}.json"
         if rc != 0:
             for np in nps:
                 for t in threads:
-                    record(model, np, t, "EXPORT FAILED", notes=first_reason(log))
+                    record(model, np, t, "EXPORT FAILED", seconds=secs, reason=reason)
             continue
         meta = json.loads((export_dir / f"{model}.json").read_text())
         batch = meta["inputs"][0]["shape"][0] if meta["inputs"][0]["shape"] else 1
-        work = args.work / args.frontend / model
+        work = args.work / frontend.name / model
         work.mkdir(parents=True, exist_ok=True)
         driver = work / f"{model}_bench.c"
         rc, log, _ = run([sys.executable, str(HERE / "emit_driver.py"),
                           str(export_dir / f"{model}.mlir"), "--function", meta["function"],
-                          "--bench", str(args.iters), "--warmup", str(args.warmup),
+                          "--bench", str(args.iters), "--warmup", str(args.warmup), *tolerances,
                           "-o", str(driver)], args.timeout)
         if rc != 0:
             for np in nps:
                 for t in threads:
-                    record(model, np, t, "DRIVER FAILED", batch, notes=first_reason(log))
+                    record(model, np, t, "DRIVER FAILED", batch, reason=first_reason(log))
             continue
 
         for np in nps:
@@ -391,13 +416,13 @@ def main():
             print(f"bench.py: compiling {model} for {np} ranks", file=sys.stderr, flush=True)
             # On CPU nodes whatever DHIR_CONFIG_KIND says: bench.py launches the program itself, without the
             # GPU setup build_and_run_mpi.sh does for a cluster with GPU nodes.
-            rc, log, _ = run(["bash", str(RUN_MPI), str(export_dir / f"{model}.mlir"),
-                              "--driver", str(driver), "--np", str(np), "--profile",
-                              "--build-only", str(prog)], args.timeout,
-                             env={**os.environ, "DHIR_CONFIG_KIND": "cpu", "DHIR_KERNEL_OPT": kernel_opt})
+            rc, log, secs = run(["bash", str(RUN_MPI), str(export_dir / f"{model}.mlir"),
+                                 "--driver", str(driver), "--np", str(np), "--profile",
+                                 "--build-only", str(prog)], args.timeout,
+                                env={**os.environ, "DHIR_CONFIG_KIND": "cpu", "DHIR_KERNEL_OPT": kernel_opt})
             if rc != 0:
                 for t in threads:
-                    record(model, np, t, "COMPILE FAILED", batch, notes=first_reason(log))
+                    record(model, np, t, "COMPILE FAILED", batch, seconds=secs, reason=first_reason(log))
                 continue
             for t in threads:
                 flags, bind, over = binding(impl, np, t, cores, hwthreads, args.bind)
@@ -405,10 +430,10 @@ def main():
                 omp = {"OMP_NUM_THREADS": str(t), "OMP_WAIT_POLICY": policy}
                 env_flags = [f for k, v in omp.items()
                              for f in (("-x", k) if impl == "openmpi" else ("-genv", k, v))]
-                rc, log, _ = run([mpirun, *user_flags, *flags, *env_flags, "-np", str(np),
-                                  str(prog), str(export_dir / model)], args.timeout,
-                                 env={**os.environ, **omp})
-                name = args.out / f"{model}_{args.frontend}_np{np}_t{t}"
+                rc, log, secs = run([mpirun, *user_flags, *flags, *env_flags, "-np", str(np),
+                                     str(prog), str(export_dir / model)], args.timeout,
+                                    env={**os.environ, **omp})
+                name = args.out / f"{model}_{frontend.name}_np{np}_t{t}"
                 name.with_suffix(".log").write_text(log)
                 prof, bench, top = parse_output(log)
                 notes = []
@@ -419,35 +444,35 @@ def main():
                 if rc != 0 or not PASS_LINE.search(log) or len(prof) != np or not top:
                     status = "TIMEOUT" if rc is None else "FAIL"
                     record(model, np, t, status, batch, bind=bind,
-                           notes="; ".join(notes + [first_reason(log)]), policy=policy)
+                           notes="; ".join(notes), policy=policy, seconds=secs, reason=first_reason(log), log=log)
                     continue
                 rows = rank_rows(prof, bench)
                 write_run_tables(
-                    name, f"{model} ({args.frontend}): {np} rank(s) x {t} thread(s)",
+                    name, f"{model} ({frontend.name}): {np} rank(s) x {t} thread(s)",
                     f"{args.iters} timed calls after {args.warmup} warm-up calls. MPI "
                     "columns are totals over the timed calls; Wall is the time from the "
                     "profiler's reset to its report; Per call is the rank's mean. Binding: "
                     f"{bind}. OMP_WAIT_POLICY: {policy}. Kernel flags: {kernel_opt.strip() or 'none'}. One host.",
                     rows)
                 record(model, np, t, "PASS", batch, float(top["mean_ms"]),
-                       float(top["first_ms"]), mpi_share(prof), bind, "; ".join(notes), policy)
+                       float(top["first_ms"]), mpi_share(prof), bind, "; ".join(notes), policy, secs, log=log)
 
     # Speedup over 1 rank x 1 thread of the same model, when that run is here.
     for row in summary:
-        base = [r for r in summary if r["model"] == row["model"] and r["ranks"] == 1 and
-                r["threads"] == 1 and r["status"] == "PASS"]
+        base = [r for r in summary if (r["frontend"], r["model"]) == (row["frontend"], row["model"]) and
+                r["ranks"] == 1 and r["threads"] == 1 and r["status"] == "PASS"]
         if base and row["status"] == "PASS" and row["per_call_raw"] > 0:
             row["speedup"] = f"{base[0]['per_call_raw'] / row['per_call_raw']:.2f}"
 
     env = environment(args, sha, (cpu_model, cores, hwthreads, usable), (impl, mpirun, mpi_version), kernel_opt,
                       os.environ)
     md = ["# DHIR benchmark", ""] + env
-    for model in dict.fromkeys(r["model"] for r in summary):
-        md += [f"## {model} ({args.frontend})", "",
+    for fe, model in dict.fromkeys((r["frontend"], r["model"]) for r in summary):
+        md += [f"## {model} ({fe})", "",
                "| ranks | threads | per call (ms, max over ranks) | first call (ms) | "
                "speedup vs 1x1 | MPI share | binding | wait policy | notes |", "|---" * 9 + "|"]
         for r in summary:
-            if r["model"] == model:
+            if (r["frontend"], r["model"]) == (fe, model):
                 per_call = fnum(r["per_call_ms"]) if r["status"] == "PASS" else r["status"]
                 md.append(f"| {r['ranks']} | {r['threads']} | {per_call} | "
                           f"{fnum(r['first_call_ms'])} | {r['speedup'] or '-'} | "
@@ -459,6 +484,8 @@ def main():
     w.writeheader()
     w.writerows(summary)
     (args.out / "summary.csv").write_text(buf.getvalue())
+    if args.from_manifest:
+        manifest.write_json(args.out / "summary.json", results)
     sys.exit(1 if failed or not summary else 0)
 
 
