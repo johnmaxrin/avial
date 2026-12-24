@@ -37,23 +37,19 @@ int64_t getOperandSliceDim(linalg::LinalgOp op, OpOperand &opd, int64_t dp) {
   return -1;
 }
 
-// Returns the loop dim to distribute, or -1 for a single unpartitioned task.
-// It is that of the first output's outermost dimension that is larger than 1.
-// Each node then writes one contiguous part of every output, which can be sent,
-// if the outputs have it as their outermost such dimension too.
-// An op whose body writes memory is not distributed: which part of the buffer
-// each node would write is unknown, so it could not be communicated. Nor is one
-// with an operand whose layout has no strides, of which there is no subview.
-static int64_t chooseParallelDim(linalg::LinalgOp op) {
+// The loop dim is that of the first output's outermost dimension that is larger
+// than 1. Each node then writes one contiguous part of every output, which can
+// be sent, if the outputs have it as their outermost such dimension too. An op
+// whose body writes memory is not distributed: which part of the buffer each
+// node would write is unknown, so it could not be communicated. Nor is one with
+// an operand whose layout has no strides, of which there is no subview.
+int64_t chooseParallelDim(linalg::LinalgOp op) {
   if (op.getNumDpsInits() == 0)
     return -1;
   bool writesUnknown = false;
   if (!collectBodyWrites(op->getRegion(0), &writesUnknown).empty() ||
       writesUnknown)
     return -1;
-  for (Type t : op->getOperandTypes())
-    if (mlir::isa<TensorType>(t))
-      return -1;
 
   // The outermost dimension of an output that is not 1, or its rank.
   auto outermostDim = [](OpOperand &init) -> size_t {
@@ -882,7 +878,10 @@ private:
     info.position = position;
     info.outerLoop = outerLoop;
     bool isTasks = becomesLinalgTasks(op);
-    info.splitDim = isTasks ? chooseParallelDim(op) : -1;
+    // An op on tensors is an error later: a task has no buffer to send.
+    bool onTensors =
+        llvm::any_of(op->getOperandTypes(), llvm::IsaPred<TensorType>);
+    info.splitDim = isTasks && !onTensors ? chooseParallelDim(op) : -1;
     info.placement = !isTasks             ? Placement::EveryNode
                      : info.splitDim >= 0 ? Placement::Split
                                           : Placement::NodeZero;

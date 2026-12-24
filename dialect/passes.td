@@ -149,6 +149,35 @@ def FoldConstantTransposesPass
   let dependentDialects = ["mlir::arith::ArithDialect"];
 }
 
+def FuseElementwisePass : Pass<"dhir-fuse-elementwise", "::mlir::ModuleOp"> {
+  let summary = "Fuse elementwise linalg ops into the op that reads their result";
+  let description = [{
+    Every linalg op becomes tasks of its own, and on a GPU node a kernel of its
+    own with its own copies to and from the device. torch-mlir writes most
+    scalar operations as an op each: a batch norm that is followed by a ReLU
+    subtracts the mean, multiplies twice, adds the bias and takes the maximum in
+    five. This pass, on tensors, moves the body of an elementwise op into the op
+    that reads its result.
+
+    Unlike upstream's linalg-fuse-elementwise-ops, it neither adds work nor
+    changes the dimension along which ops are split over the nodes. It fuses an
+    op only if
+    - nothing else reads its result, and the reader reads each element once: an
+      op fused into a matmul or a broadcast would compute its elements again in
+      each iteration that reads them;
+    - both ops are split along the same dimension of that result, or neither can
+      be split. Otherwise the fused op would need rows of the other nodes that
+      the two ops did not, or run on one node;
+    - its body has only arith and math ops and linalg.index.
+
+    It does not move reshapes past linalg ops to fuse more, as upstream's pass
+    does: that can leave a smaller dimension to split (the batch of an attention
+    op instead of its batch times heads).
+  }];
+  let dependentDialects = ["mlir::linalg::LinalgDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def DeallocateBuffersPass
     : Pass<"dhir-deallocate-buffers", "::mlir::ModuleOp"> {
   let summary = "Free every buffer the module allocates (buffer-deallocation-"

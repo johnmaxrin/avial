@@ -13,6 +13,11 @@ namespace dhir {
 // The dimension of `opd` that the loop dim `dp` of `op` picks alone, or -1.
 int64_t getOperandSliceDim(linalg::LinalgOp op, OpOperand &opd, int64_t dp);
 
+// The loop dim along which `op` is split if it is split over the nodes, or -1
+// if it cannot be: it is then a single unpartitioned task. For an op on
+// tensors, the one it will have once it is bufferized.
+int64_t chooseParallelDim(linalg::LinalgOp op);
+
 // Whether convert-linalg-to-dhir may turn the op into tasks; the others run on
 // every rank as non-task ops. LinalgDistribution decides which of these ops do
 // become tasks; those in a loop always do.
