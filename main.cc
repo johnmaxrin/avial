@@ -64,6 +64,7 @@
 #include "conversions/deallocateBuffers.h"
 #include "conversions/dhirToMPI.h"
 #include "conversions/foldConstantTransposes.h"
+#include "conversions/fuseElementwise.h"
 #include "conversions/gpuTarget.h"
 #include "conversions/linalgToDhir.h"
 #include "conversions/lowerConvergeOp.h"
@@ -259,12 +260,24 @@ void buildDhirLowerToLLVMPipeline(OpPassManager &pm,
   pm.addPass(dhir::createStripMPIImplementationPass());
 }
 
+struct DhirBufferizeOptions : public PassPipelineOptions<DhirBufferizeOptions> {
+  Option<bool> fuseElementwise{
+      *this, "fuse-elementwise",
+      llvm::cl::desc("Fuse elementwise linalg ops into the op that reads their "
+                     "result (dhir-fuse-elementwise; default)"),
+      llvm::cl::init(true)};
+};
+
 /// Bufferizes a tensor-level module for DHIR: weights that are transposed are
-/// transposed here, not at run time, function results become
+/// transposed here, not at run time, elementwise ops are fused so that they do
+/// not each become a task, function results become
 /// trailing out-params (the calling convention of the generated C drivers),
 /// and every buffer the module allocates is freed after its last use.
-void buildDhirBufferizePipeline(OpPassManager &pm) {
+void buildDhirBufferizePipeline(OpPassManager &pm,
+                                const DhirBufferizeOptions &options) {
   pm.addPass(dhir::createFoldConstantTransposesPass());
+  if (options.fuseElementwise)
+    pm.addPass(dhir::createFuseElementwisePass());
   bufferization::OneShotBufferizePassOptions bufferizeOptions;
   bufferizeOptions.bufferizeFunctionBoundaries = true;
   pm.addPass(bufferization::createOneShotBufferizePass(bufferizeOptions));
@@ -369,7 +382,7 @@ void registerDhirPassesAndPipelines() {
       "order affine-to-dhir, linalg-to-dhir, std-to-dhir, lower-replicate, "
       "lower-converge, dhir-to-mpi, lower-to-llvm",
       buildDhirPipeline);
-  PassPipelineRegistration<>(
+  PassPipelineRegistration<DhirBufferizeOptions>(
       "dhir-bufferize",
       "Bufferize tensor-level input for DHIR: results become out-params and "
       "every buffer the module allocates is freed after its last use",

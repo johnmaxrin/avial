@@ -136,6 +136,7 @@ add_llvm_executable(dhir-opt
   conversions/deallocateBuffers.cc
   conversions/dhirToMPI.cc
   conversions/foldConstantTransposes.cc
+  conversions/fuseElementwise.cc
   conversions/gpuStaging.cc
   conversions/gpuTarget.cc
   conversions/linalgToDhir.cc
