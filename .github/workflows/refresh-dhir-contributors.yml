@@ -3,9 +3,9 @@ name: Refresh DHIR contributors
 on:
   push:
     branches: [main]
-  # GitHub caches the contributors endpoint, so retry periodically.
+  # Browser requests keep the live list current; refresh the fallback monthly.
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17 8 1 * *'
   workflow_dispatch:
 
 permissions:
