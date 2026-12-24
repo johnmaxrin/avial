@@ -69,14 +69,21 @@ and the tests that need them (features `mpi` and `filecheck`) are then UNSUPPORT
 
 ```sh
 cmake -G Ninja -B build -DMLIR_DIR=... -DLLVM_DIR=... && ninja -C build dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu
-python3 -m venv .venv-linalg-tests && .venv-linalg-tests/bin/pip install -r tests/linalg/requirements.txt
+python3 -m pip install -r tests/linalg/requirements.txt
 lit -sv tests -Dtiers=0,1,2,3      # what CI runs
 ```
+
+`ninja -C build check-dhir` builds what the tests need and runs tiers 0 and 1 of the whole suite on that build, with its
+output in `build/lit_output`. It uses the `lit` on `PATH`. lit takes more options from `LIT_OPTS`:
+`LIT_OPTS="-j1 --filter=polybench" ninja -C build check-dhir`.
 
 On a pull request, each part of the suite has its own CI workflow, so that a failure shows which part broke:
 `linalg-tests.yml` (`linalg/`), `affine-tests.yml` (`affine/` and `polybench/`), `shared-tests.yml` (`shared/` and `harness/`) and
 `python-tools.yml` (`python/`). They call `lit-suite.yml`, which builds the compiler and runs the directories it is
 given; a new directory of tests must be added to one of them.
+
+Every workflow that builds with apt.llvm.org's MLIR installs it, and MPI, with the action in
+`.github/actions/install-mlir`.
 
 Tiers 2 and 3 need torch, torchvision and torch-mlir from `requirements.txt` (lit feature `torch`: without them,
 those tests are UNSUPPORTED); tiers 0 and 1 only need `lit`.
@@ -84,7 +91,7 @@ those tests are UNSUPPORTED); tiers 0 and 1 only need `lit`.
 The heavier tiers are selected on their own, and need `requirements-heavy.txt`:
 
 ```sh
-.venv-linalg-tests/bin/pip install -r tests/linalg/requirements-heavy.txt
+python3 -m pip install -r tests/linalg/requirements-heavy.txt
 lit -sv tests -Dtiers=4 -j2 --timeout=900 --time-tests    # what linalg-heavy-tests.yml runs
 lit -sv tests -Dtiers=5 -j1 --filter NAME --time-tests    # by hand
 ```
@@ -113,7 +120,7 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_KEEP_WORK=1`: keep every work dir (bufferized/lowered MLIR, `.ll`, binary).
 - `DHIR_MODEL_CACHE`: export cache of tiers 3-5 (default `~/.cache/dhir-models`). It is regenerated when the scripts in
   `frontends/torch/` or the torch packages change.
-- `DHIR_PYTHON`: Python for tiers 2-5 (default `.venv-linalg-tests` if present, else lit's Python).
+- `DHIR_PYTHON`: Python for tiers 2-5 (default: the `python3` on `PATH`).
 - `DHIR_KERNEL_OPT`: compiler flags for the lowered kernel (default `-O2`). `-O0` compiles it without optimization. For
   the scripts in `tests/tools`, a value that is set but empty means no flags, which is also `-O0`; lit takes an empty
   value as unset, so a workflow input left blank gives the default.
@@ -192,7 +199,7 @@ Through ONNX, `swin_t` does export, but with a `tm_tensor.scatter`, a dialect `d
 
 ## Tier-4 timings
 
-One run each on an Intel Core i3-1115G4 (2 cores, 4 threads, 7.5 GB; a laptop), Open MPI 5.0.11, LLVM 23.1.5, 4 ranks with
+One run each on a machine with 2 cores, 4 threads and 7.5 GB of memory, with Open MPI 5.0.11, LLVM 23.1.5, 4 ranks with
 `OMP_NUM_THREADS=2`, kernels compiled without optimization (`DHIR_KERNEL_OPT=-O0`; the default is now `-O2`, which takes
 longer to compile and runs faster). Compile is everything from the exported MLIR to
 the program; run is `mpirun`, including reading the inputs and comparing the outputs. Peak RSS is the largest process of
@@ -219,7 +226,7 @@ The whole tier takes 17 minutes there with `-j2`: 18 minutes of test time for th
 
 ## Tier-5 results
 
-One run each on the same laptop, one at a time, with `DHIR_KERNEL_OPT=-O2`; `OMP_NUM_THREADS` is 2 on 4 ranks and 1 on 16. Link
+One run each on the same machine, one at a time, with `DHIR_KERNEL_OPT=-O2`; `OMP_NUM_THREADS` is 2 on 4 ranks and 1 on 16. Link
 is the `mpicxx` command, which also compiles the kernel. Memory was capped at 5.5 GB plus swap, so a peak near that may be
 higher elsewhere.
 

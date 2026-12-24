@@ -6,7 +6,7 @@
 #       the script says so), plus the exported models (MLIR, inputs, PyTorch goldens) from $DHIR_MODEL_CACHE
 #       (default ~/.cache/dhir-models), so Colab needs neither access to this branch nor torch-mlir. The models are
 #       exported first if they are missing or stale (frontends/torch/export.py, a no-op when current; it needs the
-#       Python with torch-mlir: $DHIR_PYTHON, default .venv-linalg-tests/bin/python). --no-export takes the cache
+#       Python with torch-mlir: $DHIR_PYTHON, default python3). --no-export takes the cache
 #       as it is.
 #   tools/colab/make_bundle.sh --diff-since SHA [-o DIR]
 #       DIR/dhir-update-<sha>-<head>.diff: the source changes from SHA to HEAD (git diff --binary), small enough to
@@ -44,7 +44,7 @@ if [[ -n $since ]]; then
 fi
 
 cache=${DHIR_MODEL_CACHE:-$HOME/.cache/dhir-models}
-python=${DHIR_PYTHON:-$repo/.venv-linalg-tests/bin/python}
+python=${DHIR_PYTHON:-python3}
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/models"

@@ -1,4 +1,4 @@
-name: GPU path (mock GPU runtime)
+name: all tests on GPU clusters (mock GPU runtime)
 
 # The GPU path without a GPU. GitHub's runners have none, so programs with GPU tasks link the mock of MLIR's CUDA
 # runtime wrappers (tests/tools/mock_gpu): device memory is unreadable from the host, every GPU call is checked and
@@ -81,42 +81,11 @@ jobs:
           echo "DHIR_CUDA_PATH=$RUNNER_TEMP/cuda-${{ matrix.toolchain.cuda }}" >> "$GITHUB_ENV"
           echo "CUDA_HOME=$RUNNER_TEMP/cuda-${{ matrix.toolchain.cuda }}" >> "$GITHUB_ENV"
 
-      - name: Add apt.llvm.org and choose the packages
-        run: |
-          . /etc/os-release
-          sudo install -d -m 0755 /etc/apt/keyrings
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc > /dev/null
-          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-${LLVM_VER} main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-${LLVM_VER}.list
-          sudo apt-get update
-          pkgs="cmake ninja-build pkg-config mpich libmpich-dev libhwloc-dev llvm-${LLVM_VER}-dev llvm-${LLVM_VER}-tools libmlir-${LLVM_VER}-dev mlir-${LLVM_VER}-tools clang-${LLVM_VER} libomp-${LLVM_VER}-dev"
-          echo "APT_PACKAGES=$pkgs" >> "$GITHUB_ENV"
-          echo "APT_KEY=$(apt-cache policy $(printf '%s\n' $pkgs | sort) | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
-
-      # The packages apt downloads (about a gigabyte) are cached, keyed on their versions: a run installs them
-      # without downloading, and a new build of LLVM 23 on apt.llvm.org makes a new entry.
-      - name: Cache the apt packages
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      - name: Install MLIR 23 (apt.llvm.org) and MPI
+        uses: ./.github/actions/install-mlir
         with:
-          path: ${{ runner.temp }}/apt-archives
-          key: apt-${{ runner.os }}-llvm${{ env.LLVM_VER }}-${{ env.APT_KEY }}
-          restore-keys: apt-${{ runner.os }}-llvm${{ env.LLVM_VER }}-
-
-      - name: Install MLIR 23 (apt.llvm.org) and MPICH
-        run: |
-          archives=$RUNNER_TEMP/apt-archives
-          mkdir -p "$archives/partial"
-          sudo apt-get install -y -o Dir::Cache::Archives="$archives" $APT_PACKAGES
-          # Older builds, which apt can no longer download, leave the cache; the cache step must read the rest.
-          sudo apt-get autoclean -o Dir::Cache::Archives="$archives"
-          sudo rm -rf "$archives/partial" "$archives/lock"
-          sudo chown -R "$(id -u):$(id -g)" "$archives"
-          echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=/usr/lib/llvm-${LLVM_VER}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-
-      # apt.llvm.org keeps only its latest build of LLVM 23, so say which one this run tests.
-      - name: Record the LLVM packages
-        run: bash tests/tools/record_llvm.sh "$LLVM_VER" | tee -a "$GITHUB_STEP_SUMMARY"
+          llvm-version: ${{ env.LLVM_VER }}
+          mpi: mpich
 
       - name: Fetch CUDA ${{ matrix.toolchain.cuda }}'s ptxas, fatbinary and libdevice
         run: bash tests/tools/fetch_cuda_toolkit.sh "${{ matrix.toolchain.cuda }}" "$DHIR_CUDA_PATH"
@@ -130,9 +99,7 @@ jobs:
       # lit, torch and torch-mlir (the model exports), onnx.
       - name: Install Python dependencies
         run: |
-          python -m venv .venv-linalg-tests
-          .venv-linalg-tests/bin/pip install -r tests/linalg/requirements.txt
-          echo "$PWD/.venv-linalg-tests/bin" >> "$GITHUB_PATH"
+          python -m pip install -r tests/linalg/requirements.txt
 
       - name: Verify toolchain
         run: |

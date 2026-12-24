@@ -1,4 +1,4 @@
-name: all tests, MLIR with assertions
+name: lit tiers 0 and 1, MLIR with assertions
 
 # lit tiers 0 and 1 of the whole test suite with an LLVM and MLIR built with assertions. apt.llvm.org's packages, which
 # the other workflows use, are built without them, so there a broken invariant (a cast of a null value, a pass that creates ops of a
@@ -65,12 +65,7 @@ jobs:
       # clang (which compiles the kernels) and libomp come from apt.llvm.org; LLVM and MLIR are built below.
       - name: Install clang 23 (apt.llvm.org) and MPI
         run: |
-          . /etc/os-release
-          sudo install -d -m 0755 /etc/apt/keyrings
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc > /dev/null
-          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-${LLVM_VER} main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-${LLVM_VER}.list
-          sudo apt-get update
+          bash .github/actions/install-mlir/add_apt_llvm_org.sh "$LLVM_VER"
           sudo apt-get install -y cmake ninja-build pkg-config openmpi-bin libopenmpi-dev libhwloc-dev \
             "clang-${LLVM_VER}" "libomp-${LLVM_VER}-dev"
 

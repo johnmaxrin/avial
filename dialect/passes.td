@@ -111,8 +111,8 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
     counted as by dhir-parallelize-tasks. A message costs `min-work`, and as
     much again for every 32 KiB that a node receives.
 
-    The default comes from measurements on one machine, a laptop's Core
-    i3-1115G4 (2 cores) with Open MPI 5, where the ranks share memory: a
+    The default comes from measurements on one 2-core machine with
+    Open MPI 5, where the ranks share memory: a
     collective of up to 4 KiB takes 0.5 to 2 us on two ranks and 0.6 to 3.4 us
     on four, and one of 1 MiB 45 to 240 us on four, while an addition of 32768
     units of work takes 3 us. Messages between machines are slower, which was
@@ -187,8 +187,8 @@ def ParallelizeTasksPass : Pass<"dhir-parallelize-tasks", "::mlir::ModuleOp"> {
 
     The threshold is set at compile time: with this option, or with
     task-parallel-min-work of dhir-pipeline and dhir-opt's original interface.
-    Its default comes from measurements on one machine, a laptop's Core
-    i3-1115G4 (2 cores), with kernels compiled at -O2 and two threads, each on
+    Its default comes from measurements on one 2-core machine, with
+    kernels compiled at -O2 and two threads, each on
     a core of its own, that spin while idle (OMP_WAIT_POLICY=active). It is the
     least power of two at which copies, additions, math.exp and matmuls all
     gain: an addition of this much work takes 2.4 us instead of 3.0, a matmul

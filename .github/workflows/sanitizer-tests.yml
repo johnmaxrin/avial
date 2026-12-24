@@ -1,4 +1,4 @@
-name: all tests with sanitizers
+name: lit tiers 0 and 1 with sanitizers
 
 # lit tiers 0 and 1 of the whole test suite with dhir-opt and the run-time libraries built with AddressSanitizer and
 # UndefinedBehaviorSanitizer (the CMake option DHIR_SANITIZERS). A report stops the program, so the test fails.
@@ -49,42 +49,12 @@ jobs:
           echo "DHIR_BUILD_DIR=$RUNNER_TEMP/dhir-build" >> "$GITHUB_ENV"
           echo "DHIR_TEST_OUTPUT=$RUNNER_TEMP/lit-output" >> "$GITHUB_ENV"
 
-      - name: Add apt.llvm.org and choose the packages
-        run: |
-          . /etc/os-release
-          sudo install -d -m 0755 /etc/apt/keyrings
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc > /dev/null
-          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-${LLVM_VER} main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-${LLVM_VER}.list
-          sudo apt-get update
-          pkgs="cmake ninja-build pkg-config openmpi-bin libopenmpi-dev libhwloc-dev llvm-${LLVM_VER}-dev llvm-${LLVM_VER}-tools libmlir-${LLVM_VER}-dev mlir-${LLVM_VER}-tools clang-${LLVM_VER} libomp-${LLVM_VER}-dev libclang-rt-${LLVM_VER}-dev"
-          echo "APT_PACKAGES=$pkgs" >> "$GITHUB_ENV"
-          echo "APT_KEY=$(apt-cache policy $(printf '%s\n' $pkgs | sort) | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
-
-      # The packages apt downloads (about a gigabyte) are cached, keyed on their versions: a run installs them
-      # without downloading, and a new build of LLVM 23 on apt.llvm.org makes a new entry.
-      - name: Cache the apt packages
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
-        with:
-          path: ${{ runner.temp }}/apt-archives
-          key: apt-${{ runner.os }}-llvm${{ env.LLVM_VER }}-${{ env.APT_KEY }}
-          restore-keys: apt-${{ runner.os }}-llvm${{ env.LLVM_VER }}-
-
       - name: Install MLIR 23 (apt.llvm.org) and MPI
-        run: |
-          archives=$RUNNER_TEMP/apt-archives
-          mkdir -p "$archives/partial"
-          sudo apt-get install -y -o Dir::Cache::Archives="$archives" $APT_PACKAGES
-          # Older builds, which apt can no longer download, leave the cache; the cache step must read the rest.
-          sudo apt-get autoclean -o Dir::Cache::Archives="$archives"
-          sudo rm -rf "$archives/partial" "$archives/lock"
-          sudo chown -R "$(id -u):$(id -g)" "$archives"
-          echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=/usr/lib/llvm-${LLVM_VER}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-
-      # apt.llvm.org keeps only its latest build of LLVM 23, so say which one this run tests.
-      - name: Record the LLVM packages
-        run: bash tests/tools/record_llvm.sh "$LLVM_VER" | tee -a "$GITHUB_STEP_SUMMARY"
+        uses: ./.github/actions/install-mlir
+        with:
+          llvm-version: ${{ env.LLVM_VER }}
+          mpi: openmpi
+          extra-packages: libclang-rt-${{ env.LLVM_VER }}-dev
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
