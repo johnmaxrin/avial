@@ -1,0 +1,5 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: Python tools (gen_tests.py: the tests generated from the frontends' manifests)
+# The generated tests must be those of the manifests; when this fails, run gen_tests.py and commit what it writes.
+# RUN: %python -B %frontends/common/gen_tests.py --check
+# RUN: %python -B -m unittest discover -s %S -p test_gen_tests.py -v

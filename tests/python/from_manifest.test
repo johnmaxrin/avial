@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: Python tools (conformance.py and bench.py with --from-manifest)
+# RUN: %python -B -m unittest discover -s %S -p test_from_manifest.py -v

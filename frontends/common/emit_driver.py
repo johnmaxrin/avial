@@ -27,6 +27,7 @@ largest of each over the ranks).
 import argparse
 import json
 import math
+import os
 import pathlib
 import re
 import sys
@@ -315,6 +316,21 @@ def c_literal(x, ctype):
     return f"{x!r}f" if ctype == "float" else repr(x)
 
 
+def write_whole(path, text):
+    """Writes a file so that nobody sees a part of it: runs that share a directory may write and compile the same driver
+    at the same time."""
+    if path.exists() and not path.is_file():  # /dev/stdout
+        path.write_text(text)
+        return
+    path = path.resolve()  # a link stays one
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -356,7 +372,7 @@ def main():
     if args.output == "-":
         sys.stdout.write(src)
     else:
-        pathlib.Path(args.output).write_text(src)
+        write_whole(pathlib.Path(args.output), src)
 
 
 if __name__ == "__main__":

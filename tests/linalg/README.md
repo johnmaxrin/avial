@@ -19,13 +19,14 @@ Tiers are lit features (`// REQUIRES: tierN`), so a test's directory says what i
 also have tests outside `tests/linalg` (below).
 Tests of tiers 4 and 5 are left out of a run that does not select their tier, not reported as unsupported; so are
 tests of tiers 0-3 when only tier 4 or 5 is selected. lit leaves tests out by file name, so a file name must not be
-used in two tiers (lit stops with an error if it is).
+used in two tiers, nor both in `zoo/` and elsewhere (lit stops with an error if it is).
 
 ## The test directories
 
 lit runs every test under `tests/` but those of the directories `tests/lit.cfg.py` leaves out (`config.excludes`):
 the legacy suites `dhir` and `manual`, which have no RUN lines, and `configs` and `tools`, which hold the cluster
-configs and the test tools.
+configs and the test tools. It also leaves out `linalg/zoo/`, the generated tests, unless `-Dzoo=1` is given ("The model
+zoo" below).
 - `linalg/`: this suite, the linalg path from bufferization to a running program (the table above).
 - `affine/compile/` and `affine/runtime/`: the affine path (`--affine-to-dhir`, `--lower-replicate`,
   `--lower-converge`): FileCheck tests (tier 0) and small kernels run under MPI (tier 1). `random_kernels.test` runs
@@ -43,12 +44,13 @@ configs and the test tools.
 
 ## The Python tools' tests (`tests/python`)
 
-`tests/python` tests the Python tools themselves: `emit_driver.py`, `artifacts.py`, `bench.py`, `bench_variance.py` and
-`conformance.py` in `frontends/common`, the command line of `frontends/torch/export.py`, and the Colab kit in `tools/colab`. A test that uses a tool to test the
-compiler on a model (`generated/blocks/mlp.test`, `models/`) is a compiler test and stays with them.
-- `test_<tool>.py`: unittest tests (standard library only), run by a `.test` file each (`emit_driver_unit.test`,
-  `bench.test`, `colab_kit.test`, ...). `test_artifacts.py` also needs numpy, so `artifacts.test` is tier 2 and needs
-  the `torch` feature.
+`tests/python` tests the Python tools themselves: those in `frontends/common`, the exporters' own code in
+`frontends/<frontend>`, the Colab kit in `tools/colab`, and the switches of `tests/lit.cfg.py` for the generated tests.
+A test that uses a tool to test the compiler on a model (`generated/blocks/mlp.test`, `models/`) is a compiler test and
+stays with them.
+- `test_<tool>.py`: unittest tests, run by a `.test` file each (`emit_driver_unit.test`, `bench.test`, `colab_kit.test`,
+  ...). Most need only the standard library (tier 0); those that need numpy or torch are tier 2 and need the `torch`
+  feature.
 - `bench_variance.test`, `emit_driver.mlir` and `emit_driver_compiles.test` (tier 0), and `bench_smoke.test` and
   `conformance.test` (tier 2), check what a tool prints or writes with FileCheck. `emit_driver_compiles.test` also
   needs `mpicc`, and the tier-2 ones torch, MPI and the build.
@@ -78,9 +80,10 @@ output in `build/lit_output`. It uses the `lit` on `PATH`. lit takes more option
 `LIT_OPTS="-j1 --filter=polybench" ninja -C build check-dhir`.
 
 On a pull request, each part of the suite has its own CI workflow, so that a failure shows which part broke:
-`linalg-tests.yml` (`linalg/`), `affine-tests.yml` (`affine/` and `polybench/`), `shared-tests.yml` (`shared/` and `harness/`) and
-`python-tools.yml` (`python/`). They call `lit-suite.yml`, which builds the compiler and runs the directories it is
-given; a new directory of tests must be added to one of them.
+`linalg-tests.yml` (`linalg/` without `linalg/zoo/`, which `frontend-tests.yml` runs), `affine-tests.yml` (`affine/` and
+`polybench/`), `shared-tests.yml` (`shared/` and `harness/`) and `python-tools.yml` (`python/`). They call
+`lit-suite.yml`, which builds the compiler and runs the directories it is given; a new directory of tests must be added
+to one of them.
 
 Every workflow that builds with apt.llvm.org's MLIR installs it, and MPI, with the action in
 `.github/actions/install-mlir`.
@@ -118,9 +121,10 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_BUILD_DIR`: build tree holding `bin/dhir-opt` and `libdhir_runtime.a` (default `build/`).
 - `DHIR_TEST_OUTPUT`: lit output dir (default `build/lit_output`). Each run's work dir goes under `work/`, and is kept on failure.
 - `DHIR_KEEP_WORK=1`: keep every work dir (bufferized/lowered MLIR, `.ll`, binary).
-- `DHIR_MODEL_CACHE`: export cache of tiers 3-5 (default `~/.cache/dhir-models`). It is regenerated when the scripts in
-  `frontends/torch/` or the torch packages change.
-- `DHIR_PYTHON`: Python for tiers 2-5 (default: the `python3` on `PATH`).
+- `DHIR_MODEL_CACHE`: export cache of tiers 3-5 and of the generated tests (default `~/.cache/dhir-models`; the generated
+  tests use `<frontend>/<model>` in it). An export is made again when the scripts or the packages that made it change.
+- `DHIR_PYTHON`: Python for tiers 2-5 (default: the `python3` on `PATH`). `DHIR_PYTHON_<N>`: that of the frontends whose
+  `frontend.toml` has `python = "<n>"`.
 - `DHIR_KERNEL_OPT`: compiler flags for the lowered kernel (default `-O2`). `-O0` compiles it without optimization. For
   the scripts in `tests/tools`, a value that is set but empty means no flags, which is also `-O0`; lit takes an empty
   value as unset, so a workflow input left blank gives the default.
@@ -174,12 +178,40 @@ For timings and per-rank MPI tables (not part of the suite), see "Benchmarking" 
 
 ## Regenerating
 
-Nothing generated is committed. Models come from `frontends/torch/export.py` (see `frontends/README.md`), and
-their C drivers are generated from the entry function's signature by `frontends/common/emit_driver.py`:
-- Tier 2 `mlp`: exported into the test's `%t` dir on every run.
-- Tiers 3-5: exported into `DHIR_MODEL_CACHE`, and skipped while the export there is current.
+Apart from the tests in `zoo/` (below), nothing generated is committed. Models come from the exporters in `frontends/` (see
+`frontends/README.md`), and their C drivers are generated from the entry function's signature by
+`frontends/common/emit_driver.py`:
+- The hand-written tests of tier 2: exported into the test's `%t` dir on every run.
+- Tiers 3-5 and the generated tests: exported into `DHIR_MODEL_CACHE`, and skipped while the export there is current.
 - `*_onnx` tests take the same models through ONNX (`frontends/onnx/`); they need the `onnx` lit
   feature, which `onnx` and `onnxscript` from `requirements.txt` provide.
+
+## The model zoo (`zoo/`)
+
+`zoo/<frontend>/` has tests that `frontends/common/gen_tests.py` writes from the frontends' manifests
+(`frontends/<frontend>/models.toml`). Do not edit them: change the manifest and run the script. lit leaves them out unless
+`-Dzoo=1` is given, and then runs those of the frontends in `-Dfrontends` (default `torch,onnx`):
+
+```sh
+lit -sv tests/linalg/zoo -Dzoo=1 -Dfrontends=tosa -Dtiers=2,3 -j1
+```
+
+With `-Dtiers=4`, that also runs the models a manifest marks `local = false`: those too big for a machine with 2 cores and
+8 GB, or on more than 4 ranks. `--filter NAME` selects tests, and
+`python3 frontends/common/conformance.py --from-manifest --tier 4 --local-only` runs only the models that fit (with
+`--work DIR`; also the hand-written tests' models).
+`.github/workflows/frontend-tests.yml` runs them in CI. `frontends/README.md` describes the manifests, how to add a model or a
+frontend, and the workflows.
+
+## Unsupported models
+
+Models in the manifests that do not work yet (`status = "unsupported"`). They have no generated test; the stages are those
+of "Known limits" below, which has the hand-written tests that check a limit.
+
+| Stage | Op / pattern | Models | Frontend |
+|-------|--------------|--------|----------|
+| export | `aten.index.Tensor` by a module buffer | `swin_t` | torch |
+| lower-to-llvm | 611 linalg ops on 16 ranks: out of memory | `efficientnet_b0_b24` | torch |
 
 ## Known limits found by the model tests
 
@@ -195,7 +227,7 @@ numbers), mock GPU.
 | `swin_t` | torch | export | `aten.index.Tensor` by a module buffer (the table of relative positions) | torch-mlir: `Heterogeneous lists are not supported` | `models/swin_t.test` |
 | `efficientnet_b0_b24` | torch | lower-to-llvm | 611 linalg ops on 16 ranks | `dhir-opt`: out of memory (2.2 GB on 4 ranks, over 5.6 GB on 8, over 12 GB on 16) | `models/efficientnet_b0_b24.test` |
 
-Through ONNX, `swin_t` does export, but with a `tm_tensor.scatter`, a dialect `dhir-opt` does not know.
+Through ONNX, `swin_t` does export, but with `tm_tensor.scatter`, an op of a dialect that `dhir-opt` does not know.
 
 ## Tier-4 timings
 

@@ -22,6 +22,14 @@ class ConformanceRun(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(out, "ok\n\ufffd\n")
 
+    def test_killed(self):
+        """As the out-of-memory killer stops a program: --unsupported tells this from the recorded failure."""
+        rc, out, _ = conformance.run(["sh", "-c", "echo loading; kill -9 $$"], 10)
+        self.assertEqual(rc, -9)
+        self.assertEqual(conformance.first_reason(out), "Killed")
+        self.assertRegex(out, r"^loading\s+Killed\s*$")
+        self.assertNotIn("Killed", conformance.run(["sh", "-c", "kill -6 $$"], 10)[1])
+
     def test_timeout_with_a_detached_descendant(self):
         start = time.monotonic()
         rc, out, _ = conformance.run(DETACHED_CHILD, timeout=1)

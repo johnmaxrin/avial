@@ -1,0 +1,205 @@
+name: frontend benchmarks
+
+# Times the models that the frontends' manifests mark `bench = true` (frontends/README.md), every week and by hand. All
+# frontends that export the same models with the same Python environment run in one job, on one machine, so that their
+# timings compare; the compare job puts them side by side on the run's summary page. A frontend with an environment of its
+# own has a job of its own, and is not compared with the others. The jobs check results but never judge timings.
+# linalg-bench.yml measures how much the timings vary between machines.
+
+on:
+  schedule:
+    - cron: "0 3 * * 4"  # Thursdays, 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      frontends:
+        description: "Frontends, separated by commas (blank: all)"
+        required: false
+        default: ""
+      np:
+        description: "Rank counts (bench.py --np)"
+        required: false
+        default: "1,2,4"
+      threads:
+        description: "OpenMP threads per rank (bench.py --threads)"
+        required: false
+        default: "1,2"
+      iters:
+        description: "Timed calls per run"
+        required: false
+        default: "10"
+      warmup:
+        description: "Warm-up calls per run"
+        required: false
+        default: "2"
+      repeats:
+        description: "bench.py runs per frontend"
+        required: false
+        default: "2"
+      kernel_opt:
+        description: "Compiler flags for the kernels (DHIR_KERNEL_OPT; blank: -O2, unoptimized: -O0)"
+        required: false
+        default: "-O2"
+
+permissions:
+  contents: read
+
+# Runs started by hand are never cancelled.
+concurrency:
+  group: frontend-bench-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    defaults:
+      run:
+        shell: bash  # bash -eo pipefail
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Plan the jobs
+        id: plan
+        env:
+          FRONTENDS: ${{ inputs.frontends }}
+        run: |
+          jobs=$(python frontends/common/manifest.py bench-matrix --frontends="$FRONTENDS")
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch && $jobs == '[]' ]]; then
+            echo "::error::no model with bench = true matches frontends='$FRONTENDS' (manifest.py list --bench shows them)"
+            exit 1
+          fi
+          echo "jobs=$jobs" | tee -a "$GITHUB_OUTPUT"
+
+  bench:
+    name: bench (${{ matrix.job.id }})
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'  # a matrix without jobs is an error
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      ID: ${{ matrix.job.id }}
+      BENCH_FRONTENDS: ${{ matrix.job.frontends }}
+      BENCH_NP: ${{ inputs.np || '1,2,4' }}
+      BENCH_THREADS: ${{ inputs.threads || '1,2' }}
+      BENCH_ITERS: ${{ inputs.iters || '10' }}
+      BENCH_WARMUP: ${{ inputs.warmup || '2' }}
+      BENCH_REPEATS: ${{ inputs.repeats || '2' }}
+      # bench.py records these flags in its summary, and the OpenMP wait policy it chooses for each run.
+      DHIR_KERNEL_OPT: ${{ inputs.kernel_opt || '-O2' }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: ./.github/actions/setup-dhir
+        with:
+          mpi: openmpi
+          requirements: ${{ matrix.job.requirements }}
+          interpreter: ${{ matrix.job.python }}
+
+      # A frontend whose run fails does not stop the others. The repeats take turns, so that a slow spell of the
+      # machine hits all frontends.
+      - name: Benchmark
+        run: |
+          if ! [[ $BENCH_REPEATS =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::repeats is '$BENCH_REPEATS'; expected a positive integer"
+            exit 1
+          fi
+          status=0
+          for rep in $(seq 1 "$BENCH_REPEATS"); do
+            for fe in $BENCH_FRONTENDS; do
+              python frontends/common/bench.py --from-manifest --bench-only --frontend "$fe" --np "$BENCH_NP" \
+                --threads "$BENCH_THREADS" --iters "$BENCH_ITERS" --warmup "$BENCH_WARMUP" \
+                --work "$RUNNER_TEMP/bench-work" --out "$RUNNER_TEMP/bench/$ID/$fe/rep$rep" || status=1
+            done
+          done
+          exit $status
+
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: frontend-bench-${{ matrix.job.id }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: ignore
+
+  compare:
+    needs: [plan, bench]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.14"
+
+      # bench/<job>/<frontend>/rep<N>: only the frontends of one job ran on one machine.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: frontend-bench-*
+          path: bench
+          merge-multiple: true
+
+      # Fails only if one of the scripts does. A frontend without results is named on the page; its bench job has failed.
+      - name: Compare the frontends
+        env:
+          JOBS: ${{ needs.plan.outputs.jobs }}
+        run: |
+          shopt -s nullglob
+          rows=$(jq -r '.[] | "\(.id) \(.frontends)"' <<< "$JOBS")
+          status=0
+          {
+            echo "# Frontend benchmarks"
+            echo
+            echo "Per call = the slowest rank's mean over the timed calls. Each run's own tables and environment are in"
+            echo "the frontend-bench-* artifacts."
+            echo
+            while read -r id frontends; do
+              [[ -n $id ]] || continue  # no jobs
+              all=(bench/"$id"/*/rep*/summary.csv)
+              if [[ $frontends == *' '* ]] && (( ${#all[@]} )); then
+                python frontends/common/bench_compare.py --csv "compare-$id.csv" "${all[@]%/summary.csv}" ||
+                  { status=1; echo "bench_compare.py failed: see the log of this job."; echo; }
+              fi
+              for fe in $frontends; do
+                runs=(bench/"$id/$fe"/rep*/summary.csv)
+                if (( ${#runs[@]} )); then
+                  python frontends/common/bench_variance.py --title "The $fe frontend, all repeats" \
+                    --csv "variance-$fe.csv" "${runs[@]%/summary.csv}" ||
+                    { status=1; echo "bench_variance.py failed for $fe: see the log of this job."; echo; }
+                else
+                  printf '## The %s frontend\n\nNo results: see the log of its job, bench (%s).\n\n' "$fe" "$id"
+                fi
+              done
+            done <<< "$rows"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload the tables
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: frontend-compare
+          path: |
+            compare-*.csv
+            variance-*.csv
+          if-no-files-found: ignore

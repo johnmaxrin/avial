@@ -8,6 +8,9 @@
 #                                    # the Python tools' tests alone, without the compiler's tools (python-tools.yml):
 #                                    # in CI, a missing mpirun or FileCheck is then no error, and the tests that need
 #                                    # them are UNSUPPORTED (features `mpi`, `filecheck`). Nothing else changes.
+#   lit -sv tests/linalg/zoo -Dzoo=1 -Dtiers=2,3 -Dfrontends=torch,onnx
+#                                    # the tests generated from the frontends' manifests (frontends/README.md), which
+#                                    # other runs leave out: those of the frontends named (default: torch,onnx)
 # Tiers 2-5 export from PyTorch; pip deps are in tests/linalg/requirements.txt (tiers 4-5: requirements-heavy.txt).
 # Tests may carry a `DHIR-CATEGORY: <tag>` comment; it is informational only (nothing reads it).
 import json, os, re, shutil, subprocess, sys
@@ -37,25 +40,56 @@ if python_tools not in ("0", "1"):
     lit_config.fatal(f"bad python_tools={python_tools!r}: expected 0 or 1")
 python_tools = python_tools == "1"
 
+# The generated tests, tests/linalg/zoo/<frontend>/: -Dzoo=1 adds those of the frontends in -Dfrontends. The registry
+# (frontends/common/frontends.py) is only read when one of the two is given.
+zoo = lit_config.params.get("zoo", "0")
+if zoo not in ("0", "1"):
+    lit_config.fatal(f"bad zoo={zoo!r}: expected 0 or 1")
+zoo = zoo == "1"
+zoo_dir = os.path.join(config.test_source_root, "linalg", "zoo")
+frontends_param = lit_config.params.get("frontends", "torch,onnx")
+selected_frontends = [f.strip() for f in frontends_param.split(",") if f.strip()]
+registry = {}
+if zoo or "frontends" in lit_config.params:
+    sys.path.insert(0, os.path.join(repo, "frontends", "common"))
+    from frontends import RegistryError, discover
+    sys.path.pop(0)
+    try:
+        registry = discover(os.path.join(repo, "frontends"))
+    except RegistryError as e:
+        lit_config.fatal(str(e))
+    unknown = [f for f in selected_frontends if f not in registry]
+    if unknown or not selected_frontends:
+        lit_config.fatal(f"bad frontends={frontends_param!r}: expected a comma-separated subset of "
+                         f"{','.join(registry)}")
+if zoo:
+    config.available_features.add("zoo")
+    others = [f for f in registry if f not in selected_frontends]
+    lit_config.note(f"generated tests of: {', '.join(selected_frontends)}" +
+                    (f"; not of: {', '.join(others)} (-Dfrontends)" if others else ""))
+
 
 def tests_to_leave_out():
     """File names of the tests that belong only to tiers this run leaves out, rather than reports as UNSUPPORTED:
     tiers 4 and 5 unless selected, so that a run of tiers 0-3 finds the same tests as before they existed
-    (gpu-mock-tests.yml accepts no unsupported test), and tiers 0-3 when only heavier ones are selected."""
+    (gpu-mock-tests.yml accepts no unsupported test), and tiers 0-3 when only heavier ones are selected. In the same
+    way, the generated tests of tests/linalg/zoo, unless -Dzoo=1 and -Dfrontends select them."""
     left_out = {"4", "5"} - set(tiers)
     if not set(tiers) & {"0", "1", "2", "3"}:
         left_out |= {"0", "1", "2", "3"}
     out, kept = set(), set()
     for root, dirs, files in os.walk(config.test_source_root):
         dirs[:] = [d for d in dirs if d not in config.excludes]
+        zoo_frontend = os.path.relpath(root, zoo_dir).split(os.sep)[0]  # ".." outside the zoo
+        unselected = zoo_frontend != ".." and not (zoo and zoo_frontend in selected_frontends)
         for name in files:
             if not name.endswith(tuple(config.suffixes)):
                 continue
             with open(os.path.join(root, name), errors="replace") as f:
                 test_tiers = set(re.findall(r"\btier(\d)\b", "".join(l for l in f if "REQUIRES:" in l)))
-            (out if test_tiers and test_tiers <= left_out else kept).add(name)
+            (out if unselected or (test_tiers and test_tiers <= left_out) else kept).add(name)
     if out & kept:  # lit excludes by file name, whatever the directory
-        lit_config.fatal(f"tests of different tiers share a file name: {', '.join(sorted(out & kept))}")
+        lit_config.fatal(f"tests this run leaves out and tests it runs share a file name: {', '.join(sorted(out & kept))}")
     return sorted(out)
 
 
@@ -214,19 +248,32 @@ python_exe = os.environ.get("DHIR_PYTHON") or shutil.which("python3") or sys.exe
 # onnxscript (feature `onnx`); tests/linalg/requirements.txt has them. Without them those tests are UNSUPPORTED (in
 # CI, an error). Only probe when those tiers run: the imports take a while, and a bad DHIR_PYTHON must not stop
 # tier 0.
+# With -Dzoo=1, the same goes for the frontends selected (feature `frontend-<name>`), each with its own interpreter and
+# the modules its frontend.toml names; a run without the torch or onnx frontend's tests then needs no torch or onnx.
 if set(tiers) & {"2", "3", "4", "5"}:
-    for feature, modules in (("torch", "torch, torch_mlir"), ("onnx", "onnx, onnxscript")):
+    probes = [(feature, python_exe, modules, not zoo or feature in selected_frontends)
+              for feature, modules in (("torch", "torch, torch_mlir"), ("onnx", "onnx, onnxscript"))]
+    for name in selected_frontends if zoo else ():
+        variable = registry[name].python_variable
+        interpreter = os.environ.get(variable, "").strip() if variable else python_exe
+        # "$... (not set)" is no program: the probe fails, and the message names the variable.
+        probes.append((f"frontend-{name}", interpreter or f"${variable} (not set)", ", ".join(registry[name].probe),
+                       True))
+    for feature, interpreter, modules, required in probes:
         try:
-            importable = subprocess.run([python_exe, "-c", f"import {modules}"],
-                                        capture_output=True, timeout=120).returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            importable = False
-        if importable:
+            probe = subprocess.run([interpreter, "-c", f"import {modules}"], capture_output=True, text=True,
+                                   errors="replace", timeout=120)
+            # The last line of a traceback has the error.
+            why = "" if probe.returncode == 0 else \
+                (probe.stderr.strip().splitlines() or [f"exit status {probe.returncode}"])[-1]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            why = str(e)
+        if not why:
             config.available_features.add(feature)
-        elif os.environ.get("CI"):
-            lit_config.fatal(f"{modules} not importable by {python_exe} in CI")
+        elif os.environ.get("CI") and required:
+            lit_config.fatal(f"{modules} not importable by {interpreter} in CI: {why}")
         else:
-            lit_config.note(f"{modules} not importable by {python_exe}: tests that need them are UNSUPPORTED")
+            lit_config.note(f"{modules} not importable by {interpreter} ({why}): tests that need them are UNSUPPORTED")
 
 config.substitutions += [
     ("%lower_to_llvmir", "bash " + os.path.join(tools, "lower_linalg_to_llvmir.sh")),
@@ -251,6 +298,11 @@ config.substitutions += [
     ("%config_3_hetero", gpu_configs["3_hetero"]),
     ("%config_1_t4", config_1_t4),
     ("%gpu_arch", gpu_arch),
+    # The interpreters of frontends that have one of their own: %python_<name>. lit replaces in this order, so they come
+    # before %python, and a name before any that it starts with (%python_jax2 before %python_jax).
+    *((f"%python_{name}", os.environ.get(variable, "").strip() or f"{variable}-is-not-set")
+      for name, variable in sorted({(fe.python, fe.python_variable) for fe in registry.values() if fe.python_variable},
+                                   reverse=True)),
     ("%python", python_exe),
     # lit itself, for tests of this file, which run it on a suite they set up.
     ("%lit", f"{sys.executable} -c 'from lit.main import main; main()'"),

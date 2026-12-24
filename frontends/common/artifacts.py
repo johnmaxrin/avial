@@ -85,16 +85,26 @@ def check_golden(name, j, y, rtol=emit_driver.RTOL, atol=emit_driver.ATOL):
 
 
 def check_margin(name, j, y, scores, margin, dim=-1, largest=True):
-    """Raises when the winners of output j (argmax, argmin or topk indices, a numpy array) are not clearly ahead.
+    """Raises when output j (argmax, argmin or topk indices, a numpy array) does not hold the winners of scores, or when
+    they are not clearly ahead.
 
     Indices are compared exactly, but rounding may swap two candidates whose scores are nearly equal. scores is the
-    float array the indices were taken from, along dim, as the largest (or smallest) entries. In every row, each
-    winner and the next candidate must be more than margin apart."""
+    float array the indices were taken from, along dim, as the largest (or smallest) entries, the first one first. In
+    every row, each winner and the next candidate must be more than margin apart."""
     import numpy as np
 
-    k = y.shape[dim] if y.ndim == scores.ndim else 1
-    ranked = np.sort(np.moveaxis(scores.astype(np.float64), dim, -1), axis=-1)
+    scores = np.moveaxis(scores.astype(np.float64), dim, -1)
+    # A row of indices for each row of scores: argmax without keepdim leaves the dimension out.
+    winners = np.moveaxis(y, dim, -1) if y.ndim == scores.ndim else y[..., None]
+    if y.dtype.kind not in "iu" or winners.shape[:-1] != scores.shape[:-1] or \
+            not ((0 <= winners) & (winners < scores.shape[-1])).all():
+        raise ValueError(f"{name}: expected output {j} does not hold indices into the declared scores along dim {dim}")
+    k = winners.shape[-1]
+    ranked = np.sort(scores, axis=-1)
     top = (ranked[..., ::-1] if largest else ranked)[..., :k + 1]
+    if not np.array_equal(np.take_along_axis(scores, winners, -1), top[..., :k]):
+        raise ValueError(f"{name}: expected output {j} does not hold the indices of the "
+                         f"{'largest' if largest else 'smallest'} of the declared scores along dim {dim}")
     gaps = np.abs(np.diff(top, axis=-1))
     for row in np.ndindex(gaps.shape[:-1]):
         if gaps[row].size and not gaps[row].min() > margin:

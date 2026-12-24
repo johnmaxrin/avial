@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: Python tools (manifest.py: the models each frontend is tested on)
+# RUN: %python -B -m unittest discover -s %S -p test_manifest.py -v

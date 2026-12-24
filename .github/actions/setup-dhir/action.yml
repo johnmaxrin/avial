@@ -1,0 +1,123 @@
+name: Set up DHIR and its tests
+description: >-
+  Everything a job needs to run lit, conformance.py or bench.py: MLIR and an MPI (install-mlir), a Python environment
+  with a requirements file, optionally a CUDA toolkit, and a build of dhir-opt and its runtimes. Check out the
+  repository first.
+
+# Sets, for the later steps:
+#   DHIR_BUILD_DIR, DHIR_TEST_OUTPUT, DHIR_MODEL_CACHE   under the runner's temporary directory
+#   DHIR_DOWNLOADS                    where exporters keep the model files they fetch; cached with `downloads`
+#   PATH                              the Python environment and LLVM's tools come first
+#   DHIR_PYTHON_<N>                   with `interpreter: N`: the same environment, for the frontends that ask for it
+#   DHIR_CUDA_PATH, CUDA_HOME         with `cuda`
+
+inputs:
+  mpi:
+    description: "openmpi or mpich"
+    required: true
+  requirements:
+    description: >-
+      The pip requirements file to install; it must have lit, which this action checks, and psutil, which lit's --timeout
+      needs
+    default: tests/linalg/requirements-heavy.txt
+  python:
+    description: "The version of Python"
+    default: "3.14"
+  interpreter:
+    description: "`python` of the frontend.toml whose requirements these are: default, or the N of DHIR_PYTHON_<N>"
+    default: default
+  llvm-version:
+    description: "The major version of LLVM"
+    default: "23"
+  cuda:
+    description: "The CUDA toolkit whose ptxas, fatbinary and libdevice to fetch, e.g. 13.0; none if empty"
+    default: ""
+  frontend:
+    description: "The frontend whose model files `downloads` is about"
+    default: ""
+  downloads:
+    description: >-
+      A digest of the checksums of the model files the job's exporters fetch (`downloads` of manifest.py ci-matrix), to
+      cache them; nothing is cached if empty
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Set the directories
+      shell: bash
+      run: |
+        {
+          echo "DHIR_BUILD_DIR=$RUNNER_TEMP/dhir-build"
+          echo "DHIR_TEST_OUTPUT=$RUNNER_TEMP/lit-output"
+          echo "DHIR_MODEL_CACHE=$RUNNER_TEMP/dhir-models"
+          echo "DHIR_DOWNLOADS=$RUNNER_TEMP/dhir-downloads"
+        } >> "$GITHUB_ENV"
+
+    # The key is made of the checksums in the manifests, so a run fetches only files it has not seen.
+    - name: Cache the model files
+      if: inputs.downloads != ''
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      with:
+        path: ${{ runner.temp }}/dhir-downloads
+        key: dhir-downloads-${{ inputs.frontend }}-${{ inputs.downloads }}
+        restore-keys: dhir-downloads-${{ inputs.frontend }}-
+
+    - name: Install MLIR (apt.llvm.org) and MPI
+      uses: ./.github/actions/install-mlir
+      with:
+        llvm-version: ${{ inputs.llvm-version }}
+        mpi: ${{ inputs.mpi }}
+
+    - name: Fetch CUDA's ptxas, fatbinary and libdevice
+      if: inputs.cuda != ''
+      shell: bash
+      env:
+        CUDA_VER: ${{ inputs.cuda }}
+      run: |
+        bash tests/tools/fetch_cuda_toolkit.sh "$CUDA_VER" "$RUNNER_TEMP/cuda-$CUDA_VER"
+        echo "DHIR_CUDA_PATH=$RUNNER_TEMP/cuda-$CUDA_VER" >> "$GITHUB_ENV"
+        echo "CUDA_HOME=$RUNNER_TEMP/cuda-$CUDA_VER" >> "$GITHUB_ENV"
+
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+      with:
+        python-version: ${{ inputs.python }}
+        cache: pip
+        cache-dependency-path: |
+          tests/linalg/requirements*.txt
+          ${{ inputs.requirements }}
+
+    - name: Create the Python environment
+      shell: bash
+      env:
+        REQUIREMENTS: ${{ inputs.requirements }}
+        INTERPRETER: ${{ inputs.interpreter }}
+      run: |
+        python -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/python" -m pip install -r "$REQUIREMENTS"
+        echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+        if [[ $INTERPRETER != default ]]; then
+          echo "DHIR_PYTHON_${INTERPRETER^^}=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+        fi
+
+    - name: Verify toolchain
+      shell: bash
+      run: |
+        mlir-translate --version
+        FileCheck --version
+        clang --version
+        mpirun --version
+        python3 --version
+        lit --version
+        if [[ -n ${DHIR_CUDA_PATH:-} ]]; then "$DHIR_CUDA_PATH/bin/ptxas" --version; fi
+
+    - name: Build dhir-opt and the runtimes
+      shell: bash
+      env:
+        LLVM_VER: ${{ inputs.llvm-version }}
+      run: |
+        cmake -G Ninja -B "$DHIR_BUILD_DIR" \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DLLVM_DIR="/usr/lib/llvm-${LLVM_VER}/lib/cmake/llvm" \
+          -DMLIR_DIR="/usr/lib/llvm-${LLVM_VER}/lib/cmake/mlir"
+        ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu
