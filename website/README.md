@@ -35,7 +35,7 @@ The header star count and contributor list are fetched directly from the public 
 python3 scripts/update-contributors.py
 ```
 
-The GitHub Pages refresh workflow updates this snapshot on pushes to main and every six hours, deploying if the data changes. The website can be built offline using the checked-in snapshot. An optional `GITHUB_TOKEN` environment variable raises the API rate limit.
+The GitHub Pages refresh workflow updates this snapshot on pushes to main, on the first day of each month, and on manual request, deploying if the data changes. The website can be built offline using the checked-in snapshot. An optional `GITHUB_TOKEN` environment variable raises the API rate limit.
 
 ## Files
 
