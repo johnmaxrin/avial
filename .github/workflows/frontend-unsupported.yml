@@ -1,0 +1,108 @@
+name: frontend unsupported models
+
+# Checks that the models recorded as unsupported in the frontends' manifests (frontends/README.md) still fail as recorded,
+# every month and by hand. No other workflow runs them, so nothing else tells when one starts to work or fails elsewhere.
+# Models with local = false are left out: some are recorded because they take too much memory.
+
+on:
+  schedule:
+    - cron: "0 3 1 * *"  # the 1st of the month, 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      frontends:
+        description: "Frontends, separated by commas (blank: all)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# Runs started by hand are never cancelled.
+concurrency:
+  group: frontend-unsupported-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    defaults:
+      run:
+        shell: bash  # bash -eo pipefail
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Plan the jobs
+        id: plan
+        env:
+          FRONTENDS: ${{ inputs.frontends }}
+        run: |
+          jobs=$(python frontends/common/manifest.py unsupported-matrix --frontends="$FRONTENDS")
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch && $jobs == '[]' ]]; then
+            echo "::error::no unsupported model that fits a small machine matches frontends='$FRONTENDS'"
+            exit 1
+          fi
+          echo "jobs=$jobs" | tee -a "$GITHUB_OUTPUT"
+
+  unsupported:
+    name: unsupported (${{ matrix.job.id }})
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'  # a matrix without jobs is an error
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      FRONTENDS: ${{ matrix.job.frontends }}
+      OMP_NUM_THREADS: "1"
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: ./.github/actions/setup-dhir
+        with:
+          mpi: openmpi
+          requirements: ${{ matrix.job.requirements }}
+          interpreter: ${{ matrix.job.python }}
+
+      # A frontend whose check fails does not stop the others.
+      - name: Check that the models still fail as recorded
+        run: |
+          mkdir -p "$RUNNER_TEMP/unsupported"
+          status=0
+          for fe in $FRONTENDS; do
+            report=$RUNNER_TEMP/unsupported/$fe.md
+            python frontends/common/conformance.py --from-manifest --unsupported --local-only --frontend "$fe" \
+              --work "$DHIR_MODEL_CACHE" --report "$report" || status=1
+            {
+              echo "## Unsupported models of $fe"
+              echo
+              cat "$report" || echo "No results: see the log of this job."
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          if (( status )); then
+            echo "::error::a model no longer fails as its entry in models.toml says: see the table on the summary page"
+          fi
+          exit $status
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: frontend-unsupported-${{ matrix.job.id }}
+          path: ${{ runner.temp }}/unsupported
+          if-no-files-found: ignore
+          retention-days: 14

@@ -49,3 +49,173 @@ np = [4]
 bench = true
 peak_rss_gb = 0.46
 seconds = 6
+
+[[model]]
+name = "resnet18_224"
+source = "the torch frontend's resnet18_224 (224 x 224 images), through TOSA"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+bench = true
+peak_rss_gb = 1.61
+seconds = 79
+
+[[model]]
+name = "mobilenet_v2"
+source = "the torch frontend's mobilenet_v2, through TOSA"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+bench = true
+peak_rss_gb = 1.53
+seconds = 96
+
+[[model]]
+name = "mobilenet_v3_small"
+source = "the torch frontend's mobilenet_v3_small, through TOSA"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 1.31
+seconds = 72
+
+[[model]]
+name = "efficientnet_b0"
+source = "the torch frontend's efficientnet_b0, through TOSA"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 2.39
+seconds = 118
+
+[[model]]
+name = "regnet_x_400mf"
+source = "the torch frontend's regnet_x_400mf, through TOSA"
+upstream = "https://github.com/pytorch/vision"
+# Tier 5, not 4 as through torch, so that only a run by hand tries it: it has not passed yet. TOSA has no grouped
+# convolution: the export has 429 convolutions, and dhir-opt was stopped at 6.8 GB of memory and swap, on 4 ranks.
+tier = 5
+np = [4]
+local = false
+
+[[model]]
+name = "convnext_small_cfg"
+source = "the torch frontend's convnext_small_cfg, through TOSA"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 0.57
+seconds = 40
+
+[[model]]
+name = "vit_tiny"
+source = "the torch frontend's vit_tiny, through TOSA"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+bench = true
+peak_rss_gb = 1.26
+seconds = 80
+
+[[model]]
+name = "norm_zoo"
+source = "the torch frontend's norm_zoo, through TOSA"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [4]
+peak_rss_gb = 0.45
+seconds = 14
+
+[[model]]
+name = "convt_decoder"
+source = "the torch frontend's convt_decoder, through TOSA"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [4]
+peak_rss_gb = 0.45
+seconds = 12
+
+[[model]]
+name = "mlp_wide"
+source = "the torch frontend's mlp_wide, through TOSA"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [4]
+bench = true
+peak_rss_gb = 1.39
+seconds = 41
+
+[[model]]
+name = "squeezenet1_1"
+source = "the torch frontend's squeezenet1_1, through TOSA"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 0.58
+seconds = 35
+
+[[model]]
+name = "bert_tiny"
+source = "the torch frontend's bert_tiny, through TOSA"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+bench = true
+peak_rss_gb = 0.8
+seconds = 64
+
+[[model]]
+name = "t5_tiny"
+source = "the torch frontend's t5_tiny, through TOSA"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "'arith.extsi' op operand type 'i64' and result type 'i16' are cast incompatible"
+
+[[model]]
+name = "qwen3_tiny"
+source = "the torch frontend's qwen3_tiny, through TOSA"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.6
+seconds = 30
+
+[[model]]
+name = "swin_small_cfg"
+source = "the torch frontend's swin_small_cfg, through TOSA"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "failed to legalize operation 'torch.aten.slice.Tensor' that was explicitly marked illegal"
+
+[[model]]
+name = "reductions"
+source = "the torch frontend's reductions, through TOSA"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+peak_rss_gb = 0.43
+seconds = 9
+
+[[model]]
+name = "gru"
+source = "the torch frontend's gru, through TOSA"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 3
+np = [4]
+peak_rss_gb = 1.06
+seconds = 37
+
+[[model]]
+name = "lstm"
+source = "the torch frontend's lstm, through TOSA"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 3
+np = [4]
+peak_rss_gb = 1.04
+seconds = 35

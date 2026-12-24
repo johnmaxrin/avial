@@ -18,3 +18,173 @@ tier = 3
 np = [4]
 bench = true
 test = "tests/linalg/models/resnet18_onnx.test"
+
+[[model]]
+name = "transformer_block"
+source = "the torch frontend's transformer_block, through torch.onnx.export"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 3
+np = [4]
+bench = true
+peak_rss_gb = 0.49
+seconds = 12
+
+[[model]]
+name = "bert_tiny"
+source = "the torch frontend's bert_tiny, through torch.onnx.export"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+bench = true
+peak_rss_gb = 0.78
+seconds = 43
+
+[[model]]
+name = "gpt2_tiny"
+source = "the torch frontend's gpt2_tiny, through torch.onnx.export"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+bench = true
+peak_rss_gb = 0.77
+seconds = 38
+
+[[model]]
+name = "llama_tiny"
+source = "the torch frontend's llama_tiny, through torch.onnx.export"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.65
+seconds = 28
+
+[[model]]
+name = "bart_tiny"
+source = "the torch frontend's bart_tiny, through torch.onnx.export"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.6
+seconds = 42
+
+[[model]]
+name = "vit_tiny"
+source = "the torch frontend's vit_tiny, through torch.onnx.export"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+bench = true
+peak_rss_gb = 0.62
+seconds = 54
+
+[[model]]
+name = "mobilenet_v2"
+source = "the torch frontend's mobilenet_v2, through torch.onnx.export"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+bench = true
+peak_rss_gb = 1.27
+seconds = 45
+
+[[model]]
+name = "efficientnet_b0"
+source = "the torch frontend's efficientnet_b0, through torch.onnx.export"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 1.9
+seconds = 73
+
+[[model]]
+name = "deeplabv3_mbv3"
+source = "the torch frontend's deeplabv3_mbv3, through torch.onnx.export"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 2.91
+seconds = 104
+
+[[model]]
+name = "squeezenet1_1"
+source = "the torch frontend's squeezenet1_1, through torch.onnx.export"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 0.56
+seconds = 24
+
+[[model]]
+name = "shufflenet_v2_x0_5"
+source = "the torch frontend's shufflenet_v2_x0_5, through torch.onnx.export"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 0.59
+seconds = 29
+
+[[model]]
+name = "mc3_18"
+source = "the torch frontend's mc3_18, through torch.onnx.export"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 2.57
+seconds = 90
+
+[[model]]
+name = "t5_tiny"
+source = "the torch frontend's t5_tiny, through torch.onnx.export"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.58
+seconds = 30
+
+[[model]]
+name = "qwen3_tiny"
+source = "the torch frontend's qwen3_tiny, through torch.onnx.export"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.64
+seconds = 30
+
+[[model]]
+name = "swin_small_cfg"
+source = "the torch frontend's swin_small_cfg, through torch.onnx.export"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+status = "unsupported"
+stage = "dhir-bufferize"
+diagnostic = "Dialect `tm_tensor' not found for custom op 'tm_tensor.scatter'"
+
+[[model]]
+name = "reductions"
+source = "the torch frontend's reductions, through torch.onnx.export"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+peak_rss_gb = 0.48
+seconds = 10
+
+[[model]]
+name = "gru"
+source = "the torch frontend's gru, through torch.onnx.export"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 3
+np = [4]
+status = "unsupported"
+stage = "dhir-bufferize"
+diagnostic = "Yield operand #1 is not equivalent to the corresponding iter bbArg"
+
+[[model]]
+name = "lstm"
+source = "the torch frontend's lstm, through torch.onnx.export"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 3
+np = [4]
+status = "unsupported"
+stage = "dhir-bufferize"
+diagnostic = "Yield operand #1 is not equivalent to the corresponding iter bbArg"

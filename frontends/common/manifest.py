@@ -5,6 +5,7 @@ each set of rank counts it is tested on, also for those with a hand-written test
   manifest.py list [--frontend FE] [--tier N] [--local] [--bench]   the entries, as a table
   manifest.py ci-matrix --event EVENT [...]                         the CI jobs that run the generated tests, as JSON
   manifest.py bench-matrix [--frontends FE,...]                     the CI jobs that time the models, as JSON
+  manifest.py unsupported-matrix [--frontends FE,...]               the CI jobs that check the unsupported ones, as JSON
   manifest.py check                                                 validates every manifest
 
 Every entry has
@@ -522,6 +523,21 @@ def bench_matrix(registry, models, only=None):
              "python": python} for (family, requirements, python), names in groups.items()]
 
 
+def unsupported_matrix(registry, models, only=None):
+    """The jobs that check that the unsupported models still fail as recorded, a list of tables:
+      id             its frontends, joined by hyphens
+      frontends      those with the same requirements and interpreter, separated by spaces
+      requirements, python   as in their frontend.toml
+    Models with local = false are left out: some are recorded because they take too much memory."""
+    groups = {}
+    for m in select(models, only, local=True):
+        if m.status == "unsupported":
+            fe = registry[m.frontend]
+            groups.setdefault((fe.requirements, fe.python), set()).add(fe.name)
+    return [{"id": "-".join(sorted(names)), "frontends": " ".join(sorted(names)), "requirements": requirements,
+             "python": python} for (requirements, python), names in groups.items()]
+
+
 def mpi_list(text):
     """The argparse type of --mpi: ["openmpi", "mpich"] for "openmpi,mpich"."""
     mpis = [m.strip() for m in text.split(",")]
@@ -562,6 +578,8 @@ def main():
     p.add_argument("--hetero", action="store_true", help="the jobs of the tests on a cluster with a GPU node instead")
     p = sub.add_parser("bench-matrix", help="print the CI jobs that time the models, as JSON")
     p.add_argument("--frontends", default="", help="comma-separated frontends (default: all)")
+    p = sub.add_parser("unsupported-matrix", help="print the CI jobs that check the unsupported models, as JSON")
+    p.add_argument("--frontends", default="", help="comma-separated frontends (default: all)")
     sub.add_parser("check", help="validate every manifest")
     args = ap.parse_args()
     if args.command == "ci-matrix" and args.event == "pull_request":
@@ -578,8 +596,9 @@ def main():
             print_list(select(models, only, args.tier, args.local, args.bench))
         else:
             only = {frontends.get(f.strip()).name for f in args.frontends.split(",") if f.strip()} or None
-            if args.command == "bench-matrix":
-                print(json.dumps(bench_matrix(registry, models, only)))
+            if args.command in ("bench-matrix", "unsupported-matrix"):
+                matrix = bench_matrix if args.command == "bench-matrix" else unsupported_matrix
+                print(json.dumps(matrix(registry, models, only)))
                 return
             changed = []
             if args.changed_files:

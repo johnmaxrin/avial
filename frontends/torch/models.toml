@@ -1,5 +1,6 @@
 # The models of the torch frontend and their tests; frontends/common/manifest.py describes the fields.
-# peak_rss_gb and seconds are those of tests/linalg/README.md (seconds: export, compile and run together).
+# peak_rss_gb and seconds (of export, compile and run together) are those of tests/linalg/README.md for the entries of tiers 4
+# and 5 with a `test`, and those of README.md in this directory for the entries without one.
 
 [[model]]
 name = "mlp"
@@ -50,6 +51,7 @@ source = "torchvision resnet18(weights=None)"
 upstream = "https://github.com/pytorch/vision"
 tier = 4
 np = [4]
+bench = true
 peak_rss_gb = 2.4
 seconds = 107
 test = "tests/linalg/models/resnet18_224.test"
@@ -60,6 +62,7 @@ source = "torchvision mobilenet_v2(weights=None)"
 upstream = "https://github.com/pytorch/vision"
 tier = 4
 np = [4]
+bench = true
 peak_rss_gb = 1.5
 seconds = 78
 test = "tests/linalg/models/mobilenet_v2.test"
@@ -131,6 +134,7 @@ source = "torchvision VisionTransformer, 6 layers of width 192, 64 x 64 images"
 upstream = "https://github.com/pytorch/vision"
 tier = 4
 np = [4]
+bench = true
 peak_rss_gb = 1.3
 seconds = 62
 test = "tests/linalg/models/vit_tiny.test"
@@ -161,6 +165,7 @@ source = "torch.nn: Linear(1024, 4096), ReLU, Linear(4096, 1024), 96 rows"
 upstream = "https://github.com/pytorch/pytorch"
 tier = 4
 np = [4]
+bench = true
 peak_rss_gb = 1.4
 seconds = 36
 test = "tests/linalg/models/mlp_wide.test"
@@ -261,6 +266,7 @@ peak_rss_gb = 3.6
 seconds = 229
 test = "tests/linalg/models/convnext_tiny.test"
 
+# Not compiled or run yet, and exported only before its weights were drawn again: tier 5 only runs when started by hand.
 [[model]]
 name = "swin_t"
 source = "torchvision swin_t(weights=None)"
@@ -269,9 +275,6 @@ tier = 5
 np = [4]
 local = false
 test = "tests/linalg/models/swin_t.test"
-status = "unsupported"
-stage = "export"
-diagnostic = "Heterogeneous lists are not supported"
 
 [[model]]
 name = "resnet18_224_b32"
@@ -295,3 +298,404 @@ test = "tests/linalg/models/efficientnet_b0_b24.test"
 status = "unsupported"
 stage = "lower-to-llvm"
 diagnostic = "LLVM ERROR: out of memory"
+
+[[model]]
+name = "bert_tiny"
+source = "transformers BertModel, 4 layers, width 256, with a padding mask"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+bench = true
+hetero = true
+peak_rss_gb = 0.78
+seconds = 39
+
+[[model]]
+name = "gpt2_tiny"
+source = "transformers GPT2LMHeadModel, 4 layers, width 256, and the argmax of the last position"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+bench = true
+hetero = true
+peak_rss_gb = 0.78
+seconds = 40
+
+[[model]]
+name = "llama_tiny"
+source = "transformers LlamaForCausalLM, 2 layers, width 256, eager attention"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+hetero = true
+peak_rss_gb = 0.59
+seconds = 24
+
+[[model]]
+name = "llama_tiny_sdpa"
+source = "transformers LlamaForCausalLM, 2 layers, width 256, scaled_dot_product_attention"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.6
+seconds = 26
+
+[[model]]
+name = "bart_tiny"
+source = "transformers BartForConditionalGeneration, 2 + 2 layers, width 128"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.55
+seconds = 33
+
+[[model]]
+name = "t5_tiny"
+source = "transformers T5ForConditionalGeneration, 2 + 2 layers, width 128"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.53
+seconds = 29
+
+[[model]]
+name = "bloom_tiny"
+source = "transformers BloomForCausalLM, 2 layers, width 128"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.54
+seconds = 18
+
+[[model]]
+name = "qwen3_tiny"
+source = "transformers Qwen3ForCausalLM, 2 layers, width 256"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.6
+seconds = 28
+
+[[model]]
+name = "whisper_tiny_enc"
+source = "the encoder of transformers WhisperModel, 2 layers, width 128"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.53
+seconds = 19
+
+[[model]]
+name = "wav2vec2_tiny"
+source = "transformers Wav2Vec2Model, 2 layers, width 128"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.52
+seconds = 22
+
+# Not run yet, not even its export: tier 5 only runs when started by hand.
+[[model]]
+name = "bert_base"
+source = "transformers BertModel(BertConfig())"
+upstream = "https://github.com/huggingface/transformers"
+tier = 5
+np = [4]
+local = false
+
+# Not run yet, not even its export: tier 5 only runs when started by hand.
+[[model]]
+name = "gpt2_small"
+source = "transformers GPT2LMHeadModel(GPT2Config()), and the argmax of the last position"
+upstream = "https://github.com/huggingface/transformers"
+tier = 5
+np = [4]
+local = false
+
+[[model]]
+name = "deit_tiny_distilled"
+source = "timm deit_tiny_distilled_patch16_224(pretrained=False), 112 x 112 images"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+hetero = true
+peak_rss_gb = 1.17
+seconds = 112
+
+[[model]]
+name = "mobilevit_xxs"
+source = "timm mobilevit_xxs(pretrained=False), 128 x 128 images"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+peak_rss_gb = 1.44
+seconds = 131
+
+[[model]]
+name = "levit_128s"
+source = "timm levit_128s(pretrained=False)"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+peak_rss_gb = 1.44
+seconds = 82
+
+[[model]]
+name = "mixer_s16"
+source = "timm mixer_s16_224(pretrained=False), 112 x 112 images"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+peak_rss_gb = 1.79
+seconds = 103
+
+[[model]]
+name = "poolformer_s12"
+source = "timm poolformer_s12(pretrained=False), 112 x 112 images"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+local = false
+peak_rss_gb = 3.75
+seconds = 169
+
+[[model]]
+name = "ghostnet_100"
+source = "timm ghostnet_100(pretrained=False), 128 x 128 images"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+peak_rss_gb = 1.89
+seconds = 93
+
+[[model]]
+name = "hrnet_w18_small"
+source = "timm hrnet_w18_small(pretrained=False), 128 x 128 images"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+peak_rss_gb = 2.93
+seconds = 138
+
+[[model]]
+name = "dla34"
+source = "timm dla34(pretrained=False), 128 x 128 images"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+local = false
+peak_rss_gb = 3.69
+seconds = 126
+
+[[model]]
+name = "efficientvit_b0"
+source = "timm efficientvit_b0(pretrained=False), 128 x 128 images"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+peak_rss_gb = 0.7
+seconds = 51
+
+[[model]]
+name = "fastvit_t8"
+source = "timm fastvit_t8(pretrained=False), 128 x 128 images, reparameterized for inference"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+peak_rss_gb = 1.38
+seconds = 52
+
+[[model]]
+name = "edgenext_xx_small"
+source = "timm edgenext_xx_small(pretrained=False), 128 x 128 images"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 4
+np = [4]
+peak_rss_gb = 0.89
+seconds = 83
+
+# Not run yet, not even its export: tier 5 only runs when started by hand.
+[[model]]
+name = "swin_tiny_timm"
+source = "timm swin_tiny_patch4_window7_224(pretrained=False)"
+upstream = "https://github.com/huggingface/pytorch-image-models"
+tier = 5
+np = [4]
+local = false
+
+[[model]]
+name = "squeezenet1_1"
+source = "torchvision squeezenet1_1(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 0.59
+seconds = 24
+
+[[model]]
+name = "shufflenet_v2_x0_5"
+source = "torchvision shufflenet_v2_x0_5(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+hetero = true
+peak_rss_gb = 0.53
+seconds = 46
+
+[[model]]
+name = "densenet121"
+source = "torchvision densenet121(weights=None), 128 x 128 images"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 2.85
+seconds = 156
+
+[[model]]
+name = "googlenet"
+source = "torchvision googlenet(weights=None, aux_logits=False), 128 x 128 images"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 1.9
+seconds = 82
+
+[[model]]
+name = "mnasnet0_5"
+source = "torchvision mnasnet0_5(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 0.74
+seconds = 61
+
+[[model]]
+name = "mc3_18"
+source = "torchvision video.mc3_18(weights=None), clips of 8 frames of 64 x 64"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 2.58
+seconds = 98
+
+[[model]]
+name = "ssdlite_body"
+source = "the backbone and head of torchvision ssdlite320_mobilenet_v3_large(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 1.73
+seconds = 109
+
+[[model]]
+name = "swin_small_cfg"
+source = "torchvision SwinTransformer, two stages of two blocks, 64 x 64 images"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 0.49
+seconds = 46
+
+# Not run yet, not even its export: tier 5 only runs when started by hand.
+[[model]]
+name = "r3d_18"
+source = "torchvision video.r3d_18(weights=None), clips of 16 frames of 112 x 112"
+upstream = "https://github.com/pytorch/vision"
+tier = 5
+np = [4]
+local = false
+
+# Not run yet, not even its export: tier 5 only runs when started by hand.
+[[model]]
+name = "maxvit_t"
+source = "torchvision maxvit_t(weights=None)"
+upstream = "https://github.com/pytorch/vision"
+tier = 5
+np = [4]
+local = false
+
+# Not run yet, not even its export: tier 5 only runs when started by hand.
+[[model]]
+name = "inception_v3"
+source = "torchvision inception_v3(weights=None, aux_logits=False)"
+upstream = "https://github.com/pytorch/vision"
+tier = 5
+np = [4]
+local = false
+
+[[model]]
+name = "reductions"
+source = "torch reductions over rows, columns and the batch, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+peak_rss_gb = 0.43
+seconds = 9
+
+[[model]]
+name = "topk"
+source = "torch.topk, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "dhir-bufferize"
+diagnostic = "Dialect `tm_tensor' not found for custom op 'tm_tensor.sort'"
+
+[[model]]
+name = "sort"
+source = "torch.sort, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "dhir-bufferize"
+diagnostic = "Dialect `tm_tensor' not found for custom op 'tm_tensor.sort'"
+
+[[model]]
+name = "cumsum"
+source = "torch.cumsum, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "dhir-bufferize"
+diagnostic = "Dialect `tm_tensor' not found for custom op 'tm_tensor.scan'"
+
+[[model]]
+name = "scatter_add"
+source = "Tensor.scatter_add, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "dhir-bufferize"
+diagnostic = "Dialect `tm_tensor' not found for custom op 'tm_tensor.scatter'"
+
+[[model]]
+name = "index_put"
+source = "Tensor.index_put, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "dhir-bufferize"
+diagnostic = "Dialect `tm_tensor' not found for custom op 'tm_tensor.scatter'"
+
+[[model]]
+name = "gru"
+source = "torch.nn.GRU, one layer, 32 steps, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 3
+np = [4]
+peak_rss_gb = 0.58
+seconds = 41
+
+[[model]]
+name = "lstm"
+source = "torch.nn.LSTM, one layer, 32 steps, written by hand"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 3
+np = [4]
+peak_rss_gb = 0.69
+seconds = 37
