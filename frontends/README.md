@@ -46,15 +46,14 @@ which the export fails.
 
 ## Usage
 
-The tier-2 and tier-3 tests use the venv from `tests/linalg/requirements.txt`.
+The exports need the Python packages in `tests/linalg/requirements.txt`, as the tier-2 and tier-3 tests do.
 
 ```sh
-py=.venv-linalg-tests/bin/python
-$py frontends/torch/export.py --model resnet18 --out /tmp/r18
+python3 frontends/torch/export.py --model resnet18 --out /tmp/r18
 python3 frontends/common/emit_driver.py /tmp/r18/resnet18.mlir -o /tmp/r18/driver.c
 bash tests/tools/build_and_run_mpi.sh /tmp/r18/resnet18.mlir --driver /tmp/r18/driver.c --np 4 -- /tmp/r18/resnet18
 
-$py frontends/common/conformance.py --models mlp,resnet18,transformer_block --np 4,8 --work /tmp/conf --report results.md
+python3 frontends/common/conformance.py --models mlp,resnet18,transformer_block --np 4,8 --work /tmp/conf --report results.md
 ```
 
 `export.py` always writes linalg on tensors, torch-mlir's `linalg-on-tensors` output type: the DHIR pipeline takes
@@ -72,10 +71,9 @@ calls of `mgpuStreamSynchronize`, which then have little left to wait for; the `
 `DHIR_PROF` lines counts them. For CPU-only programs the GPU columns are `n/a`.
 
 ```sh
-py=.venv-linalg-tests/bin/python
-$py frontends/common/bench.py --models mlp,resnet18,transformer_block --np 1,2,3,4 --threads 1,2 \
+python3 frontends/common/bench.py --models mlp,resnet18,transformer_block --np 1,2,3,4 --threads 1,2 \
     --iters 10 --warmup 2 --work /tmp/bench-work --out /tmp/bench
-$py frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --threads 1 --work /tmp/bench-work --out /tmp/bench-onnx
+python3 frontends/common/bench.py --frontend onnx --models resnet18 --np 3,6 --threads 1 --work /tmp/bench-work --out /tmp/bench-onnx
 ```
 
 - Each model is exported once into the model cache (`--cache`, default `$DHIR_MODEL_CACHE` or

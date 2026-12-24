@@ -208,10 +208,8 @@ if config_kind != "cpu":
 cuda_features = sorted(f for f in config.available_features if f.startswith(("ptxas", "fatbinary", "libdevice")))
 lit_config.note(f"GPU tests target {gpu_arch}; CUDA toolkit features: {' '.join(cuda_features) or 'none'}")
 
-venv_python = os.path.join(repo, ".venv-linalg-tests", "bin", "python3")
-python_exe = os.environ.get("DHIR_PYTHON") or (
-    venv_python if os.access(venv_python, os.X_OK) else sys.executable
-)
+# The Python of the tests: the one on PATH, which need not be the one lit itself runs on.
+python_exe = os.environ.get("DHIR_PYTHON") or shutil.which("python3") or sys.executable
 # The model exports (tiers 2-5) need torch and torch-mlir (feature `torch`), and the ONNX frontend also onnx and
 # onnxscript (feature `onnx`); tests/linalg/requirements.txt has them. Without them those tests are UNSUPPORTED (in
 # CI, an error). Only probe when those tiers run: the imports take a while, and a bad DHIR_PYTHON must not stop

@@ -150,7 +150,7 @@ code) and one on Kaggle on 2026-12-19 (36020c0). Two changes since then matter m
 separately:
 
 - **CPU code is compiled with `-O2`; before, it was not optimized.** This explains most of the gain on cpu1, which has
-  no communication and no GPU: on a development laptop, the same code ran resnet18 on one rank and one thread in 3121 ms
+  no communication and no GPU: on another machine, the same code ran resnet18 on one rank and one thread in 3121 ms
   at `-O0` and 780 ms at `-O2`. It also speeds up the host-side code of GPU ranks. The GPU's lead over one CPU rank on
   resnet18 was 32x against that unoptimized code.
 - **dhir-to-mpi changed.** Ranks exchange a level's outputs with collectives and without a barrier per level, and GPU

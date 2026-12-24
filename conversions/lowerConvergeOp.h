@@ -12,6 +12,8 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/OpenMP/OpenMPDialect.h"
 
+#include <algorithm>
+
 using namespace mlir;
 
 struct ConvertConvergeOp : public OpConversionPattern<mlir::dhir::ConvergeOp> {
@@ -20,65 +22,24 @@ struct ConvertConvergeOp : public OpConversionPattern<mlir::dhir::ConvergeOp> {
   LogicalResult
   matchAndRewrite(mlir::dhir::ConvergeOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    llvm::errs() << "---- Processing ConvergeOp ----\n";
-
     // Collect all TaskOps in the ConvergeOp's body
     llvm::SmallVector<mlir::dhir::TaskOp> allTasks;
 
     op.getBodyRegion().walk(
         [&](mlir::dhir::TaskOp taskOp) { allTasks.push_back(taskOp); });
 
-    if (allTasks.empty()) {
-      llvm::errs() << "No TaskOps found in ConvergeOp\n";
-    } else {
-      llvm::errs() << "Found " << allTasks.size() << " TaskOps\n";
+    // Find the highest repId among all tasks
+    int64_t maxRepId = -1;
+    for (auto taskOp : allTasks)
+      if (auto repIdAttr = taskOp->getAttrOfType<mlir::IntegerAttr>("repId"))
+        maxRepId = std::max(maxRepId, repIdAttr.getInt());
 
-      // Find the highest repId among all tasks
-      int64_t maxRepId = -1;
-
+    // Set needBroadcast to true on all tasks with the highest repId
+    if (maxRepId >= 0) {
       for (auto taskOp : allTasks) {
         auto repIdAttr = taskOp->getAttrOfType<mlir::IntegerAttr>("repId");
-        if (repIdAttr) {
-          int64_t repId = repIdAttr.getInt();
-          if (repId > maxRepId) {
-            maxRepId = repId;
-          }
-        }
-      }
-
-      if (maxRepId >= 0) {
-        llvm::errs() << "Highest repId found: " << maxRepId << "\n";
-
-        // Find all tasks with the highest repId and set needBroadcast to true
-        int taskCount = 0;
-        for (auto taskOp : allTasks) {
-          auto repIdAttr = taskOp->getAttrOfType<mlir::IntegerAttr>("repId");
-          if (repIdAttr && repIdAttr.getInt() == maxRepId) {
-            auto needBroadcastAttr =
-                taskOp->getAttrOfType<mlir::BoolAttr>("needBroadcast");
-            bool currentNeedBroadcast =
-                needBroadcastAttr ? needBroadcastAttr.getValue() : false;
-
-            auto nameAttr = taskOp->getAttrOfType<mlir::StringAttr>("name");
-            std::string taskName =
-                nameAttr ? nameAttr.getValue().str() : "<unnamed>";
-
-            if (!currentNeedBroadcast) {
-              llvm::errs() << "Setting needBroadcast=true for TaskOp '"
-                           << taskName << "' (repId=" << maxRepId << ")\n";
-              taskOp->setAttr("needBroadcast", rewriter.getBoolAttr(true));
-              taskCount++;
-            } else {
-              llvm::errs() << "TaskOp '" << taskName << "' (repId=" << maxRepId
-                           << ") already has needBroadcast=true\n";
-            }
-          }
-        }
-
-        llvm::errs() << "Updated " << taskCount
-                     << " TaskOps with repId=" << maxRepId << "\n";
-      } else {
-        llvm::errs() << "No valid repId found in any TaskOp\n";
+        if (repIdAttr && repIdAttr.getInt() == maxRepId)
+          taskOp->setAttr("needBroadcast", rewriter.getBoolAttr(true));
       }
     }
 
@@ -89,8 +50,6 @@ struct ConvertConvergeOp : public OpConversionPattern<mlir::dhir::ConvergeOp> {
     // Get the terminator (YieldOp) from the ConvergeOp's block
     Operation *terminator = convergeBlock->getTerminator();
 
-    llvm::errs() << "Inlining ConvergeOp body into parent block\n";
-
     // Move all operations except the terminator before the ConvergeOp
     rewriter.setInsertionPoint(op);
     auto &operations = convergeBlock->getOperations();
@@ -99,12 +58,8 @@ struct ConvertConvergeOp : public OpConversionPattern<mlir::dhir::ConvergeOp> {
       opToMove->moveBefore(op);
     }
 
-    llvm::errs() << "Erasing ConvergeOp scaffolding\n";
-
     // Erase the ConvergeOp
     rewriter.eraseOp(op);
-
-    llvm::errs() << "---- End Processing ConvergeOp ----\n";
 
     return success();
   }

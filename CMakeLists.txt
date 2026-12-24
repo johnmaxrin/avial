@@ -142,3 +142,19 @@ target_link_libraries(dhir-opt
     MLIRBuiltinToLLVMIRTranslation
     MLIRLLVMToLLVMIRTranslation
 )
+
+# Runs lit tiers 0 and 1 of the whole test suite on this build, with the lit on
+# PATH. lit reads more options from the environment, e.g.
+# LIT_OPTS="-j1 --filter=polybench".
+add_custom_target(check-dhir
+  COMMAND ${CMAKE_COMMAND} -E env
+    DHIR_BUILD_DIR=${CMAKE_BINARY_DIR}
+    DHIR_TEST_OUTPUT=${CMAKE_BINARY_DIR}/lit_output
+    lit -sv ${CMAKE_SOURCE_DIR}/tests -Dtiers=0,1
+  COMMENT "Running lit tiers 0 and 1"
+  USES_TERMINAL
+  VERBATIM
+)
+add_dependencies(check-dhir
+  dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu
+)
