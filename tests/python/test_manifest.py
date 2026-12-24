@@ -355,6 +355,24 @@ class CiMatrix(TempRepo):
                                    "python": "default"}])
         self.assertEqual([j["frontends"] for j in jobs(only={"twin"})], ["twin"])
 
+    def test_unsupported_matrix(self):
+        """Only the unsupported models that fit a small machine; one job for each Python environment."""
+        def jobs(**kwargs):
+            return manifest.unsupported_matrix(frontends.discover(self.root), self.load(), **kwargs)
+
+        broken = {**GOOD, "name": "big", "status": "unsupported", "stage": "export", "diagnostic": "d"}
+        self.write("own", GOOD)
+        self.write("twin", GOOD, {**broken, "local": False})
+        self.assertEqual(jobs(), [])
+        self.write("own", GOOD, broken)
+        self.write("twin", broken)
+        self.assertEqual([(j["id"], j["frontends"], j["requirements"]) for j in jobs()],
+                         [("own", "own", "own.txt"), ("twin", "twin", "requirements.txt")])
+        self.edit("twin", "requirements.txt", "own.txt")
+        self.assertEqual(jobs(), [{"id": "own-twin", "frontends": "own twin", "requirements": "own.txt",
+                                   "python": "default"}])
+        self.assertEqual([j["frontends"] for j in jobs(only={"twin"})], ["twin"])
+
     def test_tier_5_only_by_hand_one_test_a_job(self):
         jobs = self.matrix("workflow_dispatch", tiers={5})
         self.assertEqual([(j["shard"], j["tests"]) for j in jobs], [("1/2", 1), ("2/2", 1)])

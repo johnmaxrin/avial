@@ -1,0 +1,3 @@
+# REQUIRES: tier2, torch
+# DHIR-CATEGORY: Python tools (the helpers of frontends/torch/models.py and exporting.py)
+# RUN: %python -B -m unittest discover -s %S -p test_torch_models.py -v

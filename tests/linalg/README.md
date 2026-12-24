@@ -220,24 +220,27 @@ of "Known limits" below, which has the hand-written tests that check a limit.
 
 | Stage | Op / pattern | Models | Frontend |
 |-------|--------------|--------|----------|
-| export | `aten.index.Tensor` by a module buffer | `swin_t` | torch |
+| export | 64-bit integers of the relative position buckets, cast to 16 bits | `t5_tiny` | tosa |
+| export | `torch.aten.slice.Tensor`, from the `torch.roll` that shifts the windows | `swin_small_cfg` | tosa |
+| dhir-bufferize | `tm_tensor.sort`, from `torch.topk` and `torch.sort` | `topk`, `sort` | torch |
+| dhir-bufferize | `tm_tensor.scan`, from `torch.cumsum` | `cumsum` | torch |
+| dhir-bufferize | `tm_tensor.scatter`, from `scatter_add` and `index_put` | `scatter_add`, `index_put` | torch |
+| dhir-bufferize | `tm_tensor.scatter`, from the assignments that build the shifted windows' mask | `swin_small_cfg` (and `swin_t`, not in the manifest) | onnx |
+| dhir-bufferize | `scf.for` over the steps, with the hidden state as an iteration argument | `gru`, `lstm` | onnx |
 | lower-to-llvm | 611 linalg ops on 16 ranks: out of memory | `efficientnet_b0_b24` | torch |
 
 ## Known limits found by the model tests
 
 What the compiler (or torch-mlir) cannot do yet with a model of tiers 4-5. Each has a test with the reason in its
 `KNOWN-LIMIT` line. The test is either marked `XFAIL`, or runs the failing step under `not` and checks its diagnostic
-with FileCheck (its `LIMIT:` lines), as `swin_t.test` and `efficientnet_b0_b24.test` do: such a test passes while the
+with FileCheck (its `LIMIT:` lines), as `efficientnet_b0_b24.test` does: such a test passes while the
 limit stands, and fails if the step fails in another way, an earlier step fails, or the step starts to work.
 Stages: export, dhir-bufferize, linalg-to-dhir, std-to-dhir, dhir-to-mpi, lower-to-llvm, clang, run, compare (wrong
 numbers), mock GPU.
 
 | Model | Frontend | Failing stage | Op / pattern | Diagnostic | Test |
 |-------|----------|---------------|--------------|------------|------|
-| `swin_t` | torch | export | `aten.index.Tensor` by a module buffer (the table of relative positions) | torch-mlir: `Heterogeneous lists are not supported` | `models/swin_t.test` |
 | `efficientnet_b0_b24` | torch | lower-to-llvm | 611 linalg ops on 16 ranks | `dhir-opt`: out of memory (2.2 GB on 4 ranks, over 5.6 GB on 8, over 12 GB on 16) | `models/efficientnet_b0_b24.test` |
-
-Through ONNX, `swin_t` does export, but with `tm_tensor.scatter`, an op of a dialect that `dhir-opt` does not know.
 
 ## Tier-4 timings
 
@@ -278,5 +281,5 @@ higher elsewhere.
 | `vit_b16_224` | 86.57 M | 4 | 693 | 19 | 32 | 363 | 104 | 5.5 GB | 133 | PASS, 5.0e-06 |
 | `convnext_tiny` | 28.59 M | 4 | 229 | 13 | 18 | 131 | 47 | 3.6 GB | 20 | PASS, 2.1e-06 |
 | `resnet18_224_b32` | 11.69 M | 16 | 94 | 11 | 19 | 101 | 55 | 3.6 GB | 61 | PASS, 3.2e-06 |
-| `swin_t` | 28.29 M | 4 | - | - | - | - | - | - | - | known limit: export |
+| `swin_t` | 28.29 M | 4 | 227 | 11 | - | - | - | - | - | not run yet |
 | `efficientnet_b0_b24` | 5.29 M | 16 | 43 | 14 | out of memory (> 12 GB) | - | - | - | - | known limit: lower-to-llvm |

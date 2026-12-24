@@ -12,13 +12,15 @@ script (see frontends/README.md), skipped while the export is current.
 import argparse
 import pathlib
 import sys
+import traceback
 
 HERE = pathlib.Path(__file__).resolve().parent
 FRONTENDS = HERE.parent
-sys.path.insert(0, str(FRONTENDS / "common"))
+sys.path[:0] = [str(HERE), str(FRONTENDS / "torch"), str(FRONTENDS / "common")]
 import artifacts  # noqa: E402
+import exporting  # noqa: E402  (frontends/torch/exporting.py)
 
-PACKAGES = ("torch", "torchvision", "torch-mlir", "onnx", "onnxscript")
+PACKAGES = ("torch", "torchvision", "torch-mlir", "onnx", "onnxscript")  # and those exporting.py names for the model
 
 
 def main():
@@ -32,14 +34,12 @@ def main():
     args = ap.parse_args()
 
     name, out = args.model, args.out
-    scripts = (HERE / "export.py", HERE / "import_onnx.py", FRONTENDS / "torch" / "export.py",
+    scripts = (HERE / "export.py", HERE / "import_onnx.py", FRONTENDS / "torch" / "exporting.py",
                FRONTENDS / "torch" / "models.py", FRONTENDS / "common" / "artifacts.py")
-    key = artifacts.cache_key(scripts, name, args.seed, args.opset, packages=PACKAGES)
+    key = artifacts.cache_key(scripts, name, args.seed, args.opset, packages=exporting.packages(name, PACKAGES))
     if artifacts.is_current(out, name, key):
         return
 
-    sys.path.insert(0, str(FRONTENDS / "torch"))
-    sys.path.insert(0, str(HERE))
     import onnx
     import torch
     import import_onnx
@@ -47,21 +47,27 @@ def main():
 
     if name not in models.MODELS:
         sys.exit(f"export.py: error: unknown model {name!r}; known: {', '.join(models.MODELS)}")
-    model, inputs, outputs = models.run(name, args.seed)
-    out.mkdir(parents=True, exist_ok=True)
     opset = args.opset or import_onnx.DEFAULT_OPSET
     onnx_path = out / f"{name}.onnx"
-    # Export at the opset the import will use, so that --opset also takes effect below the
-    # exporter's default (import_onnx.py only upgrades).
-    torch.onnx.export(model, inputs, dynamo=True, opset_version=opset).save(str(onnx_path))
     try:
+        model, inputs, outputs = models.run(name, args.seed)
+        exporting.check_packages(name)
+        out.mkdir(parents=True, exist_ok=True)
+        # Export at the opset the import will use, so that --opset also takes effect below the
+        # exporter's default (import_onnx.py only upgrades).
+        torch.onnx.export(model, inputs, dynamo=True, opset_version=opset).save(str(onnx_path))
         mlir = import_onnx.import_onnx(onnx.load(onnx_path), name, opset)
         artifacts.write(out, name, mlir, [x.numpy() for x in inputs],
                         [y.numpy() for y in outputs], key, frontend="onnx", opset=opset,
                         seed=args.seed, torch=torch.__version__, onnx=onnx.__version__,
                         **models.declared_checks(name, model, inputs, outputs))
     except Exception as e:  # name the kind of error: a bare KeyError or ImportError says little
-        sys.exit(f"export.py: error: {type(e).__name__}: {e}")
+        reason = e
+        while reason.__cause__:  # torch.onnx.export wraps the reason in an error of its own with general advice
+            reason = reason.__cause__
+        print(f"export.py: error: {type(reason).__name__}: {exporting.first_error(str(reason))}", file=sys.stderr)
+        traceback.print_exc()
+        sys.exit(1)
 
 
 if __name__ == "__main__":

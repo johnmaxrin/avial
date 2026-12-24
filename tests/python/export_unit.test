@@ -1,3 +1,3 @@
 # REQUIRES: tier0
-# DHIR-CATEGORY: Python tools (frontends/torch/export.py)
+# DHIR-CATEGORY: Python tools (the exporters of the torch, onnx and tosa frontends: cache keys, failures, package lists)
 # RUN: %python -B -m unittest discover -s %S -p test_export.py -v

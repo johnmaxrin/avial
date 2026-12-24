@@ -134,7 +134,8 @@ To leave them out, select tests with `--filter`, or run the models without lit:
 ## Adding a model
 
 1. Add its builder to the `models.py` of the frontend (`MODELS` must stay one dict literal), or have the exporter find its
-   file by the `url`, `revision` and `sha256` of the entry.
+   file by the `url`, `revision` and `sha256` of the entry. A builder of `torch/models.py` that uses transformers or timm also
+   goes into `MODEL_PACKAGES` in `torch/exporting.py`, or its export fails.
 2. Add a `[[model]]` table to the frontend's `models.toml`; an entry in a frontend with `models_from` takes the same builder
    through that frontend.
 3. Run it: `conformance.py --from-manifest --frontend FE --filter '^NAME$' --work DIR`. With an empty `DIR`, so that it
@@ -169,10 +170,13 @@ No workflow has to change: CI plans its jobs from the registry and the manifests
   frontends of the same models, on one machine if they share a Python environment, and then compares them with
   `common/bench_compare.py` (each model's time per call through each frontend, and the ratio to the frontend its builder
   belongs to). It checks results, never timings.
+- `.github/workflows/frontend-unsupported.yml`, every month or by hand, runs `conformance.py --from-manifest --unsupported
+  --local-only`, and fails if a model recorded as unsupported no longer fails as its entry says: it may work now.
 - The hand-written model tests run in `linalg-tests.yml` and `linalg-heavy-tests.yml`, and the tools' tests in
   `python-tools.yml`.
 
-Both workflows set a job up with `.github/actions/setup-dhir`: MLIR and MPI, a Python environment, and a build of `dhir-opt`.
+The three `frontend-*.yml` workflows set a job up with `.github/actions/setup-dhir`: MLIR and MPI, a Python environment,
+and a build of `dhir-opt`.
 
 ## Usage
 
@@ -270,11 +274,16 @@ that do not work yet. Each frontend's README has the models or says where they a
 
 | Frontend | Passing | CI-only | Unsupported |
 |----------|---------|---------|-------------|
-| [`torch`](torch/README.md) | 19 | 9 | 2 |
-| [`onnx`](onnx/README.md) | 2 | 0 | 0 |
-| [`tosa`](tosa/README.md) | 5 | 0 | 0 |
+| [`torch`](torch/README.md) | 49 | 18 | 6 |
+| [`onnx`](onnx/README.md) | 17 | 0 | 3 |
+| [`tosa`](tosa/README.md) | 20 | 1 | 2 |
+
+Eight of the CI-only models have not passed anywhere yet: tier 5 runs only when started by hand. They are `swin_t`,
+`bert_base`, `gpt2_small`, `swin_tiny_timm`, `r3d_18`, `maxvit_t` and `inception_v3` through torch, and `regnet_x_400mf` through TOSA.
 
 ## Model status of the torch frontend
+
+The models with a generated test are in [`torch/README.md`](torch/README.md), these are the ones with a hand-written test:
 
 | Model | Status |
 |-------|--------|
@@ -283,4 +292,4 @@ that do not work yet. Each frontend's README has the models or says where they a
 | `max_dim` | passes; tier 2 (`max_dim.test`, 4 ranks): `torch.max(x, dim=1)`, values and int64 indices |
 | `resnet18` | passes; tier 3 (`resnet18.test`, 4 ranks) |
 | `transformer_block` | passes; tier 3 (`transformer_block.test`, 4 ranks) |
-| the models of tier 4 | outcomes, timings and known limits in `tests/linalg/README.md` |
+| those of tiers 4 and 5 | outcomes, timings and known limits in `tests/linalg/README.md` |

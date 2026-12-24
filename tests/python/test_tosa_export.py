@@ -1,4 +1,5 @@
-"""frontends/tosa/export.py's reading of errors and its search for leftover ops, on stand-ins: no torch needed."""
+"""The exporters' reading of errors (first_error of frontends/torch/exporting.py) and the TOSA exporter's search for
+leftover ops, on stand-ins: no torch needed."""
 import contextlib
 import importlib.util
 import io
@@ -13,6 +14,7 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("tosa_export", REPO / "frontends" / "tosa" / "export.py")
 export = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(export)
+import exporting  # noqa: E402  (of frontends/torch, which the exporter puts on the path)
 
 
 def op(name, *bodies):
@@ -26,13 +28,15 @@ class FirstError(unittest.TestCase):
     def test_the_first_diagnostic_without_its_location(self):
         text = ('Failure while executing pass pipeline:\nerror: "/a/model.py":7:0: failed to legalize operation '
                 "'torch.aten.atan2'\n note: \"/a/model.py\":7:0: see current operation\nerror: \"-\":1:1: another")
-        self.assertEqual(export.first_error(text), "failed to legalize operation 'torch.aten.atan2'")
-        self.assertEqual(export.first_error("Failure:\nerror: unknown: no such op"), "no such op")
+        self.assertEqual(exporting.first_error(text), "failed to legalize operation 'torch.aten.atan2'")
+        self.assertEqual(exporting.first_error("Failure:\nerror: unknown: no such op"), "no such op")
+        nested = 'error: callsite("/a/m.py":7:0 at callsite("/a/n.py":8:0 at "/a/o.py":9:0)): failed (at x): y'
+        self.assertEqual(exporting.first_error(nested), "failed (at x): y")
 
     def test_a_message_without_diagnostics(self):
-        self.assertEqual(export.first_error("\n  mlp: expected output 0 is constant\nmore"),
+        self.assertEqual(exporting.first_error("\n  mlp: expected output 0 is constant\nmore"),
                          "mlp: expected output 0 is constant")
-        self.assertEqual(export.first_error(""), "no message")
+        self.assertEqual(exporting.first_error(""), "no message")
 
 
 class Leftover(unittest.TestCase):
@@ -68,6 +72,7 @@ class Main(unittest.TestCase):
                 mock.patch.multiple(export.artifacts, is_current=lambda *a: False,
                                     cache_key=lambda scripts, *a, **k: self.scripts.extend(scripts),
                                     write=lambda *a, **k: self.written.append(k)), \
+                mock.patch.object(exporting, "export_program", lambda model, inputs: model), \
                 mock.patch.multiple(export, run_passes=mock.Mock(side_effect=error), leftover=lambda op: left), \
                 mock.patch.object(sys, "argv", ["export.py", "--model", name, "--out", out]), \
                 contextlib.redirect_stderr(err):

@@ -15,16 +15,16 @@ the export is current.
 """
 import argparse
 import pathlib
-import re
 import sys
 import traceback
 
 HERE = pathlib.Path(__file__).resolve().parent
 FRONTENDS = HERE.parent
-sys.path.insert(0, str(FRONTENDS / "common"))
+sys.path[:0] = [str(FRONTENDS / "torch"), str(FRONTENDS / "common")]
 import artifacts  # noqa: E402
+import exporting  # noqa: E402  (frontends/torch/exporting.py)
 
-PACKAGES = ("torch", "torchvision", "torch-mlir")
+PACKAGES = ("torch", "torchvision", "torch-mlir")  # and those exporting.py names for the model
 # What fx.export_and_import(output_type="tosa") runs on its output_type="torch". The error it raises does not say which
 # op failed; that of run_passes does.
 TO_TOSA = "builtin.module(torch-backend-to-tosa-backend-pipeline)"
@@ -34,14 +34,6 @@ PIPELINE = ("builtin.module(func.func(tosa-to-arith,tosa-to-scf,tosa-optional-de
             "tosa-to-linalg,tosa-to-tensor,tosa-to-arith,canonicalize))")
 # Dialects that must be gone after PIPELINE. The passes report success with ops of them left.
 SOURCE_DIALECTS = ("tosa", "torch", "torch_c")
-
-
-def first_error(text):
-    """What went wrong, from the message of an exception: its first diagnostic, without the source location, or its
-    first line if it has none."""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    line = next((line for line in lines if line.startswith("error:")), lines[0] if lines else "no message")
-    return re.sub(r'^error: ("[^"]*":\d+:\d+: |unknown: )?', "", line)
 
 
 def leftover(operation):
@@ -82,22 +74,25 @@ def main():
     args = ap.parse_args()
 
     name, out = args.model, args.out
-    scripts = (HERE / "export.py", FRONTENDS / "torch" / "models.py", FRONTENDS / "common" / "artifacts.py")
-    key = artifacts.cache_key(scripts, name, args.seed, TO_TOSA, PIPELINE, packages=PACKAGES)
+    scripts = (HERE / "export.py", FRONTENDS / "torch" / "exporting.py", FRONTENDS / "torch" / "models.py",
+               FRONTENDS / "common" / "artifacts.py")
+    key = artifacts.cache_key(scripts, name, args.seed, TO_TOSA, PIPELINE,
+                              packages=exporting.packages(name, PACKAGES))
     if artifacts.is_current(out, name, key) and not args.keep_tosa:
         return
 
-    sys.path.insert(0, str(FRONTENDS / "torch"))
     import torch
     from torch_mlir import fx
     import models  # frontends/torch/models.py
 
     if name not in models.MODELS:
         sys.exit(f"export.py: error: unknown model {name!r}; known: {', '.join(models.MODELS)}")
-    model, inputs, outputs = models.run(name, args.seed)
-    out.mkdir(parents=True, exist_ok=True)
     try:
-        module = fx.export_and_import(model, *inputs, output_type="torch", func_name=name)
+        model, inputs, outputs = models.run(name, args.seed)
+        exporting.check_packages(name)
+        out.mkdir(parents=True, exist_ok=True)
+        module = fx.export_and_import(exporting.export_program(model, inputs), output_type="torch", func_name=name,
+                                      decomposition_table={})  # export_program has decomposed it
         run_passes(module, TO_TOSA)
         if args.keep_tosa:
             (out / f"{name}.tosa.mlir").write_text(module.operation.get_asm())
@@ -107,7 +102,7 @@ def main():
                         seed=args.seed, torch=torch.__version__,
                         **models.declared_checks(name, model, inputs, outputs))
     except Exception as e:  # the message of a failed pass holds all diagnostics; the first names the op
-        print(f"export.py: error: {type(e).__name__}: {first_error(str(e))}", file=sys.stderr)
+        print(f"export.py: error: {type(e).__name__}: {exporting.first_error(str(e))}", file=sys.stderr)
         traceback.print_exc()  # the other diagnostics, and where a mistake in a model or a script is
         sys.exit(1)
 
