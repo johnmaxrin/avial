@@ -1,48 +1,32 @@
-#pragma once
-#include "mlir/Pass/PassManager.h"
-#include "mlir/IR/PatternMatch.h"
-
-#include "includes/dhirDialect.h"
-#include "includes/dhirTypes.h"
-
-#include "mlir/Transforms/DialectConversion.h"
-
-#include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
-#include "mlir/Conversion/Passes.h"
-
-#include "llvm/Support/Casting.h"
-
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
-
-#include "includes/dhirDialect.h"
-#include "includes/dhirOps.h"
-#include "includes/dhirTypes.h"
-#include "includes/memrefLayout.h"
-#include "includes/utils.h"
-
-#include "mlir/Dialect/DLTI/DLTI.h"
-#include "mlir/IR/Builders.h"
-
-#include "mlir/Conversion/Passes.h"
+#include "conversions/affineToDhir.h"
 
 #include "analysis/arrayPartitionAnalysis.h"
 #include "analysis/depGraph.h"
 #include "analysis/insoutAnalysis.h"
 #include "analysis/linalgPartition.h"
 #include "analysis/polyhedralAnalysis.h"
+#include "includes/dhirDialect.h"
+#include "includes/dhirOps.h"
+#include "includes/memrefLayout.h"
+#include "includes/taskBuilder.h"
 
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/DLTI/DLTI.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/SymbolTable.h"
+
+#include <optional>
 #include <string>
-
-using namespace mlir;
-using namespace dhir;
 
 namespace mlir {
 namespace dhir {
 
 #define GEN_PASS_DEF_CONVERTAFFINETODHIRPASS
-
 #include "dialect/Passes.h.inc"
+
+namespace {
 
 struct ConvertAffineToDhirPass
     : public mlir::dhir::impl::ConvertAffineToDhirPassBase<
@@ -385,5 +369,7 @@ struct ConvertAffineToDhirPass
     });
   }
 };
+
+} // namespace
 } // namespace dhir
 } // namespace mlir

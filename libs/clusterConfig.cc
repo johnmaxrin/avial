@@ -1,0 +1,439 @@
+#include "includes/clusterConfig.h"
+#include "includes/json.hpp"
+
+#include "mlir/IR/Builders.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/Support/MemoryBuffer.h"
+
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <set>
+
+using namespace mlir;
+
+void attachDLTISpec(ModuleOp module, const SystemTopology &topology) {
+  OpBuilder builder(module.getContext());
+
+  SmallVector<Attribute> deviceAttrs;
+
+  for (const std::string &nodeID : topology.cluster.node_ids) {
+    const NodeInfo &node = topology.nodes.at(nodeID);
+
+    auto typeEntry = DataLayoutEntryAttr::get(builder.getStringAttr("type"),
+                                              builder.getStringAttr("node"));
+    auto archEntry = DataLayoutEntryAttr::get(
+        builder.getStringAttr("arch"), builder.getStringAttr(node.cpu_arch));
+    auto costEntry = DataLayoutEntryAttr::get(
+        builder.getStringAttr("cost"), builder.getF32FloatAttr(node.cost));
+    auto nodeIDEntry = DataLayoutEntryAttr::get(
+        builder.getStringAttr("node_id"), builder.getStringAttr(nodeID));
+    auto gpuCountEntry =
+        DataLayoutEntryAttr::get(builder.getStringAttr("gpu_count"),
+                                 builder.getI32IntegerAttr(node.gpus.size()));
+
+    SmallVector<Attribute> gpuArchs;
+    SmallVector<Attribute> gpuIDs;
+    for (const GPUInfo &gpu : node.gpus) {
+      gpuArchs.push_back(builder.getStringAttr(gpu.arch));
+      gpuIDs.push_back(builder.getI32IntegerAttr(gpu.id));
+    }
+
+    auto gpuArch = DataLayoutEntryAttr::get(builder.getStringAttr("gpu_arch"),
+                                            builder.getArrayAttr(gpuArchs));
+    // "gpu_id" records the config's GPU ids for reference: no pass or
+    // runtime library reads it.
+    auto gpuId = DataLayoutEntryAttr::get(builder.getStringAttr("gpu_id"),
+                                          builder.getArrayAttr(gpuIDs));
+
+    deviceAttrs.push_back(TargetDeviceSpecAttr::get(
+        module.getContext(), {typeEntry, archEntry, costEntry, nodeIDEntry,
+                              gpuCountEntry, gpuArch, gpuId}));
+  }
+
+  module->setAttr(kTargetDevicesAttrName, builder.getArrayAttr(deviceAttrs));
+}
+
+LogicalResult
+verifyTargetDevices(Attribute attr,
+                    function_ref<InFlightDiagnostic()> emitError) {
+  auto devices = dyn_cast<ArrayAttr>(attr);
+  if (!devices || devices.empty())
+    return emitError() << "'" << kTargetDevicesAttrName
+                       << "' must be a non-empty array of "
+                          "#dlti.target_device_spec";
+
+  llvm::StringSet<> nodeIds;
+  for (auto [index, device] : llvm::enumerate(devices)) {
+    auto entryError = [&, index = index]() {
+      return emitError() << "'" << kTargetDevicesAttrName << "' entry " << index
+                         << " ";
+    };
+    auto spec = dyn_cast<TargetDeviceSpecAttr>(device);
+    if (!spec)
+      return entryError() << "is not a #dlti.target_device_spec";
+
+    auto nodeId =
+        dyn_cast_or_null<StringAttr>(getDeviceAttribute(spec, "node_id"));
+    if (!nodeId || nodeId.empty())
+      return entryError() << "needs a non-empty string \"node_id\"";
+    if (!nodeIds.insert(nodeId.getValue()).second)
+      return entryError() << "repeats \"node_id\" \"" << nodeId.getValue()
+                          << "\"";
+    if (!isa_and_nonnull<StringAttr>(getDeviceAttribute(spec, "arch")))
+      return entryError() << "needs a string \"arch\"";
+    auto cost = dyn_cast_or_null<FloatAttr>(getDeviceAttribute(spec, "cost"));
+    if (!cost || !std::isfinite(cost.getValueAsDouble()) ||
+        !(cost.getValueAsDouble() > 0))
+      return entryError() << "needs a positive, finite float \"cost\"";
+    // The runtime's node table holds it in an i32.
+    std::optional<int64_t> gpuCount =
+        getSignlessIntValue(getDeviceAttribute(spec, "gpu_count"));
+    if (!gpuCount || *gpuCount < 0 ||
+        *gpuCount > std::numeric_limits<int32_t>::max())
+      return entryError() << "needs a non-negative integer \"gpu_count\" "
+                             "(signless or index, at most 2^31 - 1)";
+
+    // Per-GPU arrays, if given, have one entry per GPU.
+    auto checkGpuArray = [&](StringRef key, auto isElement) -> LogicalResult {
+      Attribute value = getDeviceAttribute(spec, key);
+      if (!value)
+        return success();
+      auto array = dyn_cast<ArrayAttr>(value);
+      if (array && static_cast<int64_t>(array.size()) == *gpuCount &&
+          llvm::all_of(array, isElement))
+        return success();
+      return entryError() << "has a \"" << key << "\" that is not an array of "
+                          << *gpuCount << " (\"gpu_count\") "
+                          << (key == "gpu_arch" ? "strings" : "integers");
+    };
+    if (failed(checkGpuArray("gpu_arch", llvm::IsaPred<StringAttr>)) ||
+        failed(checkGpuArray("gpu_id", llvm::IsaPred<IntegerAttr>)))
+      return failure();
+  }
+  return success();
+}
+
+FailureOr<SmallVector<TargetDeviceSpecAttr>>
+getTargetDevices(Operation *anchor) {
+  ModuleOp module = dyn_cast<ModuleOp>(anchor);
+  if (!module)
+    module = anchor->getParentOfType<ModuleOp>();
+  if (!module)
+    return emitError(anchor->getLoc(), "cannot find an enclosing module to "
+                                       "read the cluster's devices from");
+
+  // DhirDialect::verifyOperationAttribute has checked the entries.
+  auto devices = module->getAttrOfType<ArrayAttr>(kTargetDevicesAttrName);
+  if (!devices)
+    return emitError(module.getLoc())
+           << "the module has no cluster devices in '" << kTargetDevicesAttrName
+           << "' (run dhir-attach-topology first)";
+  return llvm::map_to_vector(
+      devices, [](Attribute a) { return cast<TargetDeviceSpecAttr>(a); });
+}
+
+Attribute getDeviceAttribute(TargetDeviceSpecAttr deviceSpec, StringRef key) {
+  for (auto entry : deviceSpec.getEntries()) {
+    auto dle = dyn_cast<DataLayoutEntryAttr>(entry);
+    if (!dle)
+      continue;
+    auto attrKey = dyn_cast<StringAttr>(dle.getKey());
+    if (!attrKey)
+      continue;
+    if (attrKey.getValue() == key)
+      return dle.getValue();
+  }
+  return nullptr;
+}
+
+std::optional<int64_t> getSignlessIntValue(Attribute attr) {
+  auto value = dyn_cast_or_null<IntegerAttr>(attr);
+  if (!value)
+    return std::nullopt;
+  // getInt asserts on a value that does not fit an int64_t; a type of at
+  // most 64 bits rules that out without looking at the value.
+  Type type = value.getType();
+  if (!type.isIndex() &&
+      !(type.isSignlessInteger() && type.getIntOrFloatBitWidth() > 1 &&
+        type.getIntOrFloatBitWidth() <= 64))
+    return std::nullopt;
+  return value.getInt();
+}
+
+bool deviceHasGpus(TargetDeviceSpecAttr deviceSpec) {
+  std::optional<int64_t> gpuCount =
+      getSignlessIntValue(getDeviceAttribute(deviceSpec, "gpu_count"));
+  return gpuCount && *gpuCount > 0;
+}
+
+//===----------------------------------------------------------------------===//
+// System config
+//===----------------------------------------------------------------------===//
+
+namespace {
+using json = nlohmann::json;
+
+/// Validates the JSON as json::parse does, keeping the message of the first
+/// error, which json::parse only reports as an exception (and exceptions are
+/// off).
+struct ParseErrorRecorder : nlohmann::json_sax<json> {
+  std::string message;
+
+  bool null() override { return true; }
+  bool boolean(bool) override { return true; }
+  bool number_integer(number_integer_t) override { return true; }
+  bool number_unsigned(number_unsigned_t) override { return true; }
+  bool number_float(number_float_t, const string_t &) override { return true; }
+  bool string(string_t &) override { return true; }
+  bool binary(binary_t &) override { return true; }
+  bool start_object(std::size_t) override { return true; }
+  bool key(string_t &) override { return true; }
+  bool end_object() override { return true; }
+  bool start_array(std::size_t) override { return true; }
+  bool end_array() override { return true; }
+  bool parse_error(std::size_t, const std::string &,
+                   const nlohmann::detail::exception &ex) override {
+    // Drop the "[json.exception.parse_error.101] " prefix.
+    StringRef what = ex.what();
+    message = what.substr(what.find("] ") + 2).str();
+    return false;
+  }
+};
+
+/// Finds the first key given twice in one object of a valid JSON text, which
+/// json::parse accepts, keeping the last value. Records it as a JSON pointer
+/// (RFC 6901), such as /nodes/n0.
+struct DuplicateKeyFinder : nlohmann::json_sax<json> {
+  struct Level {
+    bool isObject;
+    llvm::StringSet<> keys;
+    std::string lastKey;
+    size_t index = 0;
+  };
+  std::vector<Level> stack;
+  std::optional<std::string> duplicate;
+
+  static std::string escape(StringRef key) {
+    std::string out;
+    for (char c : key)
+      out += c == '~' ? "~0" : c == '/' ? "~1" : std::string(1, c);
+    return out;
+  }
+  // The pointer of the value being parsed.
+  std::string pointer() const {
+    std::string out;
+    for (const Level &level : stack)
+      out += "/" + (level.isObject ? escape(level.lastKey)
+                                   : std::to_string(level.index));
+    return out;
+  }
+  bool value() {
+    if (!stack.empty() && !stack.back().isObject)
+      ++stack.back().index;
+    return true;
+  }
+
+  bool null() override { return value(); }
+  bool boolean(bool) override { return value(); }
+  bool number_integer(number_integer_t) override { return value(); }
+  bool number_unsigned(number_unsigned_t) override { return value(); }
+  bool number_float(number_float_t, const string_t &) override {
+    return value();
+  }
+  bool string(string_t &) override { return value(); }
+  bool binary(binary_t &) override { return value(); }
+  bool start_object(std::size_t) override {
+    stack.push_back({/*isObject=*/true, {}, {}});
+    return true;
+  }
+  bool key(string_t &key) override {
+    Level &level = stack.back();
+    level.lastKey = key;
+    if (!level.keys.insert(key).second) {
+      duplicate = pointer();
+      return false;
+    }
+    return true;
+  }
+  bool end_object() override {
+    stack.pop_back();
+    return value();
+  }
+  bool start_array(std::size_t) override {
+    stack.push_back({/*isObject=*/false, {}, {}});
+    return true;
+  }
+  bool end_array() override {
+    stack.pop_back();
+    return value();
+  }
+  bool parse_error(std::size_t, const std::string &,
+                   const nlohmann::detail::exception &) override {
+    return false;
+  }
+};
+
+/// The first key of `object` that is not in `known`.
+std::optional<std::string> findUnknownKey(const json &object,
+                                          ArrayRef<StringRef> known) {
+  for (auto it = object.begin(); it != object.end(); ++it)
+    if (!llvm::is_contained(known, StringRef(it.key())))
+      return it.key();
+  return std::nullopt;
+}
+
+bool isNonEmptyString(const json &value) {
+  return value.is_string() && !value.get_ref<const std::string &>().empty();
+}
+
+// Each decode function fills its struct from the JSON, checking every field,
+// and returns what is wrong with it, or std::nullopt.
+
+std::optional<std::string> decodeGPU(const json &gpu, GPUInfo &out) {
+  const char *shape = "each of 'gpus' needs a non-negative integer 'id', a "
+                      "non-empty string 'arch' and, if given, a string 'model'";
+  if (!gpu.is_object())
+    return shape;
+  if (std::optional<std::string> key =
+          findUnknownKey(gpu, {"id", "arch", "model"}))
+    return "unknown key '" + *key + "' in 'gpus'";
+  auto id = gpu.find("id");
+  auto arch = gpu.find("arch");
+  auto model = gpu.find("model");
+  // A negative int64 also catches unsigned values above INT64_MAX.
+  if (id == gpu.end() || !id->is_number_integer() || id->get<int64_t>() < 0 ||
+      id->get<int64_t>() > INT32_MAX)
+    return shape;
+  if (arch == gpu.end() || !isNonEmptyString(*arch))
+    return shape;
+  if (model != gpu.end() && !model->is_string())
+    return shape;
+
+  out.id = id->get<int>();
+  out.arch = arch->get<std::string>();
+  return std::nullopt;
+}
+
+std::optional<std::string> decodeNode(const json &node, NodeInfo &out) {
+  if (!node.is_object())
+    return std::string("must be an object");
+  if (std::optional<std::string> key =
+          findUnknownKey(node, {"cpu_arch", "gpus", "cost"}))
+    return "unknown key '" + *key + "'";
+
+  auto cpuArch = node.find("cpu_arch");
+  if (cpuArch == node.end() || !isNonEmptyString(*cpuArch))
+    return std::string("'cpu_arch' must be a non-empty string");
+  out.cpu_arch = cpuArch->get<std::string>();
+
+  auto gpus = node.find("gpus");
+  if (gpus == node.end() || !gpus->is_array())
+    return std::string("'gpus' must be an array");
+  std::set<int> gpuIds;
+  for (const json &gpu : *gpus) {
+    GPUInfo info;
+    if (std::optional<std::string> error = decodeGPU(gpu, info))
+      return error;
+    if (!gpuIds.insert(info.id).second)
+      return "GPU id " + std::to_string(info.id) + " appears twice";
+    out.gpus.push_back(std::move(info));
+  }
+
+  // The cost is stored as an f32, so it has to fit one: below FLT_MIN it
+  // would lose precision or round to 0, which the device verifier rejects.
+  out.cost = 1.0f;
+  auto cost = node.find("cost");
+  if (cost != node.end()) {
+    double value = cost->is_number() ? cost->get<double>() : 0.0;
+    if (!(value >= FLT_MIN) || value > FLT_MAX)
+      return std::string("'cost' must be a positive number that fits a "
+                         "32-bit float (from 1.17549435e-38 to "
+                         "3.40282347e+38)");
+    out.cost = static_cast<float>(value);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> decodeConfig(const json &config,
+                                        SystemTopology &out) {
+  auto cluster = config.find("cluster");
+  if (cluster == config.end() || !cluster->is_object())
+    return std::string("'cluster' must be an object");
+  auto nodes = config.find("nodes");
+  if (nodes == config.end() || !nodes->is_object())
+    return std::string("'nodes' must be an object");
+  if (std::optional<std::string> key =
+          findUnknownKey(*cluster, {"world_size", "node_ids"}))
+    return "unknown key '" + *key + "' in 'cluster'";
+
+  auto worldSize = cluster->find("world_size");
+  if (worldSize == cluster->end() || !worldSize->is_number_integer())
+    return std::string("'cluster.world_size' must be an integer");
+
+  const char *badNodeIds =
+      "'cluster.node_ids' must be a non-empty array of node names";
+  auto nodeIds = cluster->find("node_ids");
+  if (nodeIds == cluster->end() || !nodeIds->is_array() || nodeIds->empty())
+    return std::string(badNodeIds);
+  std::set<std::string> seen;
+  for (const json &id : *nodeIds) {
+    if (!isNonEmptyString(id))
+      return std::string(badNodeIds);
+    const std::string &name = id.get_ref<const std::string &>();
+    if (!nodes->contains(name))
+      return "node '" + name + "' is in 'cluster.node_ids' but not in 'nodes'";
+    if (!seen.insert(name).second)
+      return "node '" + name + "' is in 'cluster.node_ids' twice";
+    out.cluster.node_ids.push_back(name);
+  }
+  // A negative int64 also catches unsigned values above INT64_MAX.
+  if (worldSize->get<int64_t>() != static_cast<int64_t>(seen.size()))
+    return "'cluster.world_size' must equal the number of 'cluster.node_ids' "
+           "(" +
+           std::to_string(seen.size()) + ")";
+
+  for (auto node = nodes->begin(); node != nodes->end(); ++node) {
+    std::string where = "node '" + node.key() + "': ";
+    if (!seen.count(node.key()))
+      return where + "not in 'cluster.node_ids', so it would be ignored";
+    NodeInfo info;
+    if (std::optional<std::string> error = decodeNode(*node, info))
+      return where + *error;
+    out.nodes[node.key()] = std::move(info);
+  }
+  return std::nullopt;
+}
+} // namespace
+
+FailureOr<SystemTopology> parseSystemConfig(StringRef configFile,
+                                            Location loc) {
+  // Unlike std::ifstream, this also fails cleanly on a directory.
+  auto file = llvm::MemoryBuffer::getFile(configFile, /*IsText=*/true);
+  if (!file)
+    return emitError(loc, "could not open system config '")
+           << configFile << "': " << file.getError().message();
+
+  StringRef text = (*file)->getBuffer();
+  json config = json::parse(text.begin(), text.end(), /*cb=*/nullptr,
+                            /*allow_exceptions=*/false);
+  if (config.is_discarded()) {
+    ParseErrorRecorder recorder;
+    json::sax_parse(text.begin(), text.end(), &recorder);
+    return emitError(loc, "system config '")
+           << configFile << "' is not valid JSON: " << recorder.message;
+  }
+  // json::parse keeps the last of two values of one key: a node given twice
+  // would silently replace the first.
+  DuplicateKeyFinder duplicates;
+  json::sax_parse(text.begin(), text.end(), &duplicates);
+  if (duplicates.duplicate)
+    return emitError(loc, "system config '")
+           << configFile << "' gives the key at " << *duplicates.duplicate
+           << " twice";
+
+  SystemTopology topology;
+  if (std::optional<std::string> error = decodeConfig(config, topology))
+    return emitError(loc, "system config '") << configFile << "': " << *error;
+  return topology;
+}

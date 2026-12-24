@@ -1,39 +1,30 @@
-#pragma once
-#include "mlir/Pass/PassManager.h"
-#include "mlir/IR/PatternMatch.h"
-
-#include "includes/dhirDialect.h"
-#include "includes/dhirTypes.h"
-
-#include "mlir/Transforms/DialectConversion.h"
-
-#include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
-#include "mlir/Conversion/Passes.h"
-
-#include "llvm/Support/Casting.h"
-
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "conversions/stdToDhir.h"
 
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
-#include "includes/dhirTypes.h"
 
-#include "includes/utils.h"
-
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
-#include "mlir/IR/Builders.h"
-
-#include "mlir/Conversion/Passes.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/MPI/IR/MPI.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/PatternMatch.h"
 
 #include <string>
 
-using namespace mlir;
-using namespace dhir;
+namespace mlir {
+namespace dhir {
+
+#define GEN_PASS_DEF_CONVERTSTDTODHIRPASS
+#include "dialect/Passes.h.inc"
+
+namespace {
 
 // Replaces `op`, which has one block and returns no values, by a dhir.schedule
 // that holds its body.
-inline void convertFuncToSchedule(mlir::func::FuncOp op,
+static void convertFuncToSchedule(mlir::func::FuncOp op,
                                   RewriterBase &rewriter) {
   // One {name, type, attrs} entry per argument (see dhir.schedule's
   // verifier); attrs are the argument's attributes, if it has any.
@@ -77,11 +68,6 @@ inline void convertFuncToSchedule(mlir::func::FuncOp op,
   rewriter.create<mlir::dhir::YieldOp>(rewriter.getUnknownLoc());
   rewriter.eraseOp(op);
 }
-
-namespace mlir {
-namespace dhir {
-#define GEN_PASS_DEF_CONVERTSTDTODHIRPASS
-#include "dialect/Passes.h.inc"
 
 struct ConvertStdToDhirPass
     : public mlir::dhir::impl::ConvertStdToDhirPassBase<ConvertStdToDhirPass> {
@@ -128,6 +114,7 @@ struct ConvertStdToDhirPass
       convertFuncToSchedule(func, rewriter);
   }
 };
-} // namespace dhir
 
+} // namespace
+} // namespace dhir
 } // namespace mlir

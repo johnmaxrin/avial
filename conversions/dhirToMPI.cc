@@ -1,344 +1,38 @@
-#pragma once
-#include "mlir/Conversion/Passes.h"
-#include "mlir/Pass/PassManager.h"
-#include "mlir/IR/PatternMatch.h"
-#include "mlir/IR/Verifier.h"
-
-#include "includes/dhirDialect.h"
-#include "includes/dhirTypes.h"
-#include "includes/memrefLayout.h"
-#include "includes/utils.h"
-#include "conversions/wrapAsserts.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
-
-#include "mlir/Dialect/Index/IR/IndexDialect.h"
-
-#include "mlir/Transforms/DialectConversion.h"
-#include "mlir/Transforms/FoldUtils.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
-#include "mlir/Interfaces/ViewLikeInterface.h"
-#include "mlir/Transforms/RegionUtils.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-
-#include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
-#include "mlir/Conversion/LLVMCommon/MemRefBuilder.h"
-
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/Dialect/SCF/Transforms/Transforms.h"
-#include "mlir/Dialect/SCF/Utils/Utils.h"
-#include "mlir/Dialect/Utils/StaticValueUtils.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Math/IR/Math.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/OpenMP/OpenMPDialect.h"
-
-#include "mlir/Conversion/MPIToLLVM/MPIToLLVM.h"
-#include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
-
-#include "llvm/Support/Casting.h"
-
-#include "mlir/Conversion/SCFToGPU/SCFToGPUPass.h"
+#include "conversions/dhirToMPI.h"
 
 #include "analysis/depGraph.h"
+#include "conversions/gpuStaging.h"
+#include "includes/clusterConfig.h"
+#include "includes/dhirDialect.h"
+#include "includes/dhirOps.h"
+#include "includes/mpiExchange.h"
 
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
-
-#include "includes/utils.h"
-
-// Dialects
-#include "mlir/Dialect/MPI/IR/MPI.h"
-
-#include "llvm/ADT/STLExtras.h" // for llvm::to_vector
-#include <functional>
-
-using namespace mlir;
-using namespace dhir;
-
-#include "mlir/Dialect/GPU/Transforms/ParallelLoopMapper.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/MPI/IR/MPI.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/OpenMP/OpenMPDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Transforms/DialectConversion.h"
 
-namespace {
-
-// The GPU's hardware dimensions (x, y, z) a parallel loop nest is mapped to.
-static constexpr int kNumHardwareIds = 3;
-
-// Threads per block of a GPU task's kernels, and CUDA's limits (compute
-// capability 3.0 and later) on the grid and on a block's z dimension.
-static constexpr int64_t kGpuBlockThreads = 256;
-static constexpr int64_t kMaxGridX = 2147483647;
-static constexpr int64_t kMaxGridYZ = 65535;
-static constexpr int64_t kMaxBlockZ = 64;
-
-static std::optional<int64_t> getStaticTripCount(mlir::scf::ParallelOp op,
-                                                 unsigned dim) {
-  std::optional<int64_t> lb =
-      mlir::getConstantIntValue(op.getLowerBound()[dim]);
-  std::optional<int64_t> ub =
-      mlir::getConstantIntValue(op.getUpperBound()[dim]);
-  std::optional<int64_t> step = mlir::getConstantIntValue(op.getStep()[dim]);
-  if (!lb || !ub || !step || *step <= 0)
-    return std::nullopt;
-  return std::max<int64_t>(0, llvm::divideCeil(*ub - *lb, *step));
-}
-
-static void setMapping(mlir::scf::ParallelOp op,
-                       llvm::ArrayRef<mlir::gpu::Processor> processors) {
-  mlir::Builder b(op.getContext());
-  llvm::SmallVector<mlir::gpu::ParallelLoopDimMappingAttr> attrs;
-  for (mlir::gpu::Processor processor : processors)
-    attrs.push_back(b.getAttr<mlir::gpu::ParallelLoopDimMappingAttr>(
-        processor, b.getDimIdentityMap(), b.getDimIdentityMap()));
-  (void)mlir::gpu::setMappingAttr(op, attrs);
-}
-
-/// Prepares the outermost parallel loop nest `op` of a GPU task for
-/// convert-parallel-loops-to-gpu: collapses it to at most three dimensions
-/// (the outer ones fold together) with lower bounds 0 and steps 1, tiles it
-/// into blocks of at most kGpuBlockThreads threads, given to the innermost
-/// dimensions first, and maps the tiles to blocks and the iterations within a
-/// tile to threads. Threads go innermost-first to x, y, z (consecutive threads
-/// touch consecutive elements); the dimension with the most tiles (or one
-/// whose count is only known at run time) gets the grid's x, the others y and
-/// z, innermost first. Parallel loops nested in the body (between reductions)
-/// stay sequential in each thread. A nest that is already mapped (by the
-/// input, or by an earlier run of this pass) is left as it is.
-static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
-  if (op->hasAttr(mlir::gpu::getMappingAttrName()))
-    return mlir::success();
-  // scf::tileParallelLoop cannot tile a loop with reductions: it builds the
-  // new loops without their init values and leaves the old results in use.
-  if (op.getNumReductions() != 0)
-    return op.emitError()
-           << "the outermost parallel loop of a GPU task has "
-           << op.getNumReductions()
-           << " reduction(s), which dhir-map-gpu-tasks cannot tile; reduce in "
-              "an scf.for inside the parallel loop instead";
-
-  unsigned numLoops = op.getNumLoops();
-  // tileParallelLoop's in-bounds check (noMinMaxBounds) multiplies the inner
-  // induction variable, which already advances by the step, by the step
-  // again: with a step other than 1 and a trip count that is not a multiple
-  // of the tile, it drops valid iterations. collapseParallelLoops normalizes
-  // every dimension to lower bound 0 and step 1, so it runs for that too.
-  bool unitSteps = llvm::all_of(op.getStep(), [](mlir::Value step) {
-    return mlir::isConstantIntValue(step, 1);
-  });
-  if (numLoops > kNumHardwareIds || !unitSteps) {
-    std::vector<std::vector<unsigned>> groups;
-    if (numLoops > kNumHardwareIds) {
-      std::vector<unsigned> outer;
-      for (unsigned i = 0; i + 2 < numLoops; ++i)
-        outer.push_back(i);
-      groups = {outer, {numLoops - 2}, {numLoops - 1}};
-    } else {
-      for (unsigned i = 0; i < numLoops; ++i)
-        groups.push_back({i});
-    }
-    mlir::Operation *next = op->getNextNode();
-    mlir::IRRewriter rewriter(op.getContext());
-    rewriter.setInsertionPoint(op);
-    mlir::collapseParallelLoops(rewriter, op, groups);
-    op = llvm::cast<mlir::scf::ParallelOp>(next->getPrevNode());
-    numLoops = op.getNumLoops();
-  }
-  // Collapsing and tiling compute bounds and steps from constants: fold them,
-  // so that trip counts and the kernel's block size are known statically.
-  // A bound can be a chain of ops (collapsing multiplies the trip counts of
-  // the folded dimensions one by one), so fold each operand's producers first.
-  mlir::OperationFolder folder(op.getContext());
-  std::function<void(mlir::Value)> foldValue = [&](mlir::Value v) {
-    mlir::Operation *def = v.getDefiningOp();
-    if (!def)
-      return;
-    for (mlir::Value operand : def->getOperands())
-      foldValue(operand);
-    (void)folder.tryToFold(def);
-  };
-  auto foldOperands = [&](mlir::scf::ParallelOp loop) {
-    for (mlir::Value v : loop->getOperands())
-      foldValue(v);
-  };
-  foldOperands(op);
-
-  // Tile sizes: powers of two covering the innermost trip counts first.
-  llvm::SmallVector<int64_t> tileSizes(numLoops, 1);
-  llvm::SmallVector<std::optional<int64_t>> trips;
-  for (unsigned dim = 0; dim < numLoops; ++dim)
-    trips.push_back(getStaticTripCount(op, dim));
-  int64_t budget = kGpuBlockThreads;
-  for (unsigned i = 0; i < numLoops; ++i) {
-    unsigned dim = numLoops - 1 - i;
-    std::optional<int64_t> trip = trips[dim];
-    int64_t want = trip ? static_cast<int64_t>(
-                              llvm::PowerOf2Ceil(std::max<int64_t>(*trip, 1)))
-                        : budget;
-    int64_t cap = i == 2 ? std::min(budget, kMaxBlockZ) : budget;
-    tileSizes[dim] = std::min(want, cap);
-    budget /= tileSizes[dim];
-  }
-  auto [tiles, inner] =
-      mlir::scf::tileParallelLoop(op, tileSizes, /*noMinMaxBounds=*/true);
-  foldOperands(tiles);
-  foldOperands(inner);
-
-  // Blocks: the grid's x allows by far the most blocks, so it goes to the
-  // innermost dimension whose number of tiles is only known at run time, or
-  // else to the one with the most tiles (innermost on a tie); the others get y
-  // and z, innermost first. Unknown counts cannot be checked here.
-  llvm::SmallVector<std::optional<int64_t>> counts;
-  for (unsigned dim = 0; dim < numLoops; ++dim)
-    counts.push_back(trips[dim] ? std::optional<int64_t>(llvm::divideCeil(
-                                      *trips[dim], tileSizes[dim]))
-                                : std::nullopt);
-  unsigned xDim = numLoops - 1;
-  for (unsigned i = 1; i < numLoops && counts[xDim]; ++i) {
-    unsigned dim = numLoops - 1 - i;
-    if (!counts[dim] || *counts[dim] > *counts[xDim])
-      xDim = dim;
-  }
-  llvm::SmallVector<mlir::gpu::Processor> blocks(numLoops);
-  blocks[xDim] = mlir::gpu::Processor::BlockX;
-  mlir::gpu::Processor yz[] = {mlir::gpu::Processor::BlockY,
-                               mlir::gpu::Processor::BlockZ};
-  unsigned next = 0;
-  // The first dimension of the grid that is too large, if one is.
-  std::optional<unsigned> tooBig;
-  if (counts[xDim] && *counts[xDim] > kMaxGridX)
-    tooBig = xDim;
-  for (unsigned i = 0; i < numLoops; ++i) {
-    unsigned dim = numLoops - 1 - i;
-    if (dim == xDim)
-      continue;
-    blocks[dim] = yz[next++];
-    if (!tooBig && counts[dim] && *counts[dim] > kMaxGridYZ)
-      tooBig = dim;
-  }
-  if (tooBig) {
-    mlir::InFlightDiagnostic diag = tiles.emitError()
-                                    << "the GPU task's loop nest needs ";
-    llvm::interleave(
-        counts,
-        [&](std::optional<int64_t> count) {
-          if (count)
-            diag << *count;
-          else
-            diag << "?";
-        },
-        [&] { diag << " x "; });
-    bool isX = *tooBig == xDim;
-    diag << " blocks, of which " << *counts[*tooBig] << " in the grid's "
-         << (isX                                               ? "x"
-             : blocks[*tooBig] == mlir::gpu::Processor::BlockY ? "y"
-                                                               : "z")
-         << " dimension, where CUDA allows at most "
-         << (isX ? kMaxGridX : kMaxGridYZ);
-    return diag;
-  }
-  setMapping(tiles, blocks);
-
-  const mlir::gpu::Processor threadIds[kNumHardwareIds] = {
-      mlir::gpu::Processor::ThreadX, mlir::gpu::Processor::ThreadY,
-      mlir::gpu::Processor::ThreadZ};
-  llvm::SmallVector<mlir::gpu::Processor> threads(numLoops);
-  for (unsigned i = 0; i < numLoops; ++i)
-    threads[numLoops - 1 - i] = threadIds[i];
-  setMapping(inner, threads);
-
-  inner.walk([&](mlir::scf::ParallelOp nested) {
-    if (nested != inner && !nested->hasAttr(mlir::gpu::getMappingAttrName()))
-      setMapping(nested,
-                 llvm::SmallVector<mlir::gpu::Processor>(
-                     nested.getNumLoops(), mlir::gpu::Processor::Sequential));
-  });
-  return mlir::success();
-}
-
-} // namespace
+#include <algorithm>
+#include <string>
+#include <vector>
 
 namespace mlir {
 namespace dhir {
-#define GEN_PASS_DEF_SELECTIVEGPUCONVERSIONPASS
-#define GEN_PASS_DEF_LOWERMPIDIALECTTOLLVMPASS
-#define GEN_PASS_DECL_CONVERTDHIRTOMPIPASS
+
 #define GEN_PASS_DEF_CONVERTDHIRTOMPIPASS
 #include "dialect/Passes.h.inc"
 
 namespace {
-
-struct SelectiveGPUConversionPass
-    : public impl::SelectiveGPUConversionPassBase<SelectiveGPUConversionPass> {
-  void runOnOperation() override {
-    SmallVector<TaskOp> gpuTasks;
-    getOperation().walk([&](TaskOp taskOp) {
-      if (hasGPU(taskOp))
-        gpuTasks.push_back(taskOp);
-    });
-    // Stops at the first task it cannot map.
-    for (TaskOp taskOp : gpuTasks) {
-
-      // convert-parallel-loops-to-gpu refuses to move an op that writes
-      // memory it cannot name, such as cf.assert (torch-mlir's index bounds
-      // checks), into a kernel; an scf.execute_region around it has no
-      // effects of its own. The device lowering inlines it again.
-      SmallVector<cf::AssertOp> asserts;
-      taskOp.walk([&](cf::AssertOp assertOp) {
-        if (assertOp->getParentOfType<scf::ParallelOp>() &&
-            assertOp->getParentOp()->hasTrait<OpTrait::SingleBlock>())
-          asserts.push_back(assertOp);
-      });
-      for (cf::AssertOp assertOp : asserts)
-        wrapAssertInExecuteRegion(assertOp);
-
-      // Tile and map each outermost parallel loop nest of this GPU task.
-      SmallVector<scf::ParallelOp> nests;
-      taskOp.walk([&](scf::ParallelOp parallelOp) {
-        if (!parallelOp->getParentOfType<scf::ParallelOp>())
-          nests.push_back(parallelOp);
-      });
-      for (scf::ParallelOp nest : nests)
-        if (failed(tileAndMapForGpu(nest)))
-          return signalPassFailure();
-    }
-  }
-
-private:
-  static bool hasGPU(TaskOp taskOp) {
-    auto target = taskOp->getAttrOfType<TargetDeviceSpecAttr>("target");
-    return target && deviceHasGpus(target);
-  }
-};
-
-struct LowerMPIDialectToLLVMPass
-    : public impl::LowerMPIDialectToLLVMPassBase<LowerMPIDialectToLLVMPass> {
-  void runOnOperation() override {
-    ModuleOp module = getOperation();
-
-    // Step 1: Set up conversion target
-    MLIRContext *context = &getContext();
-
-    LLVMConversionTarget target(*context);
-    target.addLegalDialect<LLVM::LLVMDialect>();
-    target.addLegalDialect<gpu::GPUDialect>();
-    target.addIllegalDialect<mpi::MPIDialect>();
-
-    // Step 2: Type converter
-    LLVMTypeConverter typeConverter(context);
-
-    // Step 3: Populate patterns
-    RewritePatternSet patterns(context);
-    mpi::populateMPIToLLVMConversionPatterns(typeConverter, patterns);
-    populateFinalizeMemRefToLLVMConversionPatterns(typeConverter, patterns);
-
-    // Step 4: Apply conversion
-    if (failed(applyPartialConversion(module, target, std::move(patterns))))
-      signalPassFailure();
-  }
-};
-
-} // namespace
-} // namespace dhir
-} // namespace mlir
 
 // Returns the constant string global `name` holding `value`.
 static FailureOr<LLVM::GlobalOp>
@@ -488,128 +182,6 @@ createRuntimeTopology(ModuleOp module, ConversionPatternRewriter &rewriter,
   return topology;
 }
 
-// A buffer of a GPU task and its device copy.
-struct StagedBuffer {
-  Value original; // The schedule's buffer
-  Value buffer;   // The same in the generated function
-  // What is copied to and from the device: `buffer`, a view of it, or, if
-  // `isTemporary`, a host copy.
-  Value host;
-  Value device;
-  bool isTemporary = false;
-};
-
-// `buffer` as a memref of identity layout, or null if it has none. gpu.memcpy
-// is lowered to one copy that starts at the aligned pointer, without the
-// memref's offset, so a contiguous view (such as some rows of a buffer) is
-// given a descriptor that points to its first element.
-static Value getIdentityLayoutView(OpBuilder &b, Location loc, Value buffer) {
-  auto type = cast<MemRefType>(buffer.getType());
-  if (type.getLayout().isIdentity())
-    return buffer;
-  if (!type.hasStaticShape() || type.getMemorySpace() ||
-      getContiguity(type) != Contiguity::Contiguous)
-    return nullptr;
-  FailureOr<int64_t> bytes = getElementBytes(
-      b.getInsertionBlock()->getParentOp(), loc, type.getElementType());
-  if (failed(bytes))
-    return nullptr;
-  auto identityType = MemRefType::get(type.getShape(), type.getElementType());
-  LLVMTypeConverter converter(b.getContext());
-  Value descriptor = MemRefDescriptor::fromStaticShape(
-      b, loc, converter, identityType,
-      getFirstElementPtr(b, loc, buffer, *bytes));
-  return b.create<UnrealizedConversionCastOp>(loc, identityType, descriptor)
-      .getResult(0);
-}
-
-// Whether `task` writes every element of its output `value` without reading any
-// first, so that the device copy need not start with the buffer's contents.
-static bool overwritesOutput(const TaskOpInfo &task, Value value) {
-  if (llvm::is_contained(task.reads, value) ||
-      llvm::is_contained(task.capturedReads, value) ||
-      !llvm::is_contained(task.writes, value))
-    return false;
-  auto attr = task.op->getAttrOfType<DenseI64ArrayAttr>("overwrittenOutputs");
-  if (!attr)
-    return false;
-  for (auto [index, write] : llvm::enumerate(task.writes))
-    if (write == value &&
-        !llvm::is_contained(attr.asArrayRef(), static_cast<int64_t>(index)))
-      return false;
-  return true;
-}
-
-// Gives each buffer the GPU task `task` reads or writes a device copy, which
-// `rankMapping`, the mapping of the task's body, then maps it to.
-static SmallVector<StagedBuffer> stageGpuBuffers(OpBuilder &b, Location loc,
-                                                 const TaskOpInfo &task,
-                                                 IRMapping &rankMapping) {
-  // capturedReads: buffers the body uses without taking them as operands, such
-  // as a constant table that torch-mlir's embedding lookup loads from. The
-  // kernel cannot read them on the host.
-  llvm::SetVector<Value> originals;
-  originals.insert(task.writes.begin(), task.writes.end());
-  originals.insert(task.reads.begin(), task.reads.end());
-  originals.insert(task.capturedReads.begin(), task.capturedReads.end());
-
-  SmallVector<StagedBuffer> staged;
-  for (Value original : originals) {
-    StagedBuffer s;
-    s.original = original;
-    s.buffer = rankMapping.lookupOrNull(original);
-    if (!s.buffer)
-      continue;
-
-    auto type = cast<MemRefType>(s.buffer.getType());
-    SmallVector<Value> dynamicSizes;
-    for (int64_t i = 0; i < type.getRank(); ++i)
-      if (type.isDynamicDim(i))
-        dynamicSizes.push_back(b.create<memref::DimOp>(loc, s.buffer, i));
-    auto identityType =
-        MemRefType::get(type.getShape(), type.getElementType(),
-                        MemRefLayoutAttrInterface{}, type.getMemorySpace());
-
-    bool copyIn = !overwritesOutput(task, original);
-    s.host = getIdentityLayoutView(b, loc, s.buffer);
-    if (!s.host) {
-      s.isTemporary = true;
-      s.host = b.create<memref::AllocOp>(loc, identityType, dynamicSizes);
-      if (copyIn)
-        b.create<memref::CopyOp>(loc, s.buffer, s.host);
-    }
-    s.device = b.create<gpu::AllocOp>(loc, TypeRange(identityType),
-                                      ValueRange{}, dynamicSizes, ValueRange{})
-                   .getMemref();
-    if (copyIn)
-      b.create<gpu::MemcpyOp>(loc, TypeRange{}, ValueRange{}, s.device, s.host);
-    rankMapping.map(original, s.device);
-    staged.push_back(s);
-  }
-  return staged;
-}
-
-// After the kernel: copies the buffers the task wrote back to the host, and
-// frees what stageGpuBuffers allocated.
-static void unstageGpuBuffers(OpBuilder &b, Location loc,
-                              const TaskOpInfo &task,
-                              ArrayRef<StagedBuffer> staged) {
-  for (const StagedBuffer &s : staged) {
-    // The body may also write buffers that are not outputs (on one node).
-    if (!llvm::is_contained(task.writes, s.original) &&
-        !llvm::is_contained(task.capturedWrites, s.original))
-      continue;
-    b.create<gpu::MemcpyOp>(loc, TypeRange{}, ValueRange{}, s.host, s.device);
-    if (s.isTemporary)
-      b.create<memref::CopyOp>(loc, s.host, s.buffer);
-  }
-  for (const StagedBuffer &s : staged) {
-    b.create<gpu::DeallocOp>(loc, TypeRange{}, ValueRange{}, s.device);
-    if (s.isTemporary)
-      b.create<memref::DeallocOp>(loc, s.host);
-  }
-}
-
 // The memref.alloc ops that a schedule has beside its tasks, outside any task
 // loop, and the pure ops that use them (views, sizes). Emitted at the top of
 // the function, all of the schedule's intermediate buffers would exist at once;
@@ -650,40 +222,6 @@ public:
 private:
   llvm::DenseSet<Operation *> pending;
 };
-
-// Whether the GPU task `task` has anything to do when the program runs, or null
-// if it surely has: one that writes only buffers without elements has not, and
-// its kernel, whose grid would be empty, cannot be launched. A node may get no
-// rows of a loop whose bounds are not constant.
-static Value makeHasWork(OpBuilder &b, Location loc, const TaskOpInfo &task,
-                         const IRMapping &mapping) {
-  if (!task.isGPU() || !task.capturedWrites.empty() ||
-      llvm::any_of(task.writes, [](Value write) {
-        auto type = dyn_cast<MemRefType>(write.getType());
-        return !type || type.hasStaticShape();
-      }))
-    return nullptr;
-  Value hasWork;
-  for (Value write : task.writes) {
-    Value buffer = mapping.lookupOrDefault(write);
-    auto type = cast<MemRefType>(write.getType());
-    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
-    Value hasElements;
-    for (int64_t i = 0; i < type.getRank(); ++i) {
-      if (!type.isDynamicDim(i))
-        continue;
-      Value isPositive = b.create<arith::CmpIOp>(
-          loc, arith::CmpIPredicate::sgt,
-          b.create<memref::DimOp>(loc, buffer, i), zero);
-      hasElements = hasElements
-                        ? b.create<arith::AndIOp>(loc, hasElements, isPositive)
-                        : isPositive;
-    }
-    hasWork = hasWork ? b.create<arith::OrIOp>(loc, hasWork, hasElements)
-                      : hasElements;
-  }
-  return hasWork;
-}
 
 // Emits the communication after the tasks of `level`: what they wrote goes to
 // node 0, or to every node if a later task needs it there.
@@ -1025,7 +563,6 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
   }
 };
 
-namespace {
 struct ConvertDhirToMPIPass
     : public mlir::dhir::impl::ConvertDhirToMPIPassBase<ConvertDhirToMPIPass> {
   using ConvertDhirToMPIPassBase::ConvertDhirToMPIPassBase;
@@ -1048,7 +585,7 @@ struct ConvertDhirToMPIPass
     target.addLegalDialect<mlir::math::MathDialect>();
     target.addLegalDialect<mlir::cf::ControlFlowDialect>();
 
-    // From an LLVM descriptor (getIdentityLayoutView).
+    // From an LLVM descriptor (getIdentityLayoutView in gpuStaging.cc).
     target.addLegalOp<UnrealizedConversionCastOp>();
 
     target.addIllegalOp<dhir::ScheduleOp>();
@@ -1139,4 +676,7 @@ struct ConvertDhirToMPIPass
     }
   }
 };
+
 } // namespace
+} // namespace dhir
+} // namespace mlir

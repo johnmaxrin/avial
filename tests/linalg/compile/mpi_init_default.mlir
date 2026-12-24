@@ -27,7 +27,7 @@
 // INIT:            mpi.comm_world
 
 // BOTH: error: --emit-mpi-init and --skip-mpi-init cannot be combined
-// NO_CONFIG: error: stage flags need a cluster config
+// NO_CONFIG: error: dhir-attach-topology needs a system config
 
 func.func @add(%a: memref<8xf32>, %o: memref<8xf32>) {
   linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%o : memref<8xf32>)

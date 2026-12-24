@@ -4,7 +4,7 @@
 #include "mlir/Dialect/MPI/IR/MPI.h"
 
 #include "includes/dhirDialect.h"
-#include "includes/utils.h"
+#include "includes/clusterConfig.h"
 
 namespace mlir {
 namespace dhir {
@@ -64,7 +64,8 @@ struct AttachTopologyPass
     }
     if (config.empty()) {
       emitError(module.getLoc(),
-                "dhir-attach-topology needs a system config (config=)");
+                "dhir-attach-topology needs a system config (config=, or "
+                "dhir-opt <input> <config.json> [stage flags])");
       return signalPassFailure();
     }
     FailureOr<SystemTopology> topology =

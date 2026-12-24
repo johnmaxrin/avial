@@ -20,9 +20,26 @@
 // Its stage flags select stages of dhir-pipeline, which always run in the order
 // above, whatever the order of the flags.
 
-#include "mlir/Conversion/Passes.h"
+// Not mlir/Conversion/Passes.h: compiling it takes 2 GB.
+#include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
+#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
+#include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
+#include "mlir/Conversion/ConvertToLLVM/ToLLVMPass.h"
+#include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h"
+#include "mlir/Conversion/GPUCommon/GPUCommonPass.h"
+#include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
+#include "mlir/Conversion/IndexToLLVM/IndexToLLVM.h"
+#include "mlir/Conversion/MemRefToLLVM/MemRefToLLVM.h"
+#include "mlir/Conversion/NVVMToLLVM/NVVMToLLVM.h"
+#include "mlir/Conversion/OpenMPToLLVM/ConvertOpenMPToLLVM.h"
+#include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
+#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
+#include "mlir/Conversion/SCFToGPU/SCFToGPUPass.h"
+#include "mlir/Conversion/SCFToOpenMP/SCFToOpenMP.h"
+#include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Dialect/Bufferization/Pipelines/Passes.h"
 #include "mlir/Dialect/Bufferization/Transforms/Passes.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/Transforms/Passes.h"
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
@@ -33,7 +50,6 @@
 #include "mlir/Support/FileUtilities.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 #include "mlir/Transforms/Passes.h"
-#include "llvm/ADT/MapVector.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -42,18 +58,21 @@
 
 #include "includes/registration.h"
 
-#include "analysis/bodyWrites.h"
-#include "conversions/affinetodhir.h"
+#include "analysis/depGraph.h"
+#include "conversions/affineToDhir.h"
 #include "conversions/checkDeviceAccess.h"
-#include "conversions/dhirtompi.h"
+#include "conversions/deallocateBuffers.h"
+#include "conversions/dhirToMPI.h"
 #include "conversions/foldConstantTransposes.h"
 #include "conversions/gpuTarget.h"
-#include "conversions/linalgtodhir.h"
+#include "conversions/linalgToDhir.h"
 #include "conversions/lowerConvergeOp.h"
+#include "conversions/lowerMPIDialect.h"
 #include "conversions/lowerReplicateOp.h"
+#include "conversions/mapGpuTasks.h"
 #include "conversions/mathToLibm.h"
 #include "conversions/parallelizeTasks.h"
-#include "conversions/stdtodhir.h"
+#include "conversions/stdToDhir.h"
 #include "conversions/topology.h"
 #include "conversions/wrapAsserts.h"
 
@@ -96,7 +115,7 @@ StringRef getGpuBinaryFormatName(GpuBinaryFormat format) {
       clEnumValN(GpuBinaryFormat::Bin, "bin", "cubin (ptxas)"),                \
       clEnumValN(GpuBinaryFormat::Fatbin, "fatbin", "fat binary (ptxas)"))
 
-/// The description of --task-parallel-min-work and of dhir-pipeline's option.
+/// The description of task-parallel-min-work, with its default.
 StringRef getTaskParallelMinWorkDesc() {
   static const std::string desc =
       "With task-parallel-loops, the least work of a loop nest in a task that "
@@ -106,7 +125,7 @@ StringRef getTaskParallelMinWorkDesc() {
   return desc;
 }
 
-/// The description of --distribute-min-work and of dhir-pipeline's option.
+/// The description of distribute-min-work, with its default.
 StringRef getDistributeMinWorkDesc() {
   static const std::string desc =
       "With linalg-to-dhir, the work (as for task-parallel-min-work) that "
@@ -124,44 +143,75 @@ struct DhirLowerToLLVMOptions
       llvm::cl::init(GpuBinaryFormat::Isa), DHIR_GPU_BINARY_FORMAT_VALUES};
 };
 
+llvm::cl::OptionCategory
+    legacyCategory("Original interface: dhir-opt <input> <config.json> "
+                   "[stage flags]",
+                   "Stage flags select stages of dhir-pipeline after "
+                   "attaching the cluster config's topology.");
+
+/// A modifier for a pass option that, if `enabled`, makes it an option of
+/// dhir-opt's command line too.
+struct OnCommandLine {
+  bool enabled;
+
+  template <typename OptionT> void apply(OptionT &option) const {
+    if (!enabled)
+      return;
+    option.addSubCommand(llvm::cl::SubCommand::getTopLevel());
+    option.addCategory(legacyCategory);
+  }
+};
+
+/// The options of dhir-pipeline and, in legacyOptions, those of the original
+/// interface.
 struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
-  Option<bool> affineToDhir{*this, "affine-to-dhir",
+  explicit DhirPipelineOptions(bool onCommandLine = false)
+      : cli{onCommandLine} {}
+
+  // Before the options, whose initializers use it.
+  OnCommandLine cli;
+
+  Option<bool> affineToDhir{*this, "affine-to-dhir", cli,
                             llvm::cl::desc("Convert affine loops to DHIR")};
-  Option<bool> linalgToDhir{*this, "linalg-to-dhir",
+  Option<bool> linalgToDhir{*this, "linalg-to-dhir", cli,
                             llvm::cl::desc("Convert linalg ops to DHIR tasks")};
-  Option<bool> stdToDhir{*this, "std-to-dhir",
+  Option<bool> stdToDhir{*this, "std-to-dhir", cli,
                          llvm::cl::desc("Convert functions to dhir.schedule")};
-  Option<bool> lowerReplicate{*this, "lower-replicate",
+  Option<bool> lowerReplicate{*this, "lower-replicate", cli,
                               llvm::cl::desc("Lower dhir.replicate to tasks")};
-  Option<bool> lowerConverge{*this, "lower-converge",
+  Option<bool> lowerConverge{*this, "lower-converge", cli,
                              llvm::cl::desc("Lower dhir.converge")};
   Option<bool> dhirToMpi{
-      *this, "dhir-to-mpi",
+      *this, "dhir-to-mpi", cli,
       llvm::cl::desc("Lower DHIR to MPI, OpenMP and GPU dialects")};
   Option<bool> lowerToLlvm{
-      *this, "lower-to-llvm",
+      *this, "lower-to-llvm", cli,
       llvm::cl::desc("Lower everything to the LLVM dialect")};
   Option<bool> emitMpiInit{
-      *this, "emit-mpi-init",
+      *this, "emit-mpi-init", cli,
       llvm::cl::desc("Emit MPI_Init inside lowered schedule functions (by "
                      "default the caller initializes MPI)"),
       llvm::cl::init(false)};
   Option<int64_t> distributeMinWork{
-      *this, "distribute-min-work", llvm::cl::desc(getDistributeMinWorkDesc()),
+      *this, "distribute-min-work", cli,
+      llvm::cl::desc(getDistributeMinWorkDesc()),
       llvm::cl::init(dhir::ConvertLinalgToDhirPassOptions().minWork)};
   Option<bool> taskParallelLoops{
-      *this, "task-parallel-loops",
+      *this, "task-parallel-loops", cli,
       llvm::cl::desc("With linalg-to-dhir or lower-replicate, run the loops "
-                     "inside tasks on several OpenMP threads (false: "
-                     "sequential loops)"),
+                     "inside tasks on several OpenMP threads (default; "
+                     "=false: sequential loops)"),
       llvm::cl::init(true)};
   Option<int64_t> taskParallelMinWork{
-      *this, "task-parallel-min-work",
+      *this, "task-parallel-min-work", cli,
       llvm::cl::desc(getTaskParallelMinWorkDesc()),
       llvm::cl::init(dhir::ParallelizeTasksPassOptions().minWork)};
-  Option<GpuBinaryFormat> gpuBinaryFormat{
-      *this, "gpu-binary-format", DHIR_GPU_BINARY_FORMAT_DESC,
-      llvm::cl::init(GpuBinaryFormat::Isa), DHIR_GPU_BINARY_FORMAT_VALUES};
+  Option<GpuBinaryFormat> gpuBinaryFormat{*this,
+                                          "gpu-binary-format",
+                                          cli,
+                                          DHIR_GPU_BINARY_FORMAT_DESC,
+                                          llvm::cl::init(GpuBinaryFormat::Isa),
+                                          DHIR_GPU_BINARY_FORMAT_VALUES};
 };
 
 /// Passes that lower the remaining MPI, OpenMP, GPU and standard dialects to
@@ -209,212 +259,6 @@ void buildDhirLowerToLLVMPipeline(OpPassManager &pm,
   pm.addPass(dhir::createStripMPIImplementationPass());
 }
 
-/// The arguments of `func` whose buffers `value` may be, or a view of: an
-/// arith.select or scf.if picks one of several. `*nothingElse`, if given, says
-/// whether it can only be one of them: false if it may be a buffer the function
-/// allocates, a global, or a value that cannot be traced (a call or loop
-/// result), which may be any buffer.
-static SmallVector<BlockArgument>
-getFunctionArgumentRoots(Value value, func::FuncOp func,
-                         bool *nothingElse = nullptr) {
-  SmallVector<Value> bases;
-  bool traced = collectUnderlyingMemRefs(value, bases);
-  SmallVector<BlockArgument> args;
-  for (Value base : bases)
-    if (auto arg = dyn_cast<BlockArgument>(base);
-        arg && arg.getOwner() == &func.getBody().front())
-      args.push_back(arg);
-  if (nothingElse)
-    *nothingElse = traced && args.size() == bases.size();
-  return args;
-}
-
-/// dhir-bufferize's last step: frees every buffer the module allocates after
-/// its last use, once it has checked that the module's buffers can all be given
-/// an owner. It is buffer-deallocation-pipeline, run function by function: a
-/// function that frees buffers itself (memref.dealloc, which the pipeline
-/// rejects) is left to do so, and the module's other functions are still
-/// processed. Such a function may not free an argument if a processed function
-/// calls it: the caller would free the buffer again after the call.
-struct DeallocateBuffersPass
-    : public PassWrapper<DeallocateBuffersPass, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(DeallocateBuffersPass)
-
-  // The passes of bufferization::buildBufferDeallocationPipeline before and
-  // after its ownership-based-buffer-deallocation, as of LLVM 23.1
-  // (BufferizationPipelines.cpp): re-sync when bumping LLVM. runOnOperation
-  // runs `prepare` and ownership-based deallocation on each function that has
-  // no memref.dealloc, and `finish` on the module. `prepare` is kept off the
-  // other functions: its expand-realloc, which emits no dealloc, would leak the
-  // buffer a memref.realloc replaces in a function that frees its own buffers.
-  DeallocateBuffersPass()
-      : prepare(func::FuncOp::getOperationName()),
-        finish(ModuleOp::getOperationName()) {
-    memref::ExpandReallocPassOptions expandReallocOptions;
-    expandReallocOptions.emitDeallocs = false;
-    prepare.addPass(memref::createExpandReallocPass(expandReallocOptions));
-    prepare.addPass(createCanonicalizerPass());
-    finish.addPass(createCanonicalizerPass());
-    finish.addPass(bufferization::createBufferDeallocationSimplificationPass());
-    finish.addPass(bufferization::createLowerDeallocationsPass());
-    finish.addPass(createCSEPass());
-    finish.addPass(createCanonicalizerPass());
-  }
-  DeallocateBuffersPass(const DeallocateBuffersPass &other)
-      : PassWrapper(other), prepare(other.prepare), finish(other.finish) {}
-
-  StringRef getArgument() const override { return "dhir-deallocate-buffers"; }
-  StringRef getDescription() const override {
-    return "Free every buffer the module allocates (buffer-deallocation-"
-           "pipeline, per function), rejecting buffers whose owner is unknown";
-  }
-  void getDependentDialects(DialectRegistry &registry) const override {
-    prepare.getDependentDialects(registry);
-    finish.getDependentDialects(registry);
-    // Those of ownership-based-buffer-deallocation.
-    registry.insert<bufferization::BufferizationDialect, arith::ArithDialect,
-                    memref::MemRefDialect, scf::SCFDialect>();
-  }
-
-  void runOnOperation() override {
-    ModuleOp module = getOperation();
-
-    // buffer-deallocation-pipeline assumes the caller owns a buffer a call
-    // returns, but a declared function's may be a view of an argument or
-    // memory it keeps: freeing it would be an invalid free.
-    WalkResult external = module.walk([](func::CallOp call) {
-      auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
-          call, call.getCalleeAttr());
-      if (!callee || !callee.isDeclaration() ||
-          llvm::none_of(call.getResultTypes(), llvm::IsaPred<BaseMemRefType>))
-        return WalkResult::advance();
-      call.emitOpError()
-          << "takes a buffer from the declared function '" << callee.getName()
-          << "', which dhir-bufferize cannot free without knowing whether the "
-             "caller owns it; pass it through a memref argument instead";
-      return WalkResult::interrupt();
-    });
-    if (external.wasInterrupted())
-      return signalPassFailure();
-
-    // ownership-based-buffer-deallocation rejects memref.dealloc, so a
-    // function that already frees buffers is left to free its own. For every
-    // function, the arguments it frees, each with what frees it: a
-    // memref.dealloc (only in a function left alone), or a call that passes it
-    // to a function that frees it. What may free any of several buffers counts
-    // as freeing each argument among them; one that cannot be traced (a call or
-    // loop result) counts only for the arguments it visibly may be, as taking
-    // it for every argument would reject functions that free none.
-    SmallVector<func::FuncOp> functions, processed;
-    DenseMap<Operation *, llvm::MapVector<unsigned, Operation *>> freedArgs;
-    module.walk([&](func::FuncOp func) {
-      if (func.isExternal())
-        return;
-      memref::DeallocOp existing;
-      llvm::MapVector<unsigned, Operation *> freed;
-      func.walk([&](memref::DeallocOp dealloc) {
-        if (!existing)
-          existing = dealloc;
-        for (BlockArgument arg :
-             getFunctionArgumentRoots(dealloc.getMemref(), func))
-          freed.insert({arg.getArgNumber(), dealloc});
-      });
-      functions.push_back(func);
-      freedArgs[func] = std::move(freed);
-      if (!existing) {
-        processed.push_back(func);
-        return;
-      }
-      existing.emitWarning()
-          << "'" << func.getName()
-          << "' frees its own buffers; dhir-bufferize leaves deallocation in "
-             "it to the function";
-    });
-
-    // The arguments a call frees: those that its callee frees, which the call
-    // passes as `operand`s.
-    auto forEachFreedOperand =
-        [&](func::CallOp call,
-            function_ref<void(unsigned, Value, Operation *)> fn) {
-          auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
-              call, call.getCalleeAttr());
-          auto it = callee ? freedArgs.find(callee) : freedArgs.end();
-          if (it == freedArgs.end())
-            return;
-          // A copy: `fn` may add to the callee's own list (recursion).
-          SmallVector<std::pair<unsigned, Operation *>> freed(
-              it->second.begin(), it->second.end());
-          for (auto [index, freer] : freed)
-            if (index < call.getNumOperands())
-              fn(index, call.getOperand(index), freer);
-        };
-
-    // A function that passes an argument to one that frees it frees it too,
-    // through any number of calls. That holds for a processed function as
-    // well: ownership-based deallocation leaves its arguments to the callee.
-    for (bool changed = true; changed;) {
-      changed = false;
-      for (func::FuncOp func : functions) {
-        func.walk([&](func::CallOp call) {
-          forEachFreedOperand(call, [&](unsigned, Value operand, Operation *) {
-            for (BlockArgument arg : getFunctionArgumentRoots(operand, func))
-              changed |=
-                  freedArgs[func].insert({arg.getArgNumber(), call}).second;
-          });
-        });
-      }
-    }
-
-    // A processed function frees a buffer it owns after its last use, a call
-    // included, since a callee never owns its arguments. It owns the buffers it
-    // allocates or gets from a call, and none of its own arguments, so passing
-    // on what can only be arguments is fine. An operand that may also be
-    // another buffer (one side of an arith.select, or a value that cannot be
-    // traced) is an error: when it is that buffer, it is freed twice.
-    bool doubleFree = false;
-    for (func::FuncOp func : processed) {
-      func.walk([&](func::CallOp call) {
-        bool reported = false;
-        forEachFreedOperand(call, [&](unsigned index, Value operand,
-                                      Operation *freer) {
-          bool onlyArguments;
-          getFunctionArgumentRoots(operand, func, &onlyArguments);
-          if (reported || onlyArguments)
-            return;
-          InFlightDiagnostic diag = call.emitOpError();
-          diag << "passes a buffer to '" << call.getCallee()
-               << "', which frees its argument #" << index
-               << ", but dhir-bufferize frees the buffers of '"
-               << func.getName()
-               << "' after their last use, a call included, so the buffer "
-                  "would be freed twice: free it in one of the two functions";
-          if (auto through = dyn_cast<func::CallOp>(freer))
-            diag.attachNote(freer->getLoc())
-                << "freed by its call to '" << through.getCallee() << "'";
-          else
-            diag.attachNote(freer->getLoc()) << "freed here";
-          reported = doubleFree = true;
-        });
-      });
-    }
-    if (doubleFree)
-      return signalPassFailure();
-
-    SymbolTableCollection symbolTables;
-    for (func::FuncOp func : processed) {
-      if (failed(runPipeline(prepare, func)) ||
-          failed(bufferization::deallocateBuffersOwnershipBased(
-              func, bufferization::DeallocationOptions(), symbolTables)))
-        return signalPassFailure();
-    }
-
-    if (failed(runPipeline(finish, module)))
-      signalPassFailure();
-  }
-
-  OpPassManager prepare, finish;
-};
-
 /// Bufferizes a tensor-level module for DHIR: weights that are transposed are
 /// transposed here, not at run time, function results become
 /// trailing out-params (the calling convention of the generated C drivers),
@@ -428,12 +272,12 @@ void buildDhirBufferizePipeline(OpPassManager &pm) {
   outParamsOptions.modifyPublicFunctions = true;
   pm.addPass(
       bufferization::createBufferResultsToOutParamsPass(outParamsOptions));
-  pm.addPass(std::make_unique<DeallocateBuffersPass>());
+  pm.addPass(dhir::createDeallocateBuffersPass());
 }
 
-/// Warns about options of dhir-pipeline (or of the original interface, which
-/// sets only the ones its command line gives) that only a stage that is not
-/// selected reads, and which would otherwise be ignored silently.
+/// Warns about options that were given, to dhir-pipeline or in the original
+/// interface, but that only a stage that is not selected reads: they would
+/// otherwise be ignored silently.
 void warnAboutIgnoredOptions(const DhirPipelineOptions &options) {
   auto warnUnless = [](bool stage, const llvm::cl::Option &option,
                        bool hasValue, StringRef stageName) {
@@ -525,7 +369,6 @@ void registerDhirPassesAndPipelines() {
       "order affine-to-dhir, linalg-to-dhir, std-to-dhir, lower-replicate, "
       "lower-converge, dhir-to-mpi, lower-to-llvm",
       buildDhirPipeline);
-  PassRegistration<DeallocateBuffersPass>();
   PassPipelineRegistration<>(
       "dhir-bufferize",
       "Bufferize tensor-level input for DHIR: results become out-params and "
@@ -557,62 +400,14 @@ llvm::cl::opt<std::string> outputFilename("o",
                                           llvm::cl::value_desc("filename"),
                                           llvm::cl::init("-"));
 
-llvm::cl::OptionCategory
-    legacyCategory("Original interface: dhir-opt <input> <config.json> "
-                   "[stage flags]",
-                   "Stage flags select stages of dhir-pipeline after "
-                   "attaching the cluster config's topology.");
+/// The stage flags and the options that go with them.
+DhirPipelineOptions legacyOptions(/*onCommandLine=*/true);
 
-llvm::cl::opt<bool> affineToDhir("affine-to-dhir",
-                                 llvm::cl::desc("Convert affine loops to DHIR"),
-                                 llvm::cl::cat(legacyCategory));
-llvm::cl::opt<bool>
-    linalgToDhir("linalg-to-dhir",
-                 llvm::cl::desc("Convert linalg ops to DHIR tasks"),
-                 llvm::cl::cat(legacyCategory));
-llvm::cl::opt<bool>
-    stdToDhir("std-to-dhir",
-              llvm::cl::desc("Convert functions to dhir.schedule"),
-              llvm::cl::cat(legacyCategory));
-llvm::cl::opt<bool>
-    lowerReplicate("lower-replicate",
-                   llvm::cl::desc("Lower dhir.replicate to tasks"),
-                   llvm::cl::cat(legacyCategory));
-llvm::cl::opt<bool> lowerConverge("lower-converge",
-                                  llvm::cl::desc("Lower dhir.converge"),
-                                  llvm::cl::cat(legacyCategory));
-llvm::cl::opt<bool>
-    dhirToMpi("dhir-to-mpi",
-              llvm::cl::desc("Lower DHIR to MPI, OpenMP and GPU dialects"),
-              llvm::cl::cat(legacyCategory));
-llvm::cl::opt<bool>
-    lowerToLlvm("lower-to-llvm",
-                llvm::cl::desc("Lower everything to the LLVM dialect"),
-                llvm::cl::cat(legacyCategory));
-llvm::cl::opt<bool> emitMpiInit(
-    "emit-mpi-init",
-    llvm::cl::desc("Emit MPI_Init inside lowered schedule functions (by "
-                   "default the caller initializes MPI)"),
-    llvm::cl::cat(legacyCategory));
 llvm::cl::opt<bool> skipMpiInit(
     "skip-mpi-init",
     llvm::cl::desc("Do not emit MPI_Init inside lowered schedule functions "
                    "(the default; kept for existing command lines)"),
     llvm::cl::cat(legacyCategory));
-llvm::cl::opt<bool> taskParallelLoops(
-    "task-parallel-loops",
-    llvm::cl::desc("With --linalg-to-dhir or --lower-replicate, run the loops "
-                   "inside tasks on several OpenMP threads (default; =false: "
-                   "sequential loops)"),
-    llvm::cl::init(true), llvm::cl::cat(legacyCategory));
-llvm::cl::opt<int64_t>
-    taskParallelMinWork("task-parallel-min-work",
-                        llvm::cl::desc(getTaskParallelMinWorkDesc()),
-                        llvm::cl::cat(legacyCategory));
-llvm::cl::opt<int64_t>
-    distributeMinWork("distribute-min-work",
-                      llvm::cl::desc(getDistributeMinWorkDesc()),
-                      llvm::cl::cat(legacyCategory));
 llvm::cl::opt<std::string>
     mpiImpl("mpi-impl",
             llvm::cl::desc("MPI implementation for lowering: openmpi or mpich "
@@ -620,57 +415,31 @@ llvm::cl::opt<std::string>
                            "DLTI entry, which lowering MPI ops needs)"),
             llvm::cl::cat(legacyCategory));
 
-llvm::cl::opt<GpuBinaryFormat>
-    gpuBinaryFormat("gpu-binary-format", DHIR_GPU_BINARY_FORMAT_DESC,
-                    llvm::cl::init(GpuBinaryFormat::Isa),
-                    DHIR_GPU_BINARY_FORMAT_VALUES,
-                    llvm::cl::cat(legacyCategory));
-
 llvm::cl::opt<bool> debugDepGraph(
     "debug-depgraph",
     llvm::cl::desc("Print dependency-graph, scheduling and dhir-to-mpi debug "
                    "logs (incl. DOT graph) to stderr"));
 
-bool anyLegacyStageFlag() {
-  return affineToDhir || linalgToDhir || stdToDhir || lowerReplicate ||
-         lowerConverge || dhirToMpi || lowerToLlvm || emitMpiInit ||
-         skipMpiInit || !mpiImpl.empty() ||
-         taskParallelLoops.getNumOccurrences() ||
-         taskParallelMinWork.getNumOccurrences() ||
-         distributeMinWork.getNumOccurrences() ||
-         gpuBinaryFormat.getNumOccurrences();
+/// Whether the command line asks for the original interface: it gives a cluster
+/// config or, whatever its value, one of the interface's options.
+bool usesLegacyInterface() {
+  return !legacyConfig.empty() ||
+         llvm::any_of(llvm::cl::getRegisteredOptions(), [](const auto &entry) {
+           const llvm::cl::Option *option = entry.second;
+           return option->getNumOccurrences() > 0 &&
+                  llvm::is_contained(option->Categories, &legacyCategory);
+         });
 }
 
-/// The pipeline for the original interface: attach the topology, then the
-/// selected stages of dhir-pipeline.
+/// The pipeline for the original interface: attach the topology, which fails
+/// without a config, then the selected stages of dhir-pipeline.
 void buildLegacyPipeline(OpPassManager &pm, StringRef config) {
   dhir::AttachTopologyPassOptions topologyOptions;
   topologyOptions.config = config.str();
   topologyOptions.mpiImpl = mpiImpl;
   pm.addPass(dhir::createAttachTopologyPass(topologyOptions));
 
-  DhirPipelineOptions options;
-  options.affineToDhir = affineToDhir;
-  options.linalgToDhir = linalgToDhir;
-  options.stdToDhir = stdToDhir;
-  options.lowerReplicate = lowerReplicate;
-  options.lowerConverge = lowerConverge;
-  options.dhirToMpi = dhirToMpi;
-  options.lowerToLlvm = lowerToLlvm;
-  // Only those the command line gives, so that buildDhirPipeline can warn
-  // about the ones whose stage is not selected. --skip-mpi-init asks for the
-  // default, which holds without --dhir-to-mpi too.
-  if (emitMpiInit)
-    options.emitMpiInit = true;
-  if (taskParallelLoops.getNumOccurrences())
-    options.taskParallelLoops = taskParallelLoops;
-  if (taskParallelMinWork.getNumOccurrences())
-    options.taskParallelMinWork = taskParallelMinWork;
-  if (distributeMinWork.getNumOccurrences())
-    options.distributeMinWork = distributeMinWork;
-  if (gpuBinaryFormat.getNumOccurrences())
-    options.gpuBinaryFormat = gpuBinaryFormat;
-  buildDhirPipeline(pm, options);
+  buildDhirPipeline(pm, legacyOptions);
 }
 
 /// Runs MlirOptMain on the given files, as mlir-opt does. A copy of upstream's
@@ -734,14 +503,8 @@ int main(int argc, char **argv) {
   dhir::depGraphDebugEnabled() = debugDepGraph;
 
   MlirOptMainConfig config = MlirOptMainConfig::createFromCLOptions();
-  bool legacyMode = !legacyConfig.empty();
-  if (legacyMode || anyLegacyStageFlag()) {
-    if (!legacyMode) {
-      llvm::errs() << "error: stage flags need a cluster config: dhir-opt "
-                      "<input> <config.json> [stage flags]\n";
-      return EXIT_FAILURE;
-    }
-    if (emitMpiInit && skipMpiInit) {
+  if (usesLegacyInterface()) {
+    if (legacyOptions.emitMpiInit && skipMpiInit) {
       llvm::errs() << "error: --emit-mpi-init and --skip-mpi-init cannot be "
                       "combined\n";
       return EXIT_FAILURE;
@@ -753,7 +516,8 @@ int main(int argc, char **argv) {
     }
     // A missing config file usually means a pass option was written
     // `--name value`: its value then lands in this second positional. Say so.
-    if (!llvm::sys::fs::exists(legacyConfig.getValue())) {
+    if (!legacyConfig.empty() &&
+        !llvm::sys::fs::exists(legacyConfig.getValue())) {
       llvm::errs() << "error: no cluster config '" << legacyConfig
                    << "' (the second positional argument is read as one; give "
                       "pass options as --name=value)\n";

@@ -122,7 +122,43 @@ target_include_directories(MPIToLLVMConversion
 
 
 # Add executable and link it with the parser library
-add_llvm_executable(dhir-opt main.cc conversions/checkDeviceAccess.cc conversions/foldConstantTransposes.cc conversions/gpuTarget.cc conversions/mathToLibm.cc conversions/parallelizeTasks.cc conversions/topology.cc conversions/wrapAsserts.cc libs/dhirDialect.cc libs/dhirOps.cc libs/registration.cc libs/utils.cc DEPENDS MLIRDhirDialectIncGen)
+add_llvm_executable(dhir-opt
+  main.cc
+  analysis/arrayPartitionAnalysis.cc
+  analysis/bodyWrites.cc
+  analysis/broadcastAnalysis.cc
+  analysis/depGraph.cc
+  analysis/insoutAnalysis.cc
+  analysis/linalgPartition.cc
+  analysis/polyhedralAnalysis.cc
+  conversions/affineToDhir.cc
+  conversions/checkDeviceAccess.cc
+  conversions/deallocateBuffers.cc
+  conversions/dhirToMPI.cc
+  conversions/foldConstantTransposes.cc
+  conversions/gpuStaging.cc
+  conversions/gpuTarget.cc
+  conversions/linalgToDhir.cc
+  conversions/lowerConvergeOp.cc
+  conversions/lowerMPIDialect.cc
+  conversions/lowerReplicateOp.cc
+  conversions/mapGpuTasks.cc
+  conversions/mathToLibm.cc
+  conversions/parallelizeTasks.cc
+  conversions/stdToDhir.cc
+  conversions/topology.cc
+  conversions/wrapAsserts.cc
+  libs/clusterConfig.cc
+  libs/dhirDialect.cc
+  libs/dhirOps.cc
+  libs/mpiExchange.cc
+  libs/registration.cc
+  libs/taskBuilder.cc
+  libs/workSplit.cc
+
+  DEPENDS
+    MLIRDhirDialectIncGen
+)
 # DHIR's MPIToLLVMConversion defines mpi::populateMPIToLLVMConversionPatterns
 # and mpi::registerConvertMPIToLLVMInterface, as upstream's MLIRMPIToLLVM (which
 # MLIRRegisterAllPasses pulls in) does. With static archives, listing it first

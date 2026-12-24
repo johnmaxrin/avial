@@ -179,7 +179,7 @@ fi
 logged cmake -G Ninja -S "$ROOT/avial" -B "$B" -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_DIR=/usr/lib/llvm-$LLVM_VER/lib/cmake/llvm -DMLIR_DIR=/usr/lib/llvm-$LLVM_VER/lib/cmake/mlir
 targets=(dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu)
-# Two jobs, and one if that runs out of memory (main.cc needs several GB).
+# Two jobs, and one if that runs out of memory.
 if ! logged ninja -C "$B" -j "$(nproc)" "${targets[@]}"; then
   echo "retrying with one job"
   logged ninja -C "$B" -j 1 "${targets[@]}"

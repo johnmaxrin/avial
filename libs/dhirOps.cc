@@ -1,5 +1,5 @@
 #include "includes/dhirOps.h"
-#include "includes/utils.h"
+#include "includes/clusterConfig.h"
 
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/IR/Builders.h"
