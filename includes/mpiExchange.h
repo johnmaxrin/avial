@@ -8,6 +8,18 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 
+/// Check the logical interval before any transfer or shard access. Empty
+/// intervals still require nonnegative endpoints, but consume no storage.
+void checkTransferEndpoints(mlir::OpBuilder &b, mlir::Location loc,
+                            mlir::Value buffer, int64_t axis, mlir::Value first,
+                            mlir::Value last);
+
+/// Project a checked interval onto one axis, taking the full cross-section.
+/// Empty intervals use a zero offset for the zero-count handshake.
+mlir::Value axisSlab(mlir::OpBuilder &b, mlir::Location loc, mlir::Value buffer,
+                     int64_t axis, mlir::OpFoldResult start,
+                     mlir::OpFoldResult size);
+
 /// The region of its output `written` that a task wrote: `written` itself if it
 /// is a subview, which linalg-to-dhir and dhir-lower-replicate make per task,
 /// or has rank 0, otherwise its rows [outRanges[0], outRanges[1]). An error if

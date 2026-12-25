@@ -2,6 +2,8 @@
 #include "includes/memrefLayout.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/MPI/IR/MPI.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -82,6 +84,54 @@ static LogicalResult checkContiguousForMPI(OpBuilder &b, Location loc,
   return success();
 }
 
+void checkTransferEndpoints(OpBuilder &b, Location loc, Value buffer,
+                            int64_t axis, Value first, Value last) {
+  auto type = cast<MemRefType>(buffer.getType());
+  auto lo = getConstantIntValue(first), hi = getConstantIntValue(last);
+  bool ordered = lo && hi && *lo >= 0 && *lo <= *hi;
+  if (ordered && (*lo == *hi ||
+                  (!type.isDynamicDim(axis) && *hi <= type.getDimSize(axis))))
+    return;
+  Value extent = memref::DimOp::create(b, loc, buffer, axis);
+  Value valid =
+      arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ule, last, extent);
+  if (!ordered) {
+    Value zero = arith::ConstantIndexOp::create(b, loc, 0);
+    Value nonnegative =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sge, first, zero);
+    Value inOrder =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sle, first, last);
+    Value empty =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, first, last);
+    valid = arith::AndIOp::create(
+        b, loc, arith::AndIOp::create(b, loc, nonnegative, inOrder),
+        arith::OrIOp::create(b, loc, empty, valid));
+  }
+  cf::AssertOp::create(b, loc, valid, "invalid task transfer endpoints");
+}
+
+Value axisSlab(OpBuilder &b, Location loc, Value buffer, int64_t axis,
+               OpFoldResult start, OpFoldResult size) {
+  if (auto width = getConstantIntValue(size)) {
+    if (!*width)
+      start = b.getIndexAttr(0);
+  } else {
+    Value zero = arith::ConstantIndexOp::create(b, loc, 0);
+    Value empty = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
+                                        cast<Value>(size), zero);
+    Value offset = getValueOrCreateConstantIndexOp(b, loc, start);
+    start = arith::SelectOp::create(b, loc, empty, zero, offset).getResult();
+  }
+  auto rank = cast<MemRefType>(buffer.getType()).getRank();
+  SmallVector<OpFoldResult> offsets(rank, b.getIndexAttr(0));
+  SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
+  SmallVector<OpFoldResult> sizes;
+  offsets[axis] = start;
+  for (int64_t d = 0; d < rank; ++d)
+    sizes.push_back(d == axis ? size : memref::getMixedSize(b, loc, buffer, d));
+  return memref::SubViewOp::create(b, loc, buffer, offsets, sizes, strides);
+}
+
 FailureOr<Value> getTaskOutputRegion(OpBuilder &b, Location loc, Value written,
                                      ArrayRef<int64_t> outRanges) {
   // A subview is the region the task wrote: linalg-to-dhir and
@@ -100,28 +150,19 @@ FailureOr<Value> getTaskOutputRegion(OpBuilder &b, Location loc, Value written,
   // the subview below.
   if (outRanges.size() != 2 || outRanges[0] < 0 || outRanges[0] > outRanges[1])
     return emitError(loc) << "task has malformed outRanges";
-  if (!type.isDynamicDim(0) && outRanges[1] > type.getDimSize(0))
+  int64_t size = outRanges[1] - outRanges[0];
+  if (size && !type.isDynamicDim(0) && outRanges[1] > type.getDimSize(0))
     return emitError(loc) << "task's outRanges [" << outRanges[0] << ", "
                           << outRanges[1] << ") exceed dimension 0 of its "
                           << "output " << type;
 
-  SmallVector<OpFoldResult> offsets, sizes, strides;
-  for (int64_t d = 0; d < type.getRank(); ++d) {
-    strides.push_back(b.getIndexAttr(1));
-    if (d == 0) {
-      offsets.push_back(b.getIndexAttr(outRanges[0]));
-      sizes.push_back(b.getIndexAttr(outRanges[1] - outRanges[0]));
-    } else {
-      offsets.push_back(b.getIndexAttr(0));
-      if (type.isDynamicDim(d))
-        sizes.push_back(
-            OpFoldResult(b.create<memref::DimOp>(loc, written, d).getResult()));
-      else
-        sizes.push_back(b.getIndexAttr(type.getDimSize(d)));
-    }
+  if (size && type.isDynamicDim(0)) {
+    Value first = arith::ConstantIndexOp::create(b, loc, outRanges[0]);
+    Value last = arith::ConstantIndexOp::create(b, loc, outRanges[1]);
+    checkTransferEndpoints(b, loc, written, 0, first, last);
   }
-  return Value(
-      b.create<memref::SubViewOp>(loc, written, offsets, sizes, strides));
+  return axisSlab(b, loc, written, 0, b.getIndexAttr(outRanges[0]),
+                  b.getIndexAttr(size));
 }
 
 FailureOr<func::FuncOp> getOrDeclareRuntimeFunction(ModuleOp module,

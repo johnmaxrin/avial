@@ -3,7 +3,6 @@
 #include "analysis/shardRegion.h"
 #include "conversions/reductionLowering.h"
 #include "mlir/Dialect/MPI/IR/MPI.h"
-#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 
@@ -34,24 +33,6 @@ materializeOpFoldResult(OpFoldResult ofr, ConversionPatternRewriter &rewriter) {
 
   llvm_unreachable("Unsupported OpFoldResult kind");
 }
-// A slab always covers the full cross-section on the other axes. Output
-// assembly, halo exchange and the narrow-owner fallback share this projection.
-static Value axisSlab(OpBuilder &b, Location loc, Value buffer, int64_t axis,
-                      OpFoldResult start, OpFoldResult size) {
-  auto type = cast<MemRefType>(buffer.getType());
-  SmallVector<OpFoldResult> offsets, sizes, strides;
-  for (int64_t d = 0; d < type.getRank(); ++d) {
-    offsets.push_back(d == axis ? start : OpFoldResult(b.getIndexAttr(0)));
-    if (d == axis)
-      sizes.push_back(size);
-    else if (type.isDynamicDim(d))
-      sizes.push_back(b.create<memref::DimOp>(loc, buffer, d).getResult());
-    else
-      sizes.push_back(b.getIndexAttr(type.getDimSize(d)));
-    strides.push_back(b.getIndexAttr(1));
-  }
-  return b.create<memref::SubViewOp>(loc, buffer, offsets, sizes, strides);
-}
 
 // The subview uses the same global coordinates on both ranks. Every rank
 // visits these blocking handshakes in the same order.
@@ -80,30 +61,6 @@ static void transferSlab(OpBuilder &b, Location loc,
       ->setAttr("dhir.strided", b.getUnitAttr());
 }
 
-// Check before accessing the slab. The first use of a carried field may be
-// its input exchange, before the first execution of the writer in this loop.
-static void checkEndpoints(OpBuilder &b, Location loc, Value buffer,
-                           int64_t axis, Value first, Value last) {
-  auto type = cast<MemRefType>(buffer.getType());
-  if (!type.isDynamicDim(axis) && getConstantIntValue(first) &&
-      getConstantIntValue(last))
-    return; // Already checked by getShardRegion for the owner of this field.
-  Value extent = b.create<memref::DimOp>(loc, buffer, axis);
-  Value ordered =
-      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, first, last);
-  Value fits =
-      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, last, extent);
-  Value empty =
-      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, first, last);
-  Value nonnegative =
-      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, first,
-                              b.create<arith::ConstantIndexOp>(loc, 0));
-  Value valid = b.create<arith::AndIOp>(
-      loc, b.create<arith::AndIOp>(loc, nonnegative, ordered),
-      b.create<arith::OrIOp>(loc, empty, fits));
-  b.create<cf::AssertOp>(loc, valid, "invalid CPU shard endpoints");
-}
-
 static Value mappedIndex(ConversionPatternRewriter &b, IRMapping &mapping,
                          OpFoldResult endpoint) {
   if (auto v = dyn_cast<Value>(endpoint))
@@ -130,7 +87,7 @@ static LogicalResult emitInputExchange(ConversionPatternRewriter &b,
     Value end = mappedIndex(b, mapping, owner.end);
     if (!start || !end)
       return emitError(loc, "unmapped stencil endpoints");
-    checkEndpoints(b, loc, field, exchange.axis, start, end);
+    checkTransferEndpoints(b, loc, field, exchange.axis, start, end);
     Value size = b.create<arith::SubIOp>(loc, end, start);
     starts.push_back(start);
     ends.push_back(end);
@@ -174,14 +131,8 @@ static LogicalResult emitInputExchange(ConversionPatternRewriter &b,
   b.setInsertionPointToStart(guard.thenBlock());
   exchangeFaces();
   b.setInsertionPointToStart(guard.elseBlock());
-  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
-  for (unsigned node = 1; node < exchange.owners.size(); ++node) {
-    // Preserve the matching zero-count handshake at a valid offset.
-    Value empty = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                          sizes[node], zero);
-    Value start = b.create<arith::SelectOp>(loc, empty, zero, starts[node]);
-    send(node, 0, start, sizes[node]);
-  }
+  for (unsigned node = 1; node < exchange.owners.size(); ++node)
+    send(node, 0, starts[node], sizes[node]);
   return emitRegionExchange(b, loc, cluster,
                             {TaskOutputRegion{field, 0, true}});
 }
@@ -372,7 +323,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
         Value base = mapping.lookupOrNull(region.logical);
         if (!first || !last || !base)
           return taskOp.emitError("unmapped CPU shard interval");
-        checkEndpoints(rewriter, loc, base, region.axis, first, last);
+        checkTransferEndpoints(rewriter, loc, base, region.axis, first, last);
       }
     }
     for (auto task : level) {
