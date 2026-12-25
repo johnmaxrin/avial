@@ -150,16 +150,14 @@ int main(int argc, char **argv) {
               expectedC[i * 4 + j] = d[i * 4 + j];
             }
       }
-#if !CONDITIONAL_UPDATE && (!MEASURE_HALO || TRAFFIC_MATRIX)
       // The reference comes from logical zero. Force stale initial versions
-      // on peers, including the untouched borders of every resident field.
+      // on peers and untouched borders, even when residency is declined.
       if (rank && steps) {
         for (float &v : a)
           v += 32.0f;
         for (float &v : c)
           v -= 32.0f;
       }
-#endif
 #if MEASURE_HALO
       tracking = true;
 #endif

@@ -4,11 +4,13 @@
 #include "analysis/depGraph.h"
 #include "analysis/bufferAvailability.h"
 #include "analysis/bodyWrites.h"
+#include "analysis/collectiveControl.h"
 #include "analysis/scheduleObservations.h"
 #include "analysis/scheduleAlias.h"
 #include "analysis/scheduleControl.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 
 namespace mlir::dhir {
@@ -248,7 +250,7 @@ class LoopProof {
   // read-only inputs and old bytes of conditionally written fields.
   bool checkInitialVersions(ScheduleObservations &inventory,
                             const BufferAvailability &available,
-                            SmallVectorImpl<Value> &initial) {
+                            ArrayRef<Value> initial) {
     for (Value field : llvm::concat<const Value>(fields, readOnly)) {
       if (inventory.demand(groups.front().front().op, field, graph)
               .serialConflictInLoop)
@@ -286,12 +288,8 @@ class LoopProof {
       case Availability::Replicated:
         break;
       case Availability::NodeZero:
-        if (!isPrivateAllocation(field, scope) ||
-            !cast<MemRefType>(field.getType()).getLayout().isIdentity() ||
-            !supportsRuntimeDisjointLayout(field))
+        if (devices.size() > 1 && !llvm::is_contained(initial, field))
           return false;
-        if (devices.size() > 1)
-          initial.push_back(field);
         break;
       case Availability::Unknown:
       case Availability::Scheduled:
@@ -313,7 +311,7 @@ public:
   FailureOr<bool> analyze(DenseMap<Operation *, Exchanges> &inputs,
                           ScheduleObservations &inventory,
                           const BufferAvailability &available,
-                          SmallVectorImpl<Value> &initial, bool print) {
+                          ArrayRef<Value> initial, bool print) {
     if (!collectOwners()) {
       if (print)
         llvm::errs() << "[residency] unable to prove common owners\n";
@@ -383,26 +381,48 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
   if (!module)
     return success();
   auto devices = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
-  llvm::SetVector<Operation *> candidates;
-  for (const auto &task : graph.tasks)
-    if (isa<scf::ForOp>(task.op->getParentOp()) &&
-        !nearestEnclosingSerialLoop(task.op->getParentOp()))
-      candidates.insert(task.op->getParentOp());
+  // Publication supplies an input even when a conditional writer, moving
+  // cuts or an intervening observation prevents deferring any output.
+  // Inventory order fixes the collective sequence independently of hashing.
+  llvm::MapVector<Operation *, llvm::SetVector<Value>> candidates;
+  for (const auto &task : graph.tasks) {
+    Operation *loop = nearestEnclosingSerialLoop(task.op);
+    if (!isa_and_nonnull<scf::ForOp>(loop) || nearestEnclosingSerialLoop(loop))
+      continue;
+    auto &initial = candidates[loop];
+    auto consider = [&](Value view) {
+      Value base = uniqueBufferBase(view);
+      if (isFreshAllocation(base) && definedOutsideScope(base, loop) &&
+          isSameOrSafeViewOf(view, base))
+        initial.insert(base);
+    };
+    for (Value field : task.actualBuffer)
+      consider(field);
+    for (const auto &access : accesses.find(task.op)->second)
+      if (!access.isWrite)
+        consider(resolveTaskOperand(cast<TaskOp>(task.op), access.memref));
+  }
   if (candidates.empty())
     return success();
   BufferAvailability available(scope);
-  for (Operation *candidate : candidates) {
+  for (auto &[candidate, fields] : candidates) {
+    if (devices && devices.size() > 1 && !fields.empty() &&
+        hasUniformDistributionDomain(candidate)) {
+      for (Value field : fields)
+        if (available.before(candidate, field) == Availability::NodeZero &&
+            isPrivateAllocation(field, scope) &&
+            cast<MemRefType>(field.getType()).getLayout().isIdentity() &&
+            supportsRuntimeDisjointLayout(field))
+          publications[candidate].push_back(field);
+    }
     LoopProof proof(scope, graph, regions, accesses,
                     cast<scf::ForOp>(candidate), devices);
-    SmallVector<Value> initial;
-    auto resident = proof.analyze(inputs, inventory, available, initial, print);
+    auto resident = proof.analyze(inputs, inventory, available,
+                                  initialPublications(candidate), print);
     if (failed(resident))
       return failure();
-    if (*resident) {
+    if (*resident)
       loops.insert(candidate);
-      if (!initial.empty())
-        publications.try_emplace(candidate, std::move(initial));
-    }
   }
   return success();
 }

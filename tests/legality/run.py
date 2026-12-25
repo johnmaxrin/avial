@@ -809,8 +809,11 @@ def stage5(ctx):
         active = "[residency] checked multi-field loop:" in r.stderr
         assert active == resident, (name, active, resident)
         demands = re.findall(r"\[halo-demand\].*left=(\d+) right=(\d+)", r.stderr)
-        if resident:
+        if resident or name in ("conditional_writer", "different_owner_ranges", "changing_partition"):
             assert r.stderr.count("placement=preheader action=refresh fields=4") == 1, name
+        if name == "missing_initialization_path":
+            assert "placement=preheader" not in r.stderr, name
+        if resident:
             assert demands.count(("1", "1")) == 2, (name, demands)
             assert demands.count(("2" if name == "wide_halo" else "1", "0")) == 2, (name, demands)
         row = {"resident": active, "demands": demands, "sha256": hashlib.sha256(text.encode()).hexdigest()}
@@ -869,6 +872,7 @@ def stage5(ctx):
         src.write_text(conditional)
         r = ctx.run(out, "conditional_tasks", [ctx.dhir_opt, src, ctx.config(2), "--dhir-to-mpi", "--print-ownership"])
         assert "[residency] checked" not in r.stderr and "mpi.send" in r.stdout
+        assert r.stderr.count("placement=preheader action=refresh fields=4") == 1
         summary["structural"]["conditional_tasks"] = {"resident": False, "has_mpi": True}
         if not ctx.args.skip_native:
             run_native(conditional, "conditional_tasks_p2", ctx.dhir_opt,
