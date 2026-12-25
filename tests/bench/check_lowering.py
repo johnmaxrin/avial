@@ -54,7 +54,8 @@ def main():
                             [translate, "--mlir-to-llvmir", lowered, "-o", ir]]
                 if args.native:
                     script = "run_bench.sh" if suite == "polybench" else f"{suite}/run_dhir.sh"
-                    commands = [["timeout", "-k", "10", "900", "bash", ROOT / "tests" / script,
+                    # Full-size Streamcluster can take over 26 minutes on two local ranks.
+                    commands = [["timeout", "-k", "10", "2h", "bash", ROOT / "tests" / script,
                                  src.stem, str(ranks), "--workdir", dest]]
                 with (dest / "log").open("w") as log:
                     try:
