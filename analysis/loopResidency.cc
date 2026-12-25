@@ -8,7 +8,6 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Interfaces/CallInterfaces.h"
-#include "mlir/Interfaces/ValueBoundsOpInterface.h"
 #include "llvm/ADT/SetVector.h"
 
 namespace mlir::dhir {
@@ -51,69 +50,24 @@ bool matchesOwner(Value view, const ShardRegion &owner) {
 static bool isFullFieldFillLoop(scf::ForOp root, Value field,
                                 AliasAnalysis &aliases,
                                 ArrayRef<Value> fields) {
-  auto type = dyn_cast<MemRefType>(field.getType());
-  if (!type || type.getRank() < 1)
-    return false;
-  SmallVector<scf::ForOp> nest;
-  SmallVector<Value> ivs;
-  scf::ForOp cur = root;
-  while (cur) {
-    if (!cur.getInitArgs().empty() || cur.getUnsignedCmp() ||
-        getConstantIntValue(cur.getLowerBound()) != std::optional<int64_t>(0) ||
-        getConstantIntValue(cur.getStep()) != std::optional<int64_t>(1))
-      return false;
-    int64_t d = nest.size();
-    if (d >= type.getRank())
-      return false;
-    auto eq = ValueBoundsConstraintSet::areEqual(
-        ValueBoundsConstraintSet::Variable(cur.getUpperBound()),
-        ValueBoundsConstraintSet::Variable(field, d));
-    if (failed(eq) || !*eq)
-      return false;
-    nest.push_back(cur);
-    ivs.push_back(cur.getInductionVar());
-    scf::ForOp next;
-    bool bad = false;
-    for (Operation &op : cur.getBody()->without_terminator()) {
-      if (auto inner = dyn_cast<scf::ForOp>(op)) {
-        if (next) {
-          bad = true;
-          break;
-        }
-        next = inner;
-      } else if (d + 1 < type.getRank() &&
-                 (op.getNumRegions() || !isMemoryEffectFree(&op))) {
-        bad = true;
-        break;
-      }
-    }
-    if (bad)
-      return false;
-    cur = next;
-  }
-  if (int64_t(nest.size()) != type.getRank())
-    return false;
-  bool sawStore = false, ok = true;
-  for (Operation &op : nest.back().getBody()->without_terminator()) {
-    if (auto st = dyn_cast<memref::StoreOp>(op)) {
-      if (st.getMemRef() != field || st.getIndices().size() != ivs.size()) {
-        ok = false;
-        break;
-      }
-      for (auto [idx, iv] : llvm::zip(st.getIndices(), ivs))
-        if (idx != iv)
-          ok = false;
-      sawStore = true;
-    } else if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+  bool initialized = false;
+  auto result = root.walk([&](Operation *op) {
+    if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      if (store.getMemRef() != field || fullStoreDomain(store) != root)
+        return WalkResult::interrupt();
+      initialized = true;
+    } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
       for (Value f : fields)
-        if (!disjointStorage(aliases, f, uniqueBufferBase(ld.getMemRef()))
+        if (!disjointStorage(aliases, f, uniqueBufferBase(load.getMemRef()))
                  .isProven())
-          ok = false;
-    } else if (op.getNumRegions() || !isMemoryEffectFree(&op)) {
-      ok = false;
+          return WalkResult::interrupt();
+    } else if (!isa<scf::ForOp>(op) &&
+               (op->getNumRegions() || !isMemoryEffectFree(op))) {
+      return WalkResult::interrupt();
     }
-  }
-  return ok && sawStore;
+    return WalkResult::advance();
+  });
+  return initialized && !result.wasInterrupted();
 }
 
 // One proof for absolute and rebased tasks, regardless of field count. No

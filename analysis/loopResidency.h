@@ -1,6 +1,5 @@
 #pragma once
 
-#include "analysis/arrayPartitionAnalysis.h"
 #include "analysis/shardRegion.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -20,10 +19,6 @@ struct InputHaloExchange {
   int64_t axis;
   SmallVector<HaloOwner> owners;
 };
-// Verified on the same task body. Discard both snapshots together on rewrite.
-using ShardRegions = DenseMap<Operation *, SmallVector<ShardRegion>>;
-using ShardAccesses = DenseMap<Operation *, SmallVector<BufferAccess>>;
-
 // Loop membership and complete input exchanges, frozen before MPI lowering.
 // Each exchange runs once, at the level containing its group's first owner.
 class LoopResidencyPlan {

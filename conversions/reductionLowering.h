@@ -7,6 +7,31 @@
 
 namespace mlir::dhir {
 
+inline Value emitIntegerCombine(OpBuilder &builder, Location loc,
+                                IntegerReductionKind kind, Value a, Value b) {
+  switch (kind) {
+  case IntegerReductionKind::Add:
+    return builder.create<arith::AddIOp>(loc, a, b);
+  case IntegerReductionKind::Mul:
+    return builder.create<arith::MulIOp>(loc, a, b);
+  case IntegerReductionKind::MinS:
+    return builder.create<arith::MinSIOp>(loc, a, b);
+  case IntegerReductionKind::MinU:
+    return builder.create<arith::MinUIOp>(loc, a, b);
+  case IntegerReductionKind::MaxS:
+    return builder.create<arith::MaxSIOp>(loc, a, b);
+  case IntegerReductionKind::MaxU:
+    return builder.create<arith::MaxUIOp>(loc, a, b);
+  case IntegerReductionKind::And:
+    return builder.create<arith::AndIOp>(loc, a, b);
+  case IntegerReductionKind::Or:
+    return builder.create<arith::OrIOp>(loc, a, b);
+  case IntegerReductionKind::Xor:
+    return builder.create<arith::XOrIOp>(loc, a, b);
+  }
+  llvm_unreachable("unknown integer reduction");
+}
+
 inline void forEachBufferElement(OpBuilder &builder, Location loc, Value buffer,
                                  function_ref<void(ValueRange)> body) {
   auto type = cast<MemRefType>(buffer.getType());

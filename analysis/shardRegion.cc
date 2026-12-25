@@ -14,6 +14,31 @@ Value resolveTaskOperand(TaskOp task, Value mem) {
   return mem;
 }
 
+Operation *fullStoreDomain(Operation *op) {
+  auto store = dyn_cast<memref::StoreOp>(op);
+  if (!store)
+    return nullptr;
+  Value buffer = store.getMemRef();
+  auto type = cast<MemRefType>(buffer.getType());
+  Operation *domain = op;
+  // Peel a rectangular, unconditionally executed nest from the inside.
+  // A singleton coordinate can also be covered by a single scalar store.
+  for (int64_t dim = type.getRank(); dim-- > 0;) {
+    Value index = store.getIndices()[dim];
+    if (type.getDimSize(dim) == 1 && getConstantIntValue(index) == 0)
+      continue;
+    auto loop = dyn_cast<scf::ForOp>(domain->getParentOp());
+    if (!loop || loop.getUnsignedCmp() || !loop.getInitArgs().empty() ||
+        index != loop.getInductionVar() ||
+        getConstantIntValue(loop.getLowerBound()) != 0 ||
+        getConstantIntValue(loop.getStep()) != 1 ||
+        !matchesDimension(loop.getUpperBound(), buffer, dim))
+      return nullptr;
+    domain = loop;
+  }
+  return domain;
+}
+
 bool matchesShardSlice(const ShardRegion &region, Value view) {
   auto slab = getSlabRegion(view, region.axis);
   return slab && slab->base == region.logical &&

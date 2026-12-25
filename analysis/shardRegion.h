@@ -1,5 +1,6 @@
 #pragma once
 
+#include "analysis/arrayPartitionAnalysis.h"
 #include "includes/dhirOps.h"
 
 namespace mlir::dhir {
@@ -15,6 +16,10 @@ struct ShardRegion {
 // Map a task block argument to its operand. Captures keep their SSA identity.
 Value resolveTaskOperand(TaskOp task, Value mem);
 
+// Return the operation whose completion establishes this store covered
+// every cell, or null. The caller checks the payload and interfering effects.
+Operation *fullStoreDomain(Operation *store);
+
 bool matchesShardSlice(const ShardRegion &region, Value view);
 
 // Prove the coordinate relative to this task's owner. A non-base view must
@@ -25,7 +30,10 @@ FailureOr<int64_t> getShardDisplacement(Operation *access,
                                         const ShardRegion &region, Value view,
                                         OpFoldResult checkedDomainEnd = {});
 
-struct BufferAccess;
+// Verified on the same task body. Discard both snapshots together on rewrite.
+using ShardRegions = DenseMap<Operation *, SmallVector<ShardRegion>>;
+using ShardAccesses = DenseMap<Operation *, SmallVector<BufferAccess>>;
+
 // Check the complete effect inventory, including captures, in one walk.
 LogicalResult
 verifyShardWriters(TaskOp task, ArrayRef<ShardRegion> regions,

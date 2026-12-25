@@ -573,19 +573,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
       }
     }
 
-    // Zero every element of a private buffer.  Emitted as nested loops so it
-    // works for any rank and any dynamic extent, and stays inside the
-    // memref/scf/arith dialects the rest of this pipeline already lowers.
-    auto emitZeroFill = [&](OpBuilder &builder, Value memref) {
-      auto type = cast<MemRefType>(memref.getType());
-      mlir::dhir::forEachBufferElement(
-          builder, op.getLoc(), memref, [&](ValueRange indices) {
-            Value zero = builder.create<arith::ConstantOp>(
-                op.getLoc(), builder.getZeroAttr(type.getElementType()));
-            builder.create<memref::StoreOp>(op.getLoc(), zero, memref, indices);
-          });
-    };
-
     int64_t current = lb;
     for (int i = 0; i < num_devices; ++i) {
       int64_t chunk = 0;
@@ -770,9 +757,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         SmallVector<Attribute> kinds;
         for (int64_t output : partialReduceIdx)
           kinds.push_back(rewriter.getStringAttr(
-              reductionKinds[output]
-                  ? mlir::dhir::reductionName(*reductionKinds[output])
-                  : "legacy_sum"));
+              mlir::dhir::reductionName(*reductionKinds[output])));
         taskOp->setAttr("partialReduceKinds", rewriter.getArrayAttr(kinds));
       }
       taskOp->setAttr("outputPartitionDims",
@@ -799,20 +784,11 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         if (i == 0)
           rewriter.create<memref::CopyOp>(op.getLoc(), outsVec[reduceIdx],
                                           priv);
-        else {
-          if (reductionKinds[reduceIdx])
-            mlir::dhir::fillReductionIdentity(rewriter, op.getLoc(), priv,
-                                              *reductionKinds[reduceIdx]);
-          else {
-            emitZeroFill(rewriter, priv);
-          }
-        }
+        else
+          mlir::dhir::fillReductionIdentity(rewriter, op.getLoc(), priv,
+                                            *reductionKinds[reduceIdx]);
       }
-      // The zero-fill loops moved the insertion point inside them; put
-      // it back at the END of the task body so the cloned body follows
-      // the initialisation.  setInsertionPointToStart would insert the
-      // body before the init ops, letting the compute run first and the
-      // copy/zero-fill clobber every partial (e.g. spmv, histo).
+      // All initializations must precede the cloned computation.
       rewriter.setInsertionPointToEnd(&taskOp.getRegion().front());
 
       //   rebased  -> [0,chunk)

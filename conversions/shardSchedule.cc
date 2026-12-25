@@ -6,7 +6,6 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
-#include "llvm/ADT/SmallSet.h"
 #include <map>
 #include <set>
 using namespace mlir;
@@ -191,57 +190,52 @@ static Value createMirrorBuffer(OpBuilder &builder, Location loc, Value like) {
   return builder.create<memref::AllocOp>(loc, type, dynSizes);
 }
 
-// dst[i] += src[i] over the whole extent of both.
-//
-// The addition is modular across all bitwidths to preserve `arith.addi`
-// semantics: signless i8/i16 does not imply unsigned saturation, and unflagged
-// integer additions wrap on overflow. Inferring saturating behavior solely from
-// narrow bitwidths miscompiled valid arithmetic — e.g., four i8 additions of
-// 100 evaluate to 144 (modular wrap), not a saturated 255.
-//
-// Saturating accumulation belongs to a different reduction algebra. Supporting
-// it requires explicit proof from the source operation (such as a clamped RMW
-// attribute), rather than an assumption based on type width.
-static void emitElementwiseAccumulate(
-    OpBuilder &builder, Location loc, Value dst, Value src,
-    std::optional<mlir::dhir::IntegerReductionKind> kind) {
-  if (kind) {
-    mlir::dhir::combineReductionBuffers(builder, loc, dst, src, *kind);
-    return;
-  }
-  auto dstType = cast<MemRefType>(dst.getType());
-  Type elemType = dstType.getElementType();
-
-  SmallVector<Value> indices;
-  std::function<void(unsigned)> emitDim = [&](unsigned dim) {
-    if (dim == (unsigned)dstType.getRank()) {
-      Value current = builder.create<memref::LoadOp>(loc, dst, indices);
-      Value incoming = builder.create<memref::LoadOp>(loc, src, indices);
-      Value sum;
-      if (isa<FloatType>(elemType))
-        sum = builder.create<arith::AddFOp>(loc, current, incoming);
-      else
-        sum = builder.create<arith::AddIOp>(loc, current, incoming);
-      builder.create<memref::StoreOp>(loc, sum, dst, indices);
-      return;
-    }
-
-    Value lower = builder.create<arith::ConstantIndexOp>(loc, 0);
-    Value upper;
-    if (dstType.isDynamicDim(dim))
-      upper = builder.create<memref::DimOp>(loc, dst, (int64_t)dim);
-    else
-      upper =
-          builder.create<arith::ConstantIndexOp>(loc, dstType.getDimSize(dim));
-    Value step = builder.create<arith::ConstantIndexOp>(loc, 1);
-    auto forOp = builder.create<scf::ForOp>(loc, lower, upper, step);
-    builder.setInsertionPointToStart(forOp.getBody());
-    indices.push_back(forOp.getInductionVar());
-    emitDim(dim + 1);
-    indices.pop_back();
-    builder.setInsertionPointAfter(forOp);
+// Install the sole seeded partial first, then fold each other logical node
+// once. The cluster map resolves physical ranks independently of interval and
+// source task order. Publish only after the entire combine has completed.
+static LogicalResult emitReductionCompletion(OpBuilder &b, Location loc,
+                                             const ClusterValues &cluster,
+                                             Value tag,
+                                             const ReductionCompletion &plan,
+                                             const IRMapping &mapping,
+                                             Value destination) {
+  auto retVal = mpi::RetvalType::get(b.getContext());
+  auto rankFor = [&](unsigned node) -> Value {
+    auto index = arith::ConstantIndexOp::create(b, loc, node);
+    return memref::LoadOp::create(b, loc, cluster.nodeToRank,
+                                  ValueRange{index});
   };
-  emitDim(0);
+  Value root = rankFor(0);
+  Value onRoot = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
+                                       cluster.rank, root);
+  for (auto [node, value] : llvm::enumerate(plan.partials)) {
+    Value partial = mapping.lookupOrNull(value);
+    if (!partial)
+      return emitError(loc, "unmapped reduction partial");
+    Value owner = node ? rankFor(node) : root;
+    auto receive = scf::IfOp::create(b, loc, TypeRange{}, onRoot, node != 0);
+    OpBuilder thenBuilder = receive.getThenBodyBuilder(b.getListener());
+    if (!node) {
+      memref::CopyOp::create(thenBuilder, loc, partial, destination);
+      continue;
+    }
+    Value incoming = createMirrorBuffer(thenBuilder, loc, partial);
+    if (!incoming)
+      return emitError(loc, "cannot construct reduction receive buffer");
+    mpi::RecvOp::create(thenBuilder, loc, retVal, incoming, tag, owner,
+                        cluster.comm)
+        ->setAttr("dhir.strided", b.getUnitAttr());
+    combineReductionBuffers(thenBuilder, loc, destination, incoming, plan.kind);
+    memref::DeallocOp::create(thenBuilder, loc, incoming);
+    OpBuilder other = receive.getElseBodyBuilder(b.getListener());
+    Value onOwner = arith::CmpIOp::create(other, loc, arith::CmpIPredicate::eq,
+                                          cluster.rank, owner);
+    auto send = scf::IfOp::create(other, loc, TypeRange{}, onOwner, false);
+    auto sender = send.getThenBodyBuilder(b.getListener());
+    mpi::SendOp::create(sender, loc, retVal, partial, tag, root, cluster.comm)
+        ->setAttr("dhir.strided", b.getUnitAttr());
+  }
+  return success();
 }
 
 // One buffer's assembled shards, indexed by node.  Populated by emitLevelSync
@@ -263,7 +257,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                               Value rankNode, bool printOwnership) {
   auto loc = op.getLoc();
   auto retVal = mpi::RetvalType::get(rewriter.getContext());
-  Value nodeToRankMap = cluster.nodeToRank;
   int numNodes = cluster.numNodes;
   DenseMap<Attribute, int> deviceToIndex;
   for (auto [i, d] : llvm::enumerate(
@@ -279,11 +272,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
   if (failed(dependencyGraph.planShards(op, stage, observations)))
     return failure();
   dependencyGraph.printDiGraph();
-  // Validate reduction descriptors once before mutation; reject malformed or
-  // inconsistent kinds.
-  using ReductionKinds =
-      SmallVector<std::optional<mlir::dhir::IntegerReductionKind>>;
-  llvm::DenseMap<Operation *, ReductionKinds> reductionPlan;
   // Re-derive the logical regions on checkpoint reload before cloning any
   // task. Neither allocation identity nor the written operand alone tells
   // us where a relative interval starts.
@@ -299,34 +287,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
     if (failed(verifyShardWriters(cast<TaskOp>(task.op), regions[task.op],
                                  &accesses[task.op])))
       return failure();
-    ReductionKinds kinds(task.writes.size());
-    auto indices = task.op->getAttrOfType<DenseI64ArrayAttr>("partialReduce");
-    auto attr = task.op->getAttr("partialReduceKinds");
-    auto names = dyn_cast_or_null<ArrayAttr>(attr);
-    if (attr && (!indices || !names || names.size() != indices.size()))
-      return task.op->emitError(
-          "invalid partialReduceKinds descriptor length or type");
-    llvm::SmallSet<int64_t, 4> seen;
-    if (indices)
-      for (auto [position, index] : llvm::enumerate(indices.asArrayRef())) {
-        if (index < 0 || index >= int64_t(task.writes.size()) ||
-            index >= int64_t(task.actualBuffer.size()) ||
-            !seen.insert(index).second)
-          return task.op->emitError("invalid partialReduce output index");
-        if (!names)
-          continue; // Legacy DHIR uses SUM.
-        auto name = dyn_cast<StringAttr>(names[position]);
-        if (!name)
-          return task.op->emitError("reduction kind must be a string");
-        if (name.getValue() == "legacy_sum")
-          continue;
-        auto kind = mlir::dhir::parseReductionKind(name.getValue());
-        auto type = dyn_cast<MemRefType>(task.writes[index].getType());
-        if (!kind || !type || !isa<IntegerType>(type.getElementType()))
-          return task.op->emitError("unsupported integer reduction descriptor");
-        kinds[index] = kind;
-      }
-    reductionPlan[task.op] = std::move(kinds);
   }
   auto transferPlan = OwnershipTransferPlan::build(
       dependencyGraph, op, observations, regions, accesses, printOwnership);
@@ -592,14 +552,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
       int targetNodeIdx = deviceToIndex[targetDevice];
 
       llvm::ArrayRef outRanges = taskOp.getOutRanges();
-      // Which of this task's write operands are reduction targets
-      // rather than row slabs.  Recorded by the replicate lowering.
-      llvm::SmallVector<int64_t, 4> partialReduceWriteIdx;
-      if (auto reduceAttr =
-              taskOp->getAttrOfType<mlir::DenseI64ArrayAttr>("partialReduce"))
-        partialReduceWriteIdx.assign(reduceAttr.asArrayRef().begin(),
-                                     reduceAttr.asArrayRef().end());
-
       // Get the base buffer from mapping (now subviews are in mapping!)
       for (auto [writeIndex, writeOp] : llvm::enumerate(task->writes)) {
         const auto &planned = transferPlan->lookup(*task, writeIndex);
@@ -632,70 +584,18 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                        << " action=" << action << "\n";
         };
 
-        if (llvm::is_contained(partialReduceWriteIdx, (int64_t)writeIndex)) {
-          Value actualOut = syncValue(taskOp.getActualBuffer()[writeIndex]);
-
-          Value reduceRootIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-          Value reduceRootRank = rewriter.create<memref::LoadOp>(
-              loc, nodeToRankMap, ValueRange{reduceRootIdx});
-          Value isReduceRoot = rewriter.create<arith::CmpIOp>(
-              loc, rewriter.getI1Type(), arith::CmpIPredicate::eq, cluster.rank,
-              reduceRootRank);
-
-          if (targetNodeIdx == 0) {
-            auto copyIf = rewriter.create<mlir::scf::IfOp>(
-                loc, mlir::TypeRange{}, isReduceRoot, true);
-            copyIf.getThenBodyBuilder(rewriter.getListener())
-                .create<memref::CopyOp>(loc, buffer, actualOut);
-            (void)copyIf.getElseBodyBuilder(rewriter.getListener());
-          } else {
-            Value reduceOwnerIdx =
-                rewriter.create<arith::ConstantIndexOp>(loc, targetNodeIdx);
-            Value reduceOwnerRank = rewriter.create<memref::LoadOp>(
-                loc, nodeToRankMap, ValueRange{reduceOwnerIdx});
-            Value isReduceOwner = rewriter.create<arith::CmpIOp>(
-                loc, rewriter.getI1Type(), arith::CmpIPredicate::eq,
-                cluster.rank, reduceOwnerRank);
-
-            auto recvIf = rewriter.create<mlir::scf::IfOp>(
-                loc, mlir::TypeRange{}, isReduceRoot, true);
-            OpBuilder thenBuilder =
-                recvIf.getThenBodyBuilder(rewriter.getListener());
-            Value incoming = createMirrorBuffer(thenBuilder, loc, buffer);
-            if (!incoming)
-              return taskOp.emitError(
-                  "partialReduce receive buffer requires an identity layout");
-            thenBuilder
-                .create<mlir::mpi::RecvOp>(loc, retVal, incoming,
-                                           tag.getResult(), reduceOwnerRank,
-                                           cluster.comm)
-                ->setAttr("dhir.strided", rewriter.getUnitAttr());
-            emitElementwiseAccumulate(thenBuilder, loc, actualOut, incoming,
-                                      reductionPlan[task->op][writeIndex]);
-            thenBuilder.create<memref::DeallocOp>(loc, incoming);
-
-            OpBuilder elseBuilder =
-                recvIf.getElseBodyBuilder(rewriter.getListener());
-            auto sendIf = elseBuilder.create<mlir::scf::IfOp>(
-                loc, mlir::TypeRange{}, isReduceOwner, true);
-            sendIf.getThenBodyBuilder(elseBuilder.getListener())
-                .create<mlir::mpi::SendOp>(loc, retVal, buffer, tag.getResult(),
-                                           reduceRootRank, cluster.comm)
-                ->setAttr("dhir.strided", rewriter.getUnitAttr());
-            (void)sendIf.getElseBodyBuilder(elseBuilder.getListener());
-          }
-
-          trace(forceAliasSync || planned.broadcast ? "reduce-refresh"
-                                                    : "reduce");
-          if (forceAliasSync || planned.broadcast) {
-            auto actualTy = dyn_cast<MemRefType>(actualOut.getType());
-            if (!actualTy || !actualTy.getLayout().isIdentity() ||
-                actualOut.getDefiningOp<memref::SubViewOp>())
-              return taskOp.emitError(
-                  "cannot broadcast partialReduce output through a subview "
-                  "or non-identity layout");
-            toBroadcast.push_back(actualOut);
-          }
+        if (planned.reduction) {
+          if (&dependencyGraph.shards(*task).front() != task)
+            continue;
+          Value actual = syncValue(task->actualBuffer[writeIndex]);
+          if (!actual || failed(emitReductionCompletion(rewriter, loc, cluster,
+                                                        tag, *planned.reduction,
+                                                        mapping, actual)))
+            return failure();
+          bool refresh = forceAliasSync || planned.broadcast;
+          trace(refresh ? "reduce-refresh" : "reduce");
+          if (refresh)
+            toBroadcast.push_back(actual);
           continue;
         }
 

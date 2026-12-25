@@ -278,6 +278,8 @@ public:
                       const ShardRegions &regions,
                       const ShardAccesses &accesses) {
     ShardOwnership ownership(graph, regions, inventory);
+    AliasAnalysis aliases(scope);
+    aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
     if (failed(plan.residency.build(scope, graph, regions, accesses, print)))
       return failure();
     // An immediate whole-field broadcast would overwrite another owner's
@@ -300,15 +302,19 @@ public:
           if (graph.guards.contains(parent) &&
               parent->getRegion(0).isAncestor(task.op->getParentRegion()))
             ++entry.guardDepth;
-        auto partial =
-            task.op->getAttrOfType<DenseI64ArrayAttr>("partialReduce");
-        bool reduction = partial && llvm::is_contained(partial.asArrayRef(), i);
+        if (regions.find(task.op)->second[i].axis < 0) {
+          auto completion =
+              planReductionCompletion(graph, task, i, accesses, aliases);
+          if (failed(completion))
+            return failure();
+          entry.reduction = std::move(*completion);
+        }
         // A private partial has no partition axis. Classify reads of its
         // logical combine destination, which is a whole-buffer result.
         auto demand = inventory.demand(task.op, task.actualBuffer[i], graph);
-        entry.ownership =
-            ownership.decide(task, i, reduction ? 0 : partitionDim(task, i),
-                             demand.serialReader || demand.laterStage);
+        entry.ownership = ownership.decide(
+            task, i, entry.reduction ? 0 : partitionDim(task, i),
+            demand.serialReader || demand.laterStage);
         Value base = baseOf(task.actualBuffer[i]);
         if (demand.serialReader)
           entry.ownership.reason =
@@ -399,8 +405,6 @@ public:
     if (failed(solver.initializeAndRun(scope)))
       return failure();
 
-    AliasAnalysis aliases(scope);
-    aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
     DominanceInfo dominance(scope);
     // Visit complete groups backwards. Every prospective anchor has a final
     // transfer decision before an earlier writer can depend on its gather.

@@ -2,12 +2,14 @@
 
 #include "analysis/ownership.h"
 #include "analysis/loopResidency.h"
+#include "analysis/reductionCompletion.h"
 
 namespace mlir::dhir {
 
 class ScheduleObservations;
 struct OutputTransfer {
   OutputOwnership ownership;
+  std::optional<ReductionCompletion> reduction;
   StringRef refreshReason;
   unsigned guardDepth = 0;
   bool broadcast = false;
