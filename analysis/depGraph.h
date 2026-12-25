@@ -144,6 +144,8 @@ struct DependencyGraph {
   void printDiGraph();
 
 private:
+  void indexEntryGuard(Block &body);
+
   // The tasks in the body of a task loop. The other ops of the body are cloned
   // ahead of all tasks, except those after the last task from the first one
   // with memory effects on, which run after the tasks; only shapes where that

@@ -412,14 +412,18 @@ GuardPairs verifyScfVote(scf::IfOp branch, ScheduleOp schedule) {
   return pairs;
 }
 
-LogicalResult DependencyGraph::planShards(ScheduleOp schedule,
-                                          const ScheduleStage &stage) {
-  Block &body = *stage.ops.front()->getBlock();
+void DependencyGraph::indexEntryGuard(Block &body) {
   if (auto check = dyn_cast<DisjointOp>(body.getParentOp())) {
     auto buffers = check.getBuffers();
     for (unsigned index = 0; index < buffers.size(); index += 2)
       guards[check].emplace_back(buffers[index], buffers[index + 1]);
   }
+}
+
+LogicalResult DependencyGraph::planShards(ScheduleOp schedule,
+                                          const ScheduleStage &stage) {
+  Block &body = *stage.ops.front()->getBlock();
+  indexEntryGuard(body);
   body.walk([&](scf::IfOp branch) {
     auto pairs = verifyScfVote(branch, schedule);
     if (!pairs.empty())
@@ -666,6 +670,10 @@ mlir::LogicalResult DependencyGraph::build(const ScheduleStage &stage) {
     return mlir::failure();
   DHIR_DEPGRAPH_LOG(llvm::errs() << "Collected " << tasks.size() << " tasks\n");
 
+  if (stage.taskLoop)
+    indexEntryGuard(*stage.taskLoop->getBlock());
+  else if (!stage.ops.empty())
+    indexEntryGuard(*stage.ops.front()->getBlock());
   buildDependencies();
   return mlir::success();
 }
@@ -761,10 +769,9 @@ DependencyGraph::collectTasks(llvm::ArrayRef<mlir::Operation *> ops) {
   return mlir::success();
 }
 
-// Each value's MemRefAccess is computed once, and accesses are bucketed by the
-// buffers they may touch, so that only tasks sharing a buffer are compared; a
-// task with unknown effects, or an access to an unknown buffer, is compared
-// with every task.
+// A base identifies an allocation or an external descriptor. Only fresh
+// allocations have exclusive buckets. Distinct external descriptors can
+// refer to the same storage, including in ordinary serial operations.
 void DependencyGraph::buildDependencies() {
   DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Analyzing task dependencies\n");
   size_t n = tasks.size();
@@ -774,6 +781,7 @@ void DependencyGraph::buildDependencies() {
   struct Use {
     size_t task;
     size_t access;
+    Value view;
     bool write;
   };
   llvm::DenseMap<mlir::Value, llvm::SmallVector<Use>> usesByBase;
@@ -794,7 +802,7 @@ void DependencyGraph::buildDependencies() {
         return;
       }
       for (mlir::Value base : access.bases)
-        usesByBase[base].push_back({t, it->second, write});
+        usesByBase[base].push_back({t, it->second, value, write});
     };
     for (mlir::Value value : llvm::concat<mlir::Value>(
              task.reads, task.capturedReads, task.reduceTargets))
@@ -822,12 +830,18 @@ void DependencyGraph::buildDependencies() {
           (readsUnknown[t] && writesMemory[u]))
         addConflict(t, u);
   }
-  // Each write is compared with every other use of its buffer, so a buffer
-  // many tasks write (k uses) still costs O(k^2), and a task of unknown
-  // effects is compared with every task: only tasks that share nothing are
-  // no longer compared.
-  for (auto &entry : usesByBase) {
-    llvm::ArrayRef<Use> uses = entry.second;
+  // Use coordinates only within one base. Across external bases a guard
+  // must cover both actual views, including any intervening view changes.
+  // Keep fresh allocations out of the pairwise alias queries entirely.
+  SmallVector<Value> writers, readers;
+  for (const auto &entry : usesByBase) {
+    Value base = entry.first;
+    ArrayRef<Use> uses = entry.second;
+    if (!isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(
+            base.getDefiningOp())) {
+      bool written = llvm::any_of(uses, [](const Use &u) { return u.write; });
+      (written ? writers : readers).push_back(base);
+    }
     for (const Use &w : uses) {
       if (!w.write)
         continue;
@@ -835,6 +849,28 @@ void DependencyGraph::buildDependencies() {
         if (other.task != w.task &&
             accessesConflict(accesses[w.access], accesses[other.access]))
           addConflict(w.task, other.task);
+    }
+  }
+  if (!writers.empty()) {
+    auto schedule = tasks.front().op->getParentOfType<ScheduleOp>();
+    AliasAnalysis aliases(schedule);
+    aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
+    SmallVector<Value> external(writers);
+    external.append(readers);
+    for (auto [i, a] : llvm::enumerate(writers)) {
+      for (Value b : ArrayRef<Value>(external).drop_front(i + 1)) {
+        if (disjointStorage(aliases, a, b).isProven())
+          continue;
+        for (const Use &x : usesByBase.find(a)->second)
+          for (const Use &y : usesByBase.find(b)->second) {
+            if (x.task == y.task || (!x.write && !y.write))
+              continue;
+            if (provesDisjoint(tasks[x.task].op, x.view, y.view) &&
+                provesDisjoint(tasks[y.task].op, x.view, y.view))
+              continue;
+            addConflict(x.task, y.task);
+          }
+      }
     }
   }
 

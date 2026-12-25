@@ -3,17 +3,31 @@
 
 #include "accessProof.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/SymbolTable.h"
 
 namespace mlir::dhir {
 
-// Disambiguates fresh local allocations from entry arguments within a
-// ScheduleOp scope.
+// Distinct defined private globals and fresh local allocations have
+// independent storage. Two entry descriptors still require an alias proof.
 class ScheduleAllocationAliasAnalysis {
   Operation *scope;
 
 public:
   explicit ScheduleAllocationAliasAnalysis(Operation *scope) : scope(scope) {}
   AliasResult alias(Value a, Value b) {
+    auto privateGlobal = [](Value value) -> memref::GlobalOp {
+      auto get = value.getDefiningOp<memref::GetGlobalOp>();
+      if (!get)
+        return {};
+      auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
+          get, get.getNameAttr());
+      if (!global || !global.isPrivate() || global.isExternal())
+        return {};
+      return global;
+    };
+    if (auto lhs = privateGlobal(a))
+      if (auto rhs = privateGlobal(b); rhs && lhs != rhs)
+        return AliasResult::NoAlias;
     auto freshVsInput = [&](Value fresh, Value input) {
       auto arg = dyn_cast<BlockArgument>(input);
       Operation *def = fresh.getDefiningOp();

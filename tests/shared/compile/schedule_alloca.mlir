@@ -17,9 +17,10 @@
 // DYN:     %[[S:.*]] = memref.alloca() : memref<1024xf32>
 // DYN-NOT: memref.alloca(
 // DYN-NOT: memref.alloca() : memref<1024xf32>
-// DYN-DAG: memref.copy %arg0, %[[T]]
-// DYN-DAG: memref.copy %arg2, %[[S]]
+// %arg1 may overlap %arg2. The last copy must see the preceding write.
+// DYN:     memref.copy %arg0, %[[T]]
 // DYN:     memref.copy %[[T]], %arg1
+// DYN:     memref.copy %arg2, %[[S]]
 // The empty task makes std-to-dhir turn @f into a schedule.
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
 func.func @f(%a: memref<?xf32>, %b: memref<?xf32>, %c: memref<1024xf32>) {
