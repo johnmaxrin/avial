@@ -476,8 +476,14 @@ def stage3(ctx):
     tasks = [m.start() for m in re.finditer(' = "dhir.task"', lowered)]
     assert len(tasks) == 6
     insert = lowered.index('      scf.parallel', tasks[2], tasks[3])
+    # A hidden read on the logical descriptor still has to stay inside
+    # this owner. Replay the original absolute cuts for the legal case.
+    lo, hi = re.search(r'"dhir.task"\([^,]+, %arg0, (%\w+), (%\w+)\)', lowered[tasks[2]:insert]).groups()
     for name, operation, declaration in [
-        ("undeclared_read", "      %hidden = memref.load %arg0[%c0] : memref<?xf32>\n", ""),
+        ("undeclared_read", f"      scf.for %r = {lo} to {hi} step %c1 {{\n"
+         "        %hidden = memref.load %arg0[%r] : memref<?xf32>\n      }\n", ""),
+        # The first owner may be empty even when a peer writes element 0.
+        ("unbounded_read", "      %hidden = memref.load %arg0[%c0] : memref<?xf32>\n", ""),
         ("opaque_task", "      func.call @opaque() : () -> ()\n", "  func.func private @opaque()\n"),
     ]:
         text = lowered[:insert] + operation + lowered[insert:]
@@ -488,8 +494,10 @@ def stage3(ctx):
         source.write_text(text)
         res = ctx.run(out, name, [ctx.dhir_opt, source, ctx.config(2), "--dhir-to-mpi", "--print-ownership"],
                       check=False)
-        if name == "opaque_task":
-            assert res.returncode > 0 and "cannot establish shard write footprint" in res.stderr
+        if name != "undeclared_read":
+            diagnostic = ("cannot establish shard write footprint" if name == "opaque_task" else
+                          "cannot prove independence from peer writes")
+            assert res.returncode > 0 and diagnostic in res.stderr
             summary["structural"][name] = {"rejected": True}
             continue
         assert res.returncode == 0, res.stderr

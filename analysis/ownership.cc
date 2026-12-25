@@ -8,9 +8,149 @@
 #include "analysis/bufferDemand.h"
 #include "analysis/scheduleAlias.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/Interfaces/DataLayoutInterfaces.h"
 
 namespace mlir::dhir {
 namespace {
+// Collective control has already established identical enclosing loop IVs.
+// Within one group invocation a path can fix an IV to a constant. Substitute
+// that value in the other path's guards. This never rules out a backedge.
+static bool exclusiveInIteration(Operation *read, Operation *write) {
+  auto comparisons = [](Operation *op) {
+    SmallVector<arith::CmpIOp> comparisons;
+    for (Operation *p = op->getParentOp(); !isa<TaskOp>(p);
+         p = p->getParentOp()) {
+      auto branch = dyn_cast<scf::IfOp>(p);
+      if (!branch || !branch.getThenRegion().isAncestor(op->getParentRegion()))
+        continue;
+      for (Value term : positiveConjuncts(branch.getCondition()))
+        if (auto cmp = term.getDefiningOp<arith::CmpIOp>())
+          comparisons.push_back(cmp);
+    }
+    return comparisons;
+  };
+  auto a = comparisons(read), b = comparisons(write);
+  auto contradicts = [&](arith::CmpIOp bind, arith::CmpIOp test) {
+    if (bind.getPredicate() != arith::CmpIPredicate::eq)
+      return false;
+    Value iv = bind.getLhs();
+    auto arg = dyn_cast<BlockArgument>(iv);
+    if (!arg || !iv.getType().isIndex() || test.getLhs() != iv)
+      return false;
+    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+    if (!loop || loop.getInductionVar() != iv || !loop->isAncestor(read) ||
+        !loop->isAncestor(write))
+      return false;
+    auto fixed = getConstantIntValue(bind.getRhs());
+    auto other = getConstantIntValue(test.getRhs());
+    if (!fixed || !other)
+      return false;
+    auto width = DataLayout::closest(loop)
+                     .getTypeSizeInBits(iv.getType())
+                     .getFixedValue();
+    return width && width <= 64 &&
+           !arith::applyCmpPredicate(test.getPredicate(), APInt(width, *fixed),
+                                     APInt(width, *other));
+  };
+  for (auto lhs : a)
+    for (auto rhs : b)
+      if (contradicts(lhs, rhs) || contradicts(rhs, lhs))
+        return true;
+  return false;
+}
+
+// Predicates on task-local IVs do not constrain another owner's execution.
+// Every store to the corresponding output on every peer must be excluded.
+static bool excludesPeerWrites(Operation *read, ArrayRef<TaskOpInfo> group,
+                               unsigned slot, const ShardAccesses &accesses) {
+  for (const auto &peer : group) {
+    if (peer.op->isAncestor(read))
+      continue;
+    auto task = cast<TaskOp>(peer.op);
+    for (const auto &write : accesses.find(peer.op)->second)
+      if (write.isWrite &&
+          resolveTaskOperand(task, write.memref) == peer.writes[slot] &&
+          !exclusiveInIteration(read, write.op))
+        return false;
+  }
+  return true;
+}
+
+// Disjoint owner coordinates require disjoint storage. Slicing and casting
+// an identity descriptor preserve injectivity with positive slice strides.
+static bool independentCoordinates(Value field) {
+  while (auto type = dyn_cast<MemRefType>(field.getType())) {
+    if (type.getLayout().isIdentity())
+      return true;
+    if (auto alias = field.getDefiningOp<memref::CastOp>()) {
+      field = alias.getSource();
+      continue;
+    }
+    auto slice = field.getDefiningOp<memref::SubViewOp>();
+    if (!slice || !llvm::all_of(slice.getMixedStrides(), [](OpFoldResult step) {
+          return getConstantIntValue(step).value_or(0) > 0;
+        }))
+      return false;
+    field = slice.getSource();
+  }
+  return false;
+}
+
+// A group executes without communication between members, even in the strict
+// alias schedule. Check actual loads and captures against all logical outputs
+// before contracting that group for visibility or residency. indexShards
+// establishes ordered intervals, verifyShardWriters confines their stores,
+// and reduction completion separately checks seed and partial isolation.
+static LogicalResult verifyShardIndependence(const DependencyGraph &graph,
+                                             const ShardRegions &regions,
+                                             const ShardAccesses &accesses,
+                                             AliasAnalysis &aliases) {
+  for (const auto &leader : graph.tasks) {
+    auto group = graph.shards(leader);
+    if (group.size() < 2 || &leader != &group.front())
+      continue;
+    auto separated = [&](Value a, Value b) {
+      return graph.guards.provesSeparated(aliases, leader.op, a, b) ||
+             disjointStaticSubviews(a, b);
+    };
+    ArrayRef<ShardRegion> outputs = regions.find(leader.op)->second;
+    for (auto [slot, output] : llvm::enumerate(outputs)) {
+      if (output.axis < 0)
+        continue;
+      Value field = output.logical;
+      if (!independentCoordinates(field))
+        return leader.op->emitOpError()
+               << "cannot prove independent coordinates for shard output "
+               << slot;
+      for (const auto &other : outputs.take_front(slot))
+        if (other.axis >= 0 && !separated(field, other.logical))
+          return leader.op->emitOpError(
+              "cannot prove separation of shard outputs");
+      for (const auto &member : group) {
+        auto task = cast<TaskOp>(member.op);
+        const auto &region = regions.find(member.op)->second[slot];
+        for (const BufferAccess &access : accesses.find(member.op)->second) {
+          if (access.isWrite)
+            continue;
+          Value view = resolveTaskOperand(task, access.memref);
+          if (separated(field, view) ||
+              shardOwnsRead(region, task, access, view))
+            continue;
+          // A nonlocal read may still be disjoint in time. Do not use this
+          // exception across different, possibly aliased descriptors.
+          if (isSameOrSafeViewOf(view, field) &&
+              excludesPeerWrites(access.op, group, slot, accesses))
+            continue;
+          return access.op->emitOpError() << "cannot prove independence from "
+                                             "peer writes to shard output "
+                                          << slot;
+        }
+      }
+    }
+  }
+  return success();
+}
+
 // Indexed on one verified schedule revision. The conservative ownership
 // decision and the backward demand analysis consume the same observations.
 class ShardOwnership {
@@ -54,10 +194,7 @@ bool ShardOwnership::covers(const TaskOpInfo &producer, unsigned index,
   const auto &outputs = regions.find(owner->op)->second;
   if (index >= outputs.size() || outputs[index].axis < 0)
     return false;
-  const auto &region = outputs[index];
-  if (region.sliced())
-    return shardRegionContains(region.written, view).isProven();
-  return matchesShardSlice(region, view);
+  return shardOwnsView(outputs[index], view);
 }
 
 void ShardOwnership::decide(const TaskOpInfo &producer, unsigned writeIndex,
@@ -204,7 +341,8 @@ public:
     ShardOwnership ownership(graph, regions, inventory);
     AliasAnalysis aliases(scope);
     aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
-    if (failed(plan.residency.build(scope, graph, regions, accesses, inventory,
+    if (failed(verifyShardIndependence(graph, regions, accesses, aliases)) ||
+        failed(plan.residency.build(scope, graph, regions, accesses, inventory,
                                     print)))
       return failure();
     // An immediate whole-field broadcast would overwrite another owner's

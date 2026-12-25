@@ -75,7 +75,7 @@ bool atOrAbove(Value lower, OpFoldResult start) {
 FailureOr<int64_t> displacementInLoop(Operation *access, Operation *loop,
                                       const ShardRegion &region, Value view,
                                       OpFoldResult checkedDomainEnd,
-                                      bool writer) {
+                                      bool containment) {
   Value iv, lower, upper, stride;
   if (auto band = dyn_cast<scf::ParallelOp>(loop)) {
     if (band.getNumLoops() == 0)
@@ -95,12 +95,12 @@ FailureOr<int64_t> displacementInLoop(Operation *access, Operation *loop,
     return failure();
   }
   auto step = getConstantIntValue(stride).value_or(0);
-  if (!iv.getType().isIndex() || step <= 0 || (!writer && step != 1))
+  if (!iv.getType().isIndex() || step <= 0 || (!containment && step != 1))
     return failure();
   auto zero = Builder(access->getContext()).getIndexAttr(0);
   auto startsAt = [&](OpFoldResult start) {
-    return writer ? atOrAbove(lower, start)
-                  : equalIndexExpressions(lower, start).isProven();
+    return containment ? atOrAbove(lower, start)
+                       : equalIndexExpressions(lower, start).isProven();
   };
   if (view == region.logical && startsAt(region.start) &&
       equalIndexExpressions(upper, region.end).isProven())
@@ -126,10 +126,10 @@ FailureOr<int64_t> getShardDisplacement(Operation *access,
                             false);
 }
 
-// Writers only require containment. Search enclosing iteration domains so
+// Both loads and stores can use containment. Search enclosing domains so
 // guarded, nested and cyclic subloops use the same rule as ordinary bands.
-static bool writesOwnedCoordinate(Operation *access, TaskOp task,
-                                  const ShardRegion &region, Value view) {
+static bool accessesOwnedCoordinate(Operation *access, TaskOp task,
+                                    const ShardRegion &region, Value view) {
   for (Operation *loop = access->getParentOp(); loop && loop != task;
        loop = loop->getParentOp()) {
     auto delta = displacementInLoop(access, loop, region, view, {}, true);
@@ -137,6 +137,24 @@ static bool writesOwnedCoordinate(Operation *access, TaskOp task,
       return true;
   }
   return false;
+}
+
+bool shardOwnsView(const ShardRegion &region, Value view) {
+  if (!view || region.axis < 0)
+    return false;
+  if (region.sliced())
+    return isSameOrSafeViewOf(view, region.written) ||
+           shardRegionContains(region.written, view).isProven();
+  return matchesShardSlice(region, view);
+}
+
+bool shardOwnsRead(const ShardRegion &region, TaskOp task,
+                   const BufferAccess &access, Value view) {
+  // A well-defined access through a contained view cannot address any
+  // neighboring interval. For a whole-field load, check its coordinates.
+  return shardOwnsView(region, view) ||
+         (region.axis >= 0 && view == region.logical &&
+          accessesOwnedCoordinate(access.op, task, region, view));
 }
 
 LogicalResult verifyShardWriters(TaskOp task, ArrayRef<ShardRegion> regions,
@@ -171,7 +189,7 @@ LogicalResult verifyShardWriters(TaskOp task, ArrayRef<ShardRegion> regions,
           continue;
       }
     }
-    if (!writesOwnedCoordinate(access.op, task, region, mem))
+    if (!accessesOwnedCoordinate(access.op, task, region, mem))
       return task.emitOpError()
              << "region mismatch for output " << found->second
              << ": cannot prove the store at " << access.op->getLoc()

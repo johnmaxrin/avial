@@ -18,8 +18,8 @@
 # RUN: sed '0,/"dhir.all_disjoint"/s/.*"dhir.all_disjoint".*/&\n    %unused = arith.constant 9 : i32/' %t.tasks > %t.padded
 # RUN: %dhir_opt %t.padded %configs/system_config_2_cpu.json --lower-converge --dhir-to-mpi --print-ownership -o %t.good 2>&1 | FileCheck %s --check-prefix=VALID
 # RUN: sed '0,/"dhir.all_disjoint"/s/(%arg4, %arg3,/(%arg3, %arg3,/' %t.tasks > %t.forged
-# A full refresh through an unproved alias could clobber a live peer input.
+# The forged pair already invalidates same-group parallelism, before transfer placement.
 # RUN: not %dhir_opt %t.forged %configs/system_config_2_cpu.json --lower-converge --dhir-to-mpi --print-ownership -o %t.strict 2>&1 | FileCheck %s --check-prefix=STRICT --implicit-check-not='[residency] checked'
 # VALID: [residency] checked single-field loop
 # VALID-COUNT-2: version=1 out=0 guards=1 {{.*}}placement=exit action=refresh
-# STRICT: cannot establish loop-carried visibility of output 0 across possibly aliased descriptors
+# STRICT: cannot prove independence from peer writes to shard output 0

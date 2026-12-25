@@ -22,6 +22,12 @@ Operation *fullStoreDomain(Operation *store);
 
 bool matchesShardSlice(const ShardRegion &region, Value view);
 
+// These queries require a verified region, including a matching slab for
+// sliced outputs. A whole operand alone does not establish containment.
+bool shardOwnsView(const ShardRegion &region, Value view);
+bool shardOwnsRead(const ShardRegion &region, TaskOp task,
+                   const BufferAccess &access, Value view);
+
 // Prove the coordinate relative to this task's owner. A non-base view must
 // already have been proved equal to the owned slice by the caller.
 // Only contiguous groups with all cuts checked before execution may supply
