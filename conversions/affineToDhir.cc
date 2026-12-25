@@ -35,6 +35,8 @@ namespace dhir {
 #include "dialect/Passes.h.inc"
 
 void selectCpuLoops(func::FuncOp, int64_t &);
+SmallVector<scf::ForOp> collectScfSiblings(func::FuncOp);
+void wrapScfSibling(scf::ForOp, int64_t &);
 bool splitCpuOutputs(func::FuncOp);
 
 namespace {
@@ -132,7 +134,7 @@ static AliasDecision guardArgumentAliases(func::FuncOp func,
     SmallVector<Value> reads, writes;
     // Serial copies and scalar stores already execute on every rank. Only
     // distributed writers can make an alias stale or carry a recurrence.
-    if (!isa<affine::AffineForOp, linalg::LinalgOp, ReplicateOp>(op))
+    if (!isa<affine::AffineForOp, scf::ForOp, linalg::LinalgOp, ReplicateOp>(op))
       continue;
     collectMemoryEffects(&op, reads, writes, unknown);
     for (Value value : writes) {
@@ -352,7 +354,7 @@ struct ConvertAffineToDhirPass
   static SmallVector<affine::AffineForOp>
   getInnerLoopsToSplit(affine::AffineForOp loop,
                        SmallVectorImpl<UnsplitLoop> &unsplit, bool cpu,
-                       bool &shards) {
+                       DenseSet<Operation *> &advanced) {
     // The ops of the body with memory effects, in program order.
     SmallVector<Operation *> ops;
     llvm::DenseSet<Operation *> splittable;
@@ -364,7 +366,7 @@ struct ConvertAffineToDhirPass
           splittable.insert(inner);
         else if (cpu && !check.carriesDependence && canShardAxis(inner)) {
           splittable.insert(inner);
-          shards = true;
+          advanced.insert(inner);
         } else
           unsplit.push_back({inner, std::move(check.reason)});
       } else {
@@ -539,7 +541,10 @@ struct ConvertAffineToDhirPass
     bool singleCPU = devices && devices.size() == 1 &&
                      !deviceHasGpus(cast<TargetDeviceSpecAttr>(devices[0]));
     bool needsLayoutGuard = false;
-    bool shards = false;
+    DenseSet<Operation *> advanced;
+    SmallVector<scf::ForOp> siblings;
+    if (cpu && !func.front().getOps<affine::AffineForOp>().empty())
+      siblings = collectScfSiblings(func);
     for (auto loop : func.getBody().front().getOps<affine::AffineForOp>()) {
       hoistGlobals(loop);
       lookThroughCasts(loop);
@@ -547,7 +552,7 @@ struct ConvertAffineToDhirPass
       if (cpu && !check.canSplit &&
           (isIntegerScatter(loop) ||
            (!check.carriesDependence && canShardAxis(loop)))) {
-        shards = true;
+        advanced.insert(loop);
         toReplicate.push_back(loop);
         continue;
       }
@@ -591,7 +596,7 @@ struct ConvertAffineToDhirPass
       SmallVector<affine::AffineForOp> inner;
       SmallVector<UnsplitLoop> unsplit;
       if (check.carriesDependence)
-        inner = getInnerLoopsToSplit(loop, unsplit, cpu, shards);
+        inner = getInnerLoopsToSplit(loop, unsplit, cpu, advanced);
       if (inner.empty()) {
         InFlightDiagnostic remark = reportUnsplit(loop, check.reason);
         for (const UnsplitLoop &innerLoop : unsplit)
@@ -602,31 +607,62 @@ struct ConvertAffineToDhirPass
       }
       for (const UnsplitLoop &innerLoop : unsplit)
         reportUnsplit(innerLoop.loop, innerLoop.reason);
-      if (cpu && llvm::any_of(inner, hasHalo) &&
-          llvm::all_of(inner,
-                       [](auto loop) { return loop.getStepAsInt() == 1; }))
-        shards = true;
-      timeLoops.push_back({loop, std::move(inner)});
+      // A carried time loop has one recursive owner. If it also contains
+      // a non-unit direct share, retain the direct loops and run the
+      // incompatible column in source order on every rank.
+      if (cpu && llvm::any_of(inner, [&](auto l) {
+            return advanced.contains(l) || hasHalo(l);
+          })) {
+        if (llvm::all_of(inner, [](auto l) { return l.getStepAsInt() == 1; }))
+          for (auto l : inner)
+            advanced.insert(l);
+        else
+          llvm::erase_if(inner, [&](auto l) { return advanced.contains(l); });
+      }
+      if (!inner.empty())
+        timeLoops.push_back({loop, std::move(inner)});
     }
 
-    // Cooperating in-place updates can run in one guarded CPU group.
-    if (cpu && toReplicate.size() > 1 && bands.empty() && timeLoops.empty() &&
-        llvm::all_of(toReplicate, [](affine::AffineForOp loop) {
-          if (loop.getStepAsInt() != 1)
-            return false;
-          auto values = InsOutsAnalysis::getInsandOut(loop);
-          if (values[1].size() != 1)
-            return false;
-          Value out = values[1][0];
-          return cast<MemRefType>(out.getType()).getLayout().isIdentity() &&
-                 loop.walk([&](affine::AffineLoadOp ld) {
-                       return ld.getMemRef() == out ? WalkResult::interrupt()
-                                                    : WalkResult::advance();
-                     })
-                     .wasInterrupted();
-        }))
-      shards = true;
-    if ((original || !toReplicate.empty() || !timeLoops.empty() ||
+    // Keep consecutive in-place rows together (MVT, product chains).
+    // A scatter also cooperates with its immediately adjacent initializers.
+    // A non-unit step or effectful separator always ends the group.
+    if (cpu) {
+      SmallVector<affine::AffineForOp> run;
+      bool inPlace = true, scatter = false;
+      auto finish = [&] {
+        if (run.size() > 1 && (inPlace || scatter))
+          for (auto l : run)
+            advanced.insert(l);
+        run.clear();
+        inPlace = true;
+        scatter = false;
+      };
+      for (Operation &op : func.front().without_terminator()) {
+        auto l = dyn_cast<affine::AffineForOp>(op);
+        if (!l || l.getStepAsInt() != 1 || !llvm::is_contained(toReplicate, l)) {
+          if (l || !isMemoryEffectFree(&op))
+            finish();
+          continue;
+        }
+        auto io = InsOutsAnalysis::getInsandOut(l);
+        bool compatible = llvm::all_of(io[1], [](Value v) {
+          auto type = cast<MemRefType>(v.getType());
+          return type.getLayout().isIdentity() && type.getRank() <= 3;
+        });
+        if (!compatible) {
+          finish();
+          continue;
+        }
+        run.push_back(l);
+        scatter |= advanced.contains(l) && isIntegerScatter(l);
+        inPlace &= io[1].size() == 1 && l.walk([&](affine::AffineLoadOp ld) {
+          return ld.getMemRef() == io[1][0] ? WalkResult::interrupt()
+                                             : WalkResult::advance();
+        }).wasInterrupted();
+      }
+      finish();
+    }
+    if ((original || !siblings.empty() || !toReplicate.empty() || !timeLoops.empty() ||
          !bands.empty()) &&
         (cpuTarget(func) ? guardArgumentAliases(func, needsLayoutGuard || original,
                                                 original) == AliasDecision::Unsupported
@@ -653,9 +689,10 @@ struct ConvertAffineToDhirPass
       toReplicate.push_back(band.loops[root]);
     }
     auto replicate = [&](affine::AffineForOp loop) {
-      bool stencil = shards && hasHalo(loop);
+      bool shard = advanced.contains(loop);
+      bool stencil = shard && hasHalo(loop);
       wrapLoop<ReplicateOp>(loop, "replicateID", repId++);
-      if (shards) {
+      if (shard) {
         auto *rep = loop->getParentOp();
         rep->setAttr("dhir.cpu_shard", UnitAttr::get(loop.getContext()));
         if (stencil)
@@ -665,6 +702,9 @@ struct ConvertAffineToDhirPass
     };
     for (affine::AffineForOp loop : toReplicate)
       replicate(loop);
+
+    for (auto sibling : siblings)
+      wrapScfSibling(sibling, repId);
 
     for (TimeLoop &timeLoop : timeLoops) {
       for (affine::AffineForOp loop : timeLoop.inner)

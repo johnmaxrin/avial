@@ -273,6 +273,7 @@ struct CpuLoops {
     builder.setInsertionPoint(loop);
     auto replicateOp = builder.create<mlir::dhir::ReplicateOp>(
         loop.getLoc(), insouts[0], insouts[1]);
+    replicateOp->setAttr("dhir.cpu_shard", builder.getUnitAttr());
     replicateOp->setAttr("replicateID", builder.getI64IntegerAttr(repId));
     replicateOp->setAttr(
         "pattern", builder.getStringAttr(isStencil ? "stencil" : "default"));
@@ -823,6 +824,7 @@ struct CpuLoops {
       rewriter.setInsertionPoint(mapLoop);
       auto replicate =
           rewriter.create<mlir::dhir::ReplicateOp>(loc, io[0], io[1]);
+      replicate->setAttr("dhir.cpu_shard", rewriter.getUnitAttr());
       replicate->setAttr("replicateID", rewriter.getI64IntegerAttr(repId++));
       replicate->setAttr("pattern", rewriter.getStringAttr("default"));
       replicate->setAttr("forceBroadcast", rewriter.getUnitAttr());
@@ -1082,9 +1084,33 @@ struct CpuLoops {
 } // namespace
 void selectCpuLoops(func::FuncOp func, int64_t &repId) {
   CpuLoops{}.select(func, repId);
-  func.walk([](ReplicateOp rep) {
-    rep->setAttr("dhir.cpu_shard", UnitAttr::get(rep.getContext()));
-  });
+}
+
+// These are original, independent siblings of affine candidates. Only
+// accept predicates discharged by the common entry check, never a guard
+// that would clone a partially transformed sibling.
+SmallVector<scf::ForOp> collectScfSiblings(func::FuncOp func) {
+  CpuLoops analysis;
+  SmallVector<scf::ForOp> result;
+  for (auto loop : func.front().getOps<scf::ForOp>()) {
+    SmallVector<std::pair<Value, Value>> guards;
+    if (loop->hasAttr("dhir.serialReplicated") ||
+        !analysis.isScfLoopIndependent(loop, &guards, true))
+      continue;
+    auto entry = [&](Value v) {
+      auto arg = dyn_cast<BlockArgument>(v);
+      return arg && arg.getOwner() == &func.front();
+    };
+    if (llvm::all_of(guards, [&](auto pair) {
+          return entry(pair.first) && entry(pair.second);
+        }))
+      result.push_back(loop);
+  }
+  return result;
+}
+void wrapScfSibling(scf::ForOp loop, int64_t &repId) {
+  OpBuilder builder(loop);
+  CpuLoops{}.wrapScfLoop(loop, builder, repId);
 }
 bool splitCpuOutputs(func::FuncOp func) {
   return CpuLoops{}.distributeOutputOwnedNests(func);

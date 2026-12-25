@@ -119,7 +119,11 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
            cluster.module->getAttrOfType<ArrayAttr>("dhir.target_devices")))
     deviceToIndex[d] = i;
   Block &body = *stage.ops.front()->getBlock();
-  DenseSet<Operation *> members(stage.ops.begin(), stage.ops.end());
+  // Dataflow folding may insert constants at the start of the entry block.
+  // Preserve the range by its surrounding operations, not a snapshot of
+  // members that would lose these new SSA definitions.
+  Operation *before = stage.ops.front()->getPrevNode();
+  Operation *after = stage.ops.back()->getNextNode();
   DependencyGraph dependencyGraph;
   if (failed(dependencyGraph.planShards(op, stage)))
     return failure();
@@ -139,7 +143,7 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
       auto region = getShardRegion(cast<TaskOp>(task.op), i);
       if (failed(region))
         return failure();
-regions[task.op].push_back(*region);
+      regions[task.op].push_back(*region);
     }
     ReductionKinds kinds(task.writes.size());
     auto indices = task.op->getAttrOfType<DenseI64ArrayAttr>("partialReduce");
@@ -1664,8 +1668,12 @@ regions[task.op].push_back(*region);
   std::function<LogicalResult(Block &)> emitBody =
       [&](Block &body) -> LogicalResult {
     for (Operation &bodyOp : body) {
-      if (entry == &body && !members.contains(&bodyOp))
-        continue;
+      if (entry == &body) {
+        if (&bodyOp == after)
+          break;
+        if (before && !before->isBeforeInBlock(&bodyOp))
+          continue;
+      }
       // Terminators are re-created by their own handlers
       // (scf.for/scf.if yields, scf.while conditions); cloning them
       // here would leave the rebuilt block with two terminators.

@@ -364,7 +364,11 @@ func.func @only_reads(%a: memref<8xf32>) {
 
 // A time loop beside other loops: its inner loops are split all the same.
 // CHECK-LABEL: func.func @beside_scf_for
+// CHECK: "dhir.if_disjoint"
+// CHECK: "dhir.replicate"(%arg0)
 // CHECK: scf.for
+// CHECK: memref.store {{.*}}, %arg0[
+// CHECK: dhir.cpu_shard
 // CHECK-NOT: "dhir.
 // CHECK: "dhir.converge"
 // CHECK-COUNT-2: "dhir.replicate"

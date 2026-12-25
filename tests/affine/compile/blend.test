@@ -1,0 +1,35 @@
+# REQUIRES: tier0
+# RUN: %dhir_opt %S/../runtime/blend.mlir %configs/system_config_2_cpu.json --affine-to-dhir | FileCheck %s --implicit-check-not='"dhir.replicate"'
+# CHECK-LABEL: func.func @blend(
+# CHECK: "dhir.if_disjoint"
+# CHECK: "dhir.replicate"(%arg0, %arg1)
+# CHECK: memref.store {{.*}}, %arg1[
+# CHECK: "dhir.replicate"(%arg0, %arg2)
+# CHECK: memref.store {{.*}}, %arg2[
+# CHECK: dhir.cpu_shard
+# CHECK: }, {
+# CHECK-LABEL: func.func @blend_reversed(
+# CHECK: "dhir.if_disjoint"
+# CHECK: "dhir.replicate"(%arg0, %arg2)
+# CHECK: memref.store {{.*}}, %arg2[
+# CHECK: dhir.cpu_shard
+# CHECK: "dhir.replicate"(%arg0, %arg1)
+# CHECK: memref.store {{.*}}, %arg1[
+# CHECK: }, {
+# CHECK-LABEL: func.func @blend_dependent(
+# CHECK: "dhir.if_disjoint"
+# CHECK: "dhir.replicate"(%arg0, %arg2)
+# CHECK: memref.store {{.*}}, %arg2[
+# CHECK: dhir.cpu_shard
+# CHECK: "dhir.replicate"(%arg2, %arg1)
+# CHECK: memref.load %arg2[
+# CHECK: memref.store {{.*}}, %arg1[
+# CHECK: }, {
+# CHECK-LABEL: func.func @blend_recurrence(
+# CHECK: "dhir.if_disjoint"
+# CHECK: "dhir.replicate"(%arg0, %arg1)
+# CHECK: memref.store {{.*}}, %arg1[
+# CHECK: scf.for
+# CHECK: memref.load %arg2[
+# CHECK: memref.store {{.*}}, %arg2[
+# CHECK: }, {
