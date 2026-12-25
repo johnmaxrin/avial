@@ -23,6 +23,8 @@ func.func @in_loop(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
   %c1 = arith.constant 1 : index
   %c2 = arith.constant 2 : index
   %idx = memref.alloc() : memref<6xi64>
+  %zero = arith.constant 0 : i64
+  linalg.fill ins(%zero : i64) outs(%idx : memref<6xi64>)
   scf.for %it = %c0 to %c2 step %c1 {
     linalg.generic {indexing_maps = [#in, #row, #row], iterator_types = ["parallel", "reduction"]}
         ins(%x : memref<6x8xf32>) outs(%vals, %idx : memref<6xf32>, memref<6xi64>) {
@@ -45,6 +47,8 @@ func.func @in_loop(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
 func.func @read_through_view(%x: memref<6x8xf32>, %vals: memref<6xf32>) -> i64 {
   %c0 = arith.constant 0 : index
   %idx = memref.alloc() : memref<6xi64>
+  %zero = arith.constant 0 : i64
+  linalg.fill ins(%zero : i64) outs(%idx : memref<6xi64>)
   %head = memref.subview %idx[0] [2] [1] : memref<6xi64> to memref<2xi64, strided<[1]>>
   linalg.generic {indexing_maps = [#in, #row, #row], iterator_types = ["parallel", "reduction"]}
       ins(%x : memref<6x8xf32>) outs(%vals, %idx : memref<6xf32>, memref<6xi64>) {
@@ -66,6 +70,8 @@ func.func @read_through_view(%x: memref<6x8xf32>, %vals: memref<6xf32>) -> i64 {
 // CHECK-LABEL: func.func @unpartitioned(
 func.func @escapes_before(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
   %idx = memref.alloc() : memref<6xi64>
+  %zero = arith.constant 0 : i64
+  linalg.fill ins(%zero : i64) outs(%idx : memref<6xi64>)
   %addr = memref.extract_aligned_pointer_as_index %idx : memref<6xi64> -> index
   linalg.generic {indexing_maps = [#in, #row, #row], iterator_types = ["parallel", "reduction"]}
       ins(%x : memref<6x8xf32>) outs(%vals, %idx : memref<6xf32>, memref<6xi64>) {
@@ -89,6 +95,8 @@ func.func @escapes_before(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
 // CHECK:         return
 func.func @unpartitioned(%x: memref<1x8xf32>, %vals: memref<1xf32>) {
   %idx = memref.alloc() : memref<1xi64>
+  %zero = arith.constant 0 : i64
+  linalg.fill ins(%zero : i64) outs(%idx : memref<1xi64>)
   linalg.generic {indexing_maps = [#in, #row, #row], iterator_types = ["parallel", "reduction"]}
       ins(%x : memref<1x8xf32>) outs(%vals, %idx : memref<1xf32>, memref<1xi64>) {
   ^bb0(%in: f32, %v: f32, %i: i64):

@@ -1,12 +1,12 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: linalg-partitioning (rows read through copies)
-// Every node runs a memref.copy in full: it then has the rows of the copy that it had of the source, and what reads the
-// copy decides whether it needs more.
+// Serial copies read the whole source on every rank. Downstream row ownership
+// cannot remove that observation, even through views or a chain of copies.
 // RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
 
-// 2 rows of 4 are 8 elements of the merged view, which are the rows that the reader takes.
+// A merged view with matching owner rows still has a serial reader.
 // CHECK-LABEL: func.func @through_merged_view(
-// CHECK-COUNT-4: localOutputs = array<i64: 0>
+// CHECK-COUNT-4: needBroadcast = true
 // CHECK:         memref.copy
 // CHECK:         return
 func.func @through_merged_view(%a: memref<8x4xf32>, %out: memref<32xf32>) {
@@ -34,9 +34,9 @@ func.func @of_some_rows(%a: memref<8x4xf32>, %out: memref<4x4xf32>) {
   return
 }
 
-// An unsplit op reads the copy on node 0.
+// An unsplit consumer needs only node 0, but the copy runs everywhere.
 // CHECK-LABEL: func.func @read_on_node_zero(
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK-COUNT-4: needBroadcast = true
 // CHECK-NOT:     localOutputs
 // CHECK:         memref.copy
 // CHECK:         return
@@ -61,9 +61,9 @@ func.func @into_argument(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
   return
 }
 
-// Chains are followed over 8 copies.
+// The first copy determines the demand independently of chain length.
 // CHECK-LABEL: func.func @eight_copies(
-// CHECK-COUNT-4: localOutputs = array<i64: 0>
+// CHECK-COUNT-4: needBroadcast = true
 // CHECK:         memref.copy
 // CHECK:         return
 func.func @eight_copies(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
@@ -89,7 +89,7 @@ func.func @eight_copies(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
   return
 }
 
-// Longer ones are taken to need all rows.
+// Extending the chain does not change demand.
 // CHECK-LABEL: func.func @nine_copies(
 // CHECK-COUNT-4: needBroadcast = true
 // CHECK:         memref.copy

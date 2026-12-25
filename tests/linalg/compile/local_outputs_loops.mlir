@@ -19,6 +19,8 @@ func.func @moving_view(%a: memref<8x4xf32>) {
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
   %w = memref.alloc() : memref<24x4xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%w : memref<24x4xf32>)
   %u = memref.alloc() : memref<8x4xf32>
   scf.for %i = %c0 to %c4 step %c1 {
     %v = memref.subview %w[%i, 0] [8, 4] [1, 1] : memref<24x4xf32> to !window
@@ -38,6 +40,8 @@ func.func @moving_view_copied(%a: memref<8x4xf32>) {
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
   %w = memref.alloc() : memref<24x4xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%w : memref<24x4xf32>)
   %u = memref.alloc() : memref<8x4xf32>
   scf.for %i = %c0 to %c4 step %c1 {
     %v = memref.subview %w[%i, 0] [8, 4] [1, 1] : memref<24x4xf32> to !window
@@ -79,6 +83,8 @@ func.func @fixed_view(%a: memref<8x4xf32>) {
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
   %w = memref.alloc() : memref<24x4xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%w : memref<24x4xf32>)
   scf.for %i = %c0 to %c4 step %c1 {
     %v = memref.subview %w[4, 0] [8, 4] [1, 1] : memref<24x4xf32> to !fixed
     linalg.add ins(%v, %a : !fixed, memref<8x4xf32>) outs(%v : !fixed)
@@ -97,6 +103,9 @@ func.func @swapped(%m: memref<8x8xf32>) {
   %c4 = arith.constant 4 : index
   %x = memref.alloc() : memref<8x4xf32>
   %y = memref.alloc() : memref<8x4xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%x : memref<8x4xf32>)
+  linalg.fill ins(%zero : f32) outs(%y : memref<8x4xf32>)
   scf.for %i = %c0 to %c4 step %c1 {
     %last = arith.cmpi eq, %i, %c1 : index
     %from = arith.select %last, %x, %y : memref<8x4xf32>
@@ -118,6 +127,9 @@ func.func @nested_loops(%m: memref<8x8xf32>, %a: memref<8x4xf32>) {
   %c4 = arith.constant 4 : index
   %x = memref.alloc() : memref<8x4xf32>
   %y = memref.alloc() : memref<8x4xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%x : memref<8x4xf32>)
+  linalg.fill ins(%zero : f32) outs(%y : memref<8x4xf32>)
   scf.for %i = %c0 to %c4 step %c1 {
     linalg.matmul ins(%m, %x : memref<8x8xf32>, memref<8x4xf32>) outs(%y : memref<8x4xf32>)
     scf.for %j = %c0 to %c4 step %c1 {

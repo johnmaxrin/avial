@@ -84,6 +84,11 @@ FailureOr<int64_t> accessDisplacement(Operation *op, int64_t axis, Value iv,
                                       OpFoldResult origin,
                                       OpFoldResult checkedDomainEnd = {});
 
+// Recognizes one step that preserves the source element coordinates or
+// selects a subset of them. Shape reassociation and permutation preserve
+// the set of elements. Reinterpretations of the backing allocation do not.
+bool isContainedView(Operation *op);
+
 // Walks view ops that strictly stay inside their source's byte footprint.
 // Excludes ReinterpretCastOp and ReshapeOp, which can alter bounds/offset.
 bool isSameOrSafeViewOf(Value view, Value guarded);

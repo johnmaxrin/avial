@@ -1,4 +1,5 @@
 #include "analysis/bodyWrites.h"
+#include "analysis/accessProof.h"
 
 #include "includes/dhirOps.h"
 
@@ -44,7 +45,8 @@ static mlir::Value getGlobalBase(mlir::memref::GetGlobalOp get) {
 
 bool collectUnderlyingMemRefs(mlir::Value val,
                               llvm::SmallVectorImpl<mlir::Value> &bases,
-                              mlir::Region *within, mlir::Value *untraced) {
+                              mlir::Region *within, mlir::Value *untraced,
+                              ViewTraversal views) {
   bool traced = true;
   auto fail = [&](mlir::Value v) {
     if (untraced && traced)
@@ -82,12 +84,18 @@ bool collectUnderlyingMemRefs(mlir::Value val,
       continue;
     }
     if (auto view = mlir::dyn_cast<mlir::ViewLikeOpInterface>(defOp)) {
-      worklist.push_back(view.getViewSource());
+      if (views == ViewTraversal::Contained && !isContainedView(defOp))
+        fail(v);
+      else
+        worklist.push_back(view.getViewSource());
       continue;
     }
     if (auto meta =
             mlir::dyn_cast<mlir::memref::ExtractStridedMetadataOp>(defOp)) {
-      worklist.push_back(meta.getSource());
+      if (views == ViewTraversal::Contained)
+        fail(v);
+      else
+        worklist.push_back(meta.getSource());
       continue;
     }
     if (auto select = mlir::dyn_cast<mlir::arith::SelectOp>(defOp)) {

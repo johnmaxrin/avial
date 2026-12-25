@@ -102,16 +102,21 @@ func.func @everywhere(%x: memref<64x8xf32>, %y: memref<64x8xf32>) {
   return
 }
 
-// The task writes %t on node 0 alone, so the op after it stays a task: another node could not compute all of it. As
-// every node loads from its output, one message is needed wherever it runs, and splitting it saves work.
+// A partial update on node 0 invalidates the replicated fill. The add needs
+// that update, and its result must reach the subsequent load on every node.
 // CHECK-LABEL:   func.func @after_task(
 // CHECK:           name = "given"
-// CHECK-COUNT-4:   partitioned = true
+// CHECK:           name = "unpartitioned", needBroadcast = true
+// CHECK-SAME:      partitioned = false
+// CHECK-SAME:      "node_id" = "node0"
+// CHECK-NOT:       "dhir.task"
 // CHECK:           return
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
 func.func @after_task(%a: memref<8xf32>, %first: memref<1xf32>) {
   %c0 = arith.constant 0 : index
   %t = memref.alloc() : memref<8xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%t : memref<8xf32>)
   %ref = "dhir.task"(%a, %t) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 8>, target = #node0, partitioned = false, name = "given"}> ({
     %x = memref.load %a[%c0] : memref<8xf32>
     memref.store %x, %t[%c0] : memref<8xf32>

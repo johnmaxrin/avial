@@ -1,0 +1,292 @@
+#include "analysis/bufferAvailability.h"
+
+#include "analysis/accessProof.h"
+#include "analysis/bodyWrites.h"
+#include "analysis/bufferValidity.h"
+#include "analysis/collectiveControl.h"
+#include "analysis/depGraph.h"
+#include "analysis/shardRegion.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+namespace mlir::dhir {
+namespace {
+// Start at a covering store. Inspect its nest only once, even for multiple
+// stores. Argument agreement alone cannot establish a loaded payload.
+bool replicatedFill(scf::ForOp loop, Value target) {
+  if (!definedOutsideScope(target, loop))
+    return false;
+  auto result = loop.walk([&](Operation *op) {
+    if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      if (store.getMemRef() != target || fullStoreDomain(op) != loop)
+        return WalkResult::interrupt();
+    } else if (!isa<scf::ForOp>(op) &&
+               (op->getNumRegions() || !isMemoryEffectFree(op)))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return !result.wasInterrupted() && hasUniformDistributionDomain(loop) &&
+         hasSupportedScalarSources(loop, PayloadPlacement::EveryNode);
+}
+
+bool fresh(Value base) {
+  return isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(
+      base.getDefiningOp());
+}
+} // namespace
+
+class BufferAvailability::Analysis {
+  // Must facts intersect separately. Both a replicated initializer and a
+  // planned producer supply a reader across a join. Only an actual replicated
+  // initializer can license execution without the planner. Defined also
+  // includes root-only versions and is the prerequisite for an RMW writer.
+  struct Facts {
+    unsigned defined, common, supplied;
+  };
+  DenseMap<Value, Facts> fields;
+  // A covering write to a subview can supply that exact SSA view in the
+  // current iteration without establishing anything about neighboring cells.
+  DenseMap<Value, unsigned> exact;
+  DenseMap<Value, SmallVector<unsigned>> byBase;
+  ValidityEvents events;
+  DataFlowSolver solver{DataFlowConfig().setInterprocedural(false)};
+  bool solved = false;
+
+  void invalidate(Operation *op, Value base) {
+    auto it = fields.find(base);
+    if (it == fields.end())
+      return;
+    auto &kills = events[op].invalidate;
+    Facts ids = it->second;
+    kills.append({ids.defined, ids.common, ids.supplied});
+    if (auto views = byBase.find(base); views != byBase.end())
+      llvm::append_range(kills, views->second);
+  }
+
+  void kill(Operation *op, Value target = {}) {
+    SmallVector<Value> bases;
+    if (target && isa<MemRefType>(target.getType()) &&
+        collectUnderlyingMemRefs(target, bases, nullptr, nullptr,
+                                 ViewTraversal::Contained)) {
+      for (Value base : bases)
+        invalidate(op, base);
+      return;
+    }
+    for (auto &item : fields)
+      invalidate(op, item.first);
+  }
+
+  void copy(memref::CopyOp op) {
+    auto it = fields.find(op.getTarget());
+    if (it == fields.end())
+      return kill(op, op.getTarget());
+    Facts dst = it->second;
+    Value source = op.getSource(), base = uniqueBufferBase(source);
+    if (!base || !isSameOrSafeViewOf(source, base) || base == op.getTarget())
+      return kill(op, op.getTarget());
+    auto &event = events[op];
+    bool uniform = hasUniformDistributionDomain(op);
+    // An executed copy witnesses the source read on logical zero for just
+    // these elements. Neither agreement nor a larger read follows from it.
+    if (isa<BlockArgument>(base) || isDefinedConstantGlobal(base)) {
+      event.initialize.push_back(dst.defined);
+      if (uniform && isDefinedConstantGlobal(base))
+        event.initialize.append({dst.common, dst.supplied});
+      else
+        event.invalidate.append({dst.common, dst.supplied});
+    } else if (auto from = fields.find(base); from != fields.end()) {
+      event.copy.emplace_back(dst.defined, from->second.defined);
+      if (uniform) {
+        event.copy.emplace_back(dst.common, from->second.common);
+        event.copy.emplace_back(dst.supplied, from->second.supplied);
+      } else
+        event.invalidate.append({dst.common, dst.supplied});
+    } else
+      return kill(op, op.getTarget());
+    if (auto views = byBase.find(op.getTarget()); views != byBase.end())
+      llvm::append_range(event.invalidate, views->second);
+  }
+
+  void writer(Operation *op, const BufferWriter &writer) {
+    SmallVector<unsigned> required;
+    for (Value read : writer.reads) {
+      SmallVector<Value> bases;
+      if (!collectUnderlyingMemRefs(read, bases, nullptr, nullptr,
+                                    ViewTraversal::Contained))
+        return kill(op);
+      for (Value base : bases) {
+        if (!fresh(base))
+          continue;
+        auto it = fields.find(base);
+        if (it == fields.end())
+          return kill(op);
+        required.push_back(it->second.defined);
+      }
+    }
+    auto &event = events[op];
+    auto supply = [&](unsigned id) {
+      if (required.empty())
+        event.initialize.push_back(id);
+      for (unsigned source : required)
+        event.copy.emplace_back(id, source);
+    };
+    for (Value out : writer.outputs) {
+      SmallVector<Value> bases;
+      if (!collectUnderlyingMemRefs(out, bases, nullptr, nullptr,
+                                    ViewTraversal::Contained))
+        return kill(op);
+      for (Value base : bases) {
+        auto it = fields.find(base);
+        if (it == fields.end())
+          continue;
+        Facts ids = it->second;
+        if (!writer.replicated)
+          event.invalidate.push_back(ids.common);
+        if (out == base) {
+          supply(ids.defined);
+          supply(ids.supplied);
+          if (writer.replicated)
+            supply(ids.common);
+        } else {
+          // A contained update preserves an existing whole-field guarantee
+          // only if every new element can also be supplied. Never promote a
+          // partial or selected destination to a full initialization.
+          if (!required.empty()) {
+            for (unsigned id : {ids.defined, ids.supplied}) {
+              event.copy.emplace_back(id, id);
+              supply(id);
+            }
+          }
+          if (auto id = exact.find(out); id != exact.end())
+            supply(id->second);
+        }
+        if (auto views = byBase.find(base); views != byBase.end())
+          for (unsigned id : views->second)
+            if (!exact.contains(out) || exact.lookup(out) != id)
+              event.invalidate.push_back(id);
+      }
+    }
+  }
+
+public:
+  Analysis(Operation *scope, const BufferWriters &writers,
+           const DenseSet<Value> &unescaped) {
+    // A verified entry guard has only constants before it, and ends the
+    // scope. The ordered fallback is not a predecessor of the distributed
+    // arm. Analyze that arm as an independent entry with no initial facts.
+    if (scope->getNumRegions() == 1 && scope->getRegion(0).hasOneBlock()) {
+      auto guards = scope->getRegion(0).front().getOps<DisjointOp>();
+      if (!guards.empty())
+        scope = *guards.begin();
+    }
+    scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (isa<TaskOp>(op) || writers.contains(op))
+        return WalkResult::skip();
+      if (isa<memref::AllocOp, memref::AllocaOp>(op) &&
+          cast<MemRefType>(op->getResult(0).getType())
+              .getElementType()
+              .isIntOrIndexOrFloat()) {
+        unsigned id = 3 * fields.size();
+        fields.try_emplace(op->getResult(0), Facts{id, id + 1, id + 2});
+      }
+      return WalkResult::advance();
+    });
+    if (fields.empty())
+      return;
+    for (auto &entry : writers)
+      for (Value out : entry.second.outputs) {
+        Value base = uniqueBufferBase(out);
+        if (!base || out == base || !fields.contains(base) ||
+            !isSameOrSafeViewOf(out, base))
+          continue;
+        unsigned id = fields.size() * 3 + exact.size();
+        if (exact.try_emplace(out, id).second) {
+          byBase[base].push_back(id);
+          events[out.getDefiningOp()].invalidate.push_back(id);
+        }
+      }
+    DenseSet<Operation *> checkedFills;
+    scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (op == scope || isa<AllDisjointOp, dhir::YieldOp, scf::ForOp,
+                             scf::IfOp, scf::WhileOp>(op))
+        return WalkResult::advance();
+      if (auto it = writers.find(op); it != writers.end()) {
+        writer(op, it->second);
+      } else if (auto cp = dyn_cast<memref::CopyOp>(op)) {
+        copy(cp);
+      } else if (isa<memref::AllocOp, memref::AllocaOp>(op)) {
+        invalidate(op, op->getResult(0));
+      } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
+        Value target = store.getMemRef();
+        kill(op, target);
+        if (fields.contains(target)) {
+          auto loop = dyn_cast_or_null<scf::ForOp>(fullStoreDomain(store));
+          if (loop && checkedFills.insert(loop).second &&
+              replicatedFill(loop, target)) {
+            Facts ids = fields.lookup(target);
+            events[loop].initialize.append(
+                {ids.defined, ids.common, ids.supplied});
+          }
+        }
+      } else if (isa<CallOpInterface>(op)) {
+        for (auto &item : fields)
+          if (!unescaped.contains(item.first))
+            invalidate(op, item.first);
+      } else if (isa<TaskOp>(op)) {
+        kill(op);
+      } else if (!isMemoryEffectFree(op)) {
+        // A read of an opaque address is not a clobber. Unnamed writes,
+        // releases and operations without effect information are clobbers.
+        if (auto effects = getEffectsRecursively(op)) {
+          for (auto &effect : *effects)
+            if (!isa<MemoryEffects::Allocate, MemoryEffects::Read>(
+                    effect.getEffect()))
+              kill(op, effect.getValue());
+        } else
+          kill(op);
+      }
+      return WalkResult::skip();
+    });
+    solver.load<dataflow::DeadCodeAnalysis>();
+    solver.load<dataflow::SparseConstantPropagation>();
+    solver.load<BufferValidityAnalysis>(events);
+    solved = succeeded(solver.initializeAndRun(scope));
+  }
+
+  Availability before(Operation *op, Value base, Value view = {}) {
+    if (!base)
+      return Availability::Unknown;
+    if (isDefinedConstantGlobal(base))
+      return Availability::Replicated;
+    auto it = fields.find(base);
+    if (!solved || it == fields.end())
+      return Availability::Unknown;
+    auto *state = solver.lookupState<BufferValidityState>(
+        solver.getProgramPointBefore(op));
+    if (!state)
+      return Availability::Unknown;
+    if (state->isCurrent(it->second.common))
+      return Availability::Replicated;
+    if (state->isCurrent(it->second.supplied) ||
+        (view && exact.contains(view) && state->isCurrent(exact.lookup(view))))
+      return Availability::Scheduled;
+    return state->isCurrent(it->second.defined) ? Availability::NodeZero
+                                                : Availability::Unknown;
+  }
+};
+
+BufferAvailability::BufferAvailability(Operation *scope,
+                                       const BufferWriters &writers,
+                                       const DenseSet<Value> &unescaped)
+    : analysis(std::make_unique<Analysis>(scope, writers, unescaped)) {}
+BufferAvailability::~BufferAvailability() = default;
+Availability BufferAvailability::before(Operation *op, Value base) const {
+  return analysis->before(op, base);
+}
+bool BufferAvailability::canSupply(Operation *op, Value view,
+                                   Value base) const {
+  auto status = analysis->before(op, base, view);
+  return status == Availability::Replicated ||
+         status == Availability::Scheduled;
+}
+} // namespace mlir::dhir

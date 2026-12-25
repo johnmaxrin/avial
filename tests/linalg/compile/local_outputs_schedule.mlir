@@ -16,6 +16,8 @@
   %c1 = arith.constant 1 : index
   %c4 = arith.constant 4 : index
   %t = memref.alloc() : memref<8x4xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%t : memref<8x4xf32>)
   scf.for %i = %c0 to %c4 step %c1 {
     linalg.add ins(%t, %a : memref<8x4xf32>, memref<8x4xf32>) outs(%t : memref<8x4xf32>)
   }
@@ -35,6 +37,9 @@
   %c4 = arith.constant 4 : index
   %t = memref.alloc() : memref<8x4xf32>
   %u = memref.alloc() : memref<8x4xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%t : memref<8x4xf32>)
+  linalg.fill ins(%zero : f32) outs(%u : memref<8x4xf32>)
   scf.for %i = %c0 to %c4 step %c1 {
     linalg.matmul ins(%m, %t : memref<8x8xf32>, memref<8x4xf32>) outs(%u : memref<8x4xf32>)
     linalg.add ins(%u, %a : memref<8x4xf32>, memref<8x4xf32>) outs(%t : memref<8x4xf32>)

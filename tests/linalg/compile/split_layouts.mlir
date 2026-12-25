@@ -42,6 +42,8 @@ func.func @input_without_strides(%a: memref<128x128xf32, affine_map<(i, j) -> (i
 // CHECK:         return
 func.func @gaps_not_sent(%a: memref<128x128xf32>, %b: memref<128x128xf32>, %out: memref<128x128xf32>) {
   %t = memref.alloc() : memref<128x256xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%t : memref<128x256xf32>)
   %v = memref.subview %t[0, 0] [128, 128] [1, 1] : memref<128x256xf32> to memref<128x128xf32, strided<[256, 1]>>
   linalg.matmul ins(%a, %b : memref<128x128xf32>, memref<128x128xf32>) outs(%v : memref<128x128xf32, strided<[256, 1]>>)
   linalg.matmul ins(%v, %b : memref<128x128xf32, strided<[256, 1]>>, memref<128x128xf32>) outs(%out : memref<128x128xf32>)

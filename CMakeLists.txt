@@ -159,6 +159,7 @@ add_llvm_executable(dhir-opt
   analysis/reductionCompletion.cc
   analysis/scheduleObservations.cc
   analysis/loopResidency.cc
+  analysis/bufferAvailability.cc
   conversions/affineToDhir.cc
   conversions/cpuLoops.cc
   conversions/checkDeviceAccess.cc

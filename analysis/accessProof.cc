@@ -13,6 +13,7 @@
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ValueBoundsOpInterface.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "llvm/Support/MathExtras.h"
 
 namespace mlir::dhir {
@@ -588,23 +589,19 @@ SmallVector<Value> positiveConjuncts(Value condition) {
   return terms;
 }
 
+bool isContainedView(Operation *op) {
+  return isa<memref::SubViewOp, memref::CastOp, memref::MemorySpaceCastOp,
+             memref::ExpandShapeOp, memref::CollapseShapeOp>(op);
+}
+
 bool isSameOrSafeViewOf(Value view, Value guarded) {
-  Value cur = view;
-  unsigned steps = 0;
-  while (cur && steps++ < 16) {
-    if (cur == guarded)
+  while (view) {
+    if (view == guarded)
       return true;
-    Operation *def = cur.getDefiningOp();
-    if (!def)
+    auto step = view.getDefiningOp<ViewLikeOpInterface>();
+    if (!step || !isContainedView(step))
       return false;
-    if (auto sv = dyn_cast<memref::SubViewOp>(def))
-      cur = sv.getSource();
-    else if (auto cast = dyn_cast<memref::CastOp>(def))
-      cur = cast.getSource();
-    else if (auto msc = dyn_cast<memref::MemorySpaceCastOp>(def))
-      cur = msc.getSource();
-    else
-      return false;
+    view = step.getViewSource();
   }
   return false;
 }

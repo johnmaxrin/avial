@@ -10,6 +10,10 @@
 namespace mlir {
 namespace dhir {
 
+// Storage follows the underlying allocation even across reinterpretation.
+// Contained requires every path to stay within the named logical elements.
+enum class ViewTraversal { Storage, Contained };
+
 // The buffers a memref value may point into. Views are traced to their
 // source, and arith.select, scf.if results and the base buffer of
 // memref.extract_strided_metadata to every value they may forward. A mutable
@@ -23,7 +27,8 @@ namespace dhir {
 bool collectUnderlyingMemRefs(mlir::Value val,
                               llvm::SmallVectorImpl<mlir::Value> &bases,
                               mlir::Region *within = nullptr,
-                              mlir::Value *untraced = nullptr);
+                              mlir::Value *untraced = nullptr,
+                              ViewTraversal views = ViewTraversal::Storage);
 
 // The memrefs defined outside `body` that the ops in it may write, as `body`
 // names them (a view taken outside is not traced to its source), each once and

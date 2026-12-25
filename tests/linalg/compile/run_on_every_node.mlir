@@ -3,6 +3,7 @@
 // Running a small op on every node saves the message for its result, which every node loads here. It is right only if
 // all it uses is the same on every node.
 // RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=FREE
 // Without GPUs, that holds for a large op as well; with GPUs, their tasks are faster than every node's CPU.
 // RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir | FileCheck %s --check-prefix=GPU
 // RUN: %dhir_opt %s %config_2_mixed --linalg-to-dhir | FileCheck %s --check-prefix=GPU
@@ -215,5 +216,88 @@ func.func @captures_buffer(%first: memref<1xf32>) {
   memref.store %y, %first[%c0] : memref<1xf32>
   memref.dealloc %t : memref<8xf32>
   memref.dealloc %u : memref<8xf32>
+  return
+}
+
+// The same two constant copies establish agreement only under common control.
+memref.global "private" constant @left : memref<8xf32> = dense<2.0>
+memref.global "private" constant @right : memref<8xf32> = dense<3.0>
+// FREE-LABEL: func.func @divergent_copies(
+// FREE: name = "unpartitioned", needBroadcast = true
+// FREE-NOT: "dhir.task"
+// FREE: return
+// CHECK-LABEL: func.func @divergent_copies(
+// CHECK: scf.if
+// CHECK: "dhir.task"{{.*}}name = "unpartitioned"
+// CHECK-SAME: needBroadcast = true
+// CHECK: return
+func.func @divergent_copies(%first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %a = memref.get_global @left : memref<8xf32>
+  %b = memref.get_global @right : memref<8xf32>
+  %t = memref.alloc() : memref<8xf32>
+  %p = memref.extract_aligned_pointer_as_index %first : memref<1xf32> -> index
+  %q = memref.extract_aligned_pointer_as_index %t : memref<8xf32> -> index
+  %cond = arith.cmpi ult, %p, %q : index
+  scf.if %cond {
+    memref.copy %a, %t : memref<8xf32> to memref<8xf32>
+  } else {
+    memref.copy %b, %t : memref<8xf32> to memref<8xf32>
+  }
+  linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  %y = memref.load %t[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  return
+}
+
+// A late local write cannot retroactively change an earlier input. A
+// uniform branch and a copy of the join both preserve current contents.
+// FREE-LABEL: func.func @uniform_copies(
+// FREE-COUNT-4: partitioned = true
+// CHECK-LABEL: func.func @uniform_copies(
+// CHECK: scf.if
+// CHECK-NOT: "dhir.task"
+// CHECK: memref.store %arg1
+// CHECK: return
+func.func @uniform_copies(%cond: i1, %later: f32, %first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %a = memref.get_global @left : memref<8xf32>
+  %b = memref.get_global @right : memref<8xf32>
+  %t = memref.alloc() : memref<8xf32>
+  %u = memref.alloc() : memref<8xf32>
+  scf.if %cond {
+    memref.copy %a, %t : memref<8xf32> to memref<8xf32>
+  } else {
+    memref.copy %b, %t : memref<8xf32> to memref<8xf32>
+  }
+  memref.copy %t, %u : memref<8xf32> to memref<8xf32>
+  linalg.add ins(%u, %u : memref<8xf32>, memref<8xf32>) outs(%u : memref<8xf32>)
+  %y = memref.load %u[%c0] : memref<8xf32>
+  memref.store %y, %first[%c0] : memref<1xf32>
+  memref.store %later, %t[%c0] : memref<8xf32>
+  memref.dealloc %u : memref<8xf32>
+  memref.dealloc %t : memref<8xf32>
+  return
+}
+
+// After a zero-trip loop the initial version is still root-only. The
+// backedge cannot supply the first RMW or the reader after the bypass.
+// FREE-LABEL: func.func @zero_trip_version(
+// FREE: scf.for
+// FREE: name = "unpartitioned"
+// FREE: name = "unpartitioned"
+// FREE-NOT: partitioned = true
+// FREE: return
+func.func @zero_trip_version(%input: memref<8xf32>, %n: index, %out: memref<8xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %t = memref.alloc() : memref<8xf32>
+  memref.copy %input, %t : memref<8xf32> to memref<8xf32>
+  scf.for %i = %c0 to %n step %c1 {
+    linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  }
+  linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%out : memref<8xf32>)
+  memref.dealloc %t : memref<8xf32>
   return
 }

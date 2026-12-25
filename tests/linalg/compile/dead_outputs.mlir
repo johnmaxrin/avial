@@ -57,6 +57,8 @@ func.func @dead_indices(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
 // CHECK:         memref.copy
 func.func @read_later(%x: memref<6x8xf32>, %vals: memref<6xf32>, %out: memref<6xi64>) {
   %idx = memref.alloc() : memref<6xi64>
+  %zero = arith.constant 0 : i64
+  linalg.fill ins(%zero : i64) outs(%idx : memref<6xi64>)
   linalg.generic {indexing_maps = [#in, #row, #row], iterator_types = ["parallel", "reduction"]}
       ins(%x : memref<6x8xf32>) outs(%vals, %idx : memref<6xf32>, memref<6xi64>) {
   ^bb0(%in: f32, %v: f32, %i: i64):
@@ -81,6 +83,8 @@ func.func @read_later(%x: memref<6x8xf32>, %vals: memref<6xf32>, %out: memref<6x
 // CHECK:         return
 func.func @dead_indices_bcast(%x: memref<6x8xf32>, %vals: memref<6xf32>, %out: memref<4x6xf32>) {
   %idx = memref.alloc() : memref<6xi64>
+  %zero = arith.constant 0 : i64
+  linalg.fill ins(%zero : i64) outs(%idx : memref<6xi64>)
   linalg.generic {indexing_maps = [#in, #row, #row], iterator_types = ["parallel", "reduction"]}
       ins(%x : memref<6x8xf32>) outs(%vals, %idx : memref<6xf32>, memref<6xi64>) {
   ^bb0(%in: f32, %v: f32, %i: i64):

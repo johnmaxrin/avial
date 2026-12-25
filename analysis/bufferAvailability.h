@@ -1,0 +1,39 @@
+#pragma once
+
+#include "mlir/IR/Value.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include <memory>
+
+namespace mlir::dhir {
+
+// Replicated means that all nodes already hold the current contents. Scheduled
+// is a conditional fact, usable only by the planner that supplied the writers
+// and will discharge their obligations against the final reader placements.
+enum class Availability { Unknown, NodeZero, Replicated, Scheduled };
+
+// A uniform producer with no other effects. Each output covers its entire
+// view or requires the old view as an input. The client supplies all reads,
+// including old outputs and in-place inputs. Only an unconditional local
+// initializer with common inputs can supply replicated contents directly.
+struct BufferWriter {
+  SmallVector<Value> reads, outputs;
+  bool replicated = false;
+};
+using BufferWriters = DenseMap<Operation *, BufferWriter>;
+
+class BufferAvailability {
+  class Analysis;
+  std::unique_ptr<Analysis> analysis;
+
+public:
+  explicit BufferAvailability(
+      Operation *scope, const BufferWriters &writers = BufferWriters(),
+      const DenseSet<Value> &unescaped = DenseSet<Value>());
+  ~BufferAvailability();
+  // One immutable scope. A view must select the same logical coordinates on
+  // participating nodes, independently established by RankAgreement.
+  Availability before(Operation *op, Value base) const;
+  bool canSupply(Operation *op, Value view, Value base) const;
+};
+} // namespace mlir::dhir
