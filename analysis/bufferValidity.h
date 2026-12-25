@@ -2,61 +2,27 @@
 #define DHIR_BUFFER_VALIDITY_H
 
 #include "bufferDemand.h"
+#include <utility>
 
 namespace mlir::dhir {
 
-// Must-valid (intersect) and may-dirty (union) region sets; unknown stays
-// distinct from empty.
+// Region IDs name client-proven footprints. Initialization and copies describe
+// complete replacements. Clients must invalidate every overlapping region for
+// which they cannot prove preservation, including possible aliases of targets.
 struct ValidityEvent {
   SmallVector<unsigned> initialize, invalidate, write;
+  // (target, source) pairs read the incoming state simultaneously. A repeated
+  // target requires every source to be current.
+  SmallVector<std::pair<unsigned, unsigned>> copy;
 };
 using ValidityEvents = DenseMap<Operation *, ValidityEvent>;
 
 class BufferValidityState : public dataflow::AbstractDenseLattice {
-public:
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BufferValidityState)
-  using AbstractDenseLattice::AbstractDenseLattice;
-  bool ready = false;
-  llvm::SmallSet<unsigned, 8> valid, dirty;
+  using Regions = llvm::SmallSet<unsigned, 8>;
 
-  ChangeResult join(const AbstractDenseLattice &other) override {
-    const auto &rhs = static_cast<const BufferValidityState &>(other);
-    if (!rhs.ready)
-      return ChangeResult::NoChange;
-    bool changed = false;
-    if (!ready) {
-      valid = rhs.valid;
-      ready = true;
-      changed = true;
-    } else {
-      SmallVector<unsigned> remove;
-      for (unsigned id : valid)
-        if (!rhs.valid.contains(id))
-          remove.push_back(id);
-      for (unsigned id : remove) {
-        valid.erase(id);
-        changed = true;
-      }
-    }
-    for (unsigned id : rhs.dirty)
-      changed |= dirty.insert(id).second;
-    return changed ? ChangeResult::Change : ChangeResult::NoChange;
-  }
-  ChangeResult mergeTransfer(const BufferValidityState &before,
-                             const ValidityEvent *event) {
-    if (!before.ready)
-      return ChangeResult::NoChange;
-    auto available = before.valid, modified = before.dirty;
-    if (event) {
-      for (unsigned id : event->initialize) {
-        available.insert(id);
-        modified.erase(id);
-      }
-      for (unsigned id : event->invalidate)
-        available.erase(id);
-      for (unsigned id : event->write)
-        modified.insert(id);
-    }
+  // Must-valid facts intersect and may-dirty facts union. The first reachable
+  // predecessor establishes the state, including a known empty set.
+  ChangeResult merge(const Regions &available, const Regions &modified) {
     bool changed = !ready;
     if (!ready) {
       valid = available;
@@ -75,6 +41,49 @@ public:
       changed |= dirty.insert(id).second;
     return changed ? ChangeResult::Change : ChangeResult::NoChange;
   }
+
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BufferValidityState)
+  using AbstractDenseLattice::AbstractDenseLattice;
+  bool ready = false;
+  Regions valid, dirty;
+
+  bool isCurrent(unsigned id) const {
+    return ready && valid.contains(id) && !dirty.contains(id);
+  }
+  ChangeResult join(const AbstractDenseLattice &other) override {
+    const auto &rhs = static_cast<const BufferValidityState &>(other);
+    return rhs.ready ? merge(rhs.valid, rhs.dirty) : ChangeResult::NoChange;
+  }
+  ChangeResult mergeTransfer(const BufferValidityState &before,
+                             const ValidityEvent *event,
+                             bool completed = true) {
+    if (!event || !before.ready)
+      return join(before);
+    auto available = before.valid, modified = before.dirty;
+    if (completed) {
+      auto replace = [&](unsigned id) {
+        available.insert(id);
+        modified.erase(id);
+      };
+      for (unsigned id : event->initialize)
+        replace(id);
+      for (auto [target, source] : event->copy)
+        replace(target);
+      for (auto [target, source] : event->copy)
+        if (!before.isCurrent(source)) {
+          available.erase(target);
+          modified.insert(target);
+        }
+    }
+    // Kills override replacement even if an alias was discovered later. A
+    // source killed by this operation still supplied its pre-operation value.
+    for (unsigned id : event->invalidate)
+      available.erase(id);
+    for (unsigned id : event->write)
+      modified.insert(id);
+    return merge(available, modified);
+  }
   void print(llvm::raw_ostream &os) const override {
     os << (ready ? "valid{" : "unknown{");
     for (unsigned id : valid)
@@ -91,11 +100,10 @@ class BufferValidityAnalysis
   const ValidityEvents &events;
   llvm::SmallSet<unsigned, 8> initialValid;
   void transfer(Operation *op, const BufferValidityState &before,
-                BufferValidityState *after) {
+                BufferValidityState *after, bool completed = true) {
     auto found = events.find(op);
-    propagateIfChanged(
-        after, after->mergeTransfer(
-                   before, found == events.end() ? nullptr : &found->second));
+    const auto *event = found == events.end() ? nullptr : &found->second;
+    propagateIfChanged(after, after->mergeTransfer(before, event, completed));
   }
 
 public:
@@ -126,10 +134,13 @@ public:
     transfer(call, before, after);
   }
   void visitRegionBranchControlFlowTransfer(
-      RegionBranchOpInterface branch, std::optional<unsigned>,
-      std::optional<unsigned>, const BufferValidityState &before,
+      RegionBranchOpInterface branch, std::optional<unsigned> regionFrom,
+      std::optional<unsigned> regionTo, const BufferValidityState &before,
       BufferValidityState *after) override {
-    transfer(branch, before, after);
+    // Only a region-to-parent exit completes a whole-region replacement.
+    // Entry, backedges and zero-trip bypasses carry no such proof.
+    // Conservatively apply possible clobbers on all edges.
+    transfer(branch, before, after, regionFrom && !regionTo);
   }
 };
 
