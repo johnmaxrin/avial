@@ -6,9 +6,9 @@ status of the hand-written tests of tiers 2 and 3; `tests/linalg/README.md` has 
 5. The models with a generated test are below.
 
 An export is skipped while the scripts, its arguments and the versions of its packages stay the same. A model built with
-transformers or timm has to be listed in `MODEL_PACKAGES` in `exporting.py`, so that this package's version counts too, also for
-the exports through ONNX and TOSA; the export of a model that is not listed fails. A builder that uses another package needs a
-new key there; the export does not check that, `tests/python/test_export.py` does.
+transformers or timm has to be listed in `MODEL_PACKAGES` in `exporting.py`, so that this package's version counts too, also
+for the exports through the other frontends that take these models; the export of a model that is not listed fails. A builder
+that uses another package needs a new key there; the export does not check that, `tests/python/test_export.py` does.
 
 ## Hugging Face models
 

@@ -30,6 +30,16 @@ class ConformanceRun(unittest.TestCase):
         self.assertRegex(out, r"^loading\s+Killed\s*$")
         self.assertNotIn("Killed", conformance.run(["sh", "-c", "kill -6 $$"], 10)[1])
 
+    def test_crashed(self):
+        """An exporter whose C++ library crashes prints no error itself, and would fail without a reason."""
+        for script, signal, reason in (("kill -11 $$", 11, "error: ended by SIGSEGV; last line: none"),
+                                       ("echo LLVM ERROR: out of memory; kill -6 $$", 6,
+                                        "error: ended by SIGABRT; last line: LLVM ERROR: out of memory"),
+                                       ("echo error: first; echo more; kill -6 $$", 6, "error: first")):
+            with self.subTest(script=script):
+                rc, out, _ = conformance.run(["sh", "-c", script], 10)
+                self.assertEqual((rc, conformance.first_reason(out)), (-signal, reason))
+
     def test_timeout_with_a_detached_descendant(self):
         start = time.monotonic()
         rc, out, _ = conformance.run(DETACHED_CHILD, timeout=1)

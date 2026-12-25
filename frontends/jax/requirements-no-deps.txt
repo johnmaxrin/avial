@@ -1,0 +1,3 @@
+# Installed after requirements.txt, with `pip install --no-deps`: keras-hub requires tensorflow-text, and with it
+# TensorFlow, but uses them only outside the models built here, mostly to prepare inputs, such as tokenizing text.
+keras-hub==0.34.1

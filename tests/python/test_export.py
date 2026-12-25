@@ -1,6 +1,7 @@
-"""The command lines of the exporters of the models of frontends/torch/models.py (those of the torch, onnx and tosa
-frontends), what makes their exports out of date, and how they fail. None of it needs torch: an exporter reads its
-command line and compares versions before it imports torch, and stand-ins replace torch and the models after that."""
+"""The command lines of the exporters of the models of frontends/torch/models.py (those of the torch, onnx, tosa and
+torch_stablehlo frontends), what makes their exports out of date, and how they fail. None of it needs torch: an exporter
+reads its command line and compares versions before it imports torch, and stand-ins replace torch and the models after
+that."""
 import ast
 import contextlib
 import importlib.metadata
@@ -30,7 +31,7 @@ def exporter(frontend):
     return module
 
 
-EXPORTERS = {frontend: exporter(frontend) for frontend in ("torch", "onnx", "tosa")}
+EXPORTERS = {frontend: exporter(frontend) for frontend in ("torch", "onnx", "tosa", "torch_stablehlo")}
 
 
 class OutputType(unittest.TestCase):

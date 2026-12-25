@@ -18,7 +18,8 @@ inputs:
   requirements:
     description: >-
       The pip requirements file to install; it must have lit, which this action checks, and psutil, which lit's --timeout
-      needs
+      needs. If there is a NAME-no-deps.txt beside NAME.txt, its packages are installed after it, without their
+      dependencies
     default: tests/linalg/requirements-heavy.txt
   python:
     description: "The version of Python"
@@ -85,6 +86,7 @@ runs:
         cache: pip
         cache-dependency-path: |
           tests/linalg/requirements*.txt
+          frontends/*/requirements*.txt
           ${{ inputs.requirements }}
 
     - name: Create the Python environment
@@ -95,6 +97,9 @@ runs:
       run: |
         python -m venv "$RUNNER_TEMP/venv"
         "$RUNNER_TEMP/venv/bin/python" -m pip install -r "$REQUIREMENTS"
+        if [[ -f ${REQUIREMENTS%.txt}-no-deps.txt ]]; then
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --no-deps -r "${REQUIREMENTS%.txt}-no-deps.txt"
+        fi
         echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
         if [[ $INTERPRETER != default ]]; then
           echo "DHIR_PYTHON_${INTERPRETER^^}=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"

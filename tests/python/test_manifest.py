@@ -393,11 +393,13 @@ class CiMatrix(TempRepo):
         (self.repo / "sub").mkdir()
         (self.repo / "sub" / "more.txt").write_text("-c limits.txt\n-r ../own.txt\n")
         (self.repo / "sub" / "limits.txt").write_text("")
+        (self.repo / "own-no-deps.txt").write_text("b==1\n")
         self.edit("twin", "", 'uses = ["frontends/files/export.py"]\n')
         for changed, heavy in (([], set()), (["main.cc"], set()), (["frontends/own/README.md"], set()),
                                (["frontends/twin/export.py"], {"twin"}), (["frontends/files/export.py"], {"twin"}),
                                (["tests/linalg/zoo/own/a.test"], {"own"}),
                                (["own.txt"], {"own"}), (["sub/more.txt"], {"own"}), (["sub/limits.txt"], {"own"}),
+                               (["own-no-deps.txt"], {"own"}),
                                (["frontends/own/models.py"], {"own", "twin"}), (["frontends/own/models.toml"], {"own"}),
                                (["frontends/common/artifacts.py"], {"own", "twin"}),
                                (["tests/lit.cfg.py"], {"own", "twin"}), (["tests/tools/env.sh"], {"own", "twin"}),
