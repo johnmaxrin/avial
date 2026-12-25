@@ -15,13 +15,10 @@ NC='\033[0m' # No Color
 
 # Directories
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="${SCRIPT_DIR}/../build"
+source "$SCRIPT_DIR/tools/env.sh"
 TEST_DIR="${SCRIPT_DIR}/../tests"
-POLYBENCH_DIR="${TEST_DIR}/polybench"
+POLYBENCH_DIR="${TEST_DIR}/bench/polybench"
 OUTPUT_DIR="${BUILD_DIR}/test_output"
-
-# Tools
-DHIR_OPT="${BUILD_DIR}/bin/dhir-opt"
 
 # Parse arguments
 TEST_FILTER=""
@@ -111,18 +108,11 @@ run_test() {
     local error_file="${OUTPUT_DIR}/${test_name}_error.log"
     
     # Run the full pipeline
-    local cmd="${DHIR_OPT}"
-    for pass in "${PIPELINE[@]}"; do
-        cmd="${cmd} ${pass}"
-    done
-    cmd="${cmd} ${test_file} ${SCRIPT_DIR}/configs/system_config_4_cpu.json"
-    
-    if [ $VERBOSE -eq 1 ]; then
-        log_info "Command: ${cmd}"
+    local cmd=("$DHIR_OPT" "$test_file" "$DHIR_CONFIG" "--mpi-impl=$DHIR_MPI_IMPL" "${PIPELINE[@]}")
+    if [ "$VERBOSE" -eq 1 ]; then
+        log_info "Command: ${cmd[*]}"
     fi
-    
-    # Execute and capture output
-    if eval "${cmd} > ${output_file} 2> ${error_file}"; then
+    if "${cmd[@]}" > "$output_file" 2> "$error_file"; then
         log_success "${test_name}"
         PASSED_TESTS=$((PASSED_TESTS + 1))
         
@@ -165,8 +155,8 @@ run_polybench_tests() {
     done < <(find "${POLYBENCH_DIR}" -name "*.mlir" -print0 | sort -z)
     
     if [ ${#test_files[@]} -eq 0 ]; then
-        log_warning "No test files found in ${POLYBENCH_DIR}"
-        exit 0
+        log_error "No test files found in ${POLYBENCH_DIR}"
+        exit 1
     fi
     
     log_info "Found ${#test_files[@]} test files"
@@ -220,7 +210,7 @@ if [ $KEEP_OUTPUT -eq 1 ]; then
 fi
 
 # Exit with appropriate code
-if [ ${FAILED_TESTS} -eq 0 ]; then
+if [ ${FAILED_TESTS} -eq 0 ] && [ ${TOTAL_TESTS} -gt 0 ]; then
     exit 0
 else
     exit 1

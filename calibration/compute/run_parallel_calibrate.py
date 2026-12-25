@@ -14,7 +14,6 @@ import sys
 import time
 from pathlib import Path
 
-from mpi4py import MPI
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 CALIBRATE = ROOT / "calibration" / "compute" / "calibrate.py"
@@ -106,7 +105,7 @@ def build_env(args):
     env = dict(os.environ)
     for var in ("DHIR_MPIRUN_FLAGS", "DHIR_CAL_MPIRUN_FLAGS"):
         env.pop(var, None)
-    parts = [str(ROOT / "build" / "lib"), "/usr/local/lib",
+    parts = [str(Path(os.environ.get("DHIR_BUILD_DIR", ROOT / "build")) / "lib"), "/usr/local/lib",
              env.get("LD_LIBRARY_PATH", "")]
     env["LD_LIBRARY_PATH"] = ":".join(p for p in parts if p)
     if args.num_threads is not None:
@@ -173,7 +172,7 @@ def calibration_node_block(fit):
     for cls in ("dram", "llc", "l1", "contiguous"):
         s = fit.get(f"R_{cls}_serial_flop_per_second")
         if s:
-            block[f"compute_rate_{cls}_serial"] = round(float(s), 2)
+            block[f"{NODE_RATE_KEY[cls]}_serial"] = round(float(s), 2)
     for k in ("l1_bytes", "llc_bytes", "memory_bytes", "threads"):
         if fit.get(k):
             block[k] = int(fit[k])
@@ -212,8 +211,8 @@ def build_parser():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config",
-                    default=str(ROOT / "system_config.json"),
-                    help="input system_config.json (default: system_config.json)")
+                    default=str(ROOT / "tests/configs/system_config.json"),
+                    help="input system_config.json (default: tests/configs/system_config.json)")
     ap.add_argument("--output-config", default=None,
                     help="output config path (default: <config>.calibrated.json)")
     ap.add_argument("--in-place", action="store_true",
@@ -229,9 +228,8 @@ def build_parser():
                          "from the config)")
     ap.add_argument("--mpirun", default=os.environ.get("MPIRUN", "mpirun"))
     ap.add_argument("--mpi-flags",
-                    default=os.environ.get("DHIR_MPIRUN_FLAGS")
-                             or os.environ.get("DHIR_CAL_MPIRUN_FLAGS")
-                             or "--bind-to none",
+                    default=os.environ.get("DHIR_MPIRUN_FLAGS",
+                                           os.environ.get("DHIR_CAL_MPIRUN_FLAGS")),
                     help="mpirun flags passed verbatim to the launcher. ALL "
                          "host placement and env exports are carried here -- "
                          "e.g. DHIR_MPIRUN_FLAGS='--hostfile=<h> --bind-to "
@@ -301,6 +299,12 @@ def write_calibrated_config(updated, out_path):
 def rexec_under_mpirun(args, target_nodes):
     """Re-launch this script across target nodes under mpirun."""
     flags = (args.mpi_flags or "").split()
+    if args.mpi_flags is None:
+        abi = subprocess.check_output(
+            ["bash", ROOT / "tests/tools/mpi_impl.sh"],
+            env=dict(os.environ, MPIRUN=args.mpirun), text=True).strip()
+        if abi == "openmpi":
+            flags = ["--bind-to", "none"]
     cmd = [args.mpirun, *flags,
            "-np", str(len(target_nodes)), sys.executable, "-u",
            str(Path(__file__).resolve()), *sys.argv[1:]]
@@ -325,6 +329,7 @@ def main():
     if not target_nodes:
         ap.error("no target nodes resolved from config")
 
+    from mpi4py import MPI
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
     size = comm.Get_size()

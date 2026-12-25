@@ -1,6 +1,5 @@
 // Flat-pointer reference for the Parboil lbm stream-collide kernel.
 
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -69,8 +68,8 @@ static void ref_sweep(int nzt, int ny, int nx, const double *src, double *dst,
   const long d_WT = -cell + plane;
   const long d_WB = -cell - plane;
 
-  const long first = 2 * plane;                   /* skip the lower margin */
-  const long last = (long)(nzt - 2) * plane;      /* stop before the upper one */
+  const long first = 2 * plane;              /* skip the lower margin */
+  const long last = (long)(nzt - 2) * plane; /* stop before the upper one */
 
   long i;
   for (i = first; i < last; i += REF_NCE) {
@@ -140,27 +139,76 @@ static void ref_sweep(int nzt, int ny, int nx, const double *src, double *dst,
 
     const double u2 = 1.5 * (ux * ux + uy * uy + uz * uz);
 
-    dst[i + d_C + REF_C] = (1.0 - REF_OMEGA) * sC + REF_DFL1 * REF_OMEGA * rho * (1.0 - u2);
+    dst[i + d_C + REF_C] =
+        (1.0 - REF_OMEGA) * sC + REF_DFL1 * REF_OMEGA * rho * (1.0 - u2);
 
-    dst[i + d_N + REF_N] = (1.0 - REF_OMEGA) * sN + REF_DFL2 * REF_OMEGA * rho * (1.0 + uy * (4.5 * uy + 3.0) - u2);
-    dst[i + d_S + REF_S] = (1.0 - REF_OMEGA) * sS + REF_DFL2 * REF_OMEGA * rho * (1.0 + uy * (4.5 * uy - 3.0) - u2);
-    dst[i + d_E + REF_E] = (1.0 - REF_OMEGA) * sE + REF_DFL2 * REF_OMEGA * rho * (1.0 + ux * (4.5 * ux + 3.0) - u2);
-    dst[i + d_W + REF_W] = (1.0 - REF_OMEGA) * sW + REF_DFL2 * REF_OMEGA * rho * (1.0 + ux * (4.5 * ux - 3.0) - u2);
-    dst[i + d_T + REF_T] = (1.0 - REF_OMEGA) * sT + REF_DFL2 * REF_OMEGA * rho * (1.0 + uz * (4.5 * uz + 3.0) - u2);
-    dst[i + d_B + REF_B] = (1.0 - REF_OMEGA) * sB + REF_DFL2 * REF_OMEGA * rho * (1.0 + uz * (4.5 * uz - 3.0) - u2);
+    dst[i + d_N + REF_N] =
+        (1.0 - REF_OMEGA) * sN +
+        REF_DFL2 * REF_OMEGA * rho * (1.0 + uy * (4.5 * uy + 3.0) - u2);
+    dst[i + d_S + REF_S] =
+        (1.0 - REF_OMEGA) * sS +
+        REF_DFL2 * REF_OMEGA * rho * (1.0 + uy * (4.5 * uy - 3.0) - u2);
+    dst[i + d_E + REF_E] =
+        (1.0 - REF_OMEGA) * sE +
+        REF_DFL2 * REF_OMEGA * rho * (1.0 + ux * (4.5 * ux + 3.0) - u2);
+    dst[i + d_W + REF_W] =
+        (1.0 - REF_OMEGA) * sW +
+        REF_DFL2 * REF_OMEGA * rho * (1.0 + ux * (4.5 * ux - 3.0) - u2);
+    dst[i + d_T + REF_T] =
+        (1.0 - REF_OMEGA) * sT +
+        REF_DFL2 * REF_OMEGA * rho * (1.0 + uz * (4.5 * uz + 3.0) - u2);
+    dst[i + d_B + REF_B] =
+        (1.0 - REF_OMEGA) * sB +
+        REF_DFL2 * REF_OMEGA * rho * (1.0 + uz * (4.5 * uz - 3.0) - u2);
 
-    dst[i + d_NE + REF_NE] = (1.0 - REF_OMEGA) * sNE + REF_DFL3 * REF_OMEGA * rho * (1.0 + (+ux + uy) * (4.5 * (+ux + uy) + 3.0) - u2);
-    dst[i + d_NW + REF_NW] = (1.0 - REF_OMEGA) * sNW + REF_DFL3 * REF_OMEGA * rho * (1.0 + (-ux + uy) * (4.5 * (-ux + uy) + 3.0) - u2);
-    dst[i + d_SE + REF_SE] = (1.0 - REF_OMEGA) * sSE + REF_DFL3 * REF_OMEGA * rho * (1.0 + (+ux - uy) * (4.5 * (+ux - uy) + 3.0) - u2);
-    dst[i + d_SW + REF_SW] = (1.0 - REF_OMEGA) * sSW + REF_DFL3 * REF_OMEGA * rho * (1.0 + (-ux - uy) * (4.5 * (-ux - uy) + 3.0) - u2);
-    dst[i + d_NT + REF_NT] = (1.0 - REF_OMEGA) * sNT + REF_DFL3 * REF_OMEGA * rho * (1.0 + (+uy + uz) * (4.5 * (+uy + uz) + 3.0) - u2);
-    dst[i + d_NB + REF_NB] = (1.0 - REF_OMEGA) * sNB + REF_DFL3 * REF_OMEGA * rho * (1.0 + (+uy - uz) * (4.5 * (+uy - uz) + 3.0) - u2);
-    dst[i + d_ST + REF_ST] = (1.0 - REF_OMEGA) * sST + REF_DFL3 * REF_OMEGA * rho * (1.0 + (-uy + uz) * (4.5 * (-uy + uz) + 3.0) - u2);
-    dst[i + d_SB + REF_SB] = (1.0 - REF_OMEGA) * sSB + REF_DFL3 * REF_OMEGA * rho * (1.0 + (-uy - uz) * (4.5 * (-uy - uz) + 3.0) - u2);
-    dst[i + d_ET + REF_ET] = (1.0 - REF_OMEGA) * sET + REF_DFL3 * REF_OMEGA * rho * (1.0 + (+ux + uz) * (4.5 * (+ux + uz) + 3.0) - u2);
-    dst[i + d_EB + REF_EB] = (1.0 - REF_OMEGA) * sEB + REF_DFL3 * REF_OMEGA * rho * (1.0 + (+ux - uz) * (4.5 * (+ux - uz) + 3.0) - u2);
-    dst[i + d_WT + REF_WT] = (1.0 - REF_OMEGA) * sWT + REF_DFL3 * REF_OMEGA * rho * (1.0 + (-ux + uz) * (4.5 * (-ux + uz) + 3.0) - u2);
-    dst[i + d_WB + REF_WB] = (1.0 - REF_OMEGA) * sWB + REF_DFL3 * REF_OMEGA * rho * (1.0 + (-ux - uz) * (4.5 * (-ux - uz) + 3.0) - u2);
+    dst[i + d_NE + REF_NE] =
+        (1.0 - REF_OMEGA) * sNE +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (+ux + uy) * (4.5 * (+ux + uy) + 3.0) - u2);
+    dst[i + d_NW + REF_NW] =
+        (1.0 - REF_OMEGA) * sNW +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (-ux + uy) * (4.5 * (-ux + uy) + 3.0) - u2);
+    dst[i + d_SE + REF_SE] =
+        (1.0 - REF_OMEGA) * sSE +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (+ux - uy) * (4.5 * (+ux - uy) + 3.0) - u2);
+    dst[i + d_SW + REF_SW] =
+        (1.0 - REF_OMEGA) * sSW +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (-ux - uy) * (4.5 * (-ux - uy) + 3.0) - u2);
+    dst[i + d_NT + REF_NT] =
+        (1.0 - REF_OMEGA) * sNT +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (+uy + uz) * (4.5 * (+uy + uz) + 3.0) - u2);
+    dst[i + d_NB + REF_NB] =
+        (1.0 - REF_OMEGA) * sNB +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (+uy - uz) * (4.5 * (+uy - uz) + 3.0) - u2);
+    dst[i + d_ST + REF_ST] =
+        (1.0 - REF_OMEGA) * sST +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (-uy + uz) * (4.5 * (-uy + uz) + 3.0) - u2);
+    dst[i + d_SB + REF_SB] =
+        (1.0 - REF_OMEGA) * sSB +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (-uy - uz) * (4.5 * (-uy - uz) + 3.0) - u2);
+    dst[i + d_ET + REF_ET] =
+        (1.0 - REF_OMEGA) * sET +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (+ux + uz) * (4.5 * (+ux + uz) + 3.0) - u2);
+    dst[i + d_EB + REF_EB] =
+        (1.0 - REF_OMEGA) * sEB +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (+ux - uz) * (4.5 * (+ux - uz) + 3.0) - u2);
+    dst[i + d_WT + REF_WT] =
+        (1.0 - REF_OMEGA) * sWT +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (-ux + uz) * (4.5 * (-ux + uz) + 3.0) - u2);
+    dst[i + d_WB + REF_WB] =
+        (1.0 - REF_OMEGA) * sWB +
+        REF_DFL3 * REF_OMEGA * rho *
+            (1.0 + (-ux - uz) * (4.5 * (-ux - uz) + 3.0) - u2);
   }
 }
 

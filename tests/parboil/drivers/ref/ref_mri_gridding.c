@@ -16,15 +16,22 @@ static float ref_kernel_value_CPU(float v) {
 
   const float z = v * v;
 
-  float num = (z * (z * (z * (z * (z * (z * (z * (z * (z * (z * (z * (z * (z *
-  (z * 0.210580722890567e-22f  + 0.380715242345326e-19f ) +
-   0.479440257548300e-16f) + 0.435125971262668e-13f ) +
-   0.300931127112960e-10f) + 0.160224679395361e-7f  ) +
-   0.654858370096785e-5f)  + 0.202591084143397e-2f  ) +
-   0.463076284721000e0f)   + 0.754337328948189e2f   ) +
-   0.830792541809429e4f)   + 0.571661130563785e6f   ) +
-   0.216415572361227e8f)   + 0.356644482244025e9f   ) +
-   0.144048298227235e10f);
+  float num =
+      (z * (z * (z * (z * (z * (z * (z * (z * (z * (z * (z * (z * (z * (z * 0.210580722890567e-22f +
+                                                                        0.380715242345326e-19f) +
+                                                                   0.479440257548300e-16f) +
+                                                              0.435125971262668e-13f) +
+                                                         0.300931127112960e-10f) +
+                                                    0.160224679395361e-7f) +
+                                               0.654858370096785e-5f) +
+                                          0.202591084143397e-2f) +
+                                     0.463076284721000e0f) +
+                                0.754337328948189e2f) +
+                           0.830792541809429e4f) +
+                      0.571661130563785e6f) +
+                 0.216415572361227e8f) +
+            0.356644482244025e9f) +
+       0.144048298227235e10f);
 
   float den = (z * (z * (z - 0.307646912682801e4f) + 0.347626332405882e7f) -
                0.144048298227235e10f);
@@ -45,15 +52,10 @@ static float ref_kernel_value_LUT(float v, const float *LUT, int sizeLUT,
   return LUT[k0] + ((v - v0) * (LUT[k0 + 1] - LUT[k0]) / _1overCutoff2);
 }
 
-void ref_mri_gridding(int n,
-                      int size_x_in, int size_y_in, int size_z_in,
+void ref_mri_gridding(int n, int size_x_in, int size_y_in, int size_z_in,
                       float cutoff, float cutoff2, float _1overCutoff2,
-                      float beta,
-                      int sizeLUT, int useLUT,
-                      const float *sample,
-                      const float *LUT,
-                      float *gridData,
-                      float *sampleDensity) {
+                      float beta, int sizeLUT, int useLUT, const float *sample,
+                      const float *LUT, float *gridData, float *sampleDensity) {
   unsigned int NxL, NxH;
   unsigned int NyL, NyH;
   unsigned int NzL, NzH;
@@ -80,7 +82,8 @@ void ref_mri_gridding(int n,
 
   int i;
   for (i = 0; i < n; i++) {
-    /* ReconstructionSample pt = sample[i]; field order real,imag,kX,kY,kZ,sdc */
+    /* ReconstructionSample pt = sample[i]; field order real,imag,kX,kY,kZ,sdc
+     */
     float pt_real = sample[6 * i + 0];
     float pt_imag = sample[6 * i + 1];
     float kx = sample[6 * i + 2];
@@ -138,8 +141,8 @@ void ref_mri_gridding(int n,
                     w = ref_kernel_value_LUT(v, LUT, sizeLUT, _1overCutoff2) *
                         pt_sdc;
                   } else {
-                    w = ref_kernel_value_CPU(
-                            beta * sqrt(1.0 - (v * _1overCutoff2))) *
+                    w = ref_kernel_value_CPU(beta *
+                                             sqrt(1.0 - (v * _1overCutoff2))) *
                         pt_sdc;
                   }
 

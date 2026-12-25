@@ -1,578 +1,664 @@
-#include "mlir/IR/Builders.h"
-#include "mlir/IR/Dialect.h"
-#include "mlir/IR/Attributes.h"
-#include "mlir/IR/Operation.h"
-#include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/MLIRContext.h"
-#include "mlir/Support/FileUtilities.h"
-#include "llvm/Support/SourceMgr.h"
-#include "mlir/Parser/Parser.h"
-#include "mlir/IR/Verifier.h"
-#include "mlir/Dialect/DLTI/DLTI.h"
-#include "mlir/Conversion/Passes.h"
-#include "mlir/Transforms/Passes.h"
-// Compatibility shim for prebuilt LLVM static libs referencing glibc >= 2.32
-extern "C" char __libc_single_threaded = 0;
-#include <iostream>
+// dhir-opt: the DHIR compiler driver, built on MlirOptMain.
+//
+// Every upstream MLIR dialect and pass is registered next to DHIR's, so
+// pipelines can mix them freely:
+//
+//   dhir-opt in.mlir --pass-pipeline='builtin.module(dhir-bufferize,
+//       dhir-attach-topology{config=cluster.json mpi-impl=openmpi},
+//       dhir-pipeline{linalg-to-dhir std-to-dhir dhir-to-mpi lower-to-llvm})'
+//
+// The original interface still works and builds the same pipeline, minus
+// dhir-bufferize (its input must already be bufferized):
+//
+//   dhir-opt <input> <config.json> [--affine-to-dhir] [--linalg-to-dhir]
+//            [--std-to-dhir] [--lower-replicate] [--lower-converge]
+//            [--dhir-to-mpi] [--lower-to-llvm] [--emit-mpi-init]
+//            [--task-parallel-loops[=false]] [--task-parallel-min-work=N]
+//            [--distribute-min-work=N]
+//            [--mpi-impl=openmpi|mpich] [--gpu-binary-format=isa|bin|fatbin]
+//
+// Its stage flags select stages of dhir-pipeline, which always run in the order
+// above, whatever the order of the flags.
 
-#include "includes/dhirDialect.h"
-#include "includes/dhirOps.h"
-#include "includes/dhirTypes.h"
-#include "includes/utils.h"
-
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/DLTI/DLTI.h"
-#include "mlir/Dialect/Affine/IR/AffineOps.h"
-#include "mlir/Dialect/Math/IR/Math.h"
-#include "mlir/Dialect/OpenMP/OpenMPDialect.h"
-#include "mlir/Dialect/MemRef/Transforms/Passes.h"
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
-#include "mlir/Dialect/GPU/Transforms/Passes.h"
-#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/Vector/IR/VectorOps.h"
-
-#include "conversions/dhirtompi.h"
-#include "conversions/lowerReplicateOp.h"
-#include "conversions/upliftWhileToFor.h"
-#include "conversions/localWorkshare.h"
-#include "analysis/costModel.h"
-#include "conversions/lowerConvergeOp.h"
-#include "conversions/affinetodhir.h"
-#include "conversions/stdtodhir.h"
-#include "conversions/ompCostModelPass.h"
-
-#include "mlir/Conversion/LLVMCommon/TypeConverter.h"
-#include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
+// Not mlir/Conversion/Passes.h: compiling it takes 2 GB.
+#include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
-#include "mlir/Conversion/MemRefToLLVM/MemRefToLLVM.h"
-#include "mlir/Conversion/SCFToOpenMP/SCFToOpenMP.h"
-#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
-#include "mlir/Conversion/OpenMPToLLVM/ConvertOpenMPToLLVM.h"
-#include "mlir/Conversion/MPIToLLVM/MPIToLLVM.h"
-#include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
-#include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVM.h"
-#include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
-#include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
-
-#include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
+#include "mlir/Conversion/ConvertToLLVM/ToLLVMPass.h"
+#include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h"
 #include "mlir/Conversion/GPUCommon/GPUCommonPass.h"
+#include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
+#include "mlir/Conversion/IndexToLLVM/IndexToLLVM.h"
+#include "mlir/Conversion/MemRefToLLVM/MemRefToLLVM.h"
+#include "mlir/Conversion/NVVMToLLVM/NVVMToLLVM.h"
+#include "mlir/Conversion/OpenMPToLLVM/ConvertOpenMPToLLVM.h"
+#include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
+#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/Conversion/SCFToGPU/SCFToGPUPass.h"
+#include "mlir/Conversion/SCFToOpenMP/SCFToOpenMP.h"
+#include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
+#include "mlir/Dialect/Bufferization/Pipelines/Passes.h"
+#include "mlir/Dialect/Bufferization/Transforms/Passes.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/GPU/Transforms/Passes.h"
+#include "mlir/Dialect/Linalg/Passes.h"
+#include "mlir/Dialect/MemRef/Transforms/Passes.h"
+#include "mlir/IR/Diagnostics.h"
+#include "mlir/InitAllPasses.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Pass/PassRegistry.h"
+#include "mlir/Support/FileUtilities.h"
+#include "mlir/Tools/mlir-opt/MlirOptMain.h"
+#include "mlir/Transforms/Passes.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Process.h"
+#include "llvm/Support/ToolOutputFile.h"
 
-#include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
-#include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
-#include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
-#include "mlir/Target/LLVMIR/Dialect/GPU/GPUToLLVMIRTranslation.h"
-#include "mlir/Target/LLVM/NVVM/Target.h"
+#include "includes/registration.h"
 
-#include <thread>
+#include "analysis/depGraph.h"
+#include "conversions/affineToDhir.h"
+#include "conversions/checkDeviceAccess.h"
+#include "conversions/deallocateBuffers.h"
+#include "conversions/dhirToMPI.h"
+#include "conversions/foldConstantTransposes.h"
+#include "conversions/gpuTarget.h"
+#include "conversions/linalgToDhir.h"
+#include "conversions/localWorkshare.h"
+#include "conversions/lowerConvergeOp.h"
+#include "conversions/lowerMPIDialect.h"
+#include "conversions/lowerReplicateOp.h"
+#include "conversions/mapGpuTasks.h"
+#include "conversions/mathToLibm.h"
+#include "conversions/ompCostModelPass.h"
+#include "conversions/parallelizeTasks.h"
+#include "conversions/stdToDhir.h"
+#include "conversions/topology.h"
+#include "conversions/upliftWhileToFor.h"
+#include "conversions/wrapAsserts.h"
 
-using namespace std;
 using namespace mlir;
 
-// Command-line options
-static llvm::cl::opt<std::string> inpFileName(
-    llvm::cl::Positional,
-    llvm::cl::desc("<MLIR Input File>"),
-    llvm::cl::Required);
+namespace mlir::dhir {
+#define GEN_PASS_REGISTRATION
+#include "dialect/Passes.h.inc"
+} // namespace mlir::dhir
 
-static llvm::cl::opt<std::string> configFileName(
-    llvm::cl::Positional,
-    llvm::cl::desc("<Cluster Config File>"),
-    llvm::cl::Required);
+//===----------------------------------------------------------------------===//
+// dhir-pipeline: DHIR's fixed compilation pipeline
+//===----------------------------------------------------------------------===//
 
+namespace {
 
-static llvm::cl::opt<bool> dhirToMPI(
-    "dhir-to-mpi",
-    llvm::cl::desc("Enable DHIR to MPI conversion"),
-    llvm::cl::init(false));
+/// How gpu-module-to-binary embeds GPU kernels.
+enum class GpuBinaryFormat { Isa, Bin, Fatbin };
 
-static llvm::cl::opt<bool> lowerReplicate(
-    "lower-replicate",
-    llvm::cl::desc("Enable replicate operation lowering"),
-    llvm::cl::init(false));
+StringRef getGpuBinaryFormatName(GpuBinaryFormat format) {
+  switch (format) {
+  case GpuBinaryFormat::Isa:
+    return "isa";
+  case GpuBinaryFormat::Bin:
+    return "bin";
+  case GpuBinaryFormat::Fatbin:
+    return "fatbin";
+  }
+  llvm_unreachable("unknown GPU binary format");
+}
 
-static llvm::cl::opt<bool> lowerConverge(
-    "lower-converge",
-    llvm::cl::desc("Enable converge operation lowering"),
-    llvm::cl::init(false));
+#define DHIR_GPU_BINARY_FORMAT_DESC                                            \
+  llvm::cl::desc("How GPU kernels are embedded: isa (PTX, which the CUDA "     \
+                 "driver compiles when the program loads it; building needs "  \
+                 "no CUDA toolkit), bin (a cubin, assembled by ptxas) or "     \
+                 "fatbin (a fat binary, assembled by ptxas)")
+#define DHIR_GPU_BINARY_FORMAT_VALUES                                          \
+  llvm::cl::values(                                                            \
+      clEnumValN(GpuBinaryFormat::Isa, "isa", "PTX"),                          \
+      clEnumValN(GpuBinaryFormat::Bin, "bin", "cubin (ptxas)"),                \
+      clEnumValN(GpuBinaryFormat::Fatbin, "fatbin", "fat binary (ptxas)"))
 
-static llvm::cl::opt<bool> affineTodhir(
-    "affine-to-dhir",
-    llvm::cl::desc("Enable Affine to DHIR conversion"),
-    llvm::cl::init(false));
+/// The description of task-parallel-min-work, with its default.
+StringRef getTaskParallelMinWorkDesc() {
+  static const std::string desc =
+      "With task-parallel-loops, the least work of a loop nest in a task that "
+      "runs on several OpenMP threads: its iterations times the ops in its "
+      "body, a math function counting as 16 (0: every nest; default: " +
+      std::to_string(dhir::ParallelizeTasksPassOptions().minWork) + ")";
+  return desc;
+}
 
-static llvm::cl::opt<bool> upliftWhileToFor(
-    "uplift-while-to-for",
-    llvm::cl::desc("Rewrite counted scf.while timestep loops to scf.for before "
-                   "--affine-to-dhir, so the distribution machinery (which "
-                   "dispatches on scf.for) can reach them; on by default"),
-    llvm::cl::init(true));
+/// The description of distribute-min-work, with its default.
+StringRef getDistributeMinWorkDesc() {
+  static const std::string desc =
+      "With linalg-to-dhir, the work (as for task-parallel-min-work) that "
+      "takes as long as one message between the nodes: an op is split over the "
+      "nodes if that saves more than its messages cost (0: split every op that "
+      "can be; default: " +
+      std::to_string(dhir::ConvertLinalgToDhirPassOptions().minWork) + ")";
+  return desc;
+}
 
-static llvm::cl::opt<bool> printUplift(
-    "print-uplift",
-    llvm::cl::desc("Print the accept/refuse decision and reason for every "
-                   "scf.while the uplift pass inspects (verification aid; off "
-                   "by default)"),
-    llvm::cl::init(false));
+struct DhirLowerToLLVMOptions
+    : public PassPipelineOptions<DhirLowerToLLVMOptions> {
+  Option<GpuBinaryFormat> gpuBinaryFormat{
+      *this, "gpu-binary-format", DHIR_GPU_BINARY_FORMAT_DESC,
+      llvm::cl::init(GpuBinaryFormat::Isa), DHIR_GPU_BINARY_FORMAT_VALUES};
+};
 
-static llvm::cl::opt<bool> printOwnership(
-    "print-ownership",
-    llvm::cl::desc("Print the per-output distributed ownership decision taken "
-                   "at each level sync (verification aid; off by default)"),
-    llvm::cl::init(false));
+llvm::cl::OptionCategory
+    legacyCategory("Original interface: dhir-opt <input> <config.json> "
+                   "[stage flags]",
+                   "Stage flags select stages of dhir-pipeline after "
+                   "attaching the cluster config's topology.");
 
-static llvm::cl::opt<bool> printAffineBands(
-    "print-affine-band-decisions",
-    llvm::cl::desc("Print proof/refusal reasons for the extended affine band scheduler"),
-    llvm::cl::init(false));
+/// A modifier for a pass option that, if `enabled`, makes it an option of
+/// dhir-opt's command line too.
+struct OnCommandLine {
+  bool enabled;
 
-static llvm::cl::opt<bool> profitabilityFallback(
-    "profitability-fallback",
-    llvm::cl::desc("At partition selection, decline to distribute a region "
-                   "whose communication cannot be repaid: its outputs are read "
-                   "by replicated code AND either it writes fewer axes than the "
-                   "gather moves, or it only stores loop-invariant values. The "
-                   "region then runs replicated (still OpenMP-parallel) on "
-                   "every rank. Experimental; off by default"),
-    llvm::cl::init(false));
+  template <typename OptionT> void apply(OptionT &option) const {
+    if (!enabled)
+      return;
+    option.addSubCommand(llvm::cl::SubCommand::getTopLevel());
+    option.addCategory(legacyCategory);
+  }
+};
 
-static llvm::cl::opt<bool> printDistribution(
-    "print-distribution-decisions",
-    llvm::cl::desc("Print the distribute/decline decision taken for every "
-                   "replicate at partition selection (verification aid; off by "
-                   "default)"),
-    llvm::cl::init(false));
+/// The options of dhir-pipeline and, in legacyOptions, those of the original
+/// interface.
+struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
+  explicit DhirPipelineOptions(bool onCommandLine = false)
+      : cli{onCommandLine} {}
 
-static llvm::cl::opt<bool> localHistogram(
-    "local-histogram",
-    llvm::cl::desc("Give each per-rank partialReduce scatter loop local "
-                   "(per-OpenMP-worker) parallelism: split it into T privatised, "
-                   "disjoint tiles that accumulate into their own histogram row, "
-                   "then sum the rows serially before the unchanged MPI combine. "
-                   "Integer bin counts only (no float reassociation); the pair "
-                   "dot-product/bin-search order is preserved; on by default"),
-    llvm::cl::init(true));
+  // Before the options, whose initializers use it.
+  OnCommandLine cli;
 
-static llvm::cl::opt<bool> localWorkshare(
-    "local-workshare",
-    llvm::cl::desc("After --lower-replicate, share proven independent local "
-                   "rows or column tiles in supported rectangular bands, with "
-                   "runtime layout, alias and profitability guards; on by default."),
-    llvm::cl::init(true));
+  Option<bool> affineToDhir{*this, "affine-to-dhir", cli,
+                            llvm::cl::desc("Convert affine loops to DHIR")};
+  Option<bool> printBands{*this, "print-affine-band-decisions", cli,
+                          llvm::cl::desc("Explain affine band permutations")};
+  Option<bool> upliftWhile{
+      *this, "uplift-while-to-for", cli,
+      llvm::cl::desc(
+          "Raise counted CPU timestep loops before affine selection"),
+      llvm::cl::init(true)};
+  Option<bool> printUplift{
+      *this, "print-uplift", cli,
+      llvm::cl::desc("Explain counted-loop uplift decisions")};
+  Option<bool> localHistogram{*this, "local-histogram", cli,
+                              llvm::cl::desc("Privatize CPU integer scatters"),
+                              llvm::cl::init(true)};
+  Option<bool> profitability{
+      *this, "profitability-fallback", cli,
+      llvm::cl::desc("Decline unprofitable CPU partitioning")};
+  Option<bool> printDistribution{*this, "print-distribution-decisions", cli,
+                                 llvm::cl::desc("Explain CPU partitioning")};
+  Option<bool> commReport{
+      *this, "dhir-comm-report", cli,
+      llvm::cl::desc("Report communication sites before LLVM lowering")};
+  Option<bool> printOwnership{
+      *this, "print-ownership", cli,
+      llvm::cl::desc("Explain CPU ownership and halo transfers")};
+  Option<bool> localWorkshare{
+      *this, "local-workshare", cli,
+      llvm::cl::desc("Share independent local rows after CPU task placement"),
+      llvm::cl::init(true)};
+  Option<bool> printWorkshare{
+      *this, "print-local-workshare-decisions", cli,
+      llvm::cl::desc("Explain local worksharing decisions")};
+  Option<bool> ompCostReport{
+      *this, "dhir-omp-cost-model-report", cli,
+      llvm::cl::desc("Report CPU workload after affine selection")};
+  Option<int> ompThreads{
+      *this, "dhir-omp-threads", cli,
+      llvm::cl::desc("Override the report's OpenMP team size")};
+  Option<int64_t> ompL1Bytes{
+      *this, "dhir-omp-l1-bytes", cli,
+      llvm::cl::desc("Override L1 data capacity in bytes")};
+  Option<int64_t> ompLLCBytes{
+      *this, "dhir-omp-llc-bytes", cli,
+      llvm::cl::desc("Override last-level cache capacity in bytes")};
+  Option<bool> linalgToDhir{*this, "linalg-to-dhir", cli,
+                            llvm::cl::desc("Convert linalg ops to DHIR tasks")};
+  Option<bool> stdToDhir{*this, "std-to-dhir", cli,
+                         llvm::cl::desc("Convert functions to dhir.schedule")};
+  Option<bool> lowerReplicate{*this, "lower-replicate", cli,
+                              llvm::cl::desc("Lower dhir.replicate to tasks")};
+  Option<bool> lowerConverge{*this, "lower-converge", cli,
+                             llvm::cl::desc("Lower dhir.converge")};
+  Option<bool> dhirToMpi{
+      *this, "dhir-to-mpi", cli,
+      llvm::cl::desc("Lower DHIR to MPI, OpenMP and GPU dialects")};
+  Option<bool> lowerToLlvm{
+      *this, "lower-to-llvm", cli,
+      llvm::cl::desc("Lower everything to the LLVM dialect")};
+  Option<bool> emitMpiInit{
+      *this, "emit-mpi-init", cli,
+      llvm::cl::desc("Emit MPI_Init inside lowered schedule functions (by "
+                     "default the caller initializes MPI)"),
+      llvm::cl::init(false)};
+  Option<int64_t> distributeMinWork{
+      *this, "distribute-min-work", cli,
+      llvm::cl::desc(getDistributeMinWorkDesc()),
+      llvm::cl::init(dhir::ConvertLinalgToDhirPassOptions().minWork)};
+  Option<bool> taskParallelLoops{
+      *this, "task-parallel-loops", cli,
+      llvm::cl::desc("With linalg-to-dhir or lower-replicate, run the loops "
+                     "inside tasks on several OpenMP threads (default; "
+                     "=false: sequential loops)"),
+      llvm::cl::init(true)};
+  Option<int64_t> taskParallelMinWork{
+      *this, "task-parallel-min-work", cli,
+      llvm::cl::desc(getTaskParallelMinWorkDesc()),
+      llvm::cl::init(dhir::ParallelizeTasksPassOptions().minWork)};
+  Option<GpuBinaryFormat> gpuBinaryFormat{*this,
+                                          "gpu-binary-format",
+                                          cli,
+                                          DHIR_GPU_BINARY_FORMAT_DESC,
+                                          llvm::cl::init(GpuBinaryFormat::Isa),
+                                          DHIR_GPU_BINARY_FORMAT_VALUES};
+};
 
-static llvm::cl::opt<bool> printLocalWorkshare(
-    "print-local-workshare-decisions",
-    llvm::cl::desc("Report local worksharing recognition, proof and lowering decisions"),
-    llvm::cl::init(false));
+/// Passes that lower the remaining MPI, OpenMP, GPU and standard dialects to
+/// the LLVM dialect.
+void buildDhirLowerToLLVMPipeline(OpPassManager &pm,
+                                  GpuBinaryFormat gpuBinaryFormat) {
+  // convert-dhir-to-mpi emits the same constants, comparisons and views again
+  // for every level and task: without them, there is less to lower and to
+  // compile.
+  pm.addPass(createCanonicalizerPass());
+  pm.addPass(createCSEPass());
 
-static llvm::cl::opt<bool> ompCostModelReport(
-    "dhir-omp-cost-model-report",
-    llvm::cl::desc("Print OpenMP-aware work, memory traffic, broadcast scaling, "
-                   "and dynamic entries at the DHIR boundary"),
-    llvm::cl::init(false));
+  // gpu-to-llvm lowers cf.assert, which needs a region that may have several
+  // blocks.
+  pm.addPass(dhir::createWrapAssertsPass());
+  pm.addNestedPass<func::FuncOp>(createGpuAsyncRegionPass());
+  pm.addPass(createGpuDecomposeMemrefsPass());
+  pm.addPass(createGpuToLLVMConversionPass());
+  pm.addPass(createConvertNVVMToLLVMPass());
 
-static llvm::cl::opt<int> ompThreads(
-    "dhir-omp-threads",
-    llvm::cl::desc("OpenMP thread count for cost model estimation (0 = from config/default)"),
-    llvm::cl::init(0));
+  pm.addPass(memref::createExpandStridedMetadataPass());
+  pm.addPass(createSCFToControlFlowPass());
+  pm.addPass(dhir::createLowerMPIDialectToLLVMPass());
+  pm.addPass(createArithToLLVMConversionPass());
+  pm.addPass(createConvertIndexToLLVMPass());
+  pm.addPass(createLowerAffinePass());
 
-static llvm::cl::opt<int64_t> ompLLCBytes(
-    "dhir-omp-llc-bytes",
-    llvm::cl::desc("Shared LLC capacity for OpenMP cost model (0 = detect host)"),
-    llvm::cl::init(0));
+  pm.addPass(createConvertToLLVMPass());
+  pm.addPass(dhir::createLowerRemainingMathToLibmPass());
+  // dhir-lower-math-to-libm leaves func.call and func.func behind and, for
+  // vector ops, the vector.extract and vector.insert of the unrolling.
+  pm.addPass(createConvertToLLVMPass());
+  pm.addPass(dhir::createCheckLibdevicePass());
+  GpuModuleToBinaryPassOptions binaryOptions;
+  binaryOptions.compilationTarget = getGpuBinaryFormatName(gpuBinaryFormat);
+  pm.addPass(createGpuModuleToBinaryPass(binaryOptions));
+  pm.addPass(createConvertOpenMPToLLVMPass());
+  pm.addPass(createFinalizeMemRefToLLVMConversionPass());
+  pm.addPass(createConvertFuncToLLVMPass());
+  pm.addPass(createConvertControlFlowToLLVMPass());
+  pm.addPass(createReconcileUnrealizedCastsPass());
 
-static llvm::cl::opt<int64_t> ompL1Bytes(
-    "dhir-omp-l1-bytes",
-    llvm::cl::desc("L1 data cache capacity for OpenMP cost model (0 = detect host)"),
-    llvm::cl::init(0));
+  // Only the MPI lowering reads MPI:Implementation, and mlir-translate rejects
+  // DLTI keys it does not know, so drop it now.
+  pm.addPass(dhir::createStripMPIImplementationPass());
+}
 
-static llvm::cl::opt<bool> stdTodhir(
-    "std-to-dhir",
-    llvm::cl::desc("Enable Std Dialects to DHIR conversion"),
-    llvm::cl::init(false));
+/// Bufferizes a tensor-level module for DHIR: weights that are transposed are
+/// transposed here, not at run time, function results become
+/// trailing out-params (the calling convention of the generated C drivers),
+/// and every buffer the module allocates is freed after its last use.
+void buildDhirBufferizePipeline(OpPassManager &pm) {
+  pm.addPass(dhir::createFoldConstantTransposesPass());
+  bufferization::OneShotBufferizePassOptions bufferizeOptions;
+  bufferizeOptions.bufferizeFunctionBoundaries = true;
+  pm.addPass(bufferization::createOneShotBufferizePass(bufferizeOptions));
+  bufferization::BufferResultsToOutParamsPassOptions outParamsOptions;
+  outParamsOptions.modifyPublicFunctions = true;
+  pm.addPass(
+      bufferization::createBufferResultsToOutParamsPass(outParamsOptions));
+  pm.addPass(dhir::createDeallocateBuffersPass());
+}
 
-static llvm::cl::opt<bool> lowerTollvm(
-    "lower-to-llvm",
-    llvm::cl::desc("Lower everything to LLVM IR"),
-    llvm::cl::init(false));
+/// Warns about options that were given, to dhir-pipeline or in the original
+/// interface, but that only a stage that is not selected reads: they would
+/// otherwise be ignored silently.
+void warnAboutIgnoredOptions(const DhirPipelineOptions &options) {
+  auto warnUnless = [](bool stage, const llvm::cl::Option &option,
+                       bool hasValue, StringRef stageName) {
+    if (hasValue && !stage)
+      llvm::errs() << "warning: " << option.ArgStr << " has no effect without "
+                   << stageName << "\n";
+  };
+  bool selectsLoops = options.affineToDhir || options.ompCostReport;
+  warnUnless(selectsLoops, options.printBands, options.printBands.hasValue(),
+             "affine-to-dhir or dhir-omp-cost-model-report");
+  warnUnless(selectsLoops, options.upliftWhile, options.upliftWhile.hasValue(),
+             "affine-to-dhir or dhir-omp-cost-model-report");
+  warnUnless(selectsLoops && options.upliftWhile, options.printUplift,
+             options.printUplift.hasValue(), "counted-loop uplift");
+  warnUnless(options.dhirToMpi, options.commReport,
+             options.commReport.hasValue(), "dhir-to-mpi");
+  warnUnless(options.dhirToMpi, options.printOwnership,
+             options.printOwnership.hasValue(), "dhir-to-mpi");
+  warnUnless(options.lowerReplicate, options.printDistribution,
+             options.printDistribution.hasValue(), "lower-replicate");
+  warnUnless(options.lowerReplicate, options.localHistogram,
+             options.localHistogram.hasValue(), "lower-replicate");
+  warnUnless(options.lowerReplicate, options.profitability,
+             options.profitability.hasValue(), "lower-replicate");
+  bool canWorkshare = options.dhirToMpi || (options.lowerReplicate &&
+                                            options.localWorkshare.hasValue());
+  warnUnless(canWorkshare, options.localWorkshare,
+             options.localWorkshare.hasValue(),
+             "dhir-to-mpi or lower-replicate");
+  warnUnless(canWorkshare && options.localWorkshare &&
+                 options.taskParallelLoops,
+             options.printWorkshare, options.printWorkshare.hasValue(),
+             "local worksharing");
+  warnUnless(options.ompCostReport, options.ompThreads,
+             options.ompThreads.hasValue(), "dhir-omp-cost-model-report");
+  warnUnless(options.ompCostReport, options.ompL1Bytes,
+             options.ompL1Bytes.hasValue(), "dhir-omp-cost-model-report");
+  warnUnless(options.ompCostReport, options.ompLLCBytes,
+             options.ompLLCBytes.hasValue(), "dhir-omp-cost-model-report");
+  bool makesLoops = options.linalgToDhir || options.lowerReplicate;
+  warnUnless(makesLoops, options.taskParallelLoops,
+             options.taskParallelLoops.hasValue(),
+             "linalg-to-dhir or lower-replicate");
+  warnUnless(
+      makesLoops && options.taskParallelLoops, options.taskParallelMinWork,
+      options.taskParallelMinWork.hasValue(),
+      makesLoops ? "task-parallel-loops" : "linalg-to-dhir or lower-replicate");
+  warnUnless(options.linalgToDhir, options.distributeMinWork,
+             options.distributeMinWork.hasValue(), "linalg-to-dhir");
+  warnUnless(options.dhirToMpi, options.emitMpiInit,
+             options.emitMpiInit.hasValue(), "dhir-to-mpi");
+  warnUnless(options.lowerToLlvm, options.gpuBinaryFormat,
+             options.gpuBinaryFormat.hasValue(), "lower-to-llvm");
+}
 
-static llvm::cl::opt<bool> commReport(
-    "dhir-comm-report",
-    llvm::cl::desc("Print every emitted MPI operation with its static payload "
-                   "and dynamic multiplicity, plus the modelled cost under the "
-                   "config's network parameters"),
-    llvm::cl::init(false));
+void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
+  warnAboutIgnoredOptions(options);
 
-int main(int argc, char *argv[])
-{
-    // Parse command-line options
-    llvm::cl::ParseCommandLineOptions(argc, argv, "DHIR OPT Tool\n");
+  dhir::ParallelizeTasksPassOptions parallelOptions;
+  parallelOptions.minWork = options.taskParallelMinWork;
+  parallelOptions.parallelLoops = options.taskParallelLoops;
 
-    // Enable verbose logging of per-output ownership decisions when requested.
-    mlir::dhir::printOwnershipDecisions() = printOwnership;
-    mlir::dhir::printAffineBandDecisions() = printAffineBands;
-    mlir::dhir::printUpliftDecisions() = printUplift;
-    // Configure partition selection policy flags; disabled by default to preserve baseline behavior.
-    mlir::dhir::profitabilityFallbackEnabled() = profitabilityFallback;
-    mlir::dhir::printDistributionDecisions() = printDistribution;
-    // Local per-worker histogram parallelism; enabled by default.
-    mlir::dhir::localHistogramEnabled() = localHistogram;
-    mlir::dhir::printLocalWorkshareDecisions() = printLocalWorkshare;
-    
-    mlir::DialectRegistry registry;
-    registry.insert<mlir::dhir::DhirDialect, mlir::affine::AffineDialect, mlir::memref::MemRefDialect, mlir::func::FuncDialect, mlir::arith::ArithDialect, mlir::scf::SCFDialect, mlir::DLTIDialect, mlir::gpu::GPUDialect, mlir::math::MathDialect, mlir::LLVM::LLVMDialect>();
-    mlir::dhir::registerAccessProofInterfaces(registry);
-
-    mlir::MLIRContext context(registry);
-    context.loadAllAvailableDialects();
-
-    llvm::SourceMgr sourceMgr;
-    mlir::SourceMgrDiagnosticHandler sourceMgrHandler(sourceMgr, &context);
-
-    // Load the target MLIR source buffer
-    std::string errorMessage;
-    auto file = mlir::openInputFile(inpFileName, &errorMessage);
-    if (!file)
-    {
-        llvm::errs() << errorMessage << "\n";
-        return 1;
+  if (options.affineToDhir || options.ompCostReport) {
+    if (options.upliftWhile) {
+      dhir::UpliftWhileToForPassOptions uplift;
+      uplift.printDecisions = options.printUplift;
+      pm.addPass(dhir::createUpliftWhileToForPass(uplift));
     }
+    dhir::ConvertAffineToDhirPassOptions affineOptions;
+    affineOptions.printBands = options.printBands;
+    pm.addPass(dhir::createConvertAffineToDhirPass(affineOptions));
+  }
+  if (options.ompCostReport) {
+    dhir::OMPCostModelReportPassOptions report;
+    report.threads = options.ompThreads;
+    report.l1Bytes = options.ompL1Bytes;
+    report.llcBytes = options.ompLLCBytes;
+    pm.addPass(dhir::createOMPCostModelReportPass(report));
+  }
+  if (options.affineToDhir)
+    pm.addPass(createLowerAffinePass());
 
-    sourceMgr.AddNewSourceBuffer(std::move(file), llvm::SMLoc());
-
-    // Construct the top-level ModuleOp from the input source
-    mlir::OwningOpRef<mlir::ModuleOp> module = mlir::parseSourceFile<mlir::ModuleOp>(sourceMgr, &context);
-    if (!module)
-    {
-        llvm::errs() << "Error parsing MLIR file.\n";
-        return 1;
+  if (options.linalgToDhir) {
+    dhir::ConvertLinalgToDhirPassOptions linalgOptions;
+    linalgOptions.minWork = options.distributeMinWork;
+    pm.addPass(dhir::createConvertLinalgToDhirPass(linalgOptions));
+    if (options.taskParallelLoops) {
+      pm.addPass(dhir::createParallelizeTasksPass(parallelOptions));
     }
+    pm.addPass(createConvertLinalgToLoopsPass());
+  }
 
-    SystemTopology sys_topo = parseSystemConfig(configFileName);
+  auto addWorkshare = [&] {
+    if (!options.localWorkshare || !options.taskParallelLoops)
+      return;
+    dhir::LocalWorksharePassOptions workshare;
+    workshare.printDecisions = options.printWorkshare;
+    pm.addPass(dhir::createLocalWorksharePass(workshare));
+  };
 
-    // Add DLTI specifications
-    attachDLTISpec(llvm::dyn_cast<mlir::ModuleOp>(module->getOperation()), &context, sys_topo);
-    auto vec = extractTargetDeviceSpecs(llvm::dyn_cast<mlir::ModuleOp>(module->getOperation()));
+  if (options.stdToDhir)
+    pm.addPass(dhir::createConvertStdToDhirPass());
+  if (options.lowerReplicate) {
+    dhir::LowerReplicateOpPassOptions replicate;
+    replicate.localHistogram =
+        options.localHistogram && options.taskParallelLoops;
+    replicate.profitability = options.profitability;
+    replicate.printDistribution = options.printDistribution;
+    pm.addPass(dhir::createLowerReplicateOpPass(replicate));
+    // Keep the default checkpoint resumable. An explicit request on
+    // the replicate stage alone permits inspection before OpenMP lowering.
+    pm.addPass(dhir::createParallelizeTasksPass(parallelOptions));
+    if (!options.dhirToMpi && options.localWorkshare.hasValue())
+      addWorkshare();
+  }
+  if (options.lowerConverge)
+    pm.addPass(dhir::createLowerConvergeOpPass());
 
-    // Set up pass manager
-    PassManager pm(&context);
-    // context.disableMultithreading();
-    // pm.enableIRPrinting();
+  if (options.dhirToMpi) {
+    pm.addPass(dhir::createSelectiveGPUConversionPass());
+    dhir::ConvertDhirToMPIPassOptions mpiOptions;
+    mpiOptions.emitMpiInit = options.emitMpiInit;
+    mpiOptions.printOwnership = options.printOwnership;
+    mpiOptions.commReport = options.commReport;
+    pm.addPass(dhir::createConvertDhirToMPIPass(mpiOptions));
 
-    // Uplift counted scf.while loops before DHIR lowering so deferred sync can reach them.
-    if (upliftWhileToFor)
-        pm.addPass(mlir::dhir::createUpliftWhileToForPass());
+    // GPU tasks.
+    pm.addPass(createConvertParallelLoopToGpuPass());
+    pm.addPass(createGpuKernelOutliningPass());
+    pm.addPass(dhir::createCheckDeviceAccessPass());
+    pm.addPass(dhir::createAttachGpuTargetPass());
+    OpPassManager &gpuPm = pm.nest<gpu::GPUModuleOp>();
+    gpuPm.addPass(createLowerAffinePass());
+    gpuPm.addPass(createSCFToControlFlowPass());
+    gpuPm.addPass(memref::createExpandStridedMetadataPass());
+    gpuPm.addPass(createConvertGpuOpsToNVVMOps());
+    gpuPm.addPass(createArithToLLVMConversionPass());
+    gpuPm.addPass(createConvertIndexToLLVMPass());
+    gpuPm.addPass(createUBToLLVMConversionPass());
 
-    if (ompCostModelReport)
-    {
-        pm.addPass(mlir::dhir::createConvertAffineToDhirPass());
+    // Keep the task checkpoint free of worksharing rewrites until after
+    // communication planning and GPU outlining.
+    addWorkshare();
+    pm.addPass(createConvertSCFToOpenMPPass());
+  }
 
-        // Construct the target hardware capability profile upfront and supply it to the pass.
-        // Parameterizing analytical rates and cache limits ensures profiling reflects the
-        // intended deployment architecture rather than host build environment properties;
-        // host queries serve strictly as a fallback when profile capacities are omitted.
-        mlir::dhir::MachineModel machine;
-        auto &cal = sys_topo.machine;
-        machine.rate[mlir::dhir::CC_Dram] = cal.r_strided;
-        machine.rate[mlir::dhir::CC_Llc] = cal.r_llc;
-        machine.rate[mlir::dhir::CC_L1] = cal.r_l1;
-        machine.rate[mlir::dhir::CC_Contiguous] = cal.r_contiguous;
-        machine.serialRate[mlir::dhir::CC_Dram] = cal.r_strided_serial;
-        machine.serialRate[mlir::dhir::CC_Llc] = cal.r_llc_serial;
-        machine.serialRate[mlir::dhir::CC_L1] = cal.r_l1_serial;
-        machine.serialRate[mlir::dhir::CC_Contiguous] = cal.r_contiguous_serial;
-        machine.bandwidth = cal.memory_bandwidth;
-        machine.startup = cal.overhead;
-        machine.firstEntry = cal.h_first_parallel_entry;
-        machine.entry = cal.h_parallel_entry;
-        machine.l1Bytes = cal.l1_bytes;
-        machine.llcBytes = cal.llc_bytes;
-        machine.memoryBytes = cal.memory_bytes;
-        machine.threads = cal.threads;
+  if (options.lowerToLlvm)
+    buildDhirLowerToLLVMPipeline(pm, options.gpuBinaryFormat);
+}
 
-        if (!sys_topo.nodes.empty())
-        {
-            const auto &node = sys_topo.nodes.begin()->second;
-            auto preferNode = [](double &target, double value) {
-                if (target <= 0.0 && value > 0.0) target = value;
-            };
-            preferNode(machine.rate[mlir::dhir::CC_Dram], node.compute_rate_strided);
-            preferNode(machine.rate[mlir::dhir::CC_Llc], node.compute_rate_llc);
-            preferNode(machine.rate[mlir::dhir::CC_L1], node.compute_rate_l1);
-            preferNode(machine.rate[mlir::dhir::CC_Contiguous], node.compute_rate_contiguous);
-            preferNode(machine.serialRate[mlir::dhir::CC_Dram], node.compute_rate_strided_serial);
-            preferNode(machine.serialRate[mlir::dhir::CC_Llc], node.compute_rate_llc_serial);
-            preferNode(machine.serialRate[mlir::dhir::CC_L1], node.compute_rate_l1_serial);
-            preferNode(machine.serialRate[mlir::dhir::CC_Contiguous], node.compute_rate_contiguous_serial);
-            preferNode(machine.bandwidth, node.memory_bandwidth);
-            preferNode(machine.startup, node.overhead);
-            preferNode(machine.firstEntry, node.omp_first_entry_latency);
-            preferNode(machine.entry, node.omp_entry_latency);
-            if (machine.l1Bytes <= 0) machine.l1Bytes = node.l1_bytes;
-            if (machine.llcBytes <= 0) machine.llcBytes = node.llc_bytes;
-            if (machine.memoryBytes <= 0) machine.memoryBytes = node.memory_bytes;
-            if (machine.threads <= 0) machine.threads = node.threads;
-        }
+void registerDhirPassesAndPipelines() {
+  dhir::registerDhirPasses();
+  PassPipelineRegistration<DhirPipelineOptions>(
+      "dhir-pipeline",
+      "DHIR's compilation pipeline; the selected stages always run in the "
+      "order affine-to-dhir, linalg-to-dhir, std-to-dhir, lower-replicate, "
+      "lower-converge, dhir-to-mpi, lower-to-llvm",
+      buildDhirPipeline);
+  PassPipelineRegistration<>(
+      "dhir-bufferize",
+      "Bufferize tensor-level input for DHIR: results become out-params and "
+      "every buffer the module allocates is freed after its last use",
+      buildDhirBufferizePipeline);
+  PassPipelineRegistration<DhirLowerToLLVMOptions>(
+      "dhir-lower-to-llvm",
+      "Lower MPI, OpenMP, GPU and standard dialects to the LLVM dialect",
+      [](OpPassManager &pm, const DhirLowerToLLVMOptions &options) {
+        buildDhirLowerToLLVMPipeline(pm, options.gpuBinaryFormat);
+      });
+}
 
-        // Command-line options override settings specified in configuration files.
-        if (ompThreads > 0) machine.threads = ompThreads;
-        if (ompLLCBytes > 0) machine.llcBytes = ompLLCBytes;
-        if (ompL1Bytes > 0) machine.l1Bytes = ompL1Bytes;
+//===----------------------------------------------------------------------===//
+// Original interface: dhir-opt <input> <config.json> [stage flags]
+//===----------------------------------------------------------------------===//
 
-        if (machine.llcBytes <= 0)
-            machine.llcBytes = mlir::dhir::detectHostLastLevelCacheBytes();
-        if (machine.l1Bytes <= 0)
-            machine.l1Bytes = mlir::dhir::detectHostL1DataCacheBytes();
-        if (machine.threads <= 0)
-            machine.threads = int(std::thread::hardware_concurrency());
-        if (machine.threads <= 0) machine.threads = 1;
+// MlirOptMain's own registerAndParseCLIOptions declares a single positional
+// argument, so the tool declares its positionals itself: the input, then the
+// original interface's cluster config.
+llvm::cl::opt<std::string> inputFilename(llvm::cl::Positional,
+                                         llvm::cl::desc("<input file>"),
+                                         llvm::cl::init("-"));
+llvm::cl::opt<std::string>
+    legacyConfig(llvm::cl::Positional,
+                 llvm::cl::desc("[<cluster config.json>]"));
+llvm::cl::opt<std::string> outputFilename("o",
+                                          llvm::cl::desc("Output filename"),
+                                          llvm::cl::value_desc("filename"),
+                                          llvm::cl::init("-"));
 
-        pm.addPass(mlir::dhir::createOMPCostModelReportPass(machine));
-        if (affineTodhir)
-        {
-            pm.addPass(mlir::createLowerAffinePass());
-        }
+/// The stage flags and the options that go with them.
+DhirPipelineOptions legacyOptions(/*onCommandLine=*/true);
+
+llvm::cl::opt<bool> skipMpiInit(
+    "skip-mpi-init",
+    llvm::cl::desc("Do not emit MPI_Init inside lowered schedule functions "
+                   "(the default; kept for existing command lines)"),
+    llvm::cl::cat(legacyCategory));
+llvm::cl::opt<std::string>
+    mpiImpl("mpi-impl",
+            llvm::cl::desc("MPI implementation for lowering: openmpi or mpich "
+                           "(default: the module's \"MPI:Implementation\" "
+                           "DLTI entry, which lowering MPI ops needs)"),
+            llvm::cl::cat(legacyCategory));
+
+llvm::cl::opt<bool> debugDepGraph(
+    "debug-depgraph",
+    llvm::cl::desc("Print dependency-graph, scheduling and dhir-to-mpi debug "
+                   "logs (incl. DOT graph) to stderr"));
+
+/// Whether the command line asks for the original interface: it gives a cluster
+/// config or, whatever its value, one of the interface's options.
+bool usesLegacyInterface() {
+  return !legacyConfig.empty() ||
+         llvm::any_of(llvm::cl::getRegisteredOptions(), [](const auto &entry) {
+           const llvm::cl::Option *option = entry.second;
+           return option->getNumOccurrences() > 0 &&
+                  llvm::is_contained(option->Categories, &legacyCategory);
+         });
+}
+
+/// The pipeline for the original interface: attach the topology, which fails
+/// without a config, then the selected stages of dhir-pipeline.
+void buildLegacyPipeline(OpPassManager &pm, StringRef config) {
+  dhir::AttachTopologyPassOptions topologyOptions;
+  topologyOptions.config = config.str();
+  topologyOptions.mpiImpl = mpiImpl;
+  pm.addPass(dhir::createAttachTopologyPass(topologyOptions));
+
+  buildDhirPipeline(pm, legacyOptions);
+}
+
+/// Runs MlirOptMain on the given files, as mlir-opt does. A copy of upstream's
+/// MlirOptMain(argc, argv, input, output, registry), which builds its own
+/// MlirOptMainConfig from the command line and so cannot take the original
+/// interface's pipeline.
+LogicalResult runOptMain(StringRef inputFilename, StringRef outputFilename,
+                         DialectRegistry &registry,
+                         const MlirOptMainConfig &config) {
+  if (config.shouldShowDialects()) {
+    llvm::outs() << "Available Dialects: ";
+    llvm::interleaveComma(registry.getRegisteredDialectNames(), llvm::outs());
+    llvm::outs() << "\n";
+    return success();
+  }
+  if (config.shouldListPasses()) {
+    printRegisteredPasses();
+    return success();
+  }
+
+  // As mlir-opt does, so that a missing input does not look like a hang.
+  if (inputFilename == "-" &&
+      llvm::sys::Process::FileDescriptorIsDisplayed(fileno(stdin)))
+    llvm::errs() << "(processing input from stdin now, hit ctrl-c/ctrl-d to "
+                    "interrupt)\n";
+
+  std::string errorMessage;
+  std::unique_ptr<llvm::MemoryBuffer> input =
+      openInputFile(inputFilename, &errorMessage);
+  if (!input) {
+    llvm::errs() << errorMessage << "\n";
+    return failure();
+  }
+  std::unique_ptr<llvm::ToolOutputFile> output =
+      openOutputFile(outputFilename, &errorMessage);
+  if (!output) {
+    llvm::errs() << errorMessage << "\n";
+    return failure();
+  }
+  if (failed(MlirOptMain(output->os(), std::move(input), registry, config)))
+    return failure();
+  output->keep();
+  return success();
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  llvm::InitLLVM initLLVM(argc, argv);
+
+  DialectRegistry registry;
+  dhir::registerDialectsAndExtensions(registry);
+
+  registerAllPasses();
+  registerDhirPassesAndPipelines();
+
+  // registerAndParseCLIOptions would also declare the input and -o, which this
+  // tool declares itself (see inputFilename).
+  std::string helpHeader = registerCLIOptions("DHIR compiler driver", registry);
+  llvm::cl::ParseCommandLineOptions(argc, argv, helpHeader);
+  dhir::depGraphDebugEnabled() = debugDepGraph;
+
+  MlirOptMainConfig config = MlirOptMainConfig::createFromCLOptions();
+  if (usesLegacyInterface()) {
+    if (legacyOptions.emitMpiInit && skipMpiInit) {
+      llvm::errs() << "error: --emit-mpi-init and --skip-mpi-init cannot be "
+                      "combined\n";
+      return EXIT_FAILURE;
     }
-    else if (affineTodhir)
-    {
-        pm.addPass(mlir::dhir::createConvertAffineToDhirPass());
-        pm.addPass(mlir::createLowerAffinePass());
+    if (!mpiImpl.empty() && failed(dhir::parseMpiImplementation(mpiImpl))) {
+      llvm::errs() << "error: invalid --mpi-impl value '" << mpiImpl
+                   << "' (expected 'openmpi' or 'mpich')\n";
+      return EXIT_FAILURE;
     }
-
-    if (stdTodhir)
-        pm.addPass(mlir::dhir::createConvertStdToDhirPass());
-
-    if (lowerReplicate)
-    {
-        pm.addPass(mlir::dhir::createLowerReplicateOpPass());
-        // Defer local worksharing until after dhir-to-mpi so distributed planning sees canonical tasks.
-        if (localWorkshare && !dhirToMPI)
-            pm.addPass(mlir::dhir::createLocalWorksharePass());
+    // A missing config file usually means a pass option was written
+    // `--name value`: its value then lands in this second positional. Say so.
+    if (!legacyConfig.empty() &&
+        !llvm::sys::fs::exists(legacyConfig.getValue())) {
+      llvm::errs() << "error: no cluster config '" << legacyConfig
+                   << "' (the second positional argument is read as one; give "
+                      "pass options as --name=value)\n";
+      return EXIT_FAILURE;
     }
-
-    if(lowerConverge)
-    {
-        pm.addPass(mlir::dhir::createLowerConvergeOpPass());
-    }
-
-    if (dhirToMPI)
-    {
-        pm.addPass(createSelectiveGPUConversionPass());
-        pm.addPass(mlir::dhir::createConvertDhirToMPIPass());
-
-        // GPU Related lowering
-
-        // pm.nest<func::FuncOp>().addPass(createGpuMapParallelLoopsPass());
-        pm.addPass(mlir::createConvertParallelLoopToGpuPass());
-        pm.addPass(createGpuKernelOutliningPass());
-
-        // Attach NVVM target with correct libdevice path
-        GpuNVVMAttachTargetOptions gputargetOptions;
-        gputargetOptions.chip = "sm_61";
-        gputargetOptions.triple = "nvptx64-nvidia-cuda";
-        pm.addPass(createGpuNVVMAttachTarget(gputargetOptions));
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(mlir::createLowerAffinePass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(createSCFToControlFlowPass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(mlir::memref::createExpandStridedMetadataPass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(createConvertGpuOpsToNVVMOps());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(createArithToLLVMConversionPass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(mlir::createConvertMathToLLVMPass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(createConvertIndexToLLVMPass());
-        pm.nest<mlir::gpu::GPUModuleOp>().addPass(createUBToLLVMConversionPass());
-
-        // Multi-Core Related Passes
-        // Run local worksharing after MPI planning/GPU outlining and before OpenMP lowering.
-        if (localWorkshare)
-            pm.addPass(mlir::dhir::createLocalWorksharePass());
-        // Replicate lowering introduces affine.apply while rebasing dynamic
-        // shards; lower it before the code enters omp regions.
-        pm.addPass(mlir::createLowerAffinePass());
-        pm.addPass(mlir::createConvertSCFToOpenMPPass());
-    }
-
-    if (lowerTollvm)
-    {
-
-        pm.addNestedPass<func::FuncOp>(createGpuAsyncRegionPass());
-        pm.addPass(mlir::createGpuDecomposeMemrefsPass());
-        pm.addPass(createGpuToLLVMConversionPass());
-
-        pm.addPass(createConvertNVVMToLLVMPass());
-        pm.addPass(mlir::memref::createExpandStridedMetadataPass());
-        // expand-strided-metadata materializes dynamic offset/stride products
-        // as affine.apply; lower them before Func/MemRef conversion.
-        pm.addPass(mlir::createLowerAffinePass());
-        pm.addPass(createSCFToControlFlowPass());
-        pm.addPass(createConvertMPItoLLVM());
-        pm.addPass(createArithToLLVMConversionPass());
-        pm.addPass(mlir::createConvertMathToLLVMPass());
-        pm.addPass(mlir::createConvertIndexToLLVMPass());
-
-        // pm.addPass(createUBToLLVMConversionPass());
-
-        pm.addPass(createConvertToLLVMPass());
-        pm.addPass(createGpuModuleToBinaryPass());
-
-        pm.addPass(mlir::createConvertOpenMPToLLVMPass());
-        pm.addPass(createFinalizeMemRefToLLVMConversionPass());
-
-        pm.addPass(createConvertFuncToLLVMPass());
-        pm.addPass(createConvertControlFlowToLLVMPass());
-        pm.addPass(mlir::createReconcileUnrealizedCastsPass());
-
-        // pm.addPass(createCanonicalizerPass());
-    }
-
-    // Run passes
-    if (failed(pm.run(module->getOperation())))
-    {
-        llvm::errs() << "Failed to run passes\n";
-        return 1;
-    }
-
-    // Verify the module
-    if (failed(mlir::verify(module->getOperation())))
-    {
-        llvm::errs() << "Module verification failed\n";
-        return 1;
-    }
-    
-    // Profile emitted MPI communication primitives directly against calibrated interconnect metrics.
-    // Inspecting generated IR operations is necessary because collective operations are lowered into
-    // sequential loops of blocking point-to-point transfers centered at rank 0, requiring spoke-by-spoke
-    // cost accumulation rather than idealized collective formulas.
-    if (commReport)
-    {
-        const double alpha = sys_topo.network.alpha_seconds;
-        const double beta = sys_topo.network.beta_seconds_per_byte;
-        const double barrierCost = sys_topo.network.barrier_seconds;
-        const int64_t worldSize = sys_topo.cluster.world_size;
-
-        // Computes composite iteration multiplicity across parent loops. Dynamic upper bounds
-        // signify rank-iterating broadcast loops (`0..comm_size`); executing across world_size
-        // steps where an `i != root` conditional produces world_size - 1 active transmissions.
-        auto multiplicity = [&](mlir::Operation *op, bool &overRanks) {
-            int64_t entries = 1;
-            overRanks = false;
-            for (mlir::Operation *p = op->getParentOp(); p; p = p->getParentOp())
-            {
-                std::optional<int64_t> trip;
-                if (auto affineFor = mlir::dyn_cast<mlir::affine::AffineForOp>(p))
-                {
-                    if (auto t = mlir::affine::getConstantTripCount(affineFor))
-                        trip = int64_t(*t);
-                }
-                else if (auto scfFor = mlir::dyn_cast<mlir::scf::ForOp>(p))
-                {
-                    auto lo = mlir::getConstantIntValue(scfFor.getLowerBound());
-                    auto hi = mlir::getConstantIntValue(scfFor.getUpperBound());
-                    auto st = mlir::getConstantIntValue(scfFor.getStep());
-                    if (lo && hi && st && *st > 0)
-                        trip = (*hi - *lo + *st - 1) / *st;
-                    else
-                    {
-                        overRanks = true;
-                        trip = worldSize > 1 ? worldSize - 1 : 0;
-                    }
-                }
-                else
-                    continue;
-                entries *= trip.value_or(0);
-            }
-            return entries;
-        };
-
-        auto payloadBytes = [](mlir::Value ref) -> int64_t {
-            auto type = mlir::dyn_cast<mlir::MemRefType>(ref.getType());
-            if (!type || !type.hasStaticShape()) return -1;
-            int64_t elems = 1;
-            for (int64_t d : type.getShape()) elems *= d;
-            int64_t width = type.getElementTypeBitWidth() / 8;
-            return width > 0 ? elems * width : -1;
-        };
-
-        // Establish individual point-to-point latency (alpha) and transfer costs (beta) for ranks 1..worldSize-1
-        std::vector<double> spokeAlphas;
-        std::vector<double> spokeBetas;
-        for (int64_t r = 1; r < worldSize; ++r) {
-            double a = alpha;
-            double b = beta;
-            if (r < int64_t(sys_topo.cluster.node_ids.size())) {
-                const auto &nodeId = sys_topo.cluster.node_ids[r];
-                auto it = sys_topo.nodes.find(nodeId);
-                if (it != sys_topo.nodes.end() && it->second.network.calibrated) {
-                    a = it->second.network.alpha_seconds;
-                    b = it->second.network.beta_seconds_per_byte;
-                }
-            }
-            spokeAlphas.push_back(a);
-            spokeBetas.push_back(b);
-        }
-
-        int64_t sends = 0, recvs = 0, barriers = 0, sendBytes = 0, unknown = 0;
-        double modelled = 0.0;
-        module->walk([&](mlir::Operation *op) {
-            bool overRanks = false;
-            if (auto send = mlir::dyn_cast<mlir::mpi::SendOp>(op))
-            {
-                int64_t count = multiplicity(op, overRanks);
-                int64_t bytes = payloadBytes(send.getRef());
-                if (bytes < 0) { ++unknown; return; }
-                sends += count;
-                sendBytes += count * bytes;
-                if (overRanks && !spokeAlphas.empty())
-                {
-                    int64_t rounds = count / int64_t(spokeAlphas.size());
-                    if (rounds < 1) rounds = 1;
-                    double roundCost = 0.0;
-                    for (size_t i = 0; i < spokeAlphas.size(); ++i)
-                        roundCost += (spokeAlphas[i] + spokeBetas[i] * double(bytes));
-                    modelled += double(rounds) * roundCost;
-                }
-                else
-                {
-                    modelled += count * (alpha + beta * double(bytes));
-                }
-                llvm::outs() << "COMM kind=send bytes=" << bytes
-                             << " messages=" << count
-                             << " over_ranks=" << (overRanks ? 1 : 0) << "\n";
-            }
-            else if (auto recv = mlir::dyn_cast<mlir::mpi::RecvOp>(op))
-            {
-                int64_t count = multiplicity(op, overRanks);
-                int64_t bytes = payloadBytes(recv.getRef());
-                recvs += count;
-                llvm::outs() << "COMM kind=recv bytes=" << bytes
-                             << " messages=" << count
-                             << " over_ranks=" << (overRanks ? 1 : 0) << "\n";
-            }
-            else if (mlir::isa<mlir::mpi::Barrier>(op))
-            {
-                barriers += multiplicity(op, overRanks);
-            }
+    // The original interface owns the pipeline. Append the command line's
+    // passes after its stages (so that --dump-pass-pipeline, which
+    // setupPassPipeline handles, shows the stages) and fail if there were any,
+    // rather than drop them silently.
+    MlirOptMainConfig cliConfig = config;
+    config.setPassPipelineSetupFn(
+        [cliConfig, configPath = legacyConfig.getValue()](
+            PassManager &pm) -> LogicalResult {
+          buildLegacyPipeline(pm, configPath);
+          size_t stages = pm.size();
+          if (failed(cliConfig.setupPassPipeline(pm)))
+            return failure();
+          if (pm.size() != stages)
+            return emitError(UnknownLoc::get(pm.getContext()))
+                   << "a cluster config argument and stage flags cannot be "
+                      "combined with --pass-pipeline or pass options; use "
+                      "dhir-attach-topology and dhir-pipeline instead";
+          return success();
         });
-        modelled += double(barriers) * barrierCost;
+    // The original driver accepted ops from unregistered dialects.
+    config.allowUnregisteredDialects(true);
+  }
 
-        llvm::outs() << "COMM_TOTAL sends=" << sends << " recvs=" << recvs
-                     << " barriers=" << barriers
-                     << " send_bytes=" << sendBytes
-                     << " unknown_payloads=" << unknown
-                     << " world_size=" << worldSize
-                     << " network_calibrated=" << (sys_topo.network.calibrated ? 1 : 0)
-                     << " alpha=" << llvm::format("%.6g", alpha)
-                     << " beta=" << llvm::format("%.6g", beta)
-                     << " barrier=" << llvm::format("%.6g", barrierCost)
-                     << " modelled_seconds=" << llvm::format("%.6g", modelled)
-                     << "\n";
-    }
-
-    // Print the transformed module
-    module->print(llvm::outs());
-
-    return 0;
+  return asMainReturnCode(
+      runOptMain(inputFilename, outputFilename, registry, config));
 }

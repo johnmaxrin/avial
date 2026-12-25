@@ -1,0 +1,19 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: test harness (driver_utils.h)
+# Kernels do not run under the mock GPU runtime, so a driver's result checks are
+# ignored there, but a check that does not depend on kernel results (e.g. that
+# memory does not grow over repeated calls) must still fail the run.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %mpicc -I%driver_utils_dir %S/finish_host_checks.c -o %t/cpu
+# The driver refers to the mock only weakly (as it does to the profiler), so link the whole archive.
+# RUN: %mpicc -I%driver_utils_dir %S/finish_host_checks.c -Wl,--whole-archive %dhir_build/libdhir_mock_gpu.a -Wl,--no-whole-archive -o %t/mock
+# RUN: %mpirun -np 2 %t/cpu none | FileCheck %s --check-prefix=PASS
+# RUN: not %mpirun -np 2 %t/cpu result | FileCheck %s --check-prefix=FAIL
+# RUN: not %mpirun -np 2 %t/cpu host | FileCheck %s --check-prefix=FAIL
+# RUN: env DHIR_MOCK_GPU_LOG=%t/mock.log %mpirun -np 2 %t/mock none | FileCheck %s --check-prefix=MOCK
+# RUN: env DHIR_MOCK_GPU_LOG=%t/mock.log %mpirun -np 2 %t/mock result | FileCheck %s --check-prefix=MOCK
+# RUN: env DHIR_MOCK_GPU_LOG=%t/mock.log not %mpirun -np 2 %t/mock host | FileCheck %s --check-prefix=MOCKFAIL
+# PASS: PASS
+# FAIL: {{^FAIL$}}
+# MOCK: MOCK-GPU-DONE
+# MOCKFAIL: FAIL (a host-side check failed under the mock GPU runtime)

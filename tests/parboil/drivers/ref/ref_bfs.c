@@ -9,12 +9,8 @@ extern "C" {
 #define REF_BFS_GRAY 16677218
 #define REF_BFS_BLACK 16677221
 
-void ref_bfs(int no_of_nodes, int source,
-             const int *graph_nodes,
-             const int *graph_edges,
-             int *color,
-             int *cost,
-             int *wavefront) {
+void ref_bfs(int no_of_nodes, int source, const int *graph_nodes,
+             const int *graph_edges, int *color, int *cost, int *wavefront) {
   int i;
   int head, tail;
 

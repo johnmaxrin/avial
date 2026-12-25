@@ -1,0 +1,17 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: test harness (driver_utils.h)
+# dh_compare accepts equal infinities (inf - inf is NaN), dh_pattern stays in
+# its range for large sizes, MR4's strides do not overflow int, and dh_read
+# rejects a file that is longer or shorter than the data it expects.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %mpicc -Wall -Werror -Wno-unused-function -I%driver_utils_dir %S/driver_utils_edges.c -o %t/edges
+# RUN: %mpirun -np 1 %t/edges | FileCheck %s
+# CHECK: output 0: max abs diff 0
+# CHECK-NEXT: PASS
+# RUN: printf 'aaaabbbbcccc' > %t/three.bin
+# RUN: %mpirun -np 1 %t/edges read %t/three 3 | FileCheck %s --check-prefix=EXACT
+# EXACT: read 3 floats
+# RUN: not %mpirun -np 1 %t/edges read %t/three 2 2>&1 | FileCheck %s --check-prefix=LONG
+# LONG: three.bin holds 12 bytes, expected 8 (2 x 4)
+# RUN: not %mpirun -np 1 %t/edges read %t/three 4 2>&1 | FileCheck %s --check-prefix=SHORT
+# SHORT: three.bin holds 12 bytes, expected 16 (4 x 4)

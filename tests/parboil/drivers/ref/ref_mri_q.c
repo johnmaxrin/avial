@@ -8,11 +8,9 @@
 extern "C" {
 #endif
 
-void ref_mri_q(int numK, int numX,
-               float *kVals,
-               const float *phiR, const float *phiI,
-               const float *x, const float *y, const float *z,
-               float *Qr, float *Qi) {
+void ref_mri_q(int numK, int numX, float *kVals, const float *phiR,
+               const float *phiI, const float *x, const float *y,
+               const float *z, float *Qr, float *Qi) {
   int indexK, indexX;
 
   /* ComputePhiMagCPU */

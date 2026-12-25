@@ -8,11 +8,6 @@
 
 namespace mlir::dhir {
 
-inline bool &printAffineBandDecisions() {
-  static bool enabled = false;
-  return enabled;
-}
-
 struct AffineBandPlan {
   AccessProof proof{ProofStatus::Unknown, "unsupported-band"};
   SmallVector<affine::AffineForOp> loops;
@@ -26,12 +21,14 @@ inline bool supportsRuntimeDisjointMemRef(Value value, Operation *scope) {
   Operation *owner = value.getDefiningOp();
   if (auto arg = dyn_cast<BlockArgument>(value))
     owner = arg.getOwner()->getParentOp();
-  if (!owner || owner == scope || scope->isAncestor(owner)) return false;
+  if (!owner || owner == scope || scope->isAncestor(owner))
+    return false;
   return supportsRuntimeDisjointLayout(value);
 }
 
-// Analyze a top-level rectangular band without modifying it. Distinct memrefs must
-// be non-aliasing (or recorded in runtimeDisjoint when allowed); self-dependences included.
+// Analyze a top-level rectangular band without modifying it. Distinct memrefs
+// must be non-aliasing (or recorded in runtimeDisjoint when allowed);
+// self-dependences included.
 inline AffineBandPlan analyzeAffineBand(affine::AffineForOp outer,
                                         bool allowRuntimeDisjoint = false) {
   AffineBandPlan plan;
@@ -83,7 +80,8 @@ inline AffineBandPlan analyzeAffineBand(affine::AffineForOp outer,
     for (const auto &dst : accesses)
       if ((src.isStore() || dst.isStore()) && src.memref != dst.memref) {
         auto sep = disjointStorage(aliases, src.memref, dst.memref);
-        if (sep.isProven()) continue;
+        if (sep.isProven())
+          continue;
         if (sep.status == ProofStatus::Disproven || !allowRuntimeDisjoint ||
             !supportsRuntimeDisjointMemRef(src.memref, outer) ||
             !supportsRuntimeDisjointMemRef(dst.memref, outer))
@@ -102,8 +100,8 @@ inline AffineBandPlan analyzeAffineBand(affine::AffineForOp outer,
         continue;
       for (unsigned depth = 1; depth <= plan.loops.size(); ++depth) {
         SmallVector<affine::DependenceComponent, 2> components;
-        auto result = affine::checkMemrefAccessDependence(
-            src, dst, depth, nullptr, &components);
+        auto result = affine::checkMemrefAccessDependence(src, dst, depth,
+                                                          nullptr, &components);
         if (result.value == affine::DependenceResult::Failure)
           return refuse("unknown-affine-dependence");
         if (result.value == affine::DependenceResult::NoDependence)

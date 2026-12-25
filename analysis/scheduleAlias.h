@@ -5,9 +5,11 @@
 
 namespace mlir::dhir {
 
-// Disambiguates fresh local allocations from entry arguments within a ScheduleOp scope.
+// Disambiguates fresh local allocations from entry arguments within a
+// ScheduleOp scope.
 class ScheduleAllocationAliasAnalysis {
   Operation *scope;
+
 public:
   explicit ScheduleAllocationAliasAnalysis(Operation *scope) : scope(scope) {}
   AliasResult alias(Value a, Value b) {
@@ -18,10 +20,12 @@ public:
              scope->isAncestor(def) && arg &&
              arg.getOwner() == &scope->getRegion(0).front();
     };
-    return freshVsInput(a, b) || freshVsInput(b, a)
-        ? AliasResult::NoAlias : AliasResult::MayAlias;
+    return freshVsInput(a, b) || freshVsInput(b, a) ? AliasResult::NoAlias
+                                                    : AliasResult::MayAlias;
   }
-  ModRefResult getModRef(Operation *, Value) { return ModRefResult::getModAndRef(); }
+  ModRefResult getModRef(Operation *, Value) {
+    return ModRefResult::getModAndRef();
+  }
 };
 
 } // namespace mlir::dhir

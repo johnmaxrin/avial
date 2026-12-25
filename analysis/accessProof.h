@@ -41,7 +41,8 @@ inline IntegerAttr constant(OpFoldResult value) {
   return attr;
 }
 
-// Structural equality for pure non-affine expressions; never equates separate loads.
+// Structural equality for pure non-affine expressions; never equates separate
+// loads.
 inline bool samePureOperation(Value a, Value b) {
   if (!a || !b || a.getType() != b.getType())
     return false;
@@ -51,7 +52,8 @@ inline bool samePureOperation(Value a, Value b) {
       aOp->getName() != bOp->getName() || !isPure(aOp) || !isPure(bOp) ||
       aOp->getAttrDictionary() != bOp->getAttrDictionary() ||
       aOp->getNumOperands() != bOp->getNumOperands() ||
-      cast<OpResult>(a).getResultNumber() != cast<OpResult>(b).getResultNumber())
+      cast<OpResult>(a).getResultNumber() !=
+          cast<OpResult>(b).getResultNumber())
     return false;
   return true;
 }
@@ -67,7 +69,7 @@ inline bool structurallyEqual(OpFoldResult lhs, OpFoldResult rhs,
   if (!samePureOperation(a, b))
     return false;
   for (auto [x, y] : llvm::zip(a.getDefiningOp()->getOperands(),
-                              b.getDefiningOp()->getOperands()))
+                               b.getDefiningOp()->getOperands()))
     if (!structurallyEqual(x, y, depth + 1))
       return false;
   return true;
@@ -92,7 +94,7 @@ inline AccessProof equalExpressions(OpFoldResult lhs, OpFoldResult rhs,
   auto b = access_proof_detail::constant(rhs);
   if (a && b && a.getType() == b.getType())
     return {a.getValue() == b.getValue() ? ProofStatus::Proven
-                                       : ProofStatus::Disproven,
+                                         : ProofStatus::Disproven,
             "constant-indices"};
   if (access_proof_detail::structurallyEqual(lhs, rhs))
     return {ProofStatus::Proven, "structural-index-equality"};
@@ -114,7 +116,7 @@ inline AccessProof equalExpressions(OpFoldResult lhs, OpFoldResult rhs,
   if (samePureOperation(aValue, bValue)) {
     bool allEqual = true;
     for (auto [x, y] : llvm::zip(aValue.getDefiningOp()->getOperands(),
-                                bValue.getDefiningOp()->getOperands()))
+                                 bValue.getDefiningOp()->getOperands()))
       if (!equalExpressions(x, y, budget).isProven()) {
         allEqual = false;
         break;
@@ -129,12 +131,15 @@ inline AccessProof equalExpressions(OpFoldResult lhs, OpFoldResult rhs,
 
 inline bool supportsRuntimeDisjointLayout(Value value) {
   auto type = dyn_cast<MemRefType>(value.getType());
-  if (!type || !type.getElementType().isIntOrFloat()) return false;
+  if (!type || !type.getElementType().isIntOrFloat())
+    return false;
   unsigned bits = type.getElementType().getIntOrFloatBitWidth();
-  if (bits != 8 && bits != 16 && bits != 32 && bits != 64) return false;
+  if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
+    return false;
   if (auto space = type.getMemorySpace()) {
     auto integer = dyn_cast<IntegerAttr>(space);
-    if (!integer || integer.getInt() != 0) return false;
+    if (!integer || integer.getInt() != 0)
+      return false;
   }
   SmallVector<int64_t> strides;
   int64_t offset;
@@ -162,7 +167,8 @@ inline AccessProof disjointStorage(AliasAnalysis &analysis, Value lhs,
   return {ProofStatus::Unknown, "may-alias"};
 }
 
-// Compares direct, rank-preserving, unit-stride subviews of the same SSA source.
+// Compares direct, rank-preserving, unit-stride subviews of the same SSA
+// source.
 inline AccessProof shardRegionContains(Value owned, Value needed,
                                        bool requireEqual = false) {
   auto a = owned.getDefiningOp<memref::SubViewOp>();
@@ -177,8 +183,9 @@ inline AccessProof shardRegionContains(Value owned, Value needed,
   for (OpFoldResult stride : b.getMixedStrides())
     if (getConstantIntValue(stride) != std::optional<int64_t>(1))
       return {ProofStatus::Unknown, "unsupported-shard-stride"};
-  for (auto [ao, as, bo, bs] : llvm::zip(a.getMixedOffsets(), a.getMixedSizes(),
-                                       b.getMixedOffsets(), b.getMixedSizes())) {
+  for (auto [ao, as, bo, bs] :
+       llvm::zip(a.getMixedOffsets(), a.getMixedSizes(), b.getMixedOffsets(),
+                 b.getMixedSizes())) {
     if (equalIndexExpressions(ao, bo).isProven() &&
         equalIndexExpressions(as, bs).isProven())
       continue;
@@ -198,13 +205,18 @@ inline AccessProof shardRegionContains(Value owned, Value needed,
       auto vn = ValueBoundsConstraintSet::Variable(as);
       auto vb = ValueBoundsConstraintSet::Variable(bo);
       auto vm = ValueBoundsConstraintSet::Variable(bs);
-      auto sumMap = AffineMap::get(2, 0, getAffineDimExpr(0, ctx) + getAffineDimExpr(1, ctx));
+      auto sumMap = AffineMap::get(
+          2, 0, getAffineDimExpr(0, ctx) + getAffineDimExpr(1, ctx));
       auto endA = ValueBoundsConstraintSet::Variable(sumMap, {va, vn});
       auto endB = ValueBoundsConstraintSet::Variable(sumMap, {vb, vm});
-      if (ValueBoundsConstraintSet::compare(vn, ValueBoundsConstraintSet::ComparisonOperator::GE, zero) &&
-          ValueBoundsConstraintSet::compare(vm, ValueBoundsConstraintSet::ComparisonOperator::GE, zero) &&
-          ValueBoundsConstraintSet::compare(va, ValueBoundsConstraintSet::ComparisonOperator::LE, vb) &&
-          ValueBoundsConstraintSet::compare(endB, ValueBoundsConstraintSet::ComparisonOperator::LE, endA))
+      if (ValueBoundsConstraintSet::compare(
+              vn, ValueBoundsConstraintSet::ComparisonOperator::GE, zero) &&
+          ValueBoundsConstraintSet::compare(
+              vm, ValueBoundsConstraintSet::ComparisonOperator::GE, zero) &&
+          ValueBoundsConstraintSet::compare(
+              va, ValueBoundsConstraintSet::ComparisonOperator::LE, vb) &&
+          ValueBoundsConstraintSet::compare(
+              endB, ValueBoundsConstraintSet::ComparisonOperator::LE, endA))
         continue;
     }
     return {ProofStatus::Unknown, "unproven-shard-containment"};
@@ -212,7 +224,8 @@ inline AccessProof shardRegionContains(Value owned, Value needed,
   return {ProofStatus::Proven, "contained-shard-region"};
 }
 
-// Rank-preserving slab in source coordinates covering full extents on other dims.
+// Rank-preserving slab in source coordinates covering full extents on other
+// dims.
 struct SlabRegion {
   Value view, base;
   int64_t axis;
@@ -222,53 +235,69 @@ struct SlabRegion {
 inline std::optional<SlabRegion> getSlabRegion(Value view, int64_t axis) {
   auto sub = view.getDefiningOp<memref::SubViewOp>();
   if (!sub || axis < 0 || axis >= sub.getSourceType().getRank() ||
-      sub.getType().getRank() != sub.getSourceType().getRank()) return std::nullopt;
+      sub.getType().getRank() != sub.getSourceType().getRank())
+    return std::nullopt;
   auto offsets = sub.getMixedOffsets(), sizes = sub.getMixedSizes();
   for (auto stride : sub.getMixedStrides())
-    if (getConstantIntValue(stride) != std::optional<int64_t>(1)) return std::nullopt;
+    if (getConstantIntValue(stride) != std::optional<int64_t>(1))
+      return std::nullopt;
   for (int64_t dim = 0; dim < sub.getSourceType().getRank(); ++dim) {
-    if (dim == axis) continue;
-    if (getConstantIntValue(offsets[dim]) != std::optional<int64_t>(0)) return std::nullopt;
+    if (dim == axis)
+      continue;
+    if (getConstantIntValue(offsets[dim]) != std::optional<int64_t>(0))
+      return std::nullopt;
     auto equal = ValueBoundsConstraintSet::areEqual(
         ValueBoundsConstraintSet::Variable(sizes[dim]),
         ValueBoundsConstraintSet::Variable(sub.getSource(), dim));
-    if (failed(equal) || !*equal) return std::nullopt;
+    if (failed(equal) || !*equal)
+      return std::nullopt;
   }
   return SlabRegion{view, sub.getSource(), axis, offsets[axis], sizes[axis]};
 }
 
 // Constant displacement from iv + origin proven via ValueBounds.
 inline FailureOr<int64_t> accessDisplacement(Operation *op, int64_t axis,
-                                            Value iv, OpFoldResult origin) {
+                                             Value iv, OpFoldResult origin) {
   AffineMap map;
   SmallVector<ValueBoundsConstraintSet::Variable> operands;
   if (isa<affine::AffineLoadOp, affine::AffineStoreOp>(op)) {
     auto access = isa<affine::AffineLoadOp>(op)
-        ? cast<affine::AffineLoadOp>(op).getAffineMap()
-        : cast<affine::AffineStoreOp>(op).getAffineMap();
-    if (axis < 0 || axis >= int64_t(access.getNumResults())) return failure();
+                      ? cast<affine::AffineLoadOp>(op).getAffineMap()
+                      : cast<affine::AffineStoreOp>(op).getAffineMap();
+    if (axis < 0 || axis >= int64_t(access.getNumResults()))
+      return failure();
     ValueRange values = isa<affine::AffineLoadOp>(op)
-        ? cast<affine::AffineLoadOp>(op).getMapOperands()
-        : cast<affine::AffineStoreOp>(op).getMapOperands();
-    for (Value value : values) operands.emplace_back(value);
-    auto expr = access.getResult(axis) - getAffineSymbolExpr(access.getNumSymbols(), op->getContext()) -
-                getAffineSymbolExpr(access.getNumSymbols() + 1, op->getContext());
+                            ? cast<affine::AffineLoadOp>(op).getMapOperands()
+                            : cast<affine::AffineStoreOp>(op).getMapOperands();
+    for (Value value : values)
+      operands.emplace_back(value);
+    auto expr =
+        access.getResult(axis) -
+        getAffineSymbolExpr(access.getNumSymbols(), op->getContext()) -
+        getAffineSymbolExpr(access.getNumSymbols() + 1, op->getContext());
     map = AffineMap::get(access.getNumDims(), access.getNumSymbols() + 2, expr);
   } else {
     ValueRange indices;
-    if (auto load = dyn_cast<memref::LoadOp>(op)) indices = load.getIndices();
-    else if (auto store = dyn_cast<memref::StoreOp>(op)) indices = store.getIndices();
-    else return failure();
-    if (axis < 0 || axis >= int64_t(indices.size())) return failure();
+    if (auto load = dyn_cast<memref::LoadOp>(op))
+      indices = load.getIndices();
+    else if (auto store = dyn_cast<memref::StoreOp>(op))
+      indices = store.getIndices();
+    else
+      return failure();
+    if (axis < 0 || axis >= int64_t(indices.size()))
+      return failure();
     operands.emplace_back(indices[axis]);
     auto ctx = op->getContext();
-    map = AffineMap::get(1, 2, getAffineDimExpr(0, ctx) -
-        getAffineSymbolExpr(0, ctx) - getAffineSymbolExpr(1, ctx));
+    map =
+        AffineMap::get(1, 2,
+                       getAffineDimExpr(0, ctx) - getAffineSymbolExpr(0, ctx) -
+                           getAffineSymbolExpr(1, ctx));
   }
   operands.emplace_back(iv);
   operands.emplace_back(origin);
   return ValueBoundsConstraintSet::computeConstantBound(
-      presburger::BoundType::EQ, ValueBoundsConstraintSet::Variable(map, operands));
+      presburger::BoundType::EQ,
+      ValueBoundsConstraintSet::Variable(map, operands));
 }
 
 // Walks view ops that strictly stay inside their source's byte footprint.

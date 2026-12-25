@@ -7,8 +7,8 @@
 extern "C" {
 #endif
 
-void ref_sgemm(int m, int n, int k, float alpha, float beta,
-               const float *A, const float *B, float *C) {
+void ref_sgemm(int m, int n, int k, float alpha, float beta, const float *A,
+               const float *B, float *C) {
   const int lda = m;
   const int ldb = n;
   const int ldc = m;

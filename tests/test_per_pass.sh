@@ -15,8 +15,7 @@ NC='\033[0m'
 
 # Directories
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")"  && pwd)"
-BUILD_DIR="${SCRIPT_DIR}/../build"
-DHIR_OPT="${BUILD_DIR}/bin/dhir-opt"
+source "$SCRIPT_DIR/tools/env.sh"
 
 # Parse arguments
 if [ $# -eq 0 ]; then
@@ -118,7 +117,7 @@ for i in {1..6}; do
     echo "Pass: --${PASS}"
     
     # Run pass
-    if "${DHIR_OPT}" "--${PASS}" "${CURRENT_FILE}" "${SCRIPT_DIR}/configs/system_config_4_cpu.json" > "${OUTPUT_FILE}" 2> "${ERROR_FILE}"; then
+    if "${DHIR_OPT}" "--${PASS}" "${CURRENT_FILE}" "$DHIR_CONFIG" "--mpi-impl=$DHIR_MPI_IMPL" > "${OUTPUT_FILE}" 2> "${ERROR_FILE}"; then
         echo -e "${GREEN}✓ Success${NC}"
         
         # Show stats

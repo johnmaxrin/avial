@@ -15,12 +15,12 @@ int main(int argc, char **argv) {
   int rank;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   int errors = 0;
-  const int64_t cases[][2] = {
-      {0, 0}, {0, 1}, {0, 3}, {1, 1}, {1, 3},
-      {3, 2}, {3, 5}, {9, 0}, {9, 1}, {9, 4}};
+  const int64_t cases[][2] = {{0, 0}, {0, 1}, {0, 3}, {1, 1}, {1, 3},
+                              {3, 2}, {3, 5}, {9, 0}, {9, 1}, {9, 4}};
   for (const auto &shape : cases) {
     int64_t n = shape[0], t = shape[1], size = n + 4;
-    std::vector<float> a(size), b(size, -7), expectedA(size), expectedB(size, -7);
+    std::vector<float> a(size), b(size, -7), expectedA(size),
+        expectedB(size, -7);
     for (int64_t i = 0; i < size; ++i)
       a[i] = expectedA[i] = float(i) + 0.5f;
     for (int64_t r = 0; r < t; ++r) {
@@ -29,8 +29,8 @@ int main(int argc, char **argv) {
       for (int64_t i = 0; i < size; ++i)
         expectedA[i] = expectedB[i] * 2.0f;
     }
-    range_chain(a.data(), a.data(), 0, size, 1,
-                b.data(), b.data(), 0, size, 1, n, t);
+    range_chain(a.data(), a.data(), 0, size, 1, b.data(), b.data(), 0, size, 1,
+                n, t);
     if (rank == 0 &&
         (std::memcmp(a.data(), expectedA.data(), size * sizeof(float)) ||
          std::memcmp(b.data(), expectedB.data(), size * sizeof(float)))) {

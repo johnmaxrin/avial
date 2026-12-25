@@ -250,11 +250,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config",
-                    default=os.environ.get("DHIR_CLUSTER_CONFIG", str(ROOT / "system_config.json")),
+                    default=os.environ.get("DHIR_CLUSTER_CONFIG", str(ROOT / "tests/configs/system_config.json")),
                     help="input system config path")
     ap.add_argument("--workdir",
                     default=os.environ.get("DHIR_CLUSTER_WORKDIR",
-                                           str(ROOT / "build" / "clustercal")),
+                                           str(Path(os.environ.get("DHIR_BUILD_DIR", ROOT / "build")) / "clustercal")),
                     help="shared directory visible to all nodes")
     ap.add_argument("--profile", default=str(PROFILES_DIR / "cluster_profile.json"),
                     help="detailed diagnostic profile output path")

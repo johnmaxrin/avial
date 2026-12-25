@@ -5,13 +5,9 @@
 extern "C" {
 #endif
 
-void ref_bfs_kernel(int no_of_nodes,
-                    const int (*graph_nodes)[2],
-                    const int *graph_edges,
-                    int *graph_mask,
-                    int *updating_graph_mask,
-                    int *graph_visited,
-                    int *cost) {
+void ref_bfs_kernel(int no_of_nodes, const int (*graph_nodes)[2],
+                    const int *graph_edges, int *graph_mask,
+                    int *updating_graph_mask, int *graph_visited, int *cost) {
   int stop = 1;
   while (stop != 0) {
     stop = 0;

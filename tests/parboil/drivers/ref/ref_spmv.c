@@ -4,14 +4,9 @@
 extern "C" {
 #endif
 
-void ref_spmv(int dim, int iters,
-              const int *h_nzcnt,
-              const int *h_ptr,
-              const int *h_indices,
-              const float *h_data,
-              const float *h_x_vector,
-              const int *h_perm,
-              float *h_Ax_vector) {
+void ref_spmv(int dim, int iters, const int *h_nzcnt, const int *h_ptr,
+              const int *h_indices, const float *h_data,
+              const float *h_x_vector, const int *h_perm, float *h_Ax_vector) {
   for (int p = 0; p < iters; p++) {
     for (int i = 0; i < dim; i++) {
       float sum = 0.0f;

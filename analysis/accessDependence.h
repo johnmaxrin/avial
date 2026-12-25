@@ -15,8 +15,8 @@
 
 namespace mlir::dhir {
 
-// Scalar accesses in each named memref's coordinates; predicates are ignored conservatively.
-// Whole-buffer ops (e.g., memref.copy) leave `indices` empty.
+// Scalar accesses in each named memref's coordinates; predicates are ignored
+// conservatively. Whole-buffer ops (e.g., memref.copy) leave `indices` empty.
 struct ScalarAccess {
   Operation *op;
   Value memref;
@@ -33,40 +33,45 @@ struct ScalarAccessSummary {
 
 inline bool isConditionallyNested(Operation *op, Operation *scope) {
   for (Operation *p = op->getParentOp(); p && p != scope; p = p->getParentOp())
-    if (isa<scf::IfOp>(p)) return true;
+    if (isa<scf::IfOp>(p))
+      return true;
   return false;
 }
 
-inline ScalarAccessSummary summarizeScalarAccesses(
-    Operation *scope, llvm::function_ref<bool(Operation *)> supportedRegion) {
+inline ScalarAccessSummary
+summarizeScalarAccesses(Operation *scope,
+                        llvm::function_ref<bool(Operation *)> supportedRegion) {
   ScalarAccessSummary summary;
   llvm::SetVector<Value> reads, writes;
   bool supported = true;
   scope->walk([&](Operation *op) {
-    if (op == scope) return;
+    if (op == scope)
+      return;
     if (auto load = dyn_cast<memref::LoadOp>(op)) {
       summary.accesses.push_back({op, load.getMemRef(),
-                                 SmallVector<Value>(load.getIndices()), false,
-                                 isConditionallyNested(op, scope)});
+                                  SmallVector<Value>(load.getIndices()), false,
+                                  isConditionallyNested(op, scope)});
       reads.insert(load.getMemRef());
     } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
       summary.accesses.push_back({op, store.getMemRef(),
-                                 SmallVector<Value>(store.getIndices()), true,
-                                 isConditionallyNested(op, scope)});
+                                  SmallVector<Value>(store.getIndices()), true,
+                                  isConditionallyNested(op, scope)});
       writes.insert(store.getMemRef());
     } else if (auto aload = dyn_cast<affine::AffineLoadOp>(op)) {
       SmallVector<Value> idx;
       if (aload.getAffineMap().isIdentity())
-        idx.assign(aload.getMapOperands().begin(), aload.getMapOperands().end());
+        idx.assign(aload.getMapOperands().begin(),
+                   aload.getMapOperands().end());
       summary.accesses.push_back({op, aload.getMemRef(), std::move(idx), false,
-                                 isConditionallyNested(op, scope)});
+                                  isConditionallyNested(op, scope)});
       reads.insert(aload.getMemRef());
     } else if (auto astore = dyn_cast<affine::AffineStoreOp>(op)) {
       SmallVector<Value> idx;
       if (astore.getAffineMap().isIdentity())
-        idx.assign(astore.getMapOperands().begin(), astore.getMapOperands().end());
+        idx.assign(astore.getMapOperands().begin(),
+                   astore.getMapOperands().end());
       summary.accesses.push_back({op, astore.getMemRef(), std::move(idx), true,
-                                 isConditionallyNested(op, scope)});
+                                  isConditionallyNested(op, scope)});
       writes.insert(astore.getMemRef());
     } else if (auto copy = dyn_cast<memref::CopyOp>(op)) {
       bool cond = isConditionallyNested(op, scope);
@@ -75,7 +80,8 @@ inline ScalarAccessSummary summarizeScalarAccesses(
       reads.insert(copy.getSource());
       writes.insert(copy.getTarget());
     } else if (isa<CallOpInterface>(op) ||
-               (op->getNumRegions() ? !supportedRegion(op) : !isMemoryEffectFree(op)))
+               (op->getNumRegions() ? !supportedRegion(op)
+                                    : !isMemoryEffectFree(op)))
       supported = false;
   });
   summary.reads = reads.takeVector();
@@ -90,25 +96,31 @@ namespace access_dep_detail {
 // Extracts expr ≡ c * iv + d (mod 2^64) using unsigned arithmetic.
 inline std::optional<std::pair<uint64_t, uint64_t>>
 extractModularLinear(Value value, Value iv, unsigned depth = 0) {
-  if (depth > 8 || !value || !value.getType().isIndex()) return std::nullopt;
-  if (value == iv) return std::make_pair(uint64_t(1), uint64_t(0));
+  if (depth > 8 || !value || !value.getType().isIndex())
+    return std::nullopt;
+  if (value == iv)
+    return std::make_pair(uint64_t(1), uint64_t(0));
   IntegerAttr attr;
   if (matchPattern(value, m_Constant(&attr)))
     return std::make_pair(uint64_t(0), static_cast<uint64_t>(attr.getInt()));
   Operation *op = value.getDefiningOp();
-  if (!op || op->getNumOperands() != 2) return std::nullopt;
+  if (!op || op->getNumOperands() != 2)
+    return std::nullopt;
   auto lhs = extractModularLinear(op->getOperand(0), iv, depth + 1);
   auto rhs = extractModularLinear(op->getOperand(1), iv, depth + 1);
-  if (!lhs || !rhs) return std::nullopt;
+  if (!lhs || !rhs)
+    return std::nullopt;
   if (isa<arith::AddIOp>(op))
     return std::make_pair(lhs->first + rhs->first, lhs->second + rhs->second);
   if (isa<arith::SubIOp>(op))
     return std::make_pair(lhs->first - rhs->first, lhs->second - rhs->second);
   if (isa<arith::MulIOp>(op)) {
     if (lhs->first == 0)
-      return std::make_pair(lhs->second * rhs->first, lhs->second * rhs->second);
+      return std::make_pair(lhs->second * rhs->first,
+                            lhs->second * rhs->second);
     if (rhs->first == 0)
-      return std::make_pair(lhs->first * rhs->second, lhs->second * rhs->second);
+      return std::make_pair(lhs->first * rhs->second,
+                            lhs->second * rhs->second);
   }
   return std::nullopt;
 }
@@ -116,7 +128,8 @@ extractModularLinear(Value value, Value iv, unsigned depth = 0) {
 } // namespace access_dep_detail
 
 // Proves two accesses to the same memref are disjoint across iterations of iv
-// via a shared injective or residue-disjoint coordinate. Callers verify layout injectivity.
+// via a shared injective or residue-disjoint coordinate. Callers verify layout
+// injectivity.
 inline AccessProof disjointIterationSlices(ValueRange lhs, ValueRange rhs,
                                            Value iv) {
   if (!iv || !iv.getType().isIndex())
@@ -124,12 +137,14 @@ inline AccessProof disjointIterationSlices(ValueRange lhs, ValueRange rhs,
   if (lhs.empty() || rhs.empty() || lhs.size() != rhs.size())
     return {ProofStatus::Unknown, "different-or-whole-access-ranks"};
   for (auto [a, b] : llvm::zip(lhs, rhs)) {
-    if (!a.getType().isIndex() || !b.getType().isIndex()) continue;
+    if (!a.getType().isIndex() || !b.getType().isIndex())
+      continue;
     auto da = ValueBoundsConstraintSet::computeConstantDelta(a, iv);
     auto db = ValueBoundsConstraintSet::computeConstantDelta(b, iv);
     if (succeeded(da) && succeeded(db) && *da == *db)
       return {ProofStatus::Proven, "shared-injective-coordinate"};
-    // Check c * iv + d (mod 2^64): injective if diff==0 and c odd; disjoint if gcd(c,2^64) ∤ diff.
+    // Check c * iv + d (mod 2^64): injective if diff==0 and c odd; disjoint if
+    // gcd(c,2^64) ∤ diff.
     auto la = access_dep_detail::extractModularLinear(a, iv);
     auto lb = access_dep_detail::extractModularLinear(b, iv);
     if (la && lb && la->first != 0 && la->first == lb->first) {
@@ -148,8 +163,8 @@ inline AccessProof disjointIterationSlices(ValueRange lhs, ValueRange rhs,
 // Checks whether source in an earlier iteration can constrain target in a later
 // iteration of loop. Failure never implies independence.
 inline AccessProof noForwardDependence(Operation *source, Operation *target,
-                                      affine::AffineForOp loop,
-                                      AliasAnalysis &aliases) {
+                                       affine::AffineForOp loop,
+                                       AliasAnalysis &aliases) {
   if (!isa<affine::AffineLoadOp, affine::AffineStoreOp>(source) ||
       !isa<affine::AffineLoadOp, affine::AffineStoreOp>(target))
     return {ProofStatus::Unknown, "non-affine-access"};

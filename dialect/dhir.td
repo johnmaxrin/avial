@@ -4,95 +4,175 @@ include "mlir/IR/AttrTypeBase.td"
 include "mlir/IR/SymbolInterfaces.td"
 include "mlir/IR/OpBase.td"
 include "mlir/IR/BuiltinAttributes.td"
-include "mlir/IR/EnumAttr.td"
-
-include "mlir/Pass/PassBase.td"
-
-include "passes.td"
+include "mlir/Interfaces/ControlFlowInterfaces.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
 
 def DhirDialect : Dialect {
-    let summary = "A sample dialect for understanding";
+    let summary = "Tasks of a program and the cluster devices they run on";
+    let description = [{
+      DHIR describes a program as tasks (`dhir.task`), each bound to one
+      device of the cluster that the `dhir.target_devices` module attribute
+      lists, inside a schedule (`dhir.schedule`, made from a function by
+      convert-std-to-dhir). `dhir.replicate` and `dhir.converge` mark work to
+      be partitioned into tasks. convert-dhir-to-mpi lowers a schedule to a
+      function that every MPI rank runs.
+    }];
     let name = "dhir";
     let cppNamespace = "mlir::dhir";
     let useDefaultTypePrinterParser = 1;
+    // Checks the dhir.target_devices module attribute (see includes/clusterConfig.h).
+    let hasOperationAttrVerify = 1;
 }
 
-// Types 
-
-
-
+//===----------------------------------------------------------------------===//
+// Types
+//===----------------------------------------------------------------------===//
 
 class DhirDialectType<string name, string typeMnemonic, list<Trait> traits = []>
     : TypeDef<DhirDialect, name, traits> {
   let mnemonic = typeMnemonic;
 }
 
-
 def TaskRef : DhirDialectType<"TaskRef", "taskref"> {
-  let summary = "Task Ref";
+  let summary = "The result of a dhir.task";
+  let description = [{
+    A handle that names a task. Nothing reads it; a task's dependences come
+    from the buffers it reads and writes.
+  }];
 }
 
-def TargetRef : DhirDialectType<"TargetRef", "targetref"> {
-  let summary = "Target Ref";
-  let parameters = (ins StringRefParameter<"arch">:$value);
-  let assemblyFormat = " `<` $value `>` ";
-}
-
-
-// End of types
-
-
-
+//===----------------------------------------------------------------------===//
 // Ops
-class DhirDialectOp<string mnemonic> : Op<DhirDialect, mnemonic>
-{
-  let summary = "Operation Class";
+//===----------------------------------------------------------------------===//
+
+// `attr`, stored as whatever attribute the IR gives. With the storage type of
+// `attr` itself, MLIR drops a value of another type that is written in the op's
+// attribute dictionary, without an error, and an optional attribute then reads
+// as absent. This way the value is kept and the verifier rejects it.
+class VerifiedAttr<Attr attr> : Attr<attr.predicate, attr.summary> {
+  let returnType = "::mlir::Attribute";
+  let convertFromStorage = "$_self";
+}
+
+def DisjointOp : Op<DhirDialect, "if_disjoint",
+    [AffineScope, SingleBlockImplicitTerminator<"YieldOp">]> {
+  let summary = "All ranks have disjoint byte spans for each argument pair";
+  let description = [{
+    Consecutive pairs of ranked host buffers must all be disjoint. Empty
+    spans are disjoint. Invalid layouts and overflow vote false. Lowering
+    takes the minimum of all local votes on MPI_COMM_WORLD. Only the
+    distributed region may contain tasks. The ordered fallback executes
+    the original loops on each rank. Each region preserves the function's
+    affine scope for symbols such as a trip count loaded from memory.
+  }];
+  let arguments = (ins Variadic<AnyMemRef>:$buffers);
+  let regions = (region SizedRegion<1>:$distributed, SizedRegion<1>:$ordered);
+  let hasVerifier = 1;
 }
 
 def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImplicitTerminator<"YieldOp">]>
 {
-  let summary = "Task Operation";
+  let summary = "Work that runs on one device of the cluster";
+  let description = [{
+    The body runs on the node `target` names (a `#dlti.target_device_spec`
+    from `dhir.target_devices`), on its GPU if the node has one. `inputs` are
+    the values the body reads and `outputs` the memrefs it writes; the other
+    nodes receive the region `outRanges` = [start, end) of them, one range
+    that all the outputs share: rows of dimension 0 of the buffer, unless the
+    output is a memref.subview, which is then the region. `actualBuffer` lists
+    the memrefs the outputs are views of; the lowering does not read them.
+
+    For an advanced shard, outputPartitionDims identifies each output axis.
+    A pair of index operands gives runtime [start, end) in the base buffer.
+    With that pair, outRanges must be [0, 0] and is only a placeholder.
+
+    The body may have no arguments, using the values defined above it, or one
+    argument per input and output, in that order and of the same types, which
+    stand for them.
+
+    Optional attributes:
+    - `name`: a label for diagnostics.
+    - `needBroadcast`: true if every node needs the outputs; false, the
+      default, if only node 0 does. The next two make exceptions for some; no
+      output is in both.
+    - `broadcastOutputs`: outputs that every node needs whatever
+      `needBroadcast` says, each once, as indices into `outputs`.
+    - `localOutputs`: the outputs that are not communicated, whatever
+      `needBroadcast` says, each once, as indices into `outputs`: nothing reads
+      them after the task, or each node reads only what it wrote itself.
+    - `partitioned`: false if the other nodes receive all of each output, and
+      `outRanges` is not read; true, the default, if they receive only the
+      region `outRanges` gives.
+    - `overwrittenOutputs`: the outputs of which the task writes every element
+      and reads none first, each once, as indices into `outputs`. On a GPU,
+      their contents are not copied to the device before the task.
+    The discardable attribute `repId`, a signless integer, numbers the
+    replication the task came from: tasks that share it run in parallel.
+  }];
   let arguments = (
                    ins AnyAttr : $target,
                    Variadic<AnyType>: $inputs,
-                   DenseI64ArrayAttr:$inpRanges,
                    Variadic<AnyType>: $outputs,
                    DenseI64ArrayAttr:$outRanges,
                    Variadic<AnyType>: $actualBuffer,
-                   // Runtime partition range of this shard, as (start, end) index
-                   // values in the *base* buffer coordinate space.  It is
-                   // populated only when the partitioned loop's trip count is
-                   // not known at compile time; otherwise the compile-time
-                   // inpRanges/outRanges attributes above describe the shard
-                   // and this list stays empty.  Keeping the dynamic case out
-                   // of the attributes is what lets a shard's gather/scatter
-                   // extent be computed at run time.
-                   Variadic<Index>: $rangeOperands
+                   Variadic<Index>: $rangeOperands,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$outputPartitionDims,
+                   OptionalAttr<VerifiedAttr<I64Attr>>:$shardGroup,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$partialReduce,
+                   OptionalAttr<VerifiedAttr<ArrayAttr>>:$partialReduceKinds,
+                   OptionalAttr<VerifiedAttr<UnitAttr>>:$stencil,
+                   OptionalAttr<VerifiedAttr<I64Attr>>:$stencilPartitionDim,
+                   OptionalAttr<VerifiedAttr<I64Attr>>:$haloLeft,
+                   OptionalAttr<VerifiedAttr<I64Attr>>:$haloRight,
+                   OptionalAttr<VerifiedAttr<UnitAttr>>:$deferSync,
+                   OptionalAttr<VerifiedAttr<StrAttr>>:$name,
+                   OptionalAttr<VerifiedAttr<BoolAttr>>:$needBroadcast,
+                   OptionalAttr<VerifiedAttr<BoolAttr>>:$partitioned,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$localOutputs,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$broadcastOutputs,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$overwrittenOutputs
                    );
+  let hasVerifier = 1;
 
   let results = (outs TaskRef : $result);
   let regions = (region SizedRegion<1> : $body);
 
   let builders = [
-    OpBuilder<(ins "TaskRefType":$taskref, "mlir::Attribute":$target, "ValueRange":$inputs, "mlir::DenseI64ArrayAttr":$inpRanges, "ValueRange":$outputs, "mlir::DenseI64ArrayAttr":$outRanges, "ValueRange": $actualBuffer,
-      "ValueRange":$rangeOperands,
-      CArg<"function_ref<void(OpBuilder &, Location, Value, ValueRange)>",
+    OpBuilder<(ins "TaskRefType":$taskref, "mlir::Attribute":$target, "ValueRange":$inputs, "ValueRange":$outputs, "mlir::DenseI64ArrayAttr":$outRanges, "ValueRange": $actualBuffer, "ValueRange":$rangeOperands,
+      CArg<"function_ref<void(OpBuilder &, Location, ValueRange)>",
            "nullptr">)>
   ];
 
 }
 
 
-def ScheduleOp : Op<DhirDialect, "schedule", [IsolatedFromAbove,SingleBlockImplicitTerminator<"YieldOp">]>
+// AutomaticAllocationScope: a function's memref.alloca ops end up in the
+// schedule, which then stands for the function's stack frame.
+def ScheduleOp : Op<DhirDialect, "schedule", [AutomaticAllocationScope,
+    IsolatedFromAbove, SingleBlockImplicitTerminator<"YieldOp">]>
 {
-  let summary = "ScheduleOp"; 
+  let summary = "A function's body, to be run as tasks across the cluster";
+  let description = [{
+    Made by convert-std-to-dhir from a `func.func`: `scheduleName` is the
+    function's name, and `inputs` describes its arguments: one dictionary per
+    block argument, with the argument's `type` (which must be the block
+    argument's type) and, optionally, its `name` (a string) and its argument
+    attributes `attrs` (a dictionary, such as {llvm.noalias}). `funcAttrs`
+    holds the function's other attributes, such as its `sym_visibility` and
+    `llvm.emit_c_interface`.
+    convert-dhir-to-mpi turns it back into a function of that name, with
+    those attributes, so the name must not be that of another symbol of the
+    module.
+  }];
   let regions = (region SizedRegion<1> : $body); 
 
-  let arguments = (ins ArrayAttr:$inputs, StrAttr:$scheduleName);
+  let arguments = (ins ArrayAttr:$inputs, StrAttr:$scheduleName,
+                       OptionalAttr<DictionaryAttr>:$funcAttrs);
+  let hasVerifier = 1;
 
   let builders = [
     OpBuilder<(ins  "::mlir::ArrayAttr":$inputs,"::mlir::StringAttr":$scheduleName, 
-      CArg<"function_ref<void(OpBuilder &, Location, Value, ValueRange)>",
+      CArg<"function_ref<void(OpBuilder &, Location, ValueRange)>",
            "nullptr">)>
   ];
 
@@ -100,7 +180,28 @@ def ScheduleOp : Op<DhirDialect, "schedule", [IsolatedFromAbove,SingleBlockImpli
 
 def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, SingleBlockImplicitTerminator<"YieldOp">]>
 {
-  let summary = "ReplicateOp"; 
+  let summary = "A loop to be partitioned across the cluster's devices";
+  let description = [{
+    dhir-lower-replicate splits the loop in its body into one task per
+    device, by the devices' costs. `reads` and `writes` are the buffers the
+    loop reads and writes, in the order it first accesses them.
+
+    The loop's iterations must be independent, and each may write only the row
+    of a buffer that the loop's index picks: a store's first subscript is that
+    index alone, and the buffer has that row in every iteration, whether or not
+    the iteration writes it. Each device then sends the rows of its own
+    iterations. dhir-lower-replicate rejects a loop that surely breaks these
+    rules, but it cannot always tell that iterations are independent.
+
+    The loop's step must be constant. Its bounds need not be, but then each
+    device works out its rows when the program runs, and the loop may use only
+    the row that its index picks of the buffers it writes. The rows are then
+    limited to those the buffer has, so the loop may run past its ends if a
+    condition keeps the body off the buffer there.
+
+    `replicateID` tells the replicates of a schedule apart: tasks with the same
+    ID run in parallel. One without it is given a new one.
+  }];
   let arguments = (ins
                    Variadic<AnyType>: $reads,
                    Variadic<AnyType>: $writes );
@@ -110,7 +211,12 @@ def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, Single
 
 def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBlockImplicitTerminator<"YieldOp">]>
 {
-  let summary = "Converge"; 
+  let summary = "Stages whose final results every node needs";
+  let description = [{
+    dhir-lower-converge marks the tasks of the last replication in its body
+    (the highest `repId`) to broadcast their outputs, then inlines the body.
+    `reads` and `writes` are as in `dhir.replicate`.
+  }];
   let arguments = (ins
                    Variadic<AnyType>: $reads,
                    Variadic<AnyType>: $writes
@@ -120,76 +226,12 @@ def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBl
 }
 
 
-def YieldOp : Op<DhirDialect, "yield", [Terminator]>
+def YieldOp : Op<DhirDialect, "yield", [Pure, ReturnLike, Terminator,
+    ParentOneOf<["TaskOp", "ScheduleOp", "ReplicateOp", "ConvergeOp", "DisjointOp"]>]>
 {
-  let summary = "A Terminator";
+  let summary = "Terminates the body of a DHIR op";
 }
 
-def TaskGraphOp : DhirDialectOp<"taskGraph">
-{
-  let summary = "Task Operation";
-  let results = (outs AnyType);
-}
-
-
-//===----------------------------------------------------------------------===//
-// Collective Operations
-//===----------------------------------------------------------------------===//
-//
-// The upstream MLIR MPI dialect provides basic point-to-point primitives,
-// allreduce, and barrier, but lacks collective operations such as broadcast
-// or generalized all-gather variants. The operations below bridge collective
-// semantics from the DHIR-to-MPI lowering stage to MPIToLLVM.cc, which lowers
-// each operation directly to MPI runtime calls in a manner analogous to
-// `MPI_Init` and `MPI_Allreduce`.
-//
-// Note: Collective operations are not rank-guarded. Every rank in the
-// communicator must execute the operation in the same sequence, with matching
-// element counts and datatypes. Emitting a collective operation inside a
-// rank-conditional block (e.g., `scf.if`) causes non-participating ranks to
-// deadlock without diagnostics. Consequently, emitters must only schedule
-// these operations at program points where an unconditional `mpi.barrier` is valid.
-
-def BcastOp : Op<DhirDialect, "bcast">
-{
-  let summary = "One-to-all broadcast of a whole buffer (MPI_Bcast)";
-  let description = [{
-    Replaces a root-side fan-out loop of point-to-point sends.  `root` is an
-    actual MPI rank -- logical node 0 already mapped through the rank/node map
-    -- not a node index.  `buffer` is the assembled base allocation, never a
-    shard view: a shard loses the partition axis and cannot be concatenated for
-    column or higher-rank partitions.
-  }];
-  let arguments = (ins AnyMemRef:$buffer, I32:$root, AnyType:$comm);
-  let assemblyFormat =
-      "`(` $buffer `,` $root `,` $comm `)` attr-dict `:` type($buffer) `,` type($comm)";
-}
-
-def AllgathervOp : Op<DhirDialect, "allgatherv">
-{
-  let summary = "In-place all-gather of unevenly sized dim-0 shards (MPI_Allgatherv)";
-  let description = [{
-    Replaces a gather-to-root followed by a broadcast-to-all of the same base
-    allocation -- which is what `MPI_Allgatherv` already is -- and so removes
-    the root as a serial bottleneck on both legs, not just on the fan-out.
-
-    Lowers with `MPI_IN_PLACE` as the send buffer: each rank's own shard is
-    already sitting at its own displacement inside `buffer`, which is exactly
-    the precondition MPI states for in-place all-gather.  `counts` and
-    `displacements` are `memref<?xi32>` indexed BY MPI RANK (not by node index),
-    counted in elements, and must tile `buffer` exactly -- an off-by-one in
-    displacements is a silent wrong answer, not a crash.  The emitter builds
-    both from the partitioner's own shard arithmetic.
-
-    Only valid for a partition of dim 0 of a row-major buffer, where a shard is
-    a contiguous slab and rank-order concatenation reproduces the whole array.
-  }];
-  let arguments = (ins AnyMemRef:$buffer, AnyMemRef:$counts,
-                       AnyMemRef:$displacements, AnyType:$comm);
-  let assemblyFormat =
-      "`(` $buffer `,` $counts `,` $displacements `,` $comm `)` attr-dict `:` "
-      "type($buffer) `,` type($counts) `,` type($displacements) `,` type($comm)";
-}
 
 
 // End of Ops

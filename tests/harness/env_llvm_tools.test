@@ -1,0 +1,41 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: test harness (tests/tools/env.sh)
+# env.sh takes mlir-translate, clang and llvm-config from the LLVM and MLIR the build used (MLIR_DIR and LLVM_DIR
+# in its CMake cache), not from an older LLVM that comes first on PATH, and warns when only another release's clang
+# can be found. This file is also the bash script that sets up the fake installs.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: bash %s %t %test_tools/env.sh 2>&1 | FileCheck %s
+# CHECK:      build: mlir-translate={{.*}}/new/bin/mlir-translate clang={{.*}}/new/bin/clang llvm-config={{.*}}/new/bin/llvm-config libdir={{.*}}/new/lib
+# CHECK-NEXT: symlinked cache dirs: mlir-translate={{.*}}/new/bin/mlir-translate clang={{.*}}/new/bin/clang llvm-config={{.*}}/new/bin/llvm-config libdir={{.*}}/new/lib
+# CHECK-NOT:  warning
+# CHECK:      warning: {{.*}}/old/bin/clang is clang 18, but dhir-opt was built against LLVM 23
+# CHECK-NEXT: no clang in the build's LLVM: mlir-translate={{.*}}/new/bin/mlir-translate clang={{.*}}/old/bin/clang
+# CHECK:      no cache: mlir-translate={{.*}}/old/bin/mlir-translate clang={{.*}}/old/bin/clang
+set -eu
+t=$1 env_sh=$2
+fake_llvm() { # prefix version: an install with the tools env.sh looks for
+  mkdir -p "$1/bin" "$1/lib/cmake/llvm" "$1/lib/cmake/mlir"
+  printf '#!/bin/sh\ncase $1 in --libdir) echo %s/lib;; --version) echo %s.1.0;; esac\n' "$1" "$2" > "$1/bin/llvm-config"
+  printf '#!/bin/sh\necho "clang version %s.1.0"\n' "$2" > "$1/bin/clang"
+  for tool in clang++ mlir-translate; do printf '#!/bin/sh\n' > "$1/bin/$tool"; done
+  chmod +x "$1"/bin/*
+}
+fake_llvm "$t/new" 23
+fake_llvm "$t/old" 18
+mkdir -p "$t/build"
+printf 'LLVM_DIR:PATH=%s/new/lib/cmake/llvm\nMLIR_DIR:PATH=%s/new/lib/cmake/mlir\n' "$t" "$t" > "$t/build/CMakeCache.txt"
+show() {
+  env -u MLIR_TRANSLATE -u LLVM_CONFIG -u DHIR_LLVM_BIN_DIRS DHIR_BUILD_DIR="$2" DHIR_MPI_IMPL=openmpi \
+    PATH="$t/old/bin:$PATH" bash -c 'source "$1"; echo "$2: mlir-translate=$MLIR_TRANSLATE clang=$DHIR_CLANG llvm-config=$LLVM_CONFIG libdir=$LLVM_LIB_DIR"' _ "$env_sh" "$1"
+}
+show build "$t/build"
+# MLIR_DIR and LLVM_DIR given through symlinks (as /usr/lib/cmake/mlir-23): ../../../bin is taken from where they
+# point, not from the symlink's path ($t/bin, which exists).
+mkdir -p "$t/a/b" "$t/build-links" "$t/bin"
+ln -s "$t/new/lib/cmake/mlir" "$t/a/b/mlir-23"
+ln -s "$t/new/lib/cmake/llvm" "$t/a/b/llvm-23"
+printf 'LLVM_DIR:PATH=%s/a/b/llvm-23\nMLIR_DIR:PATH=%s/a/b/mlir-23\n' "$t" "$t" > "$t/build-links/CMakeCache.txt"
+show "symlinked cache dirs" "$t/build-links"
+rm "$t/new/bin/clang" "$t/new/bin/clang++"
+show "no clang in the build's LLVM" "$t/build"
+show "no cache" "$t/nobuild"

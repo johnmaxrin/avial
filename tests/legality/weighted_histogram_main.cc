@@ -5,8 +5,9 @@
 #include <vector>
 
 #define MR1(p, n) (p), (p), int64_t(0), int64_t(n), int64_t(1)
-extern "C" void weighted_histogram(int32_t *, int32_t *, int64_t, int64_t, int64_t,
-                                   int32_t *, int32_t *, int64_t, int64_t, int64_t, int64_t);
+extern "C" void weighted_histogram(int32_t *, int32_t *, int64_t, int64_t,
+                                   int64_t, int32_t *, int32_t *, int64_t,
+                                   int64_t, int64_t, int64_t);
 extern "C" int dhir_noop_mpi_init(void *, void *) { return 0; }
 extern "C" int dhir_noop_mpi_finalize() { return 0; }
 int main(int argc, char **argv) {
@@ -21,10 +22,14 @@ int main(int argc, char **argv) {
       expected[i % 4] += weights[i];
     }
     weighted_histogram(MR1(weights.data(), n), MR1(hist.data(), 4), n);
-    if (rank == 0 && hist != expected) { std::printf("FAIL n=%lld\n", (long long)n); ++errors; }
+    if (rank == 0 && hist != expected) {
+      std::printf("FAIL n=%lld\n", (long long)n);
+      ++errors;
+    }
   }
   MPI_Bcast(&errors, 1, MPI_INT, 0, MPI_COMM_WORLD);
-  if (rank == 0) std::printf("%s: weighted histogram 7 cases\n", errors ? "FAIL" : "PASS");
+  if (rank == 0)
+    std::printf("%s: weighted histogram 7 cases\n", errors ? "FAIL" : "PASS");
   MPI_Finalize();
   return errors ? 1 : 0;
 }

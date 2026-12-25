@@ -149,7 +149,8 @@ module {
     return
   }
 }
-)mlir", &context);
+)mlir",
+                                            &context);
   if (!module)
     return 1;
   llvm::StringMap<Value> values;
@@ -177,65 +178,97 @@ module {
   expect(query("x", "x").isProven(), "SSA identity");
   expect(query("x", "y").isProven(), "commuted symbolic bounds");
   expect(query("x", "z").isProven(), "reassociated symbolic bounds");
-  expect(query("shift1", "shift2").isProven(), "symbolic proof through a pure shift");
+  expect(query("shift1", "shift2").isProven(),
+         "symbolic proof through a pure shift");
   expect(query("d1", "d2").isProven() &&
-         query("d1", "d2").reason == "structural-index-equality",
+             query("d1", "d2").reason == "structural-index-equality",
          "structural division fast path");
-  expect(query("four", "five").status == ProofStatus::Disproven, "different constants");
-  expect(query("x", "different").status == ProofStatus::Disproven, "different symbolic bounds");
-  expect(query("before", "after").status == ProofStatus::Unknown, "loads across a store");
-  expect(query("rows", "cols").status == ProofStatus::Unknown, "distinct results of one metadata op");
+  expect(query("four", "five").status == ProofStatus::Disproven,
+         "different constants");
+  expect(query("x", "different").status == ProofStatus::Disproven,
+         "different symbolic bounds");
+  expect(query("before", "after").status == ProofStatus::Unknown,
+         "loads across a store");
+  expect(query("rows", "cols").status == ProofStatus::Unknown,
+         "distinct results of one metadata op");
   expect(equalIndexExpressions(IntegerAttr::get(IndexType::get(&context), 4),
-                              values.lookup("four")).isProven(), "attribute/SSA constant");
+                               values.lookup("four"))
+             .isProven(),
+         "attribute/SSA constant");
   auto fn = module->lookupSymbol<func::FuncOp>("queries");
   expect(equalIndexExpressions(fn.getArgument(0), fn.getArgument(1)).status ==
-         ProofStatus::Unknown, "unrelated dynamic bounds");
-  expect(!equalIndexExpressions(fn.getArgument(0), values.lookup("roundtrip")).isProven(),
+             ProofStatus::Unknown,
+         "unrelated dynamic bounds");
+  expect(!equalIndexExpressions(fn.getArgument(0), values.lookup("roundtrip"))
+              .isProven(),
          "narrowing cast is not an identity");
   AliasAnalysis aliases(fn);
-  expect(disjointStorage(aliases, values.lookup("alloc1"), values.lookup("alloc2")).isProven(),
-         "independent allocations");
-  expect(disjointStorage(aliases, fn.getArgument(2), fn.getArgument(3)).status ==
-         ProofStatus::Unknown, "function arguments may alias");
-  expect(!disjointStorage(aliases, fn.getArgument(2), values.lookup("view")).isProven(),
+  expect(
+      disjointStorage(aliases, values.lookup("alloc1"), values.lookup("alloc2"))
+          .isProven(),
+      "independent allocations");
+  expect(
+      disjointStorage(aliases, fn.getArgument(2), fn.getArgument(3)).status ==
+          ProofStatus::Unknown,
+      "function arguments may alias");
+  expect(!disjointStorage(aliases, fn.getArgument(2), values.lookup("view"))
+              .isProven(),
          "cast aliases its source");
   auto contains = [&](StringRef a, StringRef b, bool equal = false) {
-    return shardRegionContains(values.lookup(a), values.lookup(b), equal).isProven();
+    return shardRegionContains(values.lookup(a), values.lookup(b), equal)
+        .isProven();
   };
   expect(contains("owned", "same", true), "equal complete shard regions");
   expect(contains("owned", "inside"), "reader needs a contained rectangle");
-  expect(!contains("owned", "inside", true), "contained reader is not full materialization");
-  expect(!contains("owned", "otheraxis"), "same partition axis but different other axis");
-  expect(!contains("owned", "stride"), "same offsets and extents but different strides");
-  expect(!contains("owned", "nested"), "nested view uses different coordinates");
+  expect(!contains("owned", "inside", true),
+         "contained reader is not full materialization");
+  expect(!contains("owned", "otheraxis"),
+         "same partition axis but different other axis");
+  expect(!contains("owned", "stride"),
+         "same offsets and extents but different strides");
+  expect(!contains("owned", "nested"),
+         "nested view uses different coordinates");
   expect(contains("dynamic", "dynamic2", true), "equal dynamic regions");
   expect(!contains("dynamic", "inside"), "unknown dynamic containment");
-  expect(getSlabRegion(values.lookup("slab"), 0).has_value(), "full trailing dimensions form a slab");
-  expect(!getSlabRegion(values.lookup("owned"), 0), "partial trailing dimensions are not a whole-row slab");
-  expect(!getSlabRegion(values.lookup("stride"), 0), "non-unit stride is not a supported slab");
+  expect(getSlabRegion(values.lookup("slab"), 0).has_value(),
+         "full trailing dimensions form a slab");
+  expect(!getSlabRegion(values.lookup("owned"), 0),
+         "partial trailing dimensions are not a whole-row slab");
+  expect(!getSlabRegion(values.lookup("stride"), 0),
+         "non-unit stride is not a supported slab");
   auto offset = [&](StringRef name, Value origin) {
-    return accessDisplacement(values.lookup(name).getDefiningOp(), 0, values.lookup("delta_iv"), origin);
+    return accessDisplacement(values.lookup(name).getDefiningOp(), 0,
+                              values.lookup("delta_iv"), origin);
   };
   auto displacement = offset("delta_read", values.lookup("delta_origin"));
-  expect(succeeded(displacement) && *displacement == 2, "base-coordinate displacement includes shard origin");
+  expect(succeeded(displacement) && *displacement == 2,
+         "base-coordinate displacement includes shard origin");
   auto affineDisplacement = offset("delta_affine", values.lookup("delta_zero"));
-  expect(succeeded(affineDisplacement) && *affineDisplacement == 2, "affine and memref accesses share displacement proof");
-  expect(failed(offset("delta_narrow", values.lookup("delta_origin"))), "unproven narrowing cannot define a halo radius");
+  expect(succeeded(affineDisplacement) && *affineDisplacement == 2,
+         "affine and memref accesses share displacement proof");
+  expect(failed(offset("delta_narrow", values.lookup("delta_origin"))),
+         "unproven narrowing cannot define a halo radius");
 
   auto band = [&](StringRef name) {
     auto function = module->lookupSymbol<func::FuncOp>(name);
     return analyzeAffineBand(*function.getOps<affine::AffineForOp>().begin());
   };
   auto plan = band("band3");
-  expect(plan.proof.isProven() && plan.permutation == SmallVector<unsigned>({2, 0, 1}),
+  expect(plan.proof.isProven() &&
+             plan.permutation == SmallVector<unsigned>({2, 0, 1}),
          "three-loop reduction moves behind both independent dimensions");
-  for (StringRef name : {"self_dependence", "may_alias", "triangular", "recurrence", "carried"})
+  for (StringRef name :
+       {"self_dependence", "may_alias", "triangular", "recurrence", "carried"})
     expect(!band(name).proof.isProven(), name);
-  auto guardedMayAlias = analyzeAffineBand(
-      *module->lookupSymbol<func::FuncOp>("may_alias").getOps<affine::AffineForOp>().begin(),
-      /*allowRuntimeDisjoint=*/true);
-  expect(guardedMayAlias.proof.isProven() && guardedMayAlias.runtimeDisjoint.size() == 1,
-         "may_alias band accepted only with explicit runtimeDisjoint obligation");
+  auto guardedMayAlias =
+      analyzeAffineBand(*module->lookupSymbol<func::FuncOp>("may_alias")
+                             .getOps<affine::AffineForOp>()
+                             .begin(),
+                        /*allowRuntimeDisjoint=*/true);
+  expect(
+      guardedMayAlias.proof.isProven() &&
+          guardedMayAlias.runtimeDisjoint.size() == 1,
+      "may_alias band accepted only with explicit runtimeDisjoint obligation");
   auto imperfectModule = parseSourceString<ModuleOp>(R"mlir(module {
     func.func @imperfect(%a: memref<?xf32>, %b: memref<?x?xf32>, %m: index, %n: index) {
       %zero = arith.constant 0.0 : f32
@@ -252,13 +285,18 @@ module {
       }
       return
     }
-  })mlir", &context);
-  if (!imperfectModule) return 1;
+  })mlir",
+                                                     &context);
+  if (!imperfectModule)
+    return 1;
   auto impPlan = analyzeAffineBand(
-      *imperfectModule->lookupSymbol<func::FuncOp>("imperfect").getOps<affine::AffineForOp>().begin(),
+      *imperfectModule->lookupSymbol<func::FuncOp>("imperfect")
+           .getOps<affine::AffineForOp>()
+           .begin(),
       /*allowRuntimeDisjoint=*/true);
-  expect(impPlan.proof.isProven() && impPlan.loops.size() == 2,
-         "imperfect inner header and nested iter_args stay below permuted band");
+  expect(
+      impPlan.proof.isProven() && impPlan.loops.size() == 2,
+      "imperfect inner header and nested iter_args stay below permuted band");
   auto dynContain = parseSourceString<ModuleOp>(R"mlir(module {
     func.func @dyn_box(%a: memref<?x?xi32>, %n: index, %m: index) {
       %c1 = arith.constant 1 : index
@@ -271,17 +309,22 @@ module {
           : memref<?x?xi32> to memref<?x?xi32, strided<[?, 1], offset: ?>>
       return
     }
-  })mlir", &context);
-  if (!dynContain) return 1;
+  })mlir",
+                                                &context);
+  if (!dynContain)
+    return 1;
   Value dynOuter, dynInner;
   dynContain->walk([&](Operation *op) {
     if (auto nm = op->getAttrOfType<StringAttr>("test.name")) {
-      if (nm.getValue() == "outer") dynOuter = op->getResult(0);
-      if (nm.getValue() == "inner") dynInner = op->getResult(0);
+      if (nm.getValue() == "outer")
+        dynOuter = op->getResult(0);
+      if (nm.getValue() == "inner")
+        dynInner = op->getResult(0);
     }
   });
   expect(!shardRegionContains(dynOuter, dynInner, false).isProven(),
          "unbounded dynamic n-2 may be negative so containment stays unproven");
-  llvm::outs() << checks - failures << "/" << checks << " access/band checks passed\n";
+  llvm::outs() << checks - failures << "/" << checks
+               << " access/band checks passed\n";
   return failures ? 1 : 0;
 }

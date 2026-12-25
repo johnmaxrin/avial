@@ -6,7 +6,7 @@ A comprehensive testing framework for the DHIR compiler pipeline.
 
 ```bash
 # From the project root
-cd test
+cd tests
 
 # Run all tests
 make test
@@ -63,10 +63,10 @@ Runs a single test file through each pass incrementally, saving intermediate res
 **Examples:**
 ```bash
 # Run all passes
-./test_per_pass.sh ../tests/polybench/jacobi.mlir
+./test_per_pass.sh ../tests/bench/polybench/jacobi.mlir
 
 # Stop after lower-converge
-./test_per_pass.sh ../tests/polybench/jacobi.mlir --stop-at=lower-converge
+./test_per_pass.sh ../tests/bench/polybench/jacobi.mlir --stop-at=lower-converge
 ```
 
 **Output:**
@@ -104,10 +104,10 @@ make test
 make test-single TEST=jacobi
 
 # Inspect intermediate outputs
-make test-pass FILE=../tests/polybench/jacobi.mlir
+make test-pass FILE=../tests/bench/polybench/jacobi.mlir
 
 # Stop at specific pass for debugging
-make test-pass-stop FILE=../tests/polybench/jacobi.mlir STOP=lower-converge
+make test-pass-stop FILE=../tests/bench/polybench/jacobi.mlir STOP=lower-converge
 
 # Clean up
 make clean
@@ -143,12 +143,12 @@ Python script that analyzes test outputs and generates reports.
 ## Directory Structure
 
 ```
-test/
+tests/
 ├── run_tests.sh          # Main test runner
 ├── test_per_pass.sh      # Per-pass test runner
 ├── analyze_tests.py      # Analysis tool
 ├── Makefile              # Convenience targets
-└── README.md             # This file
+└── TEST_README.md        # This file
 
 build/
 └── test_output/          # Generated test outputs
@@ -159,7 +159,8 @@ build/
     └── ...
 
 tests/
-└── polybench/            # Test input files
+├── polybench/            # Small lit cases with C drivers
+└── bench/polybench/      # Standard benchmark inputs
     ├── jacobi.mlir
     ├── seidel.mlir
     └── ...
@@ -170,8 +171,8 @@ tests/
 The full pipeline consists of these passes:
 
 1. **`--affine-to-dhir`**: Convert Affine dialect to DHIR
-   - Wraps loops in FixedPointOp or ReplicateOp
-   - Analyzes loop dependencies
+   - Wraps loops that can be split over the nodes in ReplicateOp, and time loops around them in ConvergeOp
+   - Leaves other loops as they are: every node runs them whole, and a remark says why
 
 2. **`--std-to-dhir`**: Convert Standard dialect to DHIR
    - Converts standard operations
@@ -197,12 +198,12 @@ The full pipeline consists of these passes:
 
 ```bash
 # 1. Run per-pass test to see current state
-make test-pass FILE=../tests/polybench/jacobi.mlir
+make test-pass FILE=../tests/bench/polybench/jacobi.mlir
 
 # 2. Work on your pass implementation
 
 # 3. Test incrementally, stopping at your pass
-make test-pass-stop FILE=../tests/polybench/jacobi.mlir STOP=your-pass
+make test-pass-stop FILE=../tests/bench/polybench/jacobi.mlir STOP=your-pass
 
 # 4. Once working, test full pipeline
 make test-single TEST=jacobi
@@ -218,7 +219,7 @@ make test
 make test-single TEST=failing_test
 
 # 2. Run per-pass to find where it fails
-make test-pass FILE=../tests/polybench/failing_test.mlir
+make test-pass FILE=../tests/bench/polybench/failing_test.mlir
 
 # 3. Inspect intermediate output
 cat ../build/test_output/failing_test/3_lower-replicate.mlir
@@ -247,19 +248,33 @@ cat analysis.txt
 
 ## Adding New Tests
 
-1. Add your `.mlir` file to `tests/polybench/`
-2. Run the test:
-   ```bash
-   make test-single TEST=your_test_name
-   ```
-3. If it passes, it will automatically be included in `make test`
+Use `tests/polybench/` for small lit cases with RUN lines and a C driver.
+The separate `tests/bench/polybench/` tree holds the standard benchmark
+inputs. Changes to that suite also need a driver in `tests/bench/drivers/`,
+a size definition in `tests/bench/kernels.py` and a reviewed entry in
+`tests/bench/corpus.json`.
+
+From the repository root, run the following checks with a matching MPI
+launcher, compiler wrappers and runtime. Set `DHIR_BUILD_DIR` for a build
+outside `build/`.
+
+```bash
+python3 tests/bench/kernels.py --check-corpus
+python3 tests/bench/check_lowering.py --output build/translation
+python3 tests/bench/check_lowering.py --native --output build/native
+```
+
+Both sweeps cover 54 kernels at 1, 2 and 4 ranks. The native sweep needs
+the original Rodinia and Parboil datasets under `vendor/`. Clear driver
+overrides before running it. The CSV files distinguish the two BFS kernels
+by suite. A synthetic Parboil fallback fails the standard run.
 
 ## Continuous Integration
 
 For CI systems, use:
 
 ```bash
-cd test
+cd tests
 make test
 ```
 
@@ -293,7 +308,7 @@ make test-verbose
 **Problem:** Want to inspect intermediate MLIR
 ```bash
 # Solution: Use per-pass runner
-make test-pass FILE=../tests/polybench/your_test.mlir
+make test-pass FILE=../tests/bench/polybench/your_test.mlir
 # Look in build/test_output/your_test/
 ```
 
@@ -332,7 +347,7 @@ PIPELINE=(
 For large test suites, use GNU parallel:
 
 ```bash
-find ../tests/polybench -name "*.mlir" | \
+find ../tests/bench/polybench -name "*.mlir" | \
     parallel --jobs 4 "./test_per_pass.sh {}"
 ```
 

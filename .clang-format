@@ -1,0 +1,4 @@
+# Same base style as LLVM / MLIR.
+BasedOnStyle: LLVM
+# Keep #include order as written: some headers depend on it (e.g. generated .inc files).
+SortIncludes: Never

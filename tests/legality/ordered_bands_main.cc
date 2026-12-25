@@ -16,9 +16,9 @@ int main(int argc, char **argv) {
   int errors = 0;
   // Dynamic sizes: include empty loops, fewer rows than ranks, uneven shards,
   // and different ordered-reduction lengths in the same compiled executable.
-  const int64_t cases[][3] = {
-      {0, 7, 5}, {1, 7, 5}, {3, 7, 5}, {6, 7, 5}, {7, 7, 5},
-      {3, 1, 5}, {3, 2, 5}, {3, 0, 5}, {3, 7, 0}, {9, 13, 9}};
+  const int64_t cases[][3] = {{0, 7, 5}, {1, 7, 5}, {3, 7, 5}, {6, 7, 5},
+                              {7, 7, 5}, {3, 1, 5}, {3, 2, 5}, {3, 0, 5},
+                              {3, 7, 0}, {9, 13, 9}};
   for (const auto &shape : cases) {
     int64_t k = shape[0], m = shape[1], n = shape[2];
     std::vector<float> data(m * n + 1, 0), reference(m * n + 1, 0);
@@ -32,8 +32,8 @@ int main(int argc, char **argv) {
     ordered_band(data.data(), data.data(), 0, m, n, n, 1, k, m, n);
     if (rank == 0 && std::memcmp(data.data(), reference.data(),
                                  m * n * sizeof(float)) != 0) {
-      std::printf("FAIL k=%lld m=%lld n=%lld\n", (long long)k,
-                  (long long)m, (long long)n);
+      std::printf("FAIL k=%lld m=%lld n=%lld\n", (long long)k, (long long)m,
+                  (long long)n);
       ++errors;
     }
   }

@@ -1,0 +1,787 @@
+#include "conversions/dhirToMPI.h"
+#include "conversions/shardSchedule.h"
+
+#include "analysis/depGraph.h"
+#include "conversions/gpuStaging.h"
+#include "conversions/runtimeMemoryGuards.h"
+#include "includes/clusterConfig.h"
+#include "includes/dhirDialect.h"
+#include "includes/dhirOps.h"
+#include "includes/mpiExchange.h"
+
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/DLTI/DLTI.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/MPI/IR/MPI.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/OpenMP/OpenMPDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Transforms/DialectConversion.h"
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+namespace mlir {
+namespace dhir {
+
+#define GEN_PASS_DEF_CONVERTDHIRTOMPIPASS
+#include "dialect/Passes.h.inc"
+
+namespace {
+
+// Returns the constant string global `name` holding `value`.
+static FailureOr<LLVM::GlobalOp>
+getOrCreateStringGlobal(ModuleOp module, ConversionPatternRewriter &rewriter,
+                        Location loc, StringRef name, StringRef value) {
+  auto type = LLVM::LLVMArrayType::get(
+      IntegerType::get(rewriter.getContext(), 8), value.size());
+  return getOrCreateConstantGlobal(module, rewriter, loc, name, type,
+                                   rewriter.getStringAttr(value),
+                                   "a constant string of the cluster's "
+                                   "topology");
+}
+
+static FailureOr<Value>
+createRuntimeTopology(ModuleOp module, ConversionPatternRewriter &rewriter,
+                      Location loc) {
+  auto devicesAttr = module->getAttrOfType<ArrayAttr>(kTargetDevicesAttrName);
+  assert(devicesAttr && "ConvertDhirToMPIPass checks for the devices");
+
+  struct NodeInfo {
+    std::string nodeIdGlobalName;
+    std::string archGlobalName;
+    int gpuCount;
+    float cost;
+  };
+
+  SmallVector<NodeInfo> nodes;
+
+  auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext());
+
+  // create LLVM structs to pass on to buildRankNodeMaps - has to mirror
+  // RuntimeNode/RuntimeTopology memory layout expected by runtime library
+  auto runtimeNodeTy = LLVM::LLVMStructType::getLiteral(
+      rewriter.getContext(),
+      {ptrTy, ptrTy, rewriter.getI32Type(), rewriter.getF32Type()});
+  auto runtimeTopologyTy = LLVM::LLVMStructType::getLiteral(
+      rewriter.getContext(), {rewriter.getI32Type(), ptrTy});
+
+  int nodeIdx = 0;
+
+  for (auto deviceAttr : devicesAttr) {
+    auto targetSpec = cast<mlir::TargetDeviceSpecAttr>(deviceAttr);
+    auto nodeIdAttr = getDeviceAttribute(targetSpec, "node_id");
+    auto archAttr = getDeviceAttribute(targetSpec, "arch");
+    auto costAttr = getDeviceAttribute(targetSpec, "cost");
+
+    std::string nodeIdTerminated =
+        cast<StringAttr>(nodeIdAttr).getValue().str();
+    nodeIdTerminated.push_back('\0');
+
+    std::string archTerminated = cast<StringAttr>(archAttr).getValue().str();
+    archTerminated.push_back('\0');
+
+    std::string nodeIdGlobalName = "__dhir_node_str_" + std::to_string(nodeIdx);
+    std::string archGlobalName = "__dhir_arch_str_" + std::to_string(nodeIdx);
+    // Host names and CPU architectures, for the runtime to match ranks to
+    // nodes.
+    if (failed(getOrCreateStringGlobal(module, rewriter, loc, nodeIdGlobalName,
+                                       nodeIdTerminated)) ||
+        failed(getOrCreateStringGlobal(module, rewriter, loc, archGlobalName,
+                                       archTerminated)))
+      return failure();
+
+    NodeInfo info;
+
+    info.nodeIdGlobalName = nodeIdGlobalName;
+    info.archGlobalName = archGlobalName;
+    // DhirDialect's verifier has checked that it is a signless integer that
+    // fits the runtime's i32.
+    info.gpuCount = static_cast<int>(
+        *getSignlessIntValue(getDeviceAttribute(targetSpec, "gpu_count")));
+    info.cost = cast<FloatAttr>(costAttr).getValueAsDouble();
+
+    nodes.push_back(info);
+    nodeIdx++;
+  }
+
+  // allocate RuntimeNode[] on the stack
+  Value numNodes = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI64Type(), rewriter.getI64IntegerAttr(nodes.size()));
+  Value nodeArray =
+      rewriter.create<LLVM::AllocaOp>(loc, ptrTy, runtimeNodeTy, numNodes);
+
+  Value zeroI64 = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI64Type(), rewriter.getI64IntegerAttr(0));
+  Value zeroI32 = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
+  Value oneI64 = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI64Type(), rewriter.getI64IntegerAttr(1));
+  Value oneI32 = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(1));
+  Value twoI32 = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(2));
+  Value threeI32 = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(3));
+
+  // populate RuntimeNode entries from collected topology information
+  for (size_t i = 0; i < nodes.size(); i++) {
+    Value nodeIndex = rewriter.create<LLVM::ConstantOp>(
+        loc, rewriter.getI64Type(), rewriter.getI64IntegerAttr(i));
+    Value nodePtr = rewriter.create<LLVM::GEPOp>(
+        loc, ptrTy, runtimeNodeTy, nodeArray, ValueRange{nodeIndex});
+    Value nodeString = rewriter.create<LLVM::AddressOfOp>(
+        loc, ptrTy, nodes[i].nodeIdGlobalName);
+    Value archString =
+        rewriter.create<LLVM::AddressOfOp>(loc, ptrTy, nodes[i].archGlobalName);
+    Value nodeIdField = rewriter.create<LLVM::GEPOp>(
+        loc, ptrTy, runtimeNodeTy, nodePtr, ValueRange{zeroI64, zeroI32});
+    Value archField = rewriter.create<LLVM::GEPOp>(
+        loc, ptrTy, runtimeNodeTy, nodePtr, ValueRange{zeroI64, oneI32});
+    Value gpuCountField = rewriter.create<LLVM::GEPOp>(
+        loc, ptrTy, runtimeNodeTy, nodePtr, ValueRange{zeroI64, twoI32});
+    Value costField = rewriter.create<LLVM::GEPOp>(
+        loc, ptrTy, runtimeNodeTy, nodePtr, ValueRange{zeroI64, threeI32});
+
+    rewriter.create<LLVM::StoreOp>(loc, nodeString, nodeIdField);
+    rewriter.create<LLVM::StoreOp>(loc, archString, archField);
+    rewriter.create<LLVM::StoreOp>(
+        loc,
+        rewriter.create<LLVM::ConstantOp>(
+            loc, rewriter.getI32Type(),
+            rewriter.getI32IntegerAttr(nodes[i].gpuCount)),
+        gpuCountField);
+    rewriter.create<LLVM::StoreOp>(loc,
+                                   rewriter.create<LLVM::ConstantOp>(
+                                       loc, rewriter.getF32Type(),
+                                       rewriter.getF32FloatAttr(nodes[i].cost)),
+                                   costField);
+  }
+
+  // build RuntimeTopology pointing at the node array
+  Value topology =
+      rewriter.create<LLVM::AllocaOp>(loc, ptrTy, runtimeTopologyTy, oneI64);
+
+  Value numNodesField = rewriter.create<LLVM::GEPOp>(
+      loc, ptrTy, runtimeTopologyTy, topology, ValueRange{zeroI64, zeroI32});
+
+  Value nodesField = rewriter.create<LLVM::GEPOp>(
+      loc, ptrTy, runtimeTopologyTy, topology, ValueRange{zeroI64, oneI32});
+
+  Value numNodesConst = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(nodes.size()));
+
+  rewriter.create<LLVM::StoreOp>(loc, numNodesConst, numNodesField);
+  rewriter.create<LLVM::StoreOp>(loc, nodeArray, nodesField);
+
+  return topology;
+}
+
+// The memref.alloc ops that a schedule has beside its tasks, outside any task
+// loop, and the pure ops that use them (views, sizes). Emitted at the top of
+// the function, all of the schedule's intermediate buffers would exist at once;
+// each of these is instead emitted just before the first level, task loop or
+// other op that uses it. The deallocations are scheduled in levels already.
+//
+// memref.alloca ops are not deferred: they stay in the function's entry block,
+// as the stack is only released when the function returns and elsewhere they
+// would become dynamic allocations.
+class DeferredAllocations {
+public:
+  // Takes `op`, one of the schedule's unscheduled ops, visited in program
+  // order, if it is to be emitted later.
+  bool take(Operation &op) {
+    if (!isa<memref::AllocOp>(op) &&
+        !DependencyGraph::usesScheduledResult(op, pending))
+      return false;
+    pending.insert(&op);
+    return true;
+  }
+
+  // Emits what `user`, or an op nested in it, needs and is not emitted yet.
+  void emitFor(Operation *user, ConversionPatternRewriter &rewriter,
+               IRMapping &mapping) {
+    if (pending.empty())
+      return;
+    user->walk([&](Operation *nested) {
+      for (Value operand : nested->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def || !pending.erase(def))
+          continue;
+        emitFor(def, rewriter, mapping);
+        rewriter.clone(*def, mapping);
+      }
+    });
+  }
+
+private:
+  llvm::DenseSet<Operation *> pending;
+};
+
+// Emits the communication after the tasks of `level`: what they wrote goes to
+// node 0, or to every node if a later task needs it there.
+static LogicalResult emitLevelCommunication(
+    ConversionPatternRewriter &rewriter, Location loc,
+    const ClusterValues &cluster, ArrayRef<TaskOpInfo *> level,
+    const IRMapping &mapping,
+    function_ref<FailureOr<int>(dhir::TaskOp)> resolveNodeIndex) {
+  SmallVector<TaskOutputRegion> regions;
+  for (const TaskOpInfo *task : level) {
+    // Memory ops never communicate.
+    if (task->isMemoryOp)
+      continue;
+
+    auto taskOp = cast<dhir::TaskOp>(task->op);
+    FailureOr<int> node = resolveNodeIndex(taskOp);
+    if (failed(node))
+      return failure();
+
+    auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
+    bool isPartitioned = !partAttr || partAttr.getValue();
+    auto broadcastAttr = taskOp->getAttrOfType<BoolAttr>("needBroadcast");
+    bool toAllNodes = broadcastAttr && broadcastAttr.getValue();
+
+    // The region the task wrote of each of its outputs, in output order. Every
+    // one is communicated, except those of which linalg-to-dhir found that each
+    // node has what it needs.
+    auto isIn = [](Attribute list, size_t index) {
+      return list &&
+             llvm::is_contained(cast<DenseI64ArrayAttr>(list).asArrayRef(),
+                                static_cast<int64_t>(index));
+    };
+    for (auto [index, write] : llvm::enumerate(task->writes)) {
+      if (isIn(taskOp.getLocalOutputsAttr(), index))
+        continue;
+      Value buffer = mapping.lookupOrNull(write);
+      if (!buffer)
+        return taskOp.emitError("task output buffer not found in mapping");
+      if (isPartitioned) {
+        FailureOr<Value> region =
+            getTaskOutputRegion(rewriter, loc, buffer, taskOp.getOutRanges());
+        if (failed(region))
+          return failure();
+        buffer = *region;
+      }
+      regions.push_back(
+          {buffer, *node,
+           toAllNodes || isIn(taskOp.getBroadcastOutputsAttr(), index)});
+    }
+  }
+  return emitRegionExchange(rewriter, loc, cluster, regions);
+}
+
+// The branch controls collectives, so every rank votes even when a local
+// descriptor is empty or its span cannot be represented. This is emitted
+// after any requested MPI initialization and before rank-local work.
+static Value agreeOnDisjointness(ConversionPatternRewriter &rewriter,
+                                 DisjointOp check, IRMapping &mapping,
+                                 Value world) {
+  Location loc = check.getLoc();
+  SmallVector<std::pair<Value, Value>> pairs;
+  for (unsigned i = 0; i < check.getNumOperands(); i += 2)
+    pairs.emplace_back(mapping.lookup(check.getOperand(i)),
+                       mapping.lookup(check.getOperand(i + 1)));
+  Value valid =
+      RuntimeMemoryGuards::buildDisjointOrEmptyCondition(rewriter, loc, pairs);
+  auto type = MemRefType::get({1}, rewriter.getI32Type());
+  Value local = memref::AllocaOp::create(rewriter, loc, type);
+  Value agreed = memref::AllocaOp::create(rewriter, loc, type);
+  Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
+  Value vote =
+      arith::ExtUIOp::create(rewriter, loc, rewriter.getI32Type(), valid);
+  memref::StoreOp::create(rewriter, loc, vote, local, ValueRange{zero});
+  mpi::AllReduceOp::create(rewriter, loc, Type(), local, agreed,
+                           mpi::MPI_ReductionOpEnum::MPI_MIN, world);
+  Value decision =
+      memref::LoadOp::create(rewriter, loc, agreed, ValueRange{zero});
+  return arith::CmpIOp::create(
+      rewriter, loc, arith::CmpIPredicate::ne, decision,
+      arith::ConstantIntOp::create(rewriter, loc, 0, 32));
+}
+
+struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
+  bool emitMpiInit, printOwnership;
+
+  ConvertScheduleOp(MLIRContext *ctx, bool emitMpiInit, bool printOwnership)
+      : OpConversionPattern(ctx), emitMpiInit(emitMpiInit),
+        printOwnership(printOwnership) {}
+
+  LogicalResult
+  matchAndRewrite(mlir::dhir::ScheduleOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+
+    bool shards = op.walk([](TaskOp task) {
+                      return task->hasAttr("outputPartitionDims")
+                                 ? WalkResult::interrupt()
+                                 : WalkResult::advance();
+                    }).wasInterrupted();
+    auto stages = shards ? SmallVector<ScheduleStage>() : getScheduleStages(op);
+    std::vector<DependencyGraph> graphs(stages.size());
+    for (auto [stage, graph] : llvm::zip_equal(stages, graphs)) {
+      if (failed(graph.build(stage)))
+        return failure();
+      graph.printDiGraph();
+      if (failed(graph.schedule(op)))
+        return failure();
+    }
+
+    // Now that we have the level vectors. Let's generate code for them!
+
+    auto loc = op.getLoc();
+    auto module = op->getParentOfType<mlir::ModuleOp>();
+
+    mlir::IRMapping mapping;
+
+    // The schedule's verifier has checked that `inputs` describes these
+    // arguments.
+    auto funcType = mlir::FunctionType::get(
+        rewriter.getContext(), op.getBody().front().getArgumentTypes(), {});
+    auto func = rewriter.create<mlir::func::FuncOp>(loc, op.getScheduleName(),
+                                                    funcType);
+    // The attributes std-to-dhir kept of the function the schedule came from.
+    if (DictionaryAttr funcAttrs = op.getFuncAttrsAttr())
+      for (NamedAttribute attr : funcAttrs)
+        func->setAttr(attr.getName(), attr.getValue());
+    for (auto [index, input] : llvm::enumerate(op.getInputs()))
+      if (auto argAttrs = dyn_cast_or_null<DictionaryAttr>(
+              cast<DictionaryAttr>(input).get("attrs")))
+        func.setArgAttrs(index, argAttrs);
+
+    Block *block = func.addEntryBlock();
+
+    for (const auto &arg :
+         llvm::enumerate(op.getRegion().getBlocks().front().getArguments())) {
+      mapping.map(arg.value(), block->getArgument(arg.index()));
+    }
+
+    rewriter.setInsertionPointToEnd(block);
+
+    // MPI Boilerplate
+    auto retVal = mlir::mpi::RetvalType::get(rewriter.getContext());
+    if (emitMpiInit)
+      rewriter.create<mlir::mpi::InitOp>(loc, retVal);
+    auto comm = rewriter.create<mlir::mpi::CommWorldOp>(
+        loc, mlir::mpi::CommType::get(rewriter.getContext()));
+    auto rank = rewriter.create<mpi::CommRankOp>(loc, rewriter.getI32Type(),
+                                                 comm->getResult(0));
+    FailureOr<Value> topologyOr = createRuntimeTopology(module, rewriter, loc);
+    if (failed(topologyOr))
+      return failure();
+    Value topology = *topologyOr;
+
+    auto devicesAttr = module->getAttrOfType<ArrayAttr>(kTargetDevicesAttrName);
+    int numNodes = devicesAttr.size();
+
+    auto mapType = MemRefType::get({numNodes}, rewriter.getI32Type());
+
+    // rank-node mapping tables, filled in by the runtime; on the stack, so
+    // that they are freed when the schedule returns
+    Value rankToNodeMap = rewriter.create<memref::AllocaOp>(loc, mapType);
+    Value nodeToRankMap = rewriter.create<memref::AllocaOp>(loc, mapType);
+
+    auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext());
+
+    // extract aligned pointers so we can pass raw pointers instead of a memref
+    // descriptor to the runtime function
+    Value rankMapIdxPtr =
+        rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(loc,
+                                                                rankToNodeMap);
+    Value nodeMapIdxPtr =
+        rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(loc,
+                                                                nodeToRankMap);
+
+    Value rankMapI64 = rewriter.create<arith::IndexCastOp>(
+        loc, rewriter.getI64Type(), rankMapIdxPtr);
+    Value nodeMapI64 = rewriter.create<arith::IndexCastOp>(
+        loc, rewriter.getI64Type(), nodeMapIdxPtr);
+
+    Value rankMapPtr =
+        rewriter.create<LLVM::IntToPtrOp>(loc, ptrTy, rankMapI64);
+    Value nodeMapPtr =
+        rewriter.create<LLVM::IntToPtrOp>(loc, ptrTy, nodeMapI64);
+
+    // libs/runtimeHardwareMapping.cc
+    FailureOr<func::FuncOp> runtimeFunc = getOrDeclareRuntimeFunction(
+        module, rewriter, loc, "buildRankNodeMaps",
+        rewriter.getFunctionType({ptrTy, ptrTy, ptrTy}, {}));
+    if (failed(runtimeFunc))
+      return failure();
+
+    // emit a call to the runtime function buildRankNodeMaps
+    rewriter.create<func::CallOp>(loc, *runtimeFunc,
+                                  ValueRange{topology, rankMapPtr, nodeMapPtr});
+
+    Value rankIndex = rewriter.create<arith::IndexCastOp>(
+        loc, rewriter.getIndexType(), rank.getResult(0));
+    Value rankNode = rewriter.create<memref::LoadOp>(loc, rankToNodeMap,
+                                                     ValueRange{rankIndex});
+
+    ClusterValues cluster{module,        comm->getResult(0), rank.getResult(0),
+                          nodeToRankMap, nodeMapPtr,         numNodes};
+
+    // we take target device information from the taskOp rather than relying on
+    // ordering in the DLTI attributes
+    DenseMap<Attribute, int> deviceToIndex;
+
+    for (auto [idx, dev] : llvm::enumerate(devicesAttr))
+      deviceToIndex[dev] = idx;
+
+    auto resolveNodeIndex = [&](dhir::TaskOp taskOp) -> FailureOr<int> {
+      auto devIt = deviceToIndex.find(taskOp.getTarget());
+      if (devIt == deviceToIndex.end())
+        return taskOp.emitError(
+            "task target device not found in dhir.target_devices");
+      return devIt->second;
+    };
+
+    DeferredAllocations deferred;
+    // Lowers the tasks and memory ops of a stage at the insertion point.
+    auto emitLevels = [&](DependencyGraph &graph) -> LogicalResult {
+      DHIR_DEPGRAPH_LOG(llvm::errs()
+                        << "Size: " << graph.levels.size() << "\n");
+      for (const std::vector<size_t> &levelIndices : graph.levels) {
+        std::vector<TaskOpInfo *> level = graph.tasksAt(levelIndices);
+
+        // The ops of a level are independent of each other: free buffers before
+        // allocating the ones this level is the first to use.
+        auto isDealloc = [](TaskOpInfo *task) {
+          return isa<memref::DeallocOp>(task->op);
+        };
+        std::stable_partition(level.begin(), level.end(), isDealloc);
+        for (auto task : level) {
+          // Outside every rank's scf.if, so that later levels can use it.
+          deferred.emitFor(task->op, rewriter, mapping);
+          if (isDealloc(task))
+            rewriter.clone(*task->op, mapping);
+        }
+
+        for (auto task : level) {
+          if (isDealloc(task))
+            continue;
+
+          // Run non-task memory ops unconditionally on every node in scheduled
+          // level order.
+          if (task->isMemoryOp) {
+            rewriter.clone(*task->op, mapping);
+            continue;
+          }
+
+          auto taskOp = cast<dhir::TaskOp>(task->op);
+          auto nodeIdxOr = resolveNodeIndex(taskOp);
+          if (failed(nodeIdxOr))
+            return failure();
+          int targetNodeIdx = *nodeIdxOr;
+
+          // Only outputs are communicated: the other nodes would silently keep
+          // the old contents.
+          if (devicesAttr.size() > 1 && !task->capturedWrites.empty())
+            return taskOp.emitError("task writes a buffer of type ")
+                   << task->capturedWrites.front().getType()
+                   << " that is not one of its outputs, so the other nodes "
+                      "would not receive it";
+
+          auto targetNode =
+              rewriter.create<arith::ConstantIntOp>(loc, targetNodeIdx, 32);
+          Value cond = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
+                                                      arith::CmpIPredicate::eq,
+                                                      rankNode, targetNode);
+          if (Value hasWork = makeHasWork(rewriter, loc, *task, mapping))
+            cond = rewriter.create<arith::AndIOp>(loc, cond, hasWork);
+
+          auto rankIf = rewriter.create<mlir::scf::IfOp>(
+              loc, cond, [&](OpBuilder &ifbuilder, Location loc) {
+                Block &taskBlock = task->op->getRegion(0).front();
+                IRMapping rankMapping = mapping;
+                SmallVector<StagedBuffer> staged;
+                if (task->isGPU())
+                  staged = stageGpuBuffers(ifbuilder, loc, *task, rankMapping);
+
+                // The body's arguments, if it has any, stand for the task's
+                // inputs and outputs (on a GPU node, for their device copies).
+                for (BlockArgument arg : taskBlock.getArguments())
+                  rankMapping.map(arg,
+                                  rankMapping.lookupOrDefault(
+                                      taskOp->getOperand(arg.getArgNumber())));
+
+                for (auto &op : taskBlock) {
+                  if (mlir::isa<mlir::dhir::YieldOp>(op))
+                    continue;
+
+                  ifbuilder.clone(op, rankMapping);
+                }
+
+                unstageGpuBuffers(ifbuilder, loc, *task, staged);
+
+                ifbuilder.create<mlir::scf::YieldOp>(loc);
+              });
+          if (!task->isGPU() && taskOp->getParentOfType<DisjointOp>())
+            rankIf->setAttr("dhir.local_cpu_region", rewriter.getUnitAttr());
+        }
+
+        if (failed(emitLevelCommunication(rewriter, loc, cluster, level,
+                                          mapping, resolveNodeIndex)))
+          return failure();
+      }
+      return success();
+    };
+
+    // A stage without a task loop. First its ops without memory effects,
+    // memref.alloca ops included; then the levels, which hold the tasks and the
+    // ops with memory effects. Allocations and what uses them wait for the
+    // first level that needs them. An alloca is in a level only if its size
+    // comes from an op that is, and it is outside every rank's scf.if there
+    // too.
+    auto emitStraightLine = [&](const ScheduleStage &stage,
+                                DependencyGraph &graph) -> LogicalResult {
+      // A stage without tasks beside task loops: every node runs its ops as
+      // they are.
+      if (stages.size() > 1 && !stage.hasTasks()) {
+        for (Operation *o : stage.ops) {
+          deferred.emitFor(o, rewriter, mapping);
+          rewriter.clone(*o, mapping);
+        }
+        return success();
+      }
+      llvm::DenseSet<Operation *> scheduled;
+      for (const TaskOpInfo &info : graph.tasks)
+        scheduled.insert(info.op);
+      for (Operation *o : stage.ops)
+        if (!scheduled.contains(o) && !deferred.take(*o))
+          rewriter.clone(*o, mapping);
+      return emitLevels(graph);
+    };
+
+    // A task loop. In each iteration, the ops of its body (subviews, constants,
+    // allocations, ...) come before the tasks, except those from the first one
+    // with memory effects after the last task on, which come after the last
+    // level.
+    auto emitTaskLoop = [&](scf::ForOp loop,
+                            DependencyGraph &graph) -> LogicalResult {
+      // In the loop, a buffer would be another one in each iteration.
+      deferred.emitFor(loop, rewriter, mapping);
+      auto newLoop = rewriter.create<scf::ForOp>(
+          loc, mapping.lookupOrDefault(loop.getLowerBound()),
+          mapping.lookupOrDefault(loop.getUpperBound()),
+          mapping.lookupOrDefault(loop.getStep()));
+      mapping.map(loop.getInductionVar(), newLoop.getInductionVar());
+
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(newLoop.getBody()->getTerminator());
+      for (Operation &o : loop.getBody()->without_terminator())
+        if (!isa<dhir::TaskOp>(o) && !graph.inLoopEpilogue(&o))
+          rewriter.clone(o, mapping);
+      if (failed(emitLevels(graph)))
+        return failure();
+      for (Operation &o : loop.getBody()->without_terminator())
+        if (graph.inLoopEpilogue(&o))
+          rewriter.clone(o, mapping);
+      return success();
+    };
+
+    {
+      OpBuilder::InsertionGuard insertion(rewriter);
+      Block &entry = op.getBody().front();
+      Block *body = &entry;
+      if (auto check = dyn_cast_or_null<DisjointOp>(
+              entry.getTerminator()->getPrevNode())) {
+        for (Operation &constant :
+             llvm::make_range(entry.begin(), check->getIterator()))
+          rewriter.clone(constant, mapping);
+        Value decision =
+            agreeOnDisjointness(rewriter, check, mapping, cluster.comm);
+        auto version =
+            scf::IfOp::create(rewriter, loc, decision, /*withElseRegion=*/true);
+        rewriter.setInsertionPoint(version.elseYield());
+        IRMapping ordered = mapping;
+        for (Operation &child : check.getOrdered().front().without_terminator())
+          rewriter.clone(child, ordered);
+        rewriter.setInsertionPoint(version.thenYield());
+        body = &check.getDistributed().front();
+      }
+      if (shards &&
+          failed(emitShardSchedule(op, *body, rewriter, mapping, cluster,
+                                   rankNode, printOwnership)))
+        return failure();
+      for (auto [stage, graph] : llvm::zip_equal(stages, graphs))
+        if (failed(stage.taskLoop ? emitTaskLoop(stage.taskLoop, graph)
+                                  : emitStraightLine(stage, graph)))
+          return failure();
+    }
+
+    // The final barrier. The results do not need it, but without it a rank that
+    // only sends could run any number of calls ahead of node 0's, which would
+    // have to buffer its messages.
+    rewriter.create<mpi::Barrier>(loc, retVal, comm->getResult(0));
+    rewriter.create<func::ReturnOp>(loc);
+    rewriter.eraseOp(op);
+
+    return success();
+  }
+};
+
+// Report call sites while MPI operands still have their memref types.
+// A site inside a loop or a guard does not imply a fixed execution count.
+static void reportCommunication(ModuleOp module) {
+  module.walk([](Operation *op) {
+    StringRef name = op->getName().getStringRef();
+    if (auto call = dyn_cast<func::CallOp>(op)) {
+      name = call.getCallee();
+      if (!name.starts_with("dhir_comm_") ||
+          name == "dhir_comm_check_contiguous")
+        return;
+    } else if (!isa<mpi::SendOp, mpi::RecvOp, mpi::Barrier, mpi::AllReduceOp,
+                    mpi::AllGatherOp, mpi::ReduceScatterBlockOp>(op))
+      return;
+    auto &os = llvm::errs();
+    os << "[comm] " << name << " elements=";
+    if (isa<mpi::Barrier>(op))
+      os << 0;
+    else if (auto type = dyn_cast<MemRefType>(op->getOperand(0).getType());
+             type && type.hasStaticShape())
+      os << type.getNumElements();
+    else
+      os << "unknown";
+    if (op->getParentOfType<scf::ForOp>() ||
+        op->getParentOfType<scf::WhileOp>())
+      os << " repeated";
+    if (op->getParentOfType<scf::IfOp>())
+      os << " conditional";
+    os << "\n";
+  });
+}
+
+struct ConvertDhirToMPIPass
+    : public mlir::dhir::impl::ConvertDhirToMPIPassBase<ConvertDhirToMPIPass> {
+  using ConvertDhirToMPIPassBase::ConvertDhirToMPIPassBase;
+
+  void runOnOperation() override {
+    mlir::MLIRContext *context = &getContext();
+
+    ModuleOp module = getOperation();
+
+    ConversionTarget target(getContext());
+    target.addLegalDialect<mlir::scf::SCFDialect>();
+    target.addLegalDialect<mlir::memref::MemRefDialect>();
+    target.addLegalDialect<mlir::arith::ArithDialect>();
+    target.addLegalDialect<mlir::LLVM::LLVMDialect>();
+    target.addLegalDialect<mlir::func::FuncDialect>();
+    target.addLegalDialect<mlir::mpi::MPIDialect>();
+    target.addLegalDialect<mlir::affine::AffineDialect>();
+    target.addLegalDialect<mlir::omp::OpenMPDialect>();
+    target.addLegalDialect<mlir::gpu::GPUDialect>();
+    target.addLegalDialect<mlir::math::MathDialect>();
+    target.addLegalDialect<mlir::cf::ControlFlowDialect>();
+
+    // From an LLVM descriptor (getIdentityLayoutView in gpuStaging.cc).
+    target.addLegalOp<UnrealizedConversionCastOp>();
+
+    target.addIllegalOp<dhir::ScheduleOp>();
+
+    // Only dhir.schedule is lowered, so a DHIR op outside one would be left
+    // behind.
+    auto reportOutsideSchedule = [](Operation *op) {
+      if (isa<dhir::ScheduleOp>(op))
+        return WalkResult::skip();
+      if (!isa_and_nonnull<dhir::DhirDialect>(op->getDialect()))
+        return WalkResult::advance();
+      mlir::emitError(op->getLoc())
+          << "'" << op->getName()
+          << "' is not in a dhir.schedule, which is all convert-dhir-to-mpi "
+             "lowers (run convert-std-to-dhir first)";
+      return WalkResult::interrupt();
+    };
+    WalkResult outsideSchedule =
+        module.walk<WalkOrder::PreOrder>(reportOutsideSchedule);
+    if (outsideSchedule.wasInterrupted())
+      return signalPassFailure();
+
+    // ConvertScheduleOp reads the cluster's devices from the module, which
+    // dhir-attach-topology puts there; DhirDialect's verifier has checked them.
+    WalkResult topology = module.walk([](dhir::ScheduleOp schedule) {
+      if (schedule->getParentOfType<ModuleOp>()->hasAttr(
+              kTargetDevicesAttrName))
+        return WalkResult::advance();
+      mlir::emitError(schedule.getLoc())
+          << "lowering to MPI needs the cluster's devices in "
+          << kTargetDevicesAttrName
+          << " on the module (run dhir-attach-topology first)";
+      return WalkResult::interrupt();
+    });
+    if (topology.wasInterrupted())
+      return signalPassFailure();
+
+    // A task loop is rebuilt without iter_args, so loop-carried values would be
+    // left referring to the erased loop.
+    WalkResult carried = module.walk([](dhir::ScheduleOp schedule) {
+      for (const ScheduleStage &stage : getScheduleStages(schedule)) {
+        scf::ForOp taskLoop = stage.taskLoop;
+        if (!taskLoop || taskLoop.getNumRegionIterArgs() == 0)
+          continue;
+        // The recursive CPU emitter maps every iter_arg, result and yield.
+        // The direct task-loop emitter only maps the induction variable.
+        if (!taskLoop
+                 .walk([](TaskOp task) {
+                   return task->hasAttr("shardGroup") ? WalkResult::advance()
+                                                      : WalkResult::interrupt();
+                 })
+                 .wasInterrupted())
+          continue;
+        taskLoop.emitOpError()
+            << "is the task loop of a dhir.schedule and carries values "
+               "(iter_args), which convert-dhir-to-mpi does not support";
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (carried.wasInterrupted())
+      return signalPassFailure();
+
+    // Each schedule becomes a function of its name, which must therefore be
+    // the name of no other schedule or symbol.
+    llvm::StringMap<dhir::ScheduleOp> scheduleNames;
+    WalkResult nameClash = module.walk([&](dhir::ScheduleOp schedule) {
+      StringRef name = schedule.getScheduleName();
+      auto [it, inserted] = scheduleNames.try_emplace(name, schedule);
+      if (!inserted) {
+        InFlightDiagnostic diag = mlir::emitError(schedule.getLoc())
+                                  << "another dhir.schedule is named '" << name
+                                  << "', so they would lower to two functions "
+                                     "of one name";
+        diag.attachNote(it->second.getLoc()) << "the other schedule";
+        return WalkResult::interrupt();
+      }
+      if (Operation *symbol = SymbolTable::lookupSymbolIn(module, name)) {
+        InFlightDiagnostic diag =
+            mlir::emitError(schedule.getLoc())
+            << "dhir.schedule '" << name
+            << "' would lower to a function of the name of an existing '"
+            << symbol->getName() << "'";
+        diag.attachNote(symbol->getLoc()) << "the existing symbol";
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (nameClash.wasInterrupted())
+      return signalPassFailure();
+
+    RewritePatternSet patterns(context);
+    patterns.add<ConvertScheduleOp>(context, emitMpiInit, printOwnership);
+
+    if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
+      return signalPassFailure();
+    }
+    if (commReport)
+      reportCommunication(module);
+  }
+};
+
+} // namespace
+} // namespace dhir
+} // namespace mlir

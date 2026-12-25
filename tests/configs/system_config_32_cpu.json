@@ -39,195 +39,131 @@
   "nodes": {
     "node0": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node1": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node2": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node3": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node4": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node5": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node6": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node7": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node8": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node9": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node10": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node11": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node12": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node13": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node14": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node15": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node16": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node17": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node18": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node19": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node20": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node21": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node22": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node23": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node24": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node25": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node26": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node27": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node28": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node29": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node30": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     },
     "node31": {
       "cpu_arch": "x86_64",
-      "gpus": [],
-      "cost": 1.0,
-      "bandwidth": 1.0
+      "gpus": []
     }
   }
 }

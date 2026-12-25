@@ -4,37 +4,31 @@
   - gemm: strided accesses (fraction=1.0), partitioned A/C with broadcast B.
   - syr2k: unit-stride contiguous accesses (fraction=0.0).
   - add2d: bandwidth-bound streaming loop with 256 MiB footprint.
-  - jacobi: 200 invocations (100 steps x 2 parallel nests) accumulating metrics.
-  - atax: serial execution (thread count T=1) without multi-core speedup.
+  - jacobi: 1000 invocations (500 steps x 2 parallel nests) accumulating metrics.
+  - atax: two parallel bands after fission. The second traverses A by columns.
 """
 
-import re
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from bench.kernels import POLYBENCH, parse_cost_report, resolve, verified_corpus
+
 ROOT = Path(__file__).resolve().parent.parent
-DHIR_OPT = ROOT / "build" / "bin" / "dhir-opt"
+DHIR_OPT = Path(os.environ.get("DHIR_BUILD_DIR", ROOT / "build")) / "bin" / "dhir-opt"
 CONFIG = ROOT / "tests" / "configs" / "system_config_4_cpu.json"
 
 
 def run_omp_model(kernel):
-    mlir = ROOT / "tests" / "polybench" / f"{kernel}.mlir"
+    mlir = POLYBENCH / f"{kernel}.mlir"
     # Fix cache capacity at 30 MiB to keep baseline checks invariant to host LLC size.
     cmd = [str(DHIR_OPT), "--dhir-omp-cost-model-report", "--dhir-omp-threads=16",
            "--dhir-omp-llc-bytes=31457280", str(mlir), str(CONFIG)]
     proc = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True, timeout=120)
-    
-    summary = None
-    nests = []
-    for line in (proc.stdout + "\n" + proc.stderr).splitlines():
-        if line.startswith("OMPCOSTMODEL kernel="):
-            summary = dict(re.findall(r'(\w+)=("[^"]*"|\S+)', line))
-        elif line.startswith("OMPCOSTMODEL_NEST "):
-            nests.append(dict(re.findall(r'(\w+)=("[^"]*"|\S+)', line)))
-    
-    return summary, nests
+    proc.check_returncode()
+    return parse_cost_report(proc.stdout + "\n" + proc.stderr)
 
 
 def run_specialized_cache_model(kernel, size):
@@ -53,10 +47,9 @@ def run_specialized_cache_model(kernel, size):
               "--dhir-omp-threads=16", "--dhir-omp-llc-bytes=4194304",
              str(mlir), str(CONFIG)],
             cwd=ROOT, text=True, capture_output=True, timeout=120)
-        for line in (proc.stdout + "\n" + proc.stderr).splitlines():
-            if line.startswith("OMPCOSTMODEL kernel="):
-                return dict(re.findall(r'(\w+)=("[^"]*"|\S+)', line))
-    return None
+        proc.check_returncode()
+        summary, _ = parse_cost_report(proc.stdout + "\n" + proc.stderr)
+        return summary if summary and summary.get("status") == "OK" else None
 
 
 def main():
@@ -64,20 +57,29 @@ def main():
     print(f"{'Kernel':<12} {'FLOPs':>12} {'Thread FLOPs':>14} {'Total Bytes':>14} {'Entries':>8} {'StridedFrac':>12} {'Verdict':>8}")
     print("-" * 84)
     
+    verified_corpus()
+    # Independent work and byte formulas at the pinned rectangular sizes.
+    g = resolve("gemm")[1]
+    s = resolve("syr2k")[1]
+    j = resolve("jacobi")[1]
+    a = resolve("atax")[1]
+    gf = 2 * g["M"] * g["N"] * g["K"]
+    sf = s["N"] ** 2 * (1 + 6 * s["M"])
+    points, steps = j["N"] - 2, j["T"]
     checks = {
         "gemm": {
-            "flops": 2147483648,
-            "thread_flops": 134217728,
-            # Updated array C requires RFO read + writeback: A + B + 2*C = 4 x 4 MiB buffers.
-            "total_bytes": 16777216,
+            "flops": gf,
+            "thread_flops": (gf + 15) // 16,
+            # Read A, B, then read for ownership and write back C.
+            "total_bytes": 4 * (g["M"]*g["K"] + g["K"]*g["N"] + 2*g["M"]*g["N"]),
             "entries": 1,
             "strided_flop_fraction": 1.0,
         },
         "syr2k": {
-            "flops": 6443499520,
-            "thread_flops": 402718720,
-            # Cumulative updates across passes: (2*C) + (2*C + A + B) = 8 x 4 MiB buffers.
-            "total_bytes": 33554432,
+            "flops": sf,
+            "thread_flops": (sf + 15) // 16,
+            # Both passes update C. Each input is shared and partitioned.
+            "total_bytes": 4 * (4*s["N"]**2 + 4*s["M"]*s["N"]),
             "entries": 2,
             "strided_flop_fraction": 0.0,
         },
@@ -90,27 +92,28 @@ def main():
             "strided_flop_fraction": 0.0,
         },
         "jacobi": {
-            "flops": 229800,
-            "thread_flops": 14400,
-            # Working set fits in cache; 200 steps incur only initial cold loads for A and B.
-            "total_bytes": 18392,
-            "entries": 200,
+            "flops": 3 * points * steps,
+            "thread_flops": ((3 * points + 15) // 16) * steps,
+            # Both nests fit in the LLC. Only the first reads both endpoints.
+            "total_bytes": 4 * (6 * points + 2),
+            "entries": 2 * steps,
             "strided_flop_fraction": 0.0,
         },
         "atax": {
-            "flops": 1048576,
-            "thread_flops": 1048576,  # Serial execution: single thread executes all FLOPs
-            "total_bytes": 1058816,
-            "entries": 1,
-            "strided_flop_fraction": 0.0,
+            "flops": 4 * a["M"] * a["N"],
+            "thread_flops": 2 * ((2 * a["M"] * a["N"] + 15) // 16),
+            # Both stages read A. Each vector is read once and updated once.
+            "total_bytes": 4 * (2*a["M"]*a["N"] + 3*(a["M"] + a["N"])),
+            "entries": 2,
+            "strided_flop_fraction": 0.5,
         }
     }
     
     failures = 0
     for kernel, want in checks.items():
         summary, nests = run_omp_model(kernel)
-        if not summary:
-            print(f"{kernel:<12} FAIL: No OMPCOSTMODEL summary line produced")
+        if not summary or summary.get("status") != "OK":
+            print(f"{kernel:<12} FAIL: {summary or 'missing report'}")
             failures += 1
             continue
         

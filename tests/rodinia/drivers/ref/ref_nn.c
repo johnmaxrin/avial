@@ -8,13 +8,8 @@ extern "C" {
 
 #define OPEN 10000.0f
 
-void ref_nn(int n, int k,
-            const float *lat,
-            const float *lng,
-            float target_lat,
-            float target_long,
-            int *nearest_idx,
-            float *nearest_dist) {
+void ref_nn(int n, int k, const float *lat, const float *lng, float target_lat,
+            float target_long, int *nearest_idx, float *nearest_dist) {
   for (int j = 0; j < k; j++) {
     nearest_dist[j] = OPEN;
     nearest_idx[j] = -1;

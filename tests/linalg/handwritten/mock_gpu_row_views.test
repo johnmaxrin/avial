@@ -1,0 +1,8 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: GPU tasks under the mock GPU runtime
+# A GPU task's rows of a buffer are copied from the device straight into them.
+# Kernels do not run under the mock, and what they would compute reads as zeros:
+# on two GPU nodes, rank 0's rows 0-3 of matmul_odd's 7 x 6 output become zeros
+# and rank 1's rows 4-6, and nothing else on rank 1 changes.
+# RUN: %run_mpi %S/matmul_odd.mlir --driver %S/mock_gpu_row_views_driver.c --np 2 --config %config_2_gpu --mock-gpu | FileCheck %s
+# CHECK: MOCK-GPU-DONE

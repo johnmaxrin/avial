@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: Python tools (conformance.py, bench.py, the Colab kit)
+# RUN: %python -B -m unittest discover -s %S -p test_run_helpers.py -v

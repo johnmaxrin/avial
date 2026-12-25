@@ -16,11 +16,8 @@
 set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-
-MLIR_OPT="${MLIR_OPT:-$HOME/.local/bin/mlir-opt}"
-MLIR_TRANSLATE="${MLIR_TRANSLATE:-$HOME/.local/bin/mlir-translate}"
-LLC="${LLC:-$HOME/.local/bin/llc}"
+source "$SCRIPT_DIR/../bench/env.sh"
+MLIR_OPT="${MLIR_OPT:-$(dh_llvm_tool mlir-opt mlir-opt-23)}"
 
 EXTRACTED="$SCRIPT_DIR"
 DRIVERS="$EXTRACTED/drivers"
@@ -138,7 +135,7 @@ run_kernel() {
 
     # 3. Link driver + kernel.o + ref_<kernel>.o
     say "$KERNEL" "link"
-    mpicxx -O2 -fopenmp -I"$K_WORKDIR" -I"$DRIVERS" \
+    "$MPICXX" -O2 -fopenmp -L"$OMP_LIBDIR" -I"$K_WORKDIR" -I"$DRIVERS" \
         "$DRIVER" "$K_WORKDIR/kernel.o" "$K_WORKDIR/ref_${KERNEL}.o" \
         -lm -o "$K_WORKDIR/bench" 2>"$K_WORKDIR/link.log" || {
         echo "FAIL $KERNEL: link failed" >&2
@@ -148,23 +145,7 @@ run_kernel() {
 
     # 4. Run through mpirun
     say "$KERNEL" "mpirun -np $P"
-    local RC=0
-    set +e
-    mpirun --oversubscribe --bind-to none -np "$P" "$K_WORKDIR/bench" \
-        > "$K_WORKDIR/run.out" 2> "$K_WORKDIR/run.err"
-    RC=$?
-    set -e
-
-    grep '^RESULT' "$K_WORKDIR/run.out" || true
-
-    if [[ $RC -ne 0 ]] || grep -q 'status=FAIL' "$K_WORKDIR/run.out"; then
-        echo "FAIL $KERNEL np=$P: exit $RC" >&2
-        grep -v '^RESULT' "$K_WORKDIR/run.out" | head -20 >&2
-        cat "$K_WORKDIR/run.err" >&2
-        [[ $KEEP -eq 1 ]] && echo "  intermediates: $K_WORKDIR" >&2
-        return 1
-    fi
-
+    run_benchmark_driver "$KERNEL" "$P" "$K_WORKDIR" || return 1
     [[ $KEEP -eq 1 ]] && echo "  intermediates: $K_WORKDIR" >&2
     if [[ $CLEANUP -eq 1 && $KEEP -eq 0 ]]; then
         rm -rf "$K_WORKDIR"

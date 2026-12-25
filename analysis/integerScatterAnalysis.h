@@ -25,10 +25,12 @@ inline bool scatterValueDefinedOutside(Value value, Operation *scope) {
   return owner && !scope->isAncestor(owner);
 }
 
-// Permits only exact integer reductions as shared state; ordinary writes must be
-// iteration-disjoint, with possible aliases returned as runtime check obligations.
-inline IntegerScatterPlan analyzeIntegerScatter(
-    scf::ForOp loop, const llvm::SmallPtrSetImpl<Value> &histograms) {
+// Permits only exact integer reductions as shared state; ordinary writes must
+// be iteration-disjoint, with possible aliases returned as runtime check
+// obligations.
+inline IntegerScatterPlan
+analyzeIntegerScatter(scf::ForOp loop,
+                      const llvm::SmallPtrSetImpl<Value> &histograms) {
   IntegerScatterPlan plan;
   auto refuse = [&](llvm::StringLiteral reason) {
     plan.proof = {ProofStatus::Unknown, reason};
@@ -37,8 +39,7 @@ inline IntegerScatterPlan analyzeIntegerScatter(
   IntegerAttr step;
   if (!loop.getInductionVar().getType().isIndex() || loop.getUnsignedCmp() ||
       !loop.getInitArgs().empty() ||
-      !matchPattern(loop.getStep(), m_Constant(&step)) ||
-      step.getInt() != 1)
+      !matchPattern(loop.getStep(), m_Constant(&step)) || step.getInt() != 1)
     return refuse("unsupported-scatter-step-or-carry");
 
   auto summary = summarizeScalarAccesses(loop, [](Operation *op) {
@@ -83,11 +84,13 @@ inline IntegerScatterPlan analyzeIntegerScatter(
       plan.ordinaryWrites.push_back(written);
     for (const ScalarAccess &a : accesses) {
       if (a.memref == written) {
-        if (histograms.contains(written)) continue;
+        if (histograms.contains(written))
+          continue;
         for (const ScalarAccess &b : accesses)
           if (b.memref == written && (a.writes || b.writes) &&
               !disjointIterationSlices(a.indices, b.indices,
-                                       loop.getInductionVar()).isProven())
+                                       loop.getInductionVar())
+                   .isProven())
             return refuse("ordinary-output-has-cross-iteration-access");
       } else if (!disjointStorage(aliases, written, a.memref).isProven()) {
         if (!scatterValueDefinedOutside(a.memref, loop))
@@ -100,7 +103,8 @@ inline IntegerScatterPlan analyzeIntegerScatter(
       }
     }
   }
-  plan.proof = {ProofStatus::Proven, "integer-scatter-with-independent-outputs"};
+  plan.proof = {ProofStatus::Proven,
+                "integer-scatter-with-independent-outputs"};
   return plan;
 }
 

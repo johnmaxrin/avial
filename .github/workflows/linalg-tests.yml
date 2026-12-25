@@ -1,0 +1,30 @@
+name: linalg-to-dhir tests
+
+# The linalg path (--linalg-to-dhir): FileCheck tests, kernels and whole models (tests/linalg/README.md).
+
+on:
+  # A pull request that changes only Markdown files runs no tests.
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:
+    inputs:
+      tiers:
+        description: "Lit test tiers to run"
+        required: false
+        default: "0,1,2,3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linalg-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linalg:
+    uses: ./.github/workflows/lit-suite.yml
+    with:
+      tests: tests/linalg
+      tiers: ${{ inputs.tiers || '0,1,2,3' }}
+      torch: true

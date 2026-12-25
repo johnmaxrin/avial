@@ -12,12 +12,17 @@ inline void forEachBufferElement(OpBuilder &builder, Location loc, Value buffer,
   auto type = cast<MemRefType>(buffer.getType());
   SmallVector<Value> indices;
   std::function<void(unsigned)> emit = [&](unsigned dim) {
-    if (dim == unsigned(type.getRank())) { body(indices); return; }
+    if (dim == unsigned(type.getRank())) {
+      body(indices);
+      return;
+    }
     Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
     Value one = builder.create<arith::ConstantIndexOp>(loc, 1);
-    Value size = type.isDynamicDim(dim)
-        ? Value(builder.create<memref::DimOp>(loc, buffer, int64_t(dim)))
-        : Value(builder.create<arith::ConstantIndexOp>(loc, type.getDimSize(dim)));
+    Value size =
+        type.isDynamicDim(dim)
+            ? Value(builder.create<memref::DimOp>(loc, buffer, int64_t(dim)))
+            : Value(builder.create<arith::ConstantIndexOp>(
+                  loc, type.getDimSize(dim)));
     auto loop = builder.create<scf::ForOp>(loc, zero, size, one);
     OpBuilder::InsertionGuard guard(builder);
     builder.setInsertionPointToStart(loop.getBody());
@@ -28,18 +33,20 @@ inline void forEachBufferElement(OpBuilder &builder, Location loc, Value buffer,
   emit(0);
 }
 
-inline void fillReductionIdentity(OpBuilder &builder, Location loc, Value buffer,
-                                  IntegerReductionKind kind) {
-  auto type = cast<IntegerType>(cast<MemRefType>(buffer.getType()).getElementType());
-  Value identity = builder.create<arith::ConstantOp>(loc, reductionIdentity(kind, type));
+inline void fillReductionIdentity(OpBuilder &builder, Location loc,
+                                  Value buffer, IntegerReductionKind kind) {
+  auto type =
+      cast<IntegerType>(cast<MemRefType>(buffer.getType()).getElementType());
+  Value identity =
+      builder.create<arith::ConstantOp>(loc, reductionIdentity(kind, type));
   forEachBufferElement(builder, loc, buffer, [&](ValueRange indices) {
     builder.create<memref::StoreOp>(loc, identity, buffer, indices);
   });
 }
 
 inline void combineReductionBuffers(OpBuilder &builder, Location loc, Value dst,
-                                     Value src, IntegerReductionKind kind,
-                                     ValueRange sourcePrefix = {}) {
+                                    Value src, IntegerReductionKind kind,
+                                    ValueRange sourcePrefix = {}) {
   forEachBufferElement(builder, loc, dst, [&](ValueRange indices) {
     SmallVector<Value> sourceIndices(sourcePrefix);
     sourceIndices.append(indices.begin(), indices.end());

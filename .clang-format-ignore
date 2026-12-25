@@ -1,0 +1,2 @@
+# Third-party single-header library (nlohmann/json), keep as upstream ships it.
+includes/json.hpp

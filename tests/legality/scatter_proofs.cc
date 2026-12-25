@@ -16,10 +16,14 @@ int main() {
   unsigned checks = 0, failures = 0;
   auto expect = [&](bool value, StringRef message) {
     ++checks;
-    if (!value) { ++failures; llvm::errs() << "FAIL: " << message << "\n"; }
+    if (!value) {
+      ++failures;
+      llvm::errs() << "FAIL: " << message << "\n";
+    }
   };
   auto scatter = [&](StringRef extra, bool accepted, StringRef message,
-                     bool observe = false, bool poison = false, bool unsignedIV = false) {
+                     bool observe = false, bool poison = false,
+                     bool unsignedIV = false) {
     std::string text = R"mlir(module {
       func.func @scatter(%hist: memref<?xi32>, %input: memref<?xi32>,
                          %out: memref<?xi32>, %n: index) {
@@ -32,13 +36,18 @@ int main() {
           %weight = memref.load %input[%i] : memref<?xi32>
           %old = memref.load %hist[%bin] : memref<?xi32>
           %sum = arith.addi %old, %weight )mlir";
-    if (poison) text += "overflow<nsw> ";
+    if (poison)
+      text += "overflow<nsw> ";
     text += ": i32\n memref.store %sum, %hist[%bin] : memref<?xi32>\n";
-    if (observe) text += "memref.store %old, %out[%i] : memref<?xi32>\n";
+    if (observe)
+      text += "memref.store %old, %out[%i] : memref<?xi32>\n";
     text += extra.str();
     text += "\n }\n return\n }\n }";
     auto module = parseSourceString<ModuleOp>(text, &context);
-    if (!module) { expect(false, message); return; }
+    if (!module) {
+      expect(false, message);
+      return;
+    }
     auto fn = module->lookupSymbol<func::FuncOp>("scatter");
     auto loop = *fn.getOps<scf::ForOp>().begin();
     loop.setUnsignedCmp(unsignedIV);
@@ -46,31 +55,41 @@ int main() {
     auto result = analyzeIntegerScatter(loop, histograms);
     expect(result.proof.isProven() == accepted, message);
     if (accepted)
-      expect(!result.runtimeDisjoint.empty(), "argument aliases require runtime checks");
+      expect(!result.runtimeDisjoint.empty(),
+             "argument aliases require runtime checks");
   };
   scatter("", true, "computed independent weights");
-  scatter("memref.store %weight, %out[%i] : memref<?xi32>", true, "ordinary output indexed by IV");
+  scatter("memref.store %weight, %out[%i] : memref<?xi32>", true,
+          "ordinary output indexed by IV");
   scatter("%next = arith.addi %c2, %i : index\n"
-          "memref.store %weight, %out[%next] : memref<?xi32>", true, "symbolic offset output");
-  scatter("memref.store %weight, %out[%c0] : memref<?xi32>", false, "racy invariant output");
+          "memref.store %weight, %out[%next] : memref<?xi32>",
+          true, "symbolic offset output");
+  scatter("memref.store %weight, %out[%c0] : memref<?xi32>", false,
+          "racy invariant output");
   scatter("%prev = arith.subi %i, %c1 : index\n"
           "%x = memref.load %out[%prev] : memref<?xi32>\n"
-          "memref.store %x, %out[%i] : memref<?xi32>", false, "ordinary output recurrence");
+          "memref.store %x, %out[%i] : memref<?xi32>",
+          false, "ordinary output recurrence");
   scatter("", false, "observed histogram value", true);
   scatter("", false, "overflow poison cannot be reassociated", false, true);
-  scatter("", false, "unsigned iteration needs a different tiling rewrite", false, false, true);
+  scatter("", false, "unsigned iteration needs a different tiling rewrite",
+          false, false, true);
 
   // Check every algebra's identity at a narrow width, where signed extrema,
   // unsigned extrema, and modular arithmetic cannot be confused.
   const std::pair<StringRef, uint64_t> identities[] = {
-      {"addi", 0}, {"muli", 1}, {"minsi", 127}, {"minui", 255},
-      {"maxsi", 128}, {"maxui", 0}, {"andi", 255}, {"ori", 0}, {"xori", 0}};
+      {"addi", 0},    {"muli", 1},    {"minsi", 127},
+      {"minui", 255}, {"maxsi", 128}, {"maxui", 0},
+      {"andi", 255},  {"ori", 0},     {"xori", 0}};
   for (auto [name, bits] : identities) {
     auto kind = parseReductionKind(name);
     expect(kind && reductionIdentity(*kind, IntegerType::get(&context, 8))
-                       .getValue().getZExtValue() == bits, name);
+                           .getValue()
+                           .getZExtValue() == bits,
+           name);
   }
-  expect(!parseReductionKind("saturating_add"), "saturation is not modular addition");
+  expect(!parseReductionKind("saturating_add"),
+         "saturation is not modular addition");
 
   auto stale = parseSourceString<ModuleOp>(R"mlir(module {
     func.func @stale(%h: memref<1xi32>) {
@@ -82,11 +101,14 @@ int main() {
       memref.store %next, %h[%i] : memref<1xi32>
       return
     }
-  })mlir", &context);
-  if (!stale) return 1;
+  })mlir",
+                                           &context);
+  if (!stale)
+    return 1;
   memref::StoreOp finalStore;
   stale->walk([&](memref::StoreOp op) { finalStore = op; });
-  expect(!matchIntegerReduction(finalStore), "intervening effect invalidates an RMW snapshot");
+  expect(!matchIntegerReduction(finalStore),
+         "intervening effect invalidates an RMW snapshot");
 
   auto module = parseSourceString<ModuleOp>(R"mlir(module {
     func.func @dependences(%a: memref<?xi32>, %n: index) {
@@ -97,8 +119,10 @@ int main() {
       }
       return
     }
-  })mlir", &context);
-  if (!module) return 1;
+  })mlir",
+                                            &context);
+  if (!module)
+    return 1;
   auto fn = module->lookupSymbol<func::FuncOp>("dependences");
   auto loop = *fn.getOps<affine::AffineForOp>().begin();
   SmallVector<Operation *> stores;
@@ -122,13 +146,16 @@ int main() {
       }
       return
     }
-  })mlir", &context);
-  if (!integerLoopModule) return 1;
+  })mlir",
+                                                       &context);
+  if (!integerLoopModule)
+    return 1;
   auto integerFn = integerLoopModule->lookupSymbol<func::FuncOp>("integer_iv");
   auto integerLoop = *integerFn.getOps<scf::ForOp>().begin();
   llvm::SmallPtrSet<Value, 2> integerHistograms{integerFn.getArgument(0)};
-  expect(!analyzeIntegerScatter(integerLoop, integerHistograms).proof.isProven(),
-         "integer induction type needs a different tiling rewrite");
+  expect(
+      !analyzeIntegerScatter(integerLoop, integerHistograms).proof.isProven(),
+      "integer induction type needs a different tiling rewrite");
 
   // Select-based min/max and intervening disjoint store recognition.
   auto selMod = parseSourceString<ModuleOp>(R"mlir(module {
@@ -156,11 +183,14 @@ int main() {
       memref.store %m, %h[%i] : memref<?xi32>
       return
     }
-  })mlir", &context);
-  if (!selMod) return 1;
+  })mlir",
+                                            &context);
+  if (!selMod)
+    return 1;
   auto getLastStore = [&](StringRef fnName) {
     memref::StoreOp st;
-    selMod->lookupSymbol<func::FuncOp>(fnName).walk([&](memref::StoreOp op) { st = op; });
+    selMod->lookupSymbol<func::FuncOp>(fnName).walk(
+        [&](memref::StoreOp op) { st = op; });
     return st;
   };
   auto selFn = selMod->lookupSymbol<func::FuncOp>("sel_minmax");
@@ -194,20 +224,30 @@ int main() {
       }
       return
     }
-  })mlir", &context);
-  if (!stridedMod) return 1;
-  auto sLoop = *stridedMod->lookupSymbol<func::FuncOp>("stride").getOps<scf::ForOp>().begin();
+  })mlir",
+                                                &context);
+  if (!stridedMod)
+    return 1;
+  auto sLoop = *stridedMod->lookupSymbol<func::FuncOp>("stride")
+                    .getOps<scf::ForOp>()
+                    .begin();
   SmallVector<Value> sv;
   for (Operation &op : sLoop.getBody()->without_terminator())
     sv.push_back(op.getResult(0));
-  // sv: 0=even(2i), 1=odd(2i+1), 2=even2(2i+2), 3=t1(3i), 4=t2(3i+5), 5=rev(n-i)
-  expect(disjointIterationSlices({sv[0]}, {sv[1]}, sLoop.getInductionVar()).isProven(),
+  // sv: 0=even(2i), 1=odd(2i+1), 2=even2(2i+2), 3=t1(3i), 4=t2(3i+5),
+  // 5=rev(n-i)
+  expect(disjointIterationSlices({sv[0]}, {sv[1]}, sLoop.getInductionVar())
+             .isProven(),
          "2*i and 2*i+1 are residue-disjoint");
-  expect(!disjointIterationSlices({sv[0]}, {sv[2]}, sLoop.getInductionVar()).isProven(),
+  expect(!disjointIterationSlices({sv[0]}, {sv[2]}, sLoop.getInductionVar())
+              .isProven(),
          "2*i and 2*i+2 collide across iterations");
-  expect(disjointIterationSlices({sv[4]}, {sv[4]}, sLoop.getInductionVar()).isProven(),
+  expect(disjointIterationSlices({sv[4]}, {sv[4]}, sLoop.getInductionVar())
+             .isProven(),
          "3*i+5 is injective mod 2^64");
-  expect(!disjointIterationSlices({sLoop.getInductionVar()}, {sv[5]}, sLoop.getInductionVar()).isProven(),
+  expect(!disjointIterationSlices({sLoop.getInductionVar()}, {sv[5]},
+                                  sLoop.getInductionVar())
+              .isProven(),
          "i and n-i are not disjoint across iterations");
 
   // SCC cyclic-vs-acyclic separation tests.
@@ -237,14 +277,21 @@ int main() {
       }
       return
     }
-  })mlir", &context);
-  if (!sccMod) return 1;
-  auto mixedLoop = *sccMod->lookupSymbol<func::FuncOp>("mixed").getOps<scf::ForOp>().begin();
-  auto mixedPlan = analyzeSCCDistribution(mixedLoop, /*allowRuntimeDisjoint=*/true);
+  })mlir",
+                                            &context);
+  if (!sccMod)
+    return 1;
+  auto mixedLoop =
+      *sccMod->lookupSymbol<func::FuncOp>("mixed").getOps<scf::ForOp>().begin();
+  auto mixedPlan =
+      analyzeSCCDistribution(mixedLoop, /*allowRuntimeDisjoint=*/true);
   expect(mixedPlan.proof.isProven() && mixedPlan.materializedValues.size() == 1,
          "SCC separates nested read-only map from carried fold");
-  auto parLoop = *sccMod->lookupSymbol<func::FuncOp>("pure_parallel").getOps<scf::ForOp>().begin();
-  expect(!analyzeSCCDistribution(parLoop, /*allowRuntimeDisjoint=*/true).proof.isProven(),
+  auto parLoop = *sccMod->lookupSymbol<func::FuncOp>("pure_parallel")
+                      .getOps<scf::ForOp>()
+                      .begin();
+  expect(!analyzeSCCDistribution(parLoop, /*allowRuntimeDisjoint=*/true)
+              .proof.isProven(),
          "SCC never splits pure parallel work from parallel work");
 
   auto sccNegMod = parseSourceString<ModuleOp>(R"mlir(module {
@@ -285,15 +332,26 @@ int main() {
       memref.dealloc %b : memref<?xf32>
       return %r : f32
     }
-  })mlir", &context);
-  if (!sccNegMod) return 1;
-  auto warLoop = *sccNegMod->lookupSymbol<func::FuncOp>("war_hazard").getOps<scf::ForOp>().begin();
-  expect(!analyzeSCCDistribution(warLoop, /*allowRuntimeDisjoint=*/true).proof.isProven(),
-         "SCC preserves same-iteration WAR hazard from cyclic load to acyclic store");
-  auto stride0Loop = *sccNegMod->lookupSymbol<func::FuncOp>("stride0_layout").getOps<scf::ForOp>().begin();
-  expect(!analyzeSCCDistribution(stride0Loop, /*allowRuntimeDisjoint=*/true).proof.isProven(),
-         "SCC refuses logical separation on non-identity strided<[0,1]> layout");
+  })mlir",
+                                               &context);
+  if (!sccNegMod)
+    return 1;
+  auto warLoop = *sccNegMod->lookupSymbol<func::FuncOp>("war_hazard")
+                      .getOps<scf::ForOp>()
+                      .begin();
+  expect(!analyzeSCCDistribution(warLoop, /*allowRuntimeDisjoint=*/true)
+              .proof.isProven(),
+         "SCC preserves same-iteration WAR hazard from cyclic load to acyclic "
+         "store");
+  auto stride0Loop = *sccNegMod->lookupSymbol<func::FuncOp>("stride0_layout")
+                          .getOps<scf::ForOp>()
+                          .begin();
+  expect(
+      !analyzeSCCDistribution(stride0Loop, /*allowRuntimeDisjoint=*/true)
+           .proof.isProven(),
+      "SCC refuses logical separation on non-identity strided<[0,1]> layout");
 
-  llvm::outs() << checks - failures << "/" << checks << " scatter/dependence checks passed\n";
+  llvm::outs() << checks - failures << "/" << checks
+               << " scatter/dependence checks passed\n";
   return failures ? 1 : 0;
 }

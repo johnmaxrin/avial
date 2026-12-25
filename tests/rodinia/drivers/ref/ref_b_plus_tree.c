@@ -5,15 +5,10 @@
 extern "C" {
 #endif
 
-void ref_b_plus_tree(int count, int maxheight, int order,
-                     long knodes_elem,
-                     const int *knodes_keys,
-                     const int *knodes_indices,
-                     const int *records_val,
-                     const int *keys,
-                     long *currKnode,
-                     long *offset,
-                     int *ans_val) {
+void ref_b_plus_tree(int count, int maxheight, int order, long knodes_elem,
+                     const int *knodes_keys, const int *knodes_indices,
+                     const int *records_val, const int *keys, long *currKnode,
+                     long *offset, int *ans_val) {
   int order_width = order + 1;
   for (int bid = 0; bid < count; bid++) {
     int target_key = keys[bid];

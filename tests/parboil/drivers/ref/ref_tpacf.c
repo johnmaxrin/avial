@@ -4,15 +4,18 @@
 extern "C" {
 #endif
 
-static void ref_do_pair(const float *p1, const float *p2, long long *hist, int nbins, const float *binb) {
+static void ref_do_pair(const float *p1, const float *p2, long long *hist,
+                        int nbins, const float *binb) {
   float dot = p1[0] * p2[0] + p1[1] * p2[1] + p1[2] * p2[2];
   int min = 0;
   int max = nbins;
   int k;
   while (max > min + 1) {
     k = (min + max) / 2;
-    if (dot >= binb[k]) max = k;
-    else min = k;
+    if (dot >= binb[k])
+      max = k;
+    else
+      min = k;
   }
   if (dot >= binb[min]) {
     hist[min] += 1;
@@ -23,9 +26,9 @@ static void ref_do_pair(const float *p1, const float *p2, long long *hist, int n
   }
 }
 
-void ref_tpacf(int npoints, int random_count, int nbins,
-               const float *data, const float *randoms, const float *binb,
-               long long *DD, long long *RRS, long long *DRS) {
+void ref_tpacf(int npoints, int random_count, int nbins, const float *data,
+               const float *randoms, const float *binb, long long *DD,
+               long long *RRS, long long *DRS) {
   /* 1. Zero out histograms */
   for (int k = 0; k < nbins + 2; k++) {
     DD[k] = 0;

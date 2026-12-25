@@ -21,7 +21,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import traceback
@@ -29,33 +32,20 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGALITY_DIR = ROOT / "tests/legality"
-SPEC = 'dlti.dl_spec = #dlti.dl_spec<"MPI:Implementation" = "OpenMPI">'
+BUILD = Path(os.environ.get("DHIR_BUILD_DIR", ROOT / "build")).resolve()
 LOCAL_FLAGS = ["--affine-to-dhir", "--std-to-dhir", "--lower-replicate"]
 MID_FLAGS = [*LOCAL_FLAGS, "--lower-converge", "--dhir-to-mpi"]
 FULL_FLAGS = [*MID_FLAGS, "--lower-to-llvm"]
 CORPUS_OPT_FLAGS = ["--uplift-while-to-for", "--profitability-fallback",
                     "--local-histogram", "--local-workshare"]
-CORPUS_DIRS = [
-    ("poly", "tests/polybench"),
-    ("rodinia", "vendor/rodinia/extracted_mlir"),
-    ("parboil", "vendor/parboil/extracted_mlir"),
-]
-
-
-def inject_openmpi_spec(mlir_src):
-    annotated = re.sub(r"\bmodule\s+\{", f"module attributes {{{SPEC}}} {{", mlir_src, count=1)
-    if annotated == mlir_src:
-        annotated = mlir_src.replace("module attributes {", f"module attributes {{{SPEC}, ", 1)
-    return annotated
-
-
-def strip_openmpi_spec(mlir_src):
-    return mlir_src.replace(", " + SPEC, "").replace(SPEC, "")
+sys.path.insert(0, str(ROOT / "tests/bench"))
+from kernels import SUITES, verified_corpus
 
 
 def corpus_inputs():
-    return [(suite, src) for suite, directory in CORPUS_DIRS
-            for src in sorted((ROOT / directory).glob("*.mlir"))]
+    # Keep the historical label used in summaries and artifact names.
+    return [("poly" if suite == "polybench" else suite, src)
+            for suite, src in verified_corpus()]
 
 
 @dataclass
@@ -67,7 +57,22 @@ class Context:
     _corpus_cache: dict = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self):
-        self.omp_lib = self.args.llvm_bin.parent / "lib/x86_64-unknown-linux-gnu"
+        # Use the same wrapper, ABI detection and tool search as lit.
+        options = os.environ.copy()
+        options.setdefault("DHIR_BUILD_DIR", str(self.dhir_opt.parent.parent))
+        if self.args.llvm_bin:
+            options["DHIR_LLVM_BIN_DIRS"] = str(self.args.llvm_bin)
+        values = subprocess.check_output([
+            "bash", "-ec", 'source tests/bench/env.sh; printf "%s\\n" "$MLIR_TRANSLATE" '
+            '"$OMP_LIBDIR" "$MPICXX" "$MPIRUN" "$DHIR_MPIRUN_FLAGS" "$DHIR_MPI_IMPL" "$RUNTIME"'
+        ], cwd=ROOT, text=True, env=options).splitlines()
+        translate, omp, self.mpicxx, self.mpirun, flags, self.abi, runtime = values
+        self.args.llvm_bin = self.args.llvm_bin or Path(translate).parent
+        if os.environ.get("DHIR_EXPECT_MPI_IMPL", self.abi) != self.abi:
+            raise RuntimeError(f"unexpected MPI implementation {self.abi}")
+        self.omp_lib = Path(omp)
+        self.runtime = Path(runtime)
+        self.mpi_flags = shlex.split(flags)
 
     @property
     def dhir_opt(self):
@@ -91,8 +96,17 @@ class Context:
 
     def run(self, out_dir, name, command, *, env=None, check=True, failure=False, timeout=180):
         command = [str(x) for x in command]
-        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
-                                timeout=timeout, env=env)
+        if "--lower-to-llvm" in command:
+            command.append(f"--mpi-impl={self.abi}")
+        with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, env=env, start_new_session=True) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                raise
+            result = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
         (out_dir / f"{name}.stdout").write_text(result.stdout)
         (out_dir / f"{name}.stderr").write_text(result.stderr)
         (out_dir / f"{name}.command.json").write_text(json.dumps(command) + "\n")
@@ -107,7 +121,7 @@ class Context:
                      binary=None, extra_flags=(), pre_llvm=None, timeout=180):
         """Lower MLIR text through dhir-opt, mlir-translate, and llc to an object file."""
         src_path = out_dir / f"{label}.input.mlir"
-        src_path.write_text(inject_openmpi_spec(mlir_text))
+        src_path.write_text(mlir_text)
         first_flags = LOCAL_FLAGS if pre_llvm is not None else flags
         lowered = self.run(out_dir, f"{label}_lower",
                            [binary or self.dhir_opt, src_path, self.config(p), *extra_flags, *first_flags],
@@ -120,14 +134,12 @@ class Context:
                                [binary or self.dhir_opt, mid_path, self.config(p), *flags[len(LOCAL_FLAGS):]],
                                timeout=timeout)
         llvm_mlir = out_dir / f"{label}.llvm.mlir"
-        llvm_mlir.write_text(strip_openmpi_spec(lowered.stdout))
+        llvm_mlir.write_text(lowered.stdout)
         translated = self.run(out_dir, f"{label}_translate",
                               [self.llvm_bin / "mlir-translate", "--mlir-to-llvmir", llvm_mlir],
                               timeout=timeout)
-        llvm_ir = re.sub(r"@MPI_Init\b", "@dhir_noop_mpi_init", translated.stdout)
-        llvm_ir = re.sub(r"@MPI_Finalize\b", "@dhir_noop_mpi_finalize", llvm_ir)
         ll = out_dir / f"{label}.ll"
-        ll.write_text(llvm_ir)
+        ll.write_text(translated.stdout)
         obj = out_dir / f"{label}.o"
         self.run(out_dir, f"{label}_object",
                  [self.llvm_bin / "llc", "-O2", "-relocation-model=pic", "-filetype=obj", ll, "-o", obj],
@@ -137,10 +149,10 @@ class Context:
     def link_exe(self, out_dir, label, driver, obj, *, defines=(), extra_objs=(),
                  runner_utils=False, fp_contract_off=False, timeout=180):
         exe = out_dir / label
-        cmd = ["mpicxx", "-O2"]
+        cmd = [self.mpicxx, "-O2"]
         if fp_contract_off:
             cmd.append("-ffp-contract=off")
-        cmd.extend([*defines, driver, *extra_objs, obj, ROOT / "build/libdhir_runtime.a",
+        cmd.extend([*defines, driver, *extra_objs, obj, self.runtime,
                     "-lhwloc", "-lm", f"-L{self.omp_lib}", "-lomp", f"-Wl,-rpath,{self.omp_lib}"])
         if runner_utils:
             llvm_lib = self.llvm_bin.parent / "lib"
@@ -152,7 +164,7 @@ class Context:
     def run_mpi(self, out_dir, label, exe, p, threads, *, check=True, timeout=180):
         env = dict(os.environ, OMP_NUM_THREADS=str(threads), OMP_DYNAMIC="FALSE")
         return self.run(out_dir, label,
-                        ["mpirun", "--oversubscribe", "--bind-to", "none", "-n", p, exe],
+                        [self.mpirun, *self.mpi_flags, "-n", p, exe],
                         env=env, check=check, timeout=timeout)
 
     def corpus_llvm(self, suite, src, p, *, binary=None, print_ownership=False):
@@ -203,7 +215,7 @@ def stage1(ctx):
         return {"replicates": r.stdout.count("dhir.replicate"),
                 "legacy_interchanges": r.stderr.count("Interchanged reduction/parallel"),
                 "band_interchanges": r.stderr.count("Interchanged affine band"),
-                "alias_guard": "with rank-agreed alias guard" in r.stderr and "mpi.allreduce" in r.stdout}
+                "alias_guard": "with rank-agreed alias guard" in r.stderr and '"dhir.if_disjoint"' in r.stdout}
 
     for name, count, raw, alias in [("mixed2", 2, True, False),
                                     ("band3", 3, False, False),
@@ -216,13 +228,16 @@ def stage1(ctx):
         assert result["replicates"] == 1, (name, result)
         if alias:
             assert result["alias_guard"], (name, result)
+            # The guard becomes collective only after MPI initialization.
+            guarded = ctx.run(out, f"{name}_mpi", [ctx.dhir_opt, source, ctx.config(2), *MID_FLAGS])
+            assert re.search(r"mpi\.allreduce\(.*MPI_MIN", guarded.stdout), name
         ctx.run(out, f"{name}_llvm", [ctx.dhir_opt, source, ctx.config(2), *FULL_FLAGS])
         if ctx.baseline:
             result["baseline"] = classify(f"{name}_before", source, ctx.baseline)
         summary["structural"][name] = result
     print("PASS [stage1]: mixed accesses, three/four-loop bands and alias fallback", flush=True)
 
-    mri = classify("mri_q", ROOT / "vendor/parboil/extracted_mlir/mri_q.mlir")
+    mri = classify("mri_q", SUITES["parboil"] / "mri_q.mlir")
     assert mri["band_interchanges"] == 1 and mri["replicates"] == 2, mri
     summary["mri_q"] = mri
 
@@ -237,7 +252,7 @@ def stage1(ctx):
         *([("equivalent_before", ranges, ctx.baseline)] if ctx.baseline else []),
     ]:
         r = ctx.run(out, f"ownership_{label}", [binary, source, ctx.config(2), *MID_FLAGS, "--print-ownership"])
-        counts = {"allgatherv": r.stdout.count("dhir.allgatherv"),
+        counts = {"allgatherv": r.stdout.count("call @dhir_comm_allgather_rows("),
                   "retained": r.stderr.count("RetainOwnedShard")}
         summary["ownership"][label] = counts
         if label == "equivalent":
@@ -251,7 +266,8 @@ def stage1(ctx):
             original = (LEGALITY_DIR / f"{kernel}.mlir").read_text()
             for p in (1, 2, 4):
                 label = f"{kernel}_native_p{p}"
-                lowered, obj = ctx.lower_to_obj(out, label, original, p)
+                lowered, obj = ctx.lower_to_obj(out, label, original, p,
+                                                extra_flags=("--print-affine-band-decisions",))
                 if kernel == "ordered_bands":
                     assert "Interchanged affine band (3 loops)" in lowered.stderr
                 exe = ctx.link_exe(out, label, LEGALITY_DIR / f"{kernel}_main.cc", obj)
@@ -304,7 +320,7 @@ def stage2(ctx):
     summary["rejected_fission_dependence"] = True
 
     sources = {
-        "hybridsort": ROOT / "vendor/rodinia/extracted_mlir/hybridsort.mlir",
+        "hybridsort": SUITES["rodinia"] / "hybridsort.mlir",
         "shared_outputs": LEGALITY_DIR / "shared_outputs.mlir",
         "weighted_histogram": LEGALITY_DIR / "weighted_histogram.mlir",
     }
@@ -406,15 +422,19 @@ def stage3(ctx):
         return {"retained": r.stderr.count("(dataflow:"),
                 "sends": len(re.findall(r"\bmpi.send\b", r.stdout)),
                 "receives": len(re.findall(r"\bmpi.recv\b", r.stdout)),
-                "broadcasts": r.stdout.count("dhir.bcast"),
-                "allgatherv": r.stdout.count("dhir.allgatherv")}
+                "broadcasts": r.stdout.count("call @dhir_comm_bcast("),
+                "allgatherv": r.stdout.count("call @dhir_comm_allgather_rows(")}
 
     for name, source_text, retained, mode in _stage3_fixtures():
         source = out / f"{name}.mlir"
         source.write_text(source_text)
         result = ctx.run(out, name, [ctx.dhir_opt, source, ctx.config(2), *MID_FLAGS, "--print-ownership"])
         after = counts(result)
-        assert after["retained"] == retained, (name, after, retained)
+        # Three writers, two owners each. Every non-retained pair owes one
+        # send, one receive and one broadcast of the assembled version.
+        exchanges = 3 - retained // 2
+        assert after == {"retained": retained, "sends": exchanges, "receives": exchanges,
+                         "broadcasts": exchanges, "allgatherv": 0}, (name, after)
         row = {"after": after, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
         if ctx.baseline:
             row["before"] = counts(ctx.run(out, f"{name}_before",
@@ -559,14 +579,14 @@ def stage4(ctx):
     if not ctx.args.skip_native:
         native_text = original
         if ctx.args.tpacf_only:
-            native_text = (ROOT / "vendor/parboil/extracted_mlir/tpacf.mlir").read_text()
+            native_text = (SUITES["parboil"] / "tpacf.mlir").read_text()
             summary["tpacf_sha256"] = hashlib.sha256(native_text.encode()).hexdigest()
         ref_obj = None
         if ctx.args.tpacf_only:
             ref_obj = out / "tpacf_reference.o"
             ctx.run(out, "tpacf_reference",
                     [ctx.llvm_bin / "clang", "-O2", "-ffp-contract=off", "-c",
-                     ROOT / "vendor/parboil/extracted_mlir/drivers/ref/ref_tpacf.c", "-o", ref_obj])
+                     SUITES["parboil"] / "drivers/ref/ref_tpacf.c", "-o", ref_obj])
         driver = LEGALITY_DIR / ("tpacf_reductions_main.cc" if ctx.args.tpacf_only else "integer_reductions_main.cc")
         expected = "PASS: 40 tpacf cases" if ctx.args.tpacf_only else "PASS: 240 integer reduction cases"
         for p in (1, 2, 4):
@@ -664,8 +684,10 @@ def stage5(ctx):
     out = ctx.stage_dir("stage5")
     summary = {"structural": {}, "native": [], "corpus": []}
 
-    def run_native(text, label, binary, defines, p, thread_counts, cases, flags=FULL_FLAGS):
-        _, obj = ctx.lower_to_obj(out, label, text, p, flags=flags, binary=binary)
+    def run_native(text, label, binary, defines, p, thread_counts, cases, flags=FULL_FLAGS,
+                   pre_llvm=None):
+        _, obj = ctx.lower_to_obj(out, label, text, p, flags=flags, binary=binary,
+                                  pre_llvm=pre_llvm)
         exe = ctx.link_exe(out, label, LEGALITY_DIR / "multifield_stencil_main.cc", obj,
                            defines=defines, runner_utils=True, fp_contract_off=True)
         results = []
@@ -720,11 +742,21 @@ def stage5(ctx):
             summary["native"].append({"kernel": "conditional_tasks", "ranks": 2, "threads": 2, "cases": 28})
         print("PASS [stage5]: conditional task groups keep synchronization inside their branch", flush=True)
 
-    if not ctx.args.skip_native and ctx.baseline:
+    if not ctx.args.skip_native and (ctx.baseline or ctx.args.measure_only):
         text = (LEGALITY_DIR / "multifield_stencil.mlir").read_text()
+
+        def eager(tasks):
+            # Keep the same code, cuts and runtime. Removing just the halo
+            # descriptors makes the consumer exchange full results each step.
+            assert "stencilPartitionDim" in tasks
+            return re.sub(r"(?:haloLeft|haloRight|stencilPartitionDim) = [0-9]+ : i64, "
+                          r"|\bstencil, |\bdeferSync, ", "", tasks)
+
         traffic = {}
-        for arm, binary in [("after", ctx.dhir_opt), ("before", ctx.baseline)]:
-            r = run_native(text, f"traffic_{arm}", binary, ["-DMEASURE_HALO=1"], 2, (2,), 1)[0]
+        for arm, binary in [("after", ctx.dhir_opt), ("before", ctx.baseline or ctx.dhir_opt)]:
+            patch = eager if arm == "before" and not ctx.baseline else None
+            r = run_native(text, f"traffic_{arm}", binary, ["-DMEASURE_HALO=1"], 2,
+                           (2,), 1, pre_llvm=patch)[0]
             values = re.search(r"TRAFFIC payload=(\d+) sends=(\d+) broadcasts=(\d+)", r.stdout)
             traffic[arm] = dict(zip(("payload_bytes", "sends", "broadcasts"), map(int, values.groups())))
         assert traffic["after"]["payload_bytes"] < traffic["before"]["payload_bytes"], traffic
@@ -905,8 +937,6 @@ _STAGE7_MEMREF_HELPER = r"""
 #include <cstdlib>
 #include <vector>
 
-extern "C" void dhir_noop_mpi_init() {}
-extern "C" void dhir_noop_mpi_finalize() {}
 
 template <typename T>
 struct MR1 { T *alloc, *aligned; int64_t off, size, stride; };
@@ -1400,8 +1430,6 @@ _STAGE8_MAYALIAS_CC = r"""
 #include <cstdint>
 #include <cstdio>
 
-extern "C" int dhir_noop_mpi_init(void*, void*) { return MPI_SUCCESS; }
-extern "C" int dhir_noop_mpi_finalize() { return MPI_SUCCESS; }
 extern "C" void f(int32_t*, int32_t*, int64_t, int64_t, int64_t,
                   int32_t*, int32_t*, int64_t, int64_t, int64_t);
 
@@ -1475,8 +1503,6 @@ _STAGE8_POLY_MVT_CC = r"""
 #include <cstdio>
 #include <vector>
 
-extern "C" int dhir_noop_mpi_init(void*, void*) { return MPI_SUCCESS; }
-extern "C" int dhir_noop_mpi_finalize() { return MPI_SUCCESS; }
 extern "C" void kernel_mvt(int32_t,
                            float*, float*, int64_t, int64_t, int64_t,
                            float*, float*, int64_t, int64_t, int64_t,
@@ -1611,14 +1637,14 @@ def stage8(ctx):
     if not ctx.args.skip_native:
         native_cases = [
             ("depgraph_mayalias_native", _STAGE8_MAYALIAS_MLIR, _STAGE8_MAYALIAS_CC, (1, 2, 4), (2, 4)),
-            ("poly_mvt_native", (ROOT / "tests/polybench/mvt.mlir").read_text(), _STAGE8_POLY_MVT_CC, (2, 4), (2, 4)),
+            ("poly_mvt_native", (SUITES["polybench"] / "mvt.mlir").read_text(), _STAGE8_POLY_MVT_CC, (2, 4), (2, 4)),
         ]
         for name, mlir_src, cc_src, ranks, expect_guard_ranks in native_cases:
             cc_path = out / f"{name}_main.cc"
             cc_path.write_text(cc_src)
             for p in ranks:
                 label = f"{name}_p{p}"
-                lowered, obj = ctx.lower_to_obj(out, label, mlir_src, p)
+                lowered, obj = ctx.lower_to_obj(out, label, mlir_src, p, extra_flags=("--print-ownership",))
                 exe = ctx.link_exe(out, label, cc_path, obj)
                 run_res = ctx.run_mpi(out, f"{label}_run", exe, p, 2, check=False)
                 dg = lowered.stderr.count(_STAGE8_GUARD_MSG)
@@ -1635,8 +1661,8 @@ def stage8(ctx):
         ("i128_guard", _STAGE8_I128_GUARD_MLIR),
     ]:
         p = out / f"{name}.mlir"
-        p.write_text(inject_openmpi_spec(mlir_src))
-        res = ctx.run(out, name, [ctx.dhir_opt, p, cfg2, *MID_FLAGS], check=False)
+        p.write_text(mlir_src)
+        res = ctx.run(out, name, [ctx.dhir_opt, p, cfg2, *MID_FLAGS, "--print-ownership"], check=False)
         dg = res.stderr.count(_STAGE8_GUARD_MSG)
         if res.returncode != 0 or dg < 1:
             raise RuntimeError(f"{name}: expected rc=0 and depGraph guard >= 1, got rc={res.returncode} dg={dg}")
@@ -1644,7 +1670,7 @@ def stage8(ctx):
         print(f"PASS [stage8]: {name} [rc=0 dg={dg}]", flush=True)
 
     src = out / "reinterpret_src.mlir"
-    src.write_text(inject_openmpi_spec(_STAGE8_MAYALIAS_MLIR))
+    src.write_text(_STAGE8_MAYALIAS_MLIR)
     # Disable local-workshare in step 1 so clean dhir.task ops remain for patching.
     mid = ctx.run(out, "reinterpret_step1",
                   [ctx.dhir_opt, src, cfg2, "--local-workshare=false", *LOCAL_FLAGS])
@@ -1673,7 +1699,7 @@ def stage8(ctx):
         raise RuntimeError("direct_dhir_reinterpret_cast: failed to inject reinterpret_cast")
     patched_path = out / "reinterpret_patched.mlir"
     patched_path.write_text(patched)
-    res = ctx.run(out, "reinterpret_step2", [ctx.dhir_opt, patched_path, cfg2, "--dhir-to-mpi"], check=False)
+    res = ctx.run(out, "reinterpret_step2", [ctx.dhir_opt, patched_path, cfg2, "--dhir-to-mpi", "--debug-depgraph"], check=False)
     dg = res.stderr.count(_STAGE8_GUARD_MSG)
     hard_dep = res.stderr.count(_STAGE8_HARD_DEP_MSG)
     if res.returncode != 0 or dg != 0 or hard_dep < 2:
@@ -1733,8 +1759,8 @@ def main():
     parser.add_argument("--stages", default="all",
                         help="stages to run: 'all' or comma-separated numbers/ranges (e.g. '1,3-5,8')")
     parser.add_argument("--list", action="store_true", help="list available stages and exit")
-    parser.add_argument("--dhir-opt", type=Path, default=ROOT / "build/bin/dhir-opt")
-    parser.add_argument("--llvm-bin", type=Path, default=Path.home() / ".dhir/llvm-22.1.8/bin")
+    parser.add_argument("--dhir-opt", type=Path, default=Path(os.environ.get("DHIR_OPT", BUILD / "bin/dhir-opt")))
+    parser.add_argument("--llvm-bin", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--corpus", action="store_true",
                         help="also run 54-kernel corpus checks for selected stages 1-6")
@@ -1749,8 +1775,15 @@ def main():
             print(f"  {num}: {desc}")
         return
 
+    if args.measure_only and (args.skip_native or args.corpus or parse_stages(args.stages) != [5]):
+        parser.error("--measure-only requires --stages 5 and native execution without --corpus")
+    if not __debug__:
+        parser.error("legality tests require Python assertions")
+    args.dhir_opt = args.dhir_opt.resolve()
+    if args.llvm_bin:
+        args.llvm_bin = args.llvm_bin.resolve()
     selected = parse_stages(args.stages)
-    out = Path(tempfile.mkdtemp(prefix="dhir-legality-tests-"))
+    out = Path(tempfile.mkdtemp(prefix="dhir-legality-tests-", dir=os.environ.get("DHIR_TEST_OUTPUT")))
     print(f"Artifacts: {out}", flush=True)
     print(f"Stages: {selected}", flush=True)
 
@@ -1758,6 +1791,9 @@ def main():
     summary = {
         "compiler_sha256": hashlib.sha256(args.dhir_opt.read_bytes()).hexdigest(),
         "selected_stages": selected,
+        "mpi_impl": ctx.abi,
+        "runtime": str(ctx.runtime),
+        "runtime_sha256": hashlib.sha256(ctx.runtime.read_bytes()).hexdigest(),
         "stages": {},
         "failed_stages": [],
     }
@@ -1768,7 +1804,17 @@ def main():
         desc, fn = STAGES[num]
         print(f"\n=== Stage {num}: {desc} ===", flush=True)
         try:
-            summary["stages"][f"stage{num}"] = {"status": "pass", **fn(ctx)}
+            result = fn(ctx)
+            if not (args.skip_native or args.guards_only or args.measure_only):
+                expected = [6, 27, 54, 9 if args.tpacf_only else 12, 37, 51, 13, 5][num - 1]
+                assert len(result["native"]) == expected, f"expected {expected} native launches"
+            if args.corpus and num <= 6:
+                expected = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
+                            for _, path in verified_corpus()}
+                rows = result["corpus"]
+                assert len(rows) == len(expected) == 54
+                assert {r["input"]: r.get("sha256", r.get("source_sha256")) for r in rows} == expected
+            summary["stages"][f"stage{num}"] = {"status": "pass", **result}
             print(f"STAGE {num}: PASS", flush=True)
         except Exception as exc:
             summary["failed_stages"].append(num)

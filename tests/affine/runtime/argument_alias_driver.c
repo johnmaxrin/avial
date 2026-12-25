@@ -1,0 +1,60 @@
+#include "driver_utils.h"
+
+#define I32_MEMREF int32_t *, int32_t *, int64_t, int64_t, int64_t
+typedef void Kernel(I32_MEMREF, I32_MEMREF);
+extern Kernel adjacent, separated, shifted;
+
+static int run(int rank, Kernel *kernel, const char *name, int offset) {
+  int32_t buf[16] = {0}, ref[16] = {0};
+  if (kernel == shifted) {
+    for (int i = 0; i < 8; ++i)
+      ref[offset + i] = ref[i] + 1;
+  } else {
+    for (int i = 0; i < 8; ++i)
+      ref[i] = 42;
+    for (int i = 0; i < 6; ++i)
+      ref[offset + (kernel == adjacent ? 2 : 0) + i] += 42;
+  }
+  kernel(MR1(buf, 8), MR1(buf + offset, 8));
+  if (rank == 0) {
+    for (int i = 0; i < 16; ++i) {
+      if (buf[i] != ref[i]) {
+        fprintf(stderr, "%s offset %d at %d got %d, expected %d\n", name,
+                offset, i, buf[i], ref[i]);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  MPI_Init(&argc, &argv);
+  int rank, bad = 0;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  // Exact and partial overlap, followed by a disjoint control.
+  const int offsets[] = {0, 2, 8};
+  for (int i = 0; i < 3; ++i) {
+    int offset = offsets[i];
+    bad |= run(rank, adjacent, "adjacent", offset);
+    bad |= run(rank, separated, "separated", offset);
+  }
+  bad |= run(rank, shifted, "shifted", 1);
+  bad |= run(rank, shifted, "shifted", 8);
+  // A disagreement is possible even with identical input values. Only the
+  // last rank aliases. Every rank must run its complete, ordered copy.
+  int n;
+  MPI_Comm_size(MPI_COMM_WORLD, &n);
+  if (n > 1) {
+    int32_t buf[16] = {0};
+    int overlap = rank == n - 1;
+    int offset = overlap ? 1 : 8;
+    shifted(MR1(buf, 8), MR1(buf + offset, 8));
+    for (int i = 0; i < 8; ++i)
+      if (buf[offset + i] != (overlap ? i + 1 : 1)) {
+        fprintf(stderr, "rank %d did not run the ordered arm at %d\n", rank, i);
+        bad = 1;
+      }
+  }
+  return dh_finish(rank, bad);
+}

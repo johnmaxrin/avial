@@ -1,0 +1,71 @@
+name: Install MLIR and MPI
+description: >-
+  Installs what a build of dhir-opt and its tests need: LLVM, MLIR, clang and libomp from apt.llvm.org, an MPI, hwloc,
+  CMake and Ninja. Later steps find LLVM's tools and libraries on PATH and LD_LIBRARY_PATH.
+
+# The jobs that need only a tool or two of LLVM's (check-formatting.yml, mlir-assertions.yml) call add_apt_llvm_org.sh
+# and install them on their own.
+
+inputs:
+  llvm-version:
+    description: "The major version of LLVM, e.g. 23"
+    required: true
+  mpi:
+    description: "openmpi or mpich"
+    required: true
+  extra-packages:
+    description: "More apt packages, separated by spaces"
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Add apt.llvm.org and choose the packages
+      id: packages
+      shell: bash
+      env:
+        LLVM_VER: ${{ inputs.llvm-version }}
+        MPI: ${{ inputs.mpi }}
+        EXTRA_PACKAGES: ${{ inputs.extra-packages }}
+      run: |
+        case $MPI in
+          openmpi) mpi_packages="openmpi-bin libopenmpi-dev" ;;
+          mpich) mpi_packages="mpich libmpich-dev" ;;
+          *) echo "::error::install-mlir: unknown mpi '$MPI': expected openmpi or mpich"; exit 1 ;;
+        esac
+        bash "$GITHUB_ACTION_PATH/add_apt_llvm_org.sh" "$LLVM_VER"
+        pkgs="cmake ninja-build pkg-config $mpi_packages libhwloc-dev llvm-${LLVM_VER}-dev llvm-${LLVM_VER}-tools libmlir-${LLVM_VER}-dev mlir-${LLVM_VER}-tools clang-${LLVM_VER} libomp-${LLVM_VER}-dev $EXTRA_PACKAGES"
+        echo "list=$pkgs" >> "$GITHUB_OUTPUT"
+        echo "key=$(apt-cache policy $(printf '%s\n' $pkgs | sort) | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+    # The packages apt downloads (about a gigabyte) are cached, keyed on their versions: a run installs them
+    # without downloading, and a new build of LLVM on apt.llvm.org makes a new entry.
+    - name: Cache the apt packages
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      with:
+        path: ${{ runner.temp }}/apt-archives
+        key: apt-${{ runner.os }}-llvm${{ inputs.llvm-version }}-${{ steps.packages.outputs.key }}
+        restore-keys: apt-${{ runner.os }}-llvm${{ inputs.llvm-version }}-
+
+    - name: Install the packages
+      shell: bash
+      env:
+        LLVM_VER: ${{ inputs.llvm-version }}
+        PACKAGES: ${{ steps.packages.outputs.list }}
+      run: |
+        archives=$RUNNER_TEMP/apt-archives
+        mkdir -p "$archives/partial"
+        sudo apt-get install -y -o Dir::Cache::Archives="$archives" $PACKAGES
+        # Older builds, which apt can no longer download, leave the cache; the cache step must read the rest.
+        sudo apt-get autoclean -o Dir::Cache::Archives="$archives"
+        sudo rm -rf "$archives/partial" "$archives/lock"
+        sudo chown -R "$(id -u):$(id -g)" "$archives"
+        echo "/usr/lib/llvm-${LLVM_VER}/bin" >> "$GITHUB_PATH"
+        echo "LD_LIBRARY_PATH=/usr/lib/llvm-${LLVM_VER}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+    # apt.llvm.org keeps only its latest build of a version, so say which one this run tests.
+    - name: Record the LLVM packages
+      shell: bash
+      env:
+        LLVM_VER: ${{ inputs.llvm-version }}
+      run: bash tests/tools/record_llvm.sh "$LLVM_VER" | tee -a "$GITHUB_STEP_SUMMARY"

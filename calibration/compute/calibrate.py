@@ -18,7 +18,7 @@ via a dedicated witness benchmark, ensuring cross-parameter error absorption can
                 that serial loops run on a single core where speedup deviates heavily from thread count
     B        streaming memory bandwidth -- net elapsed execution time of a stream read kernel
 
-Work volumes and data traffic originate from analysis/costModel.h at the DHIR dialect interface:
+Work volumes and data traffic originate from analysis/costModel.cc at the DHIR dialect interface:
 Floating-point operation counts conform to standard roofline rules (FMA counts as 2, adds and
 multiplications count as 1). Memory traffic represents the theoretical lower bound across memref
 access spaces, where modified buffers incur a factor-of-two penalty for cache fetch and writeback.
@@ -41,6 +41,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+BUILD_DIR = Path(os.environ.get("DHIR_BUILD_DIR", ROOT / "build")).resolve()
 RUN_BENCH = ROOT / "tests" / "run_bench.sh"
 KERNELS_PY = ROOT / "tests" / "bench" / "kernels.py"
 DEFAULT_KERNELS = ["gemm", "2mm", "3mm", "syr2k", "mvt", "atax", "jacobi", "jacobi2d", "add2d", "doitgen", "gesummv", "gemver", "stream6"]
@@ -70,9 +71,9 @@ def omp_ir_report(kernel, config=None, num_threads=None, llc_bytes=None, l1_byte
     """Invokes dhir-opt using --dhir-omp-cost-model-report to collect OpenMP cost metrics from IR."""
     if num_threads is None:
         num_threads = os.cpu_count()
-    mlir = Path(mlir_path) if mlir_path else (ROOT/"tests"/"polybench"/f"{kernel}.mlir")
+    mlir = Path(mlir_path) if mlir_path else (load_kernels().POLYBENCH / f"{kernel}.mlir")
     cfg = config or (ROOT/"tests"/"configs"/"system_config_4_cpu.json")
-    dhir_opt = ROOT/"build"/"bin"/"dhir-opt"
+    dhir_opt = BUILD_DIR / "bin" / "dhir-opt"
     flags = list(extra_flags)
     if num_threads:
         flags.append(f"--dhir-omp-threads={num_threads}")
@@ -83,14 +84,8 @@ def omp_ir_report(kernel, config=None, num_threads=None, llc_bytes=None, l1_byte
     proc = subprocess.run([str(dhir_opt), "--dhir-omp-cost-model-report",
                            *flags, str(mlir), str(cfg)],
                           cwd=ROOT, text=True, capture_output=True, timeout=300)
-    summary, nests = None, []
-    for line in (proc.stdout + "\n" + proc.stderr).splitlines():
-        if line.startswith("OMPCOSTMODEL_NEST "):
-            nests.append(dict(re.findall(r'(\w+)=("[^"]*"|\S+)',
-                                         line[len("OMPCOSTMODEL_NEST "):])))
-        elif line.startswith("OMPCOSTMODEL kernel="):
-            summary = dict(re.findall(r'(\w+)=("[^"]*"|\S+)',
-                                      line[len("OMPCOSTMODEL "):]))
+    proc.check_returncode()
+    summary, nests = load_kernels().parse_cost_report(proc.stdout + "\n" + proc.stderr)
     if summary is None:
         raise RuntimeError(f"{kernel}: no OMPCOSTMODEL line from dhir-opt: "
                            f"{proc.stderr[:400]}")
@@ -418,7 +413,7 @@ def update_system_config(path, fit):
     """Updates a system configuration file in place with newly calibrated hardware parameters.
 
     Exposes the calibration data to downstream compilation passes: `dhir-opt` maps
-    the `machine` entry into the `dhir.machine` DLTI dictionary, enabling `analysis/costModel.h`
+    the `machine` entry into the `dhir.machine` DLTI dictionary, enabling `analysis/costModel.cc`
     to evaluate IR cost directly so transformation passes can evaluate candidates autonomously.
     """
     path = Path(path)
@@ -930,8 +925,8 @@ def probe_binary(args, name, attr):
     path = getattr(args, attr, None)
     if path:
         return path if Path(path).exists() else None
-    for cand in (ROOT / "build" / "bin" / name,
-                 ROOT / "build" / "calibration" / name):
+    for cand in (BUILD_DIR / "bin" / name,
+                 BUILD_DIR / "calibration" / name):
         if cand.exists():
             return str(cand)
     return None
@@ -1326,7 +1321,7 @@ def finish_calibration(fit, anchor_rows, val_kernels, val_plan, args, km):
         "model": "T = c + h_first*[has parallel region] + h*(entries-1) + "
                  "max(sum(class_flops/R_class), bytes/B)",
         "estimate_semantics": "FLOPs and compulsory bytes from "
-                              "analysis/costModel.h (IR access maps); not "
+                              "analysis/costModel.cc (IR access maps); not "
                               "hardware counters",
         "representative_machine": fit,
         "anchors": anchor_summary,

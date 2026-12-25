@@ -1,0 +1,2 @@
+model,frontend,ranks,threads,status,per_call_ms,first_call_ms,speedup,mpi_share,binding,batch,notes
+mlp,torch,1,1,PASS,3.0,14.0,1.00,0.300,1 core(s)/rank,6,

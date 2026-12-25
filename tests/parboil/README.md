@@ -51,7 +51,7 @@ Pass = the driver prints `RESULT ... status=PASS` (MLIR kernel output matches re
 
 Same harness, but lowering goes through **`build/bin/dhir-opt`** with the DHIR pipeline
 (`--affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi
---lower-to-llvm`) using `tests/configs/system_config_4_cpu.json`, linked against
+--lower-to-llvm`) using the CPU configuration for the requested rank count, linked against
 `build/libdhir_runtime.a`. This is the path that exercises the DHIR compiler itself.
 
 ```bash
@@ -63,10 +63,9 @@ Same harness, but lowering goes through **`build/bin/dhir-opt`** with the DHIR p
 
 ### `run_dhir_pipeline.sh` — compile-only diagnostics
 
-Does **not** build or run binaries. For every `*.mlir` it prints a table:
-does plain `mlir-opt` accept it, does stage 1 (`--affine-to-dhir`) succeed, does the full
-DHIR pipeline succeed — and on failure, which pass broke plus the first error line.
-Logs are written to `test_output/`.
+Checks parsing, affine selection, full lowering and LLVM translation at
+four ranks by default. Use `--ranks 1 2 4` to check all three configurations.
+See `test_output/translation.csv` and the per-case logs for failures.
 
 ```bash
 ./tests/parboil/run_dhir_pipeline.sh

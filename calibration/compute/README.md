@@ -18,7 +18,7 @@ Profiles the local host and optionally injects calibrated rates into a system co
 ### Usage
 ```bash
 python3 calibration/compute/calibrate.py \
-  --config system_config.json \
+  --config tests/configs/system_config.json \
   --update-config system_config.calibrated.json
 ```
 
@@ -47,14 +47,14 @@ Coordinates concurrent per-node calibration across an MPI cluster and aggregates
 ### Cluster Usage
 ```bash
 python3 calibration/compute/run_parallel_calibrate.py \
-  --config system_config.json \
+  --config tests/configs/system_config.json \
   --output-config system_config.calibrated.json \
   --workdir /mnt/shared_nfs/calib_work \
   --mpi-flags "--hostfile hostfile --bind-to none"
 ```
 
 ### Key Options
-- `--config <file>`: Input cluster configuration containing `cluster.node_ids` (default: `system_config.json`).
+- `--config <file>`: Input cluster configuration containing `cluster.node_ids` (default: `tests/configs/system_config.json`).
 - `--output-config <file>`: Output configuration file (default: `<config>.calibrated.json`).
 - `--in-place`: Overwrite `--config` directly instead of writing to a new file.
 - `--workdir <dir>`: Shared directory (e.g. NFS mount) visible to all nodes.

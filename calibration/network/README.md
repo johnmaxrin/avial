@@ -17,7 +17,7 @@ Compiles the C++ benchmark driver (`drivers/cluster_calibration_main.cc`) with `
 ### Usage
 ```bash
 python3 calibration/network/cluster_calibrate.py \
-  --config system_config.json \
+  --config tests/configs/system_config.json \
   --write-config system_config.calibrated.json \
   --workdir build/clustercal \
   --mpirun-flags "--hostfile hostfile --map-by ppr:1:node --bind-to none"

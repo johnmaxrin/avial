@@ -8,7 +8,9 @@ Checks:
 4. Parity: verifies anchor predictions achieve close consistency under direct derivation.
 """
 
+import json
 import math
+import tempfile
 import sys
 from pathlib import Path
 
@@ -16,7 +18,10 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "tests" / "bench"))
 
+from run_parallel_calibrate import calibration_node_block
 from calibrate import (
+    config_machine_block,
+    config_node_block,
     COMPUTE_CLASSES,
     class_fractions,
     derive_direct_rates,
@@ -181,7 +186,27 @@ def test_generalization_and_serial_stencil(fit):
     print("  -> PASS: Serial and stencil behaviors successfully evaluated.")
 
 
+def test_profile_round_trip():
+    profile = ROOT / "calibration/compute/profiles/machine_profile.json"
+    fit = json.loads(profile.read_text())["representative_machine"]
+    topology = ROOT / "tests/configs/system_config_2_cpu.json"
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "calibrated.json"
+        for writer in (config_node_block, calibration_node_block):
+            data = json.loads(topology.read_text())
+            data["machine"] = config_machine_block(fit)
+            fields = writer(fit)
+            assert fields["compute_rate_strided_serial"] > 0
+            assert "compute_rate_dram_serial" not in fields
+            data["nodes"]["node0"].update(fields)
+            config.write_text(json.dumps(data))
+            report = omp_ir_report("gemm", config=config, num_threads=4)
+            assert 4 * int(report["thread_flops"]) == int(report["flops"])
+            assert float(report["predicted_seconds"]) > 0
+
+
 def main():
+    test_profile_round_trip()
     test_omp_ir_extraction()
     fit, rows = test_direct_rate_derivation()
     test_predictions_and_calibration_parity(fit, rows)

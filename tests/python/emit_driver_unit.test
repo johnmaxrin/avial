@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: Python tools (emit_driver.py)
+# RUN: %python -B -m unittest discover -s %S -p test_emit_driver.py -v

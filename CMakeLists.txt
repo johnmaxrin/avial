@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20.0)
-project(Demo)
+project(DHIR LANGUAGES C CXX)
 
 
 set(CMAKE_CXX_STANDARD 17)
@@ -39,20 +39,29 @@ include_directories(${MLIR_INCLUDE_DIRS})
 link_directories(${LLVM_BUILD_LIBRARY_DIR})
 add_definitions(${LLVM_DEFINITIONS})
 
-get_property(dialect_libs GLOBAL PROPERTY MLIR_DIALECT_LIBS)
 get_property(extension_libs GLOBAL PROPERTY MLIR_EXTENSION_LIBS)
 
-# add_compile_options(-fsanitize=address)
-# add_link_options(-fsanitize=address)
-
-# add_compile_options(-fsanitize=undefined)
-# add_link_options(-fsanitize=undefined)
+# Sanitizers for dhir-opt and the run-time libraries, e.g. -DDHIR_SANITIZERS="address;undefined". A report stops the
+# program, so a test fails on it. LLVM and MLIR are not instrumented, and memory they allocate from a pool that
+# instrumented code poisoned looks like an error: with address, set ASAN_OPTIONS=allow_user_poisoning=0.
+set(DHIR_SANITIZERS "" CACHE STRING "Sanitizers for dhir-opt and the run-time libraries (a list, as for -fsanitize=)")
+if(DHIR_SANITIZERS)
+  list(JOIN DHIR_SANITIZERS "," sanitizers)
+  set(sanitizer_flags -fsanitize=${sanitizers} -fno-sanitize-recover=all)
+  if("undefined" IN_LIST DHIR_SANITIZERS)
+    # The vptr check needs the type information of LLVM's classes, which an LLVM without RTTI does not have.
+    list(APPEND sanitizer_flags -fno-sanitize=vptr)
+  endif()
+  add_compile_options(${sanitizer_flags} -fno-omit-frame-pointer -g1)
+  add_link_options(${sanitizer_flags})
+endif()
 
 find_package(MPI REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(HWLOC REQUIRED IMPORTED_TARGET hwloc)
 
 add_library(dhir_runtime STATIC
+  libs/regionExchange.cc
   libs/runtimeHardwareMapping.cc
 )
 
@@ -62,11 +71,32 @@ target_link_libraries(dhir_runtime
     PkgConfig::HWLOC
 )
 
+# PMPI profiler (libs/dhirProfile.h). Nothing links it by default: link it ahead
+# of the MPI libraries to count a program's MPI calls
+# (tests/tools/build_and_run_mpi.sh --profile).
+add_library(dhir_profile STATIC
+  libs/dhirProfile.c
+)
+
+target_link_libraries(dhir_profile
+  PUBLIC
+    MPI::MPI_C
+)
+
+# Run-time support for programs with GPU tasks (libs/dhirGpu.c): loads GPU
+# modules on first use. Link it with the --wrap flags in DHIR_GPU_WRAP_FLAGS
+# (tests/tools/env.sh) ahead of libmlir_cuda_runtime.
+add_library(dhir_gpu STATIC
+  libs/dhirGpu.c
+)
+
+# Mock of MLIR's CUDA runtime wrappers for host-side tests of GPU programs
+# (tests/tools/build_and_run_mpi.sh --mock-gpu).
+add_library(dhir_mock_gpu STATIC
+  tests/tools/mock_gpu/mock_gpu.c
+)
+
 add_subdirectory(dialect)
-
-set(NO_RTTI "-fno-rtti")
-add_definitions(${NO_RTTI})
-
 
 add_mlir_conversion_library(MPIToLLVMConversion
   conversions/MPIToLLVM.cc
@@ -92,30 +122,91 @@ target_include_directories(MPIToLLVMConversion
 
 
 # Add executable and link it with the parser library
-add_llvm_executable(dhir-opt main.cc libs/dhirDialect.cc libs/dhirOps.cc libs/utils.cc DEPENDS MLIRDhirDialectIncGen)
-target_link_libraries(dhir-opt 
+add_llvm_executable(dhir-opt
+  main.cc
+  analysis/arrayPartitionAnalysis.cc
+  analysis/bodyWrites.cc
+  analysis/costModel.cc
+  analysis/broadcastAnalysis.cc
+  analysis/depGraph.cc
+  analysis/insoutAnalysis.cc
+  analysis/linalgPartition.cc
+  analysis/polyhedralAnalysis.cc
+  conversions/affineToDhir.cc
+  conversions/cpuLoops.cc
+  conversions/checkDeviceAccess.cc
+  conversions/deallocateBuffers.cc
+  conversions/dhirToMPI.cc
+  conversions/shardSchedule.cc
+  conversions/foldConstantTransposes.cc
+  conversions/gpuStaging.cc
+  conversions/gpuTarget.cc
+  conversions/linalgToDhir.cc
+  conversions/localWorkshare.cc
+  conversions/lowerConvergeOp.cc
+  conversions/lowerMPIDialect.cc
+  conversions/lowerReplicateOp.cc
+  conversions/shardLowering.cc
+  conversions/mapGpuTasks.cc
+  conversions/mathToLibm.cc
+  conversions/ompCostModelPass.cc
+  conversions/parallelizeTasks.cc
+  conversions/stdToDhir.cc
+  conversions/topology.cc
+  conversions/upliftWhileToFor.cc
+  conversions/wrapAsserts.cc
+  libs/clusterConfig.cc
+  libs/dhirDialect.cc
+  libs/dhirOps.cc
+  libs/mpiExchange.cc
+  libs/registration.cc
+  libs/taskBuilder.cc
+  libs/workSplit.cc
 
-PRIVATE
-        ${dialect_libs}
-        #MLIRMPIToLLVM
-        MPIToLLVMConversion
-        MLIRSCFToOpenMP
-        MLIRAnalysis
-        MLIRValueBoundsOpInterface
-        MLIRArithValueBoundsOpInterfaceImpl
-        MLIRAffineTransforms
-        MLIRAffineAnalysis
-        MLIRAffineUtils
-        MLIRIR
-        MLIRParser
-        MLIRSupport
-        MLIRMPIDialect
-        MLIROpenMPToLLVM
-        MLIRSCFToGPU
-        MLIRGPUToLLVMIRTranslation
-        MLIRBuiltinToLLVMIRTranslation 
-        MLIRLLVMToLLVMIRTranslation
-    )
+  DEPENDS
+    MLIRDhirDialectIncGen
+)
+# DHIR's MPIToLLVMConversion defines mpi::populateMPIToLLVMConversionPatterns
+# and mpi::registerConvertMPIToLLVMInterface, as upstream's MLIRMPIToLLVM (which
+# MLIRRegisterAllPasses pulls in) does. With static archives, listing it first
+# makes the linker take these from DHIR's library; if anything ever needs
+# another symbol of upstream's object file, the link fails with duplicate
+# symbols rather than silently picking one.
+# MLIRRegisterAllDialects and MLIRRegisterAllPasses bring in every dialect and
+# conversion library, and MLIROptLib the parser and pass manager.
+target_link_libraries(dhir-opt
+  PRIVATE
+    MPIToLLVMConversion
+    MLIRAnalysis
+    MLIRValueBoundsOpInterface
+    MLIRArithValueBoundsOpInterfaceImpl
+    MLIRAffineTransforms
+    MLIRAffineAnalysis
+    MLIRAffineUtils
+    ${extension_libs}
+    MLIRRegisterAllDialects
+    MLIRRegisterAllPasses
+    MLIROptLib
+    MLIRGPUToLLVMIRTranslation
+    MLIRBuiltinToLLVMIRTranslation
+    MLIRLLVMToLLVMIRTranslation
+)
+
+# Runs lit tiers 0 and 1 of the whole test suite on this build, with the lit on
+# PATH. lit reads more options from the environment, e.g.
+# LIT_OPTS="-j1 --filter=polybench".
+add_custom_target(check-dhir
+  COMMAND ${CMAKE_COMMAND} -E env
+    DHIR_BUILD_DIR=${CMAKE_BINARY_DIR}
+    DHIR_TEST_OUTPUT=${CMAKE_BINARY_DIR}/lit_output
+    lit -sv ${CMAKE_SOURCE_DIR}/tests -Dtiers=0,1
+  COMMENT "Running lit tiers 0 and 1"
+  USES_TERMINAL
+  VERBATIM
+)
+add_dependencies(check-dhir
+  dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu
+)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -142,39 +233,23 @@ if(BUILD_TESTING)
   add_test(NAME dhir-workshare-proofs COMMAND dhir-workshare-tests)
 endif()
 
-add_custom_command(
-  OUTPUT "${CMAKE_BINARY_DIR}/bin/discovery_floor"
-  COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin"
-  COMMAND ${CMAKE_CXX_COMPILER} -O2 -o "${CMAKE_BINARY_DIR}/bin/discovery_floor"
-          "${CMAKE_SOURCE_DIR}/calibration/compute/drivers/discovery_floor_main.cc" -lhwloc
-  DEPENDS "${CMAKE_SOURCE_DIR}/calibration/compute/drivers/discovery_floor_main.cc"
-  COMMENT "Building discovery_floor binary"
-)
-add_custom_target(discovery_floor ALL DEPENDS "${CMAKE_BINARY_DIR}/bin/discovery_floor")
+# Calibration probes are independent of the default compiler build.
+add_executable(discovery_floor EXCLUDE_FROM_ALL
+  calibration/compute/drivers/discovery_floor_main.cc)
+target_link_libraries(discovery_floor PRIVATE PkgConfig::HWLOC)
+set_target_properties(discovery_floor PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-# The compiled kernels call libomp (LLVM) through __kmpc_fork_call, so the
-# entry-latency probe has to be built against the same runtime; a GCC build of it
-# links libgomp and measures a different implementation's fork/join cost.
-find_program(DHIR_OMP_PROBE_CXX clang++
-  PATHS ${LLVM_INSTALL_PREFIX}/bin ${LLVM_TOOLS_BINARY_DIR}
-  NO_DEFAULT_PATH)
-if(NOT DHIR_OMP_PROBE_CXX)
-  find_program(DHIR_OMP_PROBE_CXX clang++)
-endif()
-if(NOT DHIR_OMP_PROBE_CXX)
-  set(DHIR_OMP_PROBE_CXX ${CMAKE_CXX_COMPILER})
-  message(WARNING "clang++ not found; omp_entry will link the compiler's own "
-                  "OpenMP runtime rather than the libomp the kernels use")
-endif()
-message(STATUS "DHIR omp_entry probe compiler: ${DHIR_OMP_PROBE_CXX}")
-
+# Use the kernel toolchain's libomp even if CMake builds dhir-opt with GCC.
+set(DHIR_OMP_PROBE_CXX "${LLVM_TOOLS_BINARY_DIR}/clang++" CACHE FILEPATH
+  "Clang++ from the LLVM installation used for the kernels")
 add_custom_command(
   OUTPUT "${CMAKE_BINARY_DIR}/bin/omp_entry"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin"
-  COMMAND ${DHIR_OMP_PROBE_CXX} -O2 -fopenmp
+  COMMAND "${DHIR_OMP_PROBE_CXX}" -O2 -fopenmp=libomp
+          "${CMAKE_CURRENT_SOURCE_DIR}/calibration/compute/drivers/omp_entry_main.cc"
           -o "${CMAKE_BINARY_DIR}/bin/omp_entry"
-          "${CMAKE_SOURCE_DIR}/calibration/compute/drivers/omp_entry_main.cc"
-  DEPENDS "${CMAKE_SOURCE_DIR}/calibration/compute/drivers/omp_entry_main.cc"
-  COMMENT "Building omp_entry binary"
+  DEPENDS calibration/compute/drivers/omp_entry_main.cc "${DHIR_OMP_PROBE_CXX}"
+  VERBATIM
 )
-add_custom_target(omp_entry ALL DEPENDS "${CMAKE_BINARY_DIR}/bin/omp_entry")
+add_custom_target(omp_entry DEPENDS "${CMAKE_BINARY_DIR}/bin/omp_entry")

@@ -16,7 +16,7 @@ venv/
 vendor/
 *.tar.gz
 *.tar.xz
-scripts/
+/scripts/
 
 # OS artifacts
 .DS_Store

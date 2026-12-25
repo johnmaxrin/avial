@@ -39,8 +39,15 @@ struct DepChildIter {
   using pointer = const DepNodeRef *;
   using reference = DepNodeRef;
   DepNodeRef operator*() const { return {graph, *ptr}; }
-  DepChildIter &operator++() { ++ptr; return *this; }
-  DepChildIter operator++(int) { auto tmp = *this; ++ptr; return tmp; }
+  DepChildIter &operator++() {
+    ++ptr;
+    return *this;
+  }
+  DepChildIter operator++(int) {
+    auto tmp = *this;
+    ++ptr;
+    return tmp;
+  }
   bool operator==(const DepChildIter &o) const { return ptr == o.ptr; }
   bool operator!=(const DepChildIter &o) const { return ptr != o.ptr; }
 };
@@ -86,9 +93,9 @@ struct SCCSplitPlan {
   SmallVector<std::pair<Value, Value>> runtimeDisjoint;
 };
 
-// Decomposes an scf.for body into acyclic and cyclic SCCs over SSA, iter_arg, and
-// memory edges. Only scalar values may cross the split; MayAlias pairs are recorded
-// in runtimeDisjoint when allowed.
+// Decomposes an scf.for body into acyclic and cyclic SCCs over SSA, iter_arg,
+// and memory edges. Only scalar values may cross the split; MayAlias pairs are
+// recorded in runtimeDisjoint when allowed.
 inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
                                            bool allowRuntimeDisjoint = false) {
   SCCSplitPlan plan;
@@ -107,14 +114,16 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
     opIndex[&op] = ops.size();
     ops.push_back(&op);
   }
-  if (ops.size() < 2) return refuse("scc:too-few-ops");
+  if (ops.size() < 2)
+    return refuse("scc:too-few-ops");
   unsigned n = ops.size();
 
   scc_detail::DepGraph graph;
   graph.nodes = ops;
   graph.entry = n;
   graph.adj.resize(n + 1);
-  for (unsigned i = 0; i < n; ++i) graph.adj[n].push_back(i);
+  for (unsigned i = 0; i < n; ++i)
+    graph.adj[n].push_back(i);
 
   auto addEdge = [&](unsigned from, unsigned to) {
     if (!llvm::is_contained(graph.adj[from], to))
@@ -123,8 +132,10 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
 
   auto ownerTopLevel = [&](Value v) -> Operation * {
     Operation *def = v.getDefiningOp();
-    if (auto arg = dyn_cast<BlockArgument>(v)) def = arg.getOwner()->getParentOp();
-    while (def && def->getBlock() != loop.getBody()) def = def->getParentOp();
+    if (auto arg = dyn_cast<BlockArgument>(v))
+      def = arg.getOwner()->getParentOp();
+    while (def && def->getBlock() != loop.getBody())
+      def = def->getParentOp();
     return def;
   };
 
@@ -138,8 +149,10 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
   for (unsigned i = 0; i < n; ++i) {
     ops[i]->walk([&](Operation *nested) {
       for (Value operand : nested->getOperands()) {
-        if (operand == loop.getInductionVar()) usesIV[i] = true;
-        if (iterArgs.contains(operand)) usesIterArg[i] = true;
+        if (operand == loop.getInductionVar())
+          usesIV[i] = true;
+        if (iterArgs.contains(operand))
+          usesIterArg[i] = true;
         if (Operation *def = ownerTopLevel(operand)) {
           auto it = opIndex.find(def);
           if (it != opIndex.end() && it->second != i)
@@ -151,7 +164,8 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
 
   // 2. Iter-arg feedback edges.
   auto yield = dyn_cast<scf::YieldOp>(loop.getBody()->getTerminator());
-  if (!yield) return refuse("scc:missing-yield");
+  if (!yield)
+    return refuse("scc:missing-yield");
   for (auto [r, yielded] : llvm::enumerate(yield.getOperands())) {
     Value carry = loop.getRegionIterArgs()[r];
     Operation *prodOp = ownerTopLevel(yielded);
@@ -159,9 +173,11 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
     for (unsigned i = 0; i < n; ++i) {
       bool readsCarry = false;
       ops[i]->walk([&](Operation *nested) {
-        if (llvm::is_contained(nested->getOperands(), carry)) readsCarry = true;
+        if (llvm::is_contained(nested->getOperands(), carry))
+          readsCarry = true;
       });
-      if (!readsCarry) continue;
+      if (!readsCarry)
+        continue;
       selfCyclic[i] = true;
       if (prodIt != opIndex.end()) {
         addEdge(i, prodIt->second);
@@ -184,8 +200,9 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
       summaries[i].reads.push_back(load.getMemRef());
       summaries[i].proof = {ProofStatus::Proven, "single-load"};
     } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
-      summaries[i].accesses.push_back(
-          {op, store.getMemRef(), SmallVector<Value>(store.getIndices()), true});
+      summaries[i].accesses.push_back({op, store.getMemRef(),
+                                       SmallVector<Value>(store.getIndices()),
+                                       true});
       summaries[i].writes.push_back(store.getMemRef());
       summaries[i].proof = {ProofStatus::Proven, "single-store"};
     } else if (auto copy = dyn_cast<memref::CopyOp>(op)) {
@@ -199,17 +216,20 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
     } else if (isMemoryEffectFree(op)) {
       summaries[i].proof = {ProofStatus::Proven, "pure"};
     }
-    if (!summaries[i].proof.isProven()) selfCyclic[i] = true;
+    if (!summaries[i].proof.isProven())
+      selfCyclic[i] = true;
     totalAccesses += summaries[i].accesses.size();
     if (isa<memref::AllocOp, memref::AllocaOp, memref::DeallocOp>(op))
       selfCyclic[i] = true;
   }
-  if (totalAccesses > 512) return refuse("scc:access-budget");
+  if (totalAccesses > 512)
+    return refuse("scc:access-budget");
 
   AliasAnalysis aliases(loop->getParentOp());
   auto recordAlias = [&](Value a, Value b) -> bool {
     auto sep = disjointStorage(aliases, a, b);
-    if (sep.isProven()) return true;
+    if (sep.isProven())
+      return true;
     if (sep.status == ProofStatus::Disproven || !allowRuntimeDisjoint ||
         !supportsRuntimeDisjointMemRef(a, loop) ||
         !supportsRuntimeDisjointMemRef(b, loop))
@@ -228,17 +248,21 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
       bool sameIterForward = false;
       for (const auto &a : summaries[i].accesses) {
         for (const auto &b : summaries[j].accesses) {
-          if (!a.writes && !b.writes) continue;
+          if (!a.writes && !b.writes)
+            continue;
           if (a.memref == b.memref) {
             auto mt = dyn_cast<MemRefType>(a.memref.getType());
             if (!mt || !mt.getLayout().isIdentity() ||
                 !disjointIterationSlices(a.indices, b.indices,
-                                         loop.getInductionVar()).isProven())
+                                         loop.getInductionVar())
+                     .isProven())
               crossConflict = true;
-            if (i < j && (a.writes || b.writes)) sameIterForward = true;
+            if (i < j && (a.writes || b.writes))
+              sameIterForward = true;
           } else if (!recordAlias(a.memref, b.memref)) {
             crossConflict = true;
-            if (i < j && a.writes) sameIterForward = true;
+            if (i < j && a.writes)
+              sameIterForward = true;
           }
         }
       }
@@ -258,21 +282,24 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
   // 4. Compute SCCs and propagate cyclic taint forward.
   SmallVector<bool> isCyclic(n, false);
   for (auto scc = llvm::scc_begin(&graph); !scc.isAtEnd(); ++scc) {
-    if (scc->size() == 1 && (*scc)[0].id == graph.entry) continue;
+    if (scc->size() == 1 && (*scc)[0].id == graph.entry)
+      continue;
     bool cyclic = scc->size() > 1;
     for (auto ref : *scc)
       if (ref.id < n && (selfCyclic[ref.id] || usesIterArg[ref.id]))
         cyclic = true;
     if (cyclic)
       for (auto ref : *scc)
-        if (ref.id < n) isCyclic[ref.id] = true;
+        if (ref.id < n)
+          isCyclic[ref.id] = true;
   }
 
   bool changed = true;
   while (changed) {
     changed = false;
     for (unsigned u = 0; u < n; ++u) {
-      if (!isCyclic[u]) continue;
+      if (!isCyclic[u])
+        continue;
       for (unsigned v : graph.adj[u]) {
         if (v < n && !isCyclic[v]) {
           isCyclic[v] = true;
@@ -283,8 +310,10 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
   }
 
   for (unsigned i = 0; i < n; ++i) {
-    if (isCyclic[i]) plan.cyclicOps.push_back(ops[i]);
-    else plan.independentOps.push_back(ops[i]);
+    if (isCyclic[i])
+      plan.cyclicOps.push_back(ops[i]);
+    else
+      plan.independentOps.push_back(ops[i]);
   }
   if (plan.cyclicOps.empty() || plan.independentOps.empty())
     return refuse("scc:no-mixed-acyclic-and-cyclic-work");
@@ -292,11 +321,13 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
   bool hasSubstantialWork = false;
   bool anyIVDependent = false;
   llvm::SmallPtrSet<Operation *, 16> indepSet(plan.independentOps.begin(),
-                                             plan.independentOps.end());
+                                              plan.independentOps.end());
   for (unsigned i = 0; i < n; ++i) {
-    if (isCyclic[i]) continue;
+    if (isCyclic[i])
+      continue;
     anyIVDependent |= usesIV[i];
-    if (!summaries[i].writes.empty()) hasSubstantialWork = true;
+    if (!summaries[i].writes.empty())
+      hasSubstantialWork = true;
     ops[i]->walk([&](Operation *nested) {
       if (isa<scf::ForOp, scf::WhileOp>(nested))
         hasSubstantialWork = true;
@@ -310,9 +341,11 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
     Operation *topUser = user;
     while (topUser && topUser->getBlock() != loop.getBody())
       topUser = topUser->getParentOp();
-    if (!topUser) return true;
+    if (!topUser)
+      return true;
     if (topUser == yield.getOperation() || !indepSet.contains(topUser)) {
-      if (!result.getType().isIntOrIndexOrFloat()) return false;
+      if (!result.getType().isIntOrIndexOrFloat())
+        return false;
       crossing.insert(result);
     }
     return true;
@@ -320,12 +353,14 @@ inline SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
   for (Operation *op : plan.independentOps) {
     for (Value res : op->getResults()) {
       for (Operation *user : res.getUsers())
-        if (!checkUser(res, user)) return refuse("scc:non-scalar-crossing-value");
+        if (!checkUser(res, user))
+          return refuse("scc:non-scalar-crossing-value");
     }
   }
   bool writesAny = false;
   for (unsigned i = 0; i < n; ++i)
-    if (!isCyclic[i] && !summaries[i].writes.empty()) writesAny = true;
+    if (!isCyclic[i] && !summaries[i].writes.empty())
+      writesAny = true;
   if (!writesAny && crossing.empty())
     return refuse("scc:no-observable-independent-output");
 

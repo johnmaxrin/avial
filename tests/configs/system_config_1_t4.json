@@ -1,0 +1,20 @@
+{
+  "cluster": {
+    "world_size": 1,
+    "node_ids": [
+      "node0"
+    ]
+  },
+  "nodes": {
+    "node0": {
+      "cpu_arch": "x86_64",
+      "gpus": [
+        {
+          "id": 0,
+          "arch": "sm_75",
+          "model": "Tesla T4"
+        }
+      ]
+    }
+  }
+}

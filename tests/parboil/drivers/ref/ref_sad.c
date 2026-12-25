@@ -26,13 +26,13 @@
 extern "C" {
 #endif
 
-/* sad_cpu.c's sad4_one_macroblock, flat. `macroblock_sad` already points at this
- * macroblock's type-7 region; `frame` already points at its top-left pixel. */
+/* sad_cpu.c's sad4_one_macroblock, flat. `macroblock_sad` already points at
+ * this macroblock's type-7 region; `frame` already points at its top-left
+ * pixel. */
 static void ref_sad_one_macroblock(unsigned short *macroblock_sad,
                                    const unsigned short *frame,
-                                   const unsigned short *ref,
-                                   int frame_y, int frame_x,
-                                   int width, int height) {
+                                   const unsigned short *ref, int frame_y,
+                                   int frame_x, int width, int height) {
   int pos_x, pos_y, pos;
 
   pos = 0;
@@ -51,18 +51,23 @@ static void ref_sad_one_macroblock(unsigned short *macroblock_sad,
               unsigned int a, b;
 
               ref_x = frame_x + pos_x + (blkx * 4) + x;
-              if (ref_x < 0) ref_x = 0;
-              if (ref_x >= width) ref_x = width - 1;
+              if (ref_x < 0)
+                ref_x = 0;
+              if (ref_x >= width)
+                ref_x = width - 1;
 
               ref_y = frame_y + pos_y + (blky * 4) + y;
-              if (ref_y < 0) ref_y = 0;
-              if (ref_y >= height) ref_y = height - 1;
+              if (ref_y < 0)
+                ref_y = 0;
+              if (ref_y >= height)
+                ref_y = height - 1;
 
               b = ref[ref_y * width + ref_x];
               a = frame[(blky * 4 + y) * width + (blkx * 4 + x)];
 
               d = (int)a - (int)b;
-              if (d < 0) d = -d;
+              if (d < 0)
+                d = -d;
               sad += (unsigned short)d;
             }
           }
@@ -83,11 +88,11 @@ void ref_sad(int mb_width, int mb_height, int height, int width,
   /* Stage 1: sad4_cpu */
   for (mb_y = 0; mb_y < mb_height; mb_y++) {
     for (mb_x = 0; mb_x < mb_width; mb_x++) {
-      ref_sad_one_macroblock(
-          sads + SAD_TYPE_7_IX(mbs) +
-              (mb_y * mb_width + mb_x) * (SAD_TYPE_7_CT * MAX_POS_PADDED),
-          cur + (mb_y * 16) * width + mb_x * 16, ref, mb_y * 16, mb_x * 16,
-          width, height);
+      ref_sad_one_macroblock(sads + SAD_TYPE_7_IX(mbs) +
+                                 (mb_y * mb_width + mb_x) *
+                                     (SAD_TYPE_7_CT * MAX_POS_PADDED),
+                             cur + (mb_y * 16) * width + mb_x * 16, ref,
+                             mb_y * 16, mb_x * 16, width, height);
     }
   }
 
@@ -108,7 +113,8 @@ void ref_sad(int mb_width, int mb_height, int height, int width,
         z = sads + SAD_TYPE_6_IX(mbs) +
             macroblock * SAD_TYPE_6_CT * MAX_POS_PADDED +
             (4 * block_y + block_x) * MAX_POS_PADDED;
-        for (count = 0; count < MAX_POS; count++) *z++ = *x++ + *y++;
+        for (count = 0; count < MAX_POS; count++)
+          *z++ = *x++ + *y++;
       }
     }
 
@@ -122,7 +128,8 @@ void ref_sad(int mb_width, int mb_height, int height, int width,
         z = sads + SAD_TYPE_5_IX(mbs) +
             macroblock * SAD_TYPE_6_CT * MAX_POS_PADDED +
             (2 * block_y + block_x) * MAX_POS_PADDED;
-        for (count = 0; count < MAX_POS; count++) *z++ = *x++ + *y++;
+        for (count = 0; count < MAX_POS; count++)
+          *z++ = *x++ + *y++;
       }
     }
 
@@ -136,7 +143,8 @@ void ref_sad(int mb_width, int mb_height, int height, int width,
         z = sads + SAD_TYPE_4_IX(mbs) +
             macroblock * SAD_TYPE_4_CT * MAX_POS_PADDED +
             (2 * block_y + block_x) * MAX_POS_PADDED;
-        for (count = 0; count < MAX_POS; count++) *z++ = *x++ + *y++;
+        for (count = 0; count < MAX_POS; count++)
+          *z++ = *x++ + *y++;
       }
     }
 
@@ -144,33 +152,38 @@ void ref_sad(int mb_width, int mb_height, int height, int width,
     x = sads + SAD_TYPE_4_IX(mbs) + macroblock * SAD_TYPE_4_CT * MAX_POS_PADDED;
     y = x + 2 * MAX_POS_PADDED;
     z = sads + SAD_TYPE_3_IX(mbs) + macroblock * SAD_TYPE_3_CT * MAX_POS_PADDED;
-    for (count = 0; count < MAX_POS; count++) *z++ = *x++ + *y++;
+    for (count = 0; count < MAX_POS; count++)
+      *z++ = *x++ + *y++;
 
-    x = sads + SAD_TYPE_4_IX(mbs) + macroblock * SAD_TYPE_4_CT * MAX_POS_PADDED +
-        MAX_POS_PADDED;
+    x = sads + SAD_TYPE_4_IX(mbs) +
+        macroblock * SAD_TYPE_4_CT * MAX_POS_PADDED + MAX_POS_PADDED;
     y = x + 2 * MAX_POS_PADDED;
-    z = sads + SAD_TYPE_3_IX(mbs) + macroblock * SAD_TYPE_3_CT * MAX_POS_PADDED +
-        MAX_POS_PADDED;
-    for (count = 0; count < MAX_POS; count++) *z++ = *x++ + *y++;
+    z = sads + SAD_TYPE_3_IX(mbs) +
+        macroblock * SAD_TYPE_3_CT * MAX_POS_PADDED + MAX_POS_PADDED;
+    for (count = 0; count < MAX_POS; count++)
+      *z++ = *x++ + *y++;
 
     /* Block type 2 */
     x = sads + SAD_TYPE_4_IX(mbs) + macroblock * SAD_TYPE_4_CT * MAX_POS_PADDED;
     y = x + MAX_POS_PADDED;
     z = sads + SAD_TYPE_2_IX(mbs) + macroblock * SAD_TYPE_2_CT * MAX_POS_PADDED;
-    for (count = 0; count < MAX_POS; count++) *z++ = *x++ + *y++;
+    for (count = 0; count < MAX_POS; count++)
+      *z++ = *x++ + *y++;
 
-    x = sads + SAD_TYPE_4_IX(mbs) + macroblock * SAD_TYPE_4_CT * MAX_POS_PADDED +
-        2 * MAX_POS_PADDED;
+    x = sads + SAD_TYPE_4_IX(mbs) +
+        macroblock * SAD_TYPE_4_CT * MAX_POS_PADDED + 2 * MAX_POS_PADDED;
     y = x + MAX_POS_PADDED;
-    z = sads + SAD_TYPE_2_IX(mbs) + macroblock * SAD_TYPE_2_CT * MAX_POS_PADDED +
-        MAX_POS_PADDED;
-    for (count = 0; count < MAX_POS; count++) *z++ = *x++ + *y++;
+    z = sads + SAD_TYPE_2_IX(mbs) +
+        macroblock * SAD_TYPE_2_CT * MAX_POS_PADDED + MAX_POS_PADDED;
+    for (count = 0; count < MAX_POS; count++)
+      *z++ = *x++ + *y++;
 
     /* Block type 1 */
     x = sads + SAD_TYPE_2_IX(mbs) + macroblock * SAD_TYPE_2_CT * MAX_POS_PADDED;
     y = x + MAX_POS_PADDED;
     z = sads + SAD_TYPE_1_IX(mbs) + macroblock * MAX_POS_PADDED;
-    for (count = 0; count < MAX_POS; count++) *z++ = *x++ + *y++;
+    for (count = 0; count < MAX_POS; count++)
+      *z++ = *x++ + *y++;
   }
 }
 

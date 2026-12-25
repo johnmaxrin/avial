@@ -19,6 +19,8 @@ there and executed by remote ranks.
 
 import argparse
 import csv
+import os
+import signal
 import re
 import subprocess
 import sys
@@ -37,7 +39,7 @@ KERNELS = ["gemm", "2mm", "3mm", "syr2k", "syrk", "mvt", "atax",
 DEFAULT_RANKS = [1, 2, 4]
 
 RESULT_RE = re.compile(
-    r"^RESULT kernel=(\S+) ranks=(\d+) seconds=([\d.]+) status=(\S+) errors=(\d+)")
+    r"^RESULT kernel=(\S+) ranks=(\d+) seconds=(\d+(?:\.\d+)?) status=(\S+) errors=(\d+)")
 
 
 def run_one(kernel, ranks, config, workdir, timeout, dims=None, size=None):
@@ -52,22 +54,25 @@ def run_one(kernel, ranks, config, workdir, timeout, dims=None, size=None):
         cmd += ["--size", str(size)]
 
     started = time.time()
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout, cwd=ROOT)
-    except subprocess.TimeoutExpired:
-        return {"kernel": kernel, "ranks": ranks, "status": "TIMEOUT",
-                "errors": "", "seconds": "", "detail": f"exceeded {timeout}s"}
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, cwd=ROOT, start_new_session=True) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            return {"kernel": kernel, "ranks": ranks, "status": "TIMEOUT",
+                    "errors": "", "seconds": "", "detail": f"exceeded {timeout}s"}
 
-    for line in proc.stdout.splitlines():
-        m = RESULT_RE.match(line)
-        if m:
-            return {"kernel": kernel, "ranks": ranks, "status": m.group(4),
-                    "errors": int(m.group(5)), "seconds": float(m.group(3)),
-                    "detail": ""}
+    results = [line for line in stdout.splitlines() if line.startswith("RESULT")]
+    match = RESULT_RE.fullmatch(results[0]) if len(results) == 1 else None
+    if (proc.returncode == 0 and match and match.group(1) == kernel
+            and int(match.group(2)) == ranks and match.group(4) == "PASS"
+            and int(match.group(5)) == 0):
+        return {"kernel": kernel, "ranks": ranks, "status": "PASS",
+                "errors": 0, "seconds": float(match.group(3)), "detail": ""}
 
-    # No RESULT line: the run died before the driver could report.
-    detail = (proc.stderr.strip().splitlines() or ["no output"])[-1][:160]
+    detail = (stderr.strip().splitlines() or ["no output"])[-1][:160]
     return {"kernel": kernel, "ranks": ranks, "status": "ERROR", "errors": "",
             "seconds": round(time.time() - started, 3), "detail": detail}
 
@@ -90,6 +95,8 @@ def main():
     ap.add_argument("--timeout", type=int, default=900)
     args = ap.parse_args()
 
+    if len(set(args.kernels)) != len(args.kernels) or len(set(args.ranks)) != len(args.ranks):
+        ap.error("kernel and rank selections must be distinct")
     rows = []
     failures = []
 
