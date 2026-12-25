@@ -1,6 +1,7 @@
 #pragma once
 
-#include "analysis/ownership.h"
+#include "analysis/depGraph.h"
+#include "includes/outputDelivery.h"
 #include "analysis/loopResidency.h"
 #include "analysis/reductionCompletion.h"
 
@@ -8,18 +9,29 @@ namespace mlir::dhir {
 
 class ScheduleObservations;
 struct OutputTransfer {
-  OutputOwnership ownership;
+  // Visibility at completion. The execution point is independent of the
+  // destination. Local means there is no assembly at either point.
+  OutputDelivery delivery = OutputDelivery::EveryNode;
+  std::string reason;
   std::optional<ReductionCompletion> reduction;
   StringRef refreshReason;
   unsigned guardDepth = 0;
-  bool broadcast = false;
+  // A complete group can implement publication in one row collective.
+  bool allgather = false;
   // The checked alias fallback may require a publication even if the fast
   // schedule does not. Both paths share a single completion per output.
   bool broadcastOnAlias = false;
   // Non-null only for an unconditional owner in this exact loop. The
-  // broadcast flag then describes the nonempty exit, not an iteration.
+  // delivery then applies to the nonempty exit.
   Operation *exitLoop = nullptr;
-  bool elide = false;
+  bool local() const { return delivery == OutputDelivery::Local; }
+  bool publishes(bool conservative = false) const {
+    return delivery == OutputDelivery::EveryNode ||
+           (conservative && broadcastOnAlias);
+  }
+  OutputDelivery inlineDelivery() const {
+    return exitLoop ? OutputDelivery::Local : delivery;
+  }
   // Later writer whose gather materializes an observable version; null for
   // private storage.
   Operation *materializeAt = nullptr;

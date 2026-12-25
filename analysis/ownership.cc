@@ -1,4 +1,9 @@
 #include "analysis/ownershipPlan.h"
+#include "analysis/accessDependence.h"
+#include "includes/clusterConfig.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "llvm/Support/MathExtras.h"
 #include "analysis/scheduleObservations.h"
 #include "analysis/bufferDemand.h"
 #include "analysis/scheduleAlias.h"
@@ -22,8 +27,8 @@ public:
   const TaskOpInfo *taskFor(Operation *op) const { return tasks.lookup(op); }
   bool covers(const TaskOpInfo &producer, unsigned index,
               const TaskOpInfo &consumer, Value view) const;
-  OutputOwnership decide(const TaskOpInfo &producer, unsigned index,
-                         int64_t axis, bool undistributed) const;
+  void decide(const TaskOpInfo &producer, unsigned index, bool undistributed,
+              OutputTransfer &decision) const;
 };
 
 // Task identities are unique per verified group and logical placement.
@@ -57,17 +62,14 @@ bool ShardOwnership::covers(const TaskOpInfo &producer, unsigned index,
   return matchesShardSlice(region, view);
 }
 
-OutputOwnership ShardOwnership::decide(const TaskOpInfo &producer,
-                                       unsigned writeIndex,
-                                       int64_t partitionDim,
-                                       bool undistributed) const {
-  OutputOwnership decision;
-  decision.partitionDim = partitionDim;
+void ShardOwnership::decide(const TaskOpInfo &producer, unsigned writeIndex,
+                            bool undistributed,
+                            OutputTransfer &decision) const {
   auto *producerOp = producer.op;
   Value base = uniqueBufferBase(producer.actualBuffer[writeIndex]);
-  if (!base || partitionDim < 0) {
-    decision.reason = "unknown output storage or axis";
-    return decision;
+  if (!base) {
+    decision.reason = "unknown output storage";
+    return;
   }
 
   // A member of the producing group can observe the previous iteration.
@@ -75,7 +77,7 @@ OutputOwnership ShardOwnership::decide(const TaskOpInfo &producer,
   // need not designate the same cells on a backedge.
   if (nearestEnclosingSerialLoop(producerOp)) {
     decision.reason = "loop-carried version requires checked residency";
-    return decision;
+    return;
   }
   bool anySameOwner = false, anyCrossOwner = false;
   // Alias hazards between distinct bases are accounted for in planShards
@@ -96,24 +98,18 @@ OutputOwnership ShardOwnership::decide(const TaskOpInfo &producer,
     }
   }
   if (anyCrossOwner || undistributed) {
-    decision.kind = OwnershipKind::MaterializeOnAllRanks;
-    decision.needsRootGather = true;
-    decision.needsAllRanksBroadcast = true;
     decision.reason =
         undistributed ? "read by undistributed code; materialize on all ranks"
                       : "read whole / cross-owner by a later task; materialize "
                         "on all ranks";
-    return decision;
+    return;
   }
 
-  decision.kind = OwnershipKind::MaterializeOnRoot;
-  decision.needsRootGather = true;
-  decision.needsAllRanksBroadcast = false;
+  decision.delivery = OutputDelivery::NodeZero;
   decision.reason =
       anySameOwner
           ? "same-owner shard read outside a serial loop; assemble on root"
           : "no later reader (terminal/observable output); assemble on root";
-  return decision;
 }
 
 } // namespace
@@ -202,19 +198,12 @@ class OwnershipTransferPlan::Builder {
         for (const auto &effect : effects) {
           if (isa<MemoryEffects::Write>(effect.getEffect())) {
             // Storing the memref handle itself escapes it.
-            if (auto st = dyn_cast<memref::StoreOp>(user)) {
-              if (st.getValue() == value)
-                return false;
-            } else if (auto ast = dyn_cast<affine::AffineStoreOp>(user)) {
-              if (ast.getValue() == value)
+            if (auto access = getAccessOperands(user)) {
+              if (access->buffer != value)
                 return false;
             } else if (effect.getValue() != value &&
-                       llvm::is_contained(user->getOperands(), value)) {
-              bool isStoredVal = true;
-              if (auto cp = dyn_cast<memref::CopyOp>(user))
-                isStoredVal = cp.getTarget() != value;
-              if (isStoredVal)
-                return false;
+                       !isa<memref::CopyOp>(user)) {
+              return false;
             }
           }
           if (!isa<MemoryEffects::Read, MemoryEffects::Write,
@@ -237,7 +226,7 @@ class OwnershipTransferPlan::Builder {
            baseOf(later.actualBuffer[write]) ==
                baseOf(producer.actualBuffer[index]) &&
            partitionDim(later, write) == partitionDim(producer, index) &&
-           plan.lookup(later, write).ownership.needsRootGather &&
+           !plan.lookup(later, write).local() &&
            llvm::all_of(members, [&](const TaskOpInfo &owner) {
              return ownership.covers(later, write, owner, owner.writes[index]);
            });
@@ -312,18 +301,17 @@ public:
         // A private partial has no partition axis. Classify reads of its
         // logical combine destination, which is a whole-buffer result.
         auto demand = inventory.demand(task.op, task.actualBuffer[i], graph);
-        entry.ownership = ownership.decide(
-            task, i, entry.reduction ? 0 : partitionDim(task, i),
-            demand.serialReader || demand.laterStage);
+        ownership.decide(task, i, demand.serialReader || demand.laterStage,
+                         entry);
         Value base = baseOf(task.actualBuffer[i]);
         if (demand.serialReader)
-          entry.ownership.reason =
-              demand.serialReader->getName().getStringRef().str();
+          entry.reason = demand.serialReader->getName().getStringRef().str();
         bool explicitBroadcast = false;
         for (const auto &member : members) {
           if (auto reason = member.refresh.lookup(base); !reason.empty())
             entry.refreshReason = reason;
-          entry.broadcast |= member.op->hasAttr("dhir.refreshHint");
+          if (member.op->hasAttr("dhir.refreshHint"))
+            entry.delivery = OutputDelivery::EveryNode;
           explicitBroadcast |= requestedDelivery(cast<TaskOp>(member.op), i) ==
                                OutputDelivery::EveryNode;
         }
@@ -331,8 +319,8 @@ public:
           entry.refreshReason = "stage-boundary";
         if (explicitBroadcast)
           entry.refreshReason = "explicit-broadcast";
-        entry.broadcast |= entry.ownership.needsAllRanksBroadcast ||
-                           !entry.refreshReason.empty();
+        if (!entry.refreshReason.empty())
+          entry.delivery = OutputDelivery::EveryNode;
         auto *loop = nearestEnclosingSerialLoop(task.op);
         if (!loop)
           continue;
@@ -359,17 +347,17 @@ public:
       for (auto [task, index] : field.outputs) {
         auto &entry = plan.outputs.find(task)->second[index];
         entry.exitLoop = loop;
-        entry.broadcast = field.afterLoop;
-        entry.elide = elide;
-        entry.ownership.kind = OwnershipKind::RetainOwnedShard;
-        entry.ownership.needsRootGather = !elide;
-        entry.ownership.needsAllRanksBroadcast = entry.broadcast;
-        entry.ownership.reason = "fixed owners until loop exit";
+        entry.delivery = field.afterLoop ? OutputDelivery::EveryNode
+                         : elide         ? OutputDelivery::Local
+                                         : OutputDelivery::NodeZero;
+        entry.reason = "fixed owners until loop exit";
       }
     }
     auto observations = inventory.all();
-    if (observations.size() > 4096)
+    if (observations.size() > 4096) {
+      planAllgathers(regions, aliases);
       return verify();
+    }
     DemandEvents events;
     for (auto [id, use] : llvm::enumerate(observations))
       events[use.op].push_back(id);
@@ -388,7 +376,7 @@ public:
         continue;
       for (auto [i, value] : llvm::enumerate(task.actualBuffer)) {
         const auto &entry = plan.lookup(task, i);
-        if (entry.broadcast || entry.broadcastOnAlias) {
+        if (entry.publishes(/*conservative=*/true)) {
           events[task.op].push_back(observations.size() + publications.size());
           publications.push_back({task.op, baseOf(value), &entry});
         }
@@ -444,7 +432,7 @@ public:
           for (unsigned id : state->uses) {
             if (id >= observations.size()) {
               const auto &pub = publications[id - observations.size()];
-              if (!pub.transfer->elide && pub.end != anchor &&
+              if (!pub.transfer->local() && pub.end != anchor &&
                   !(anchor && dominance.properlyDominates(anchor, pub.end)) &&
                   !disjointStorage(aliases, base, pub.base).isProven())
                 return false;
@@ -492,19 +480,66 @@ public:
         }
         if (privateBuffer ? !localUntil(nullptr) : !anchor)
           continue;
-        entry.elide = true;
-        entry.broadcast = false;
+        entry.delivery = OutputDelivery::Local;
         entry.materializeAt = anchor;
-        entry.ownership.kind = OwnershipKind::RetainOwnedShard;
-        entry.ownership.needsRootGather = false;
-        entry.ownership.needsAllRanksBroadcast = false;
-        entry.ownership.reason =
-            privateBuffer ? "dataflow: private version used only by its owners"
-                          : "dataflow: retain version until a later matching "
-                            "writer materializes it";
+        entry.reason = privateBuffer
+                           ? "dataflow: private version used only by its owners"
+                           : "dataflow: retain version until a later matching "
+                             "writer materializes it";
       }
     }
+    planAllgathers(regions, aliases);
     return verify();
+  }
+
+  // The unfused action publishes the entire logical field. A dense prefix
+  // is insufficient: the remaining rows would keep their old peer values.
+  // Use just one group, slot and schedule for the whole collective.
+  void planAllgathers(const ShardRegions &regions, AliasAnalysis &aliases) {
+    auto devices = scope->getParentOfType<ModuleOp>()->getAttrOfType<ArrayAttr>(
+        kTargetDevicesAttrName);
+    for (const auto &level : graph.levels) {
+      SmallVector<std::pair<const TaskOpInfo *, unsigned>> outputs;
+      for (size_t id : level) {
+        const auto &task = graph.tasks[id];
+        if (&graph.shards(task).front() != &task)
+          continue;
+        for (unsigned i = 0; i < task.actualBuffer.size(); ++i)
+          outputs.emplace_back(&task, i);
+      }
+      for (auto [task, i] : outputs) {
+        auto &entry = plan.outputs.find(task->repId)->second[i];
+        if (!entry.publishes() || entry.exitLoop || entry.reduction ||
+            !nearestEnclosingSerialLoop(task->op) ||
+            graph.guardedGroups.contains(task->emissionGroup) ||
+            !graph.hasContiguousOwners(*task, devices))
+          continue;
+        const auto &first = regions.find(task->op)->second[i];
+        const auto &last =
+            regions.find(graph.shards(*task).back().op)->second[i];
+        Value buffer = first.logical;
+        auto type = cast<MemRefType>(buffer.getType());
+        if (first.axis != 0 || !type.getLayout().isIdentity() ||
+            type.getRank() < 1 || type.getRank() > 3 ||
+            getConstantIntValue(first.start) != 0 ||
+            !matchesDimension(last.end, buffer, 0))
+          continue;
+        // Avoid changing the order of overlapping publications in a level.
+        if (llvm::any_of(outputs, [&](const auto &other) {
+              auto [writer, slot] = other;
+              return (writer != task || slot != i) &&
+                     !graph.guards.provesSeparated(aliases, task->op, buffer,
+                                                   writer->actualBuffer[slot]);
+            }))
+          continue;
+        // Dynamic counts and displacements are checked in the runtime.
+        int64_t count = 1;
+        entry.allgather = llvm::all_of(type.getShape(), [&](int64_t size) {
+          return ShapedType::isDynamic(size) ||
+                 (!llvm::MulOverflow(count, size, count) && count <= INT_MAX);
+        });
+      }
+    }
   }
 
   LogicalResult verify() const {
@@ -525,10 +560,9 @@ public:
              !entry.refreshReason.empty() ||
              graph.guardedGroups.contains(task.emissionGroup)))
           return task.op->emitError("unverified loop exit transfer");
-        if (!entry.elide)
+        if (!entry.local())
           continue;
-        if (entry.broadcast || entry.broadcastOnAlias ||
-            !entry.refreshReason.empty())
+        if (entry.broadcastOnAlias || !entry.refreshReason.empty())
           return task.op->emitError("cannot publish an unassembled output");
         if (!entry.materializeAt) {
           Value base = baseOf(task.actualBuffer[i]);
@@ -550,7 +584,7 @@ public:
                j < later.actualBuffer.size() && j < later.writes.size(); ++j)
             if (baseOf(later.actualBuffer[j]) == baseOf(task.actualBuffer[i])) {
               const auto &next = plan.lookup(later, j);
-              found |= !next.elide && next.ownership.needsRootGather;
+              found |= !next.local();
             }
         }
         if (!found)

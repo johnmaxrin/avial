@@ -6,10 +6,21 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
-#include <map>
-#include <set>
+
 using namespace mlir;
 using namespace mlir::dhir;
+static StringRef ownershipKindName(OutputDelivery delivery) {
+  switch (delivery) {
+  case OutputDelivery::Local:
+    return "RetainOwnedShard";
+  case OutputDelivery::NodeZero:
+    return "MaterializeOnRoot";
+  case OutputDelivery::EveryNode:
+    return "MaterializeOnAllRanks";
+  }
+  llvm_unreachable("unhandled output delivery");
+}
+
 static mlir::Value
 materializeOpFoldResult(OpFoldResult ofr, ConversionPatternRewriter &rewriter) {
   if (auto val = dyn_cast<mlir::Value>(ofr))
@@ -246,7 +257,6 @@ static LogicalResult emitReductionCompletion(OpBuilder &b, Location loc,
 struct AllgathervEntry {
   llvm::SmallVector<mlir::Value> startByNode;
   llvm::SmallVector<mlir::Value> sizeByNode;
-  llvm::SmallVector<TaskOp> owners;
 };
 
 LogicalResult mlir::dhir::emitShardSchedule(
@@ -436,95 +446,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
     auto tag = rewriter.create<mlir::arith::ConstantOp>(
         loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
 
-    auto getTaskNodeIndex = [&](dhir::TaskOp taskOp) -> std::optional<int> {
-      auto it = deviceToIndex.find(taskOp.getTarget());
-      if (it == deviceToIndex.end())
-        return std::nullopt;
-      return it->second;
-    };
-
-    // Only fuse immediate broadcasts with one contiguous contribution per
-    // node. A single ineligible output disqualifies its entire buffer.
     llvm::MapVector<Value, AllgathervEntry> allgathervPlan;
-    const bool allgathervContext = !hoistedOutOf && !deferFrames.empty();
-    if (allgathervContext) {
-      llvm::DenseSet<Value> disqualified;
-      llvm::MapVector<Value, AllgathervEntry> cand;
-      for (auto task : level) {
-        auto taskOp = dyn_cast<mlir::dhir::TaskOp>(task->op);
-        if (!taskOp)
-          continue;
-        auto nodeOpt = getTaskNodeIndex(taskOp);
-        if (!nodeOpt || *nodeOpt < 0 || *nodeOpt >= numNodes)
-          continue;
-        int nodeIdx = *nodeOpt;
-        for (auto [wi, region] : llvm::enumerate(regions[task->op])) {
-          Value base = mapping.lookupOrDefault(region.logical);
-          auto disq = [&] { disqualified.insert(base); };
-          auto bt = cast<MemRefType>(base.getType());
-          if (region.axis != 0 || !bt.getLayout().isIdentity() ||
-              bt.getRank() < 1 || bt.getRank() > 3) {
-            disq();
-            continue;
-          }
-          const auto &planned = transferPlan->lookup(*task, wi);
-          auto own = planned.ownership;
-          bool wantBcast = planned.broadcast;
-          if (own.kind == mlir::dhir::OwnershipKind::RetainOwnedShard ||
-              !wantBcast) {
-            disq();
-            continue;
-          }
-          AllgathervEntry &e = cand[base];
-          if (e.owners.empty()) {
-            e.startByNode.resize(numNodes);
-            e.sizeByNode.resize(numNodes);
-            e.owners.resize(numNodes);
-          }
-          if (e.owners[nodeIdx])
-            disq();
-          e.owners[nodeIdx] = taskOp;
-        }
-      }
-      for (auto &kv : cand) {
-        if (disqualified.contains(kv.first))
-          continue;
-        // Prove a dense prefix in logical node order. The runtime also
-        // checks dynamic products and MPI count/displacement limits.
-        OpFoldResult end = rewriter.getIndexAttr(0);
-        bool dense = true;
-        for (TaskOp owner : kv.second.owners) {
-          if (!owner) {
-            dense = false;
-            break;
-          }
-          const auto &r = regions[owner].front();
-          if (!equalIndexExpressions(end, r.start).isProven()) {
-            dense = false;
-            break;
-          }
-          end = r.end;
-        }
-        if (!dense)
-          continue;
-        auto type = cast<MemRefType>(kv.first.getType());
-        if (auto last = getConstantIntValue(end)) {
-          int64_t count = *last;
-          for (int64_t d = 1; d < type.getRank(); ++d) {
-            if (type.isDynamicDim(d))
-              break;
-            if (llvm::MulOverflow(count, type.getDimSize(d), count) ||
-                count > INT_MAX) {
-              dense = false;
-              break;
-            }
-          }
-        }
-        if (dense)
-          allgathervPlan.insert(kv);
-      }
-    }
-
     for (auto task : level) {
       auto taskOp = dyn_cast<mlir::dhir::TaskOp>(task->op);
       Attribute targetDevice = taskOp.getTarget();
@@ -556,7 +478,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
           llvm::errs() << "[transfer] group=" << task->emissionGroup
                        << " version=" << task->repId << " out=" << writeIndex
                        << " guards=" << planned.guardDepth << " proposed="
-                       << ownershipKindName(planned.ownership.kind)
+                       << ownershipKindName(planned.inlineDelivery())
                        << " hint=" << taskOp->hasAttr("dhir.refreshHint")
                        << " reason=";
           if (forceAliasSync)
@@ -564,7 +486,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
           else if (!planned.refreshReason.empty())
             llvm::errs() << planned.refreshReason;
           else
-            llvm::errs() << planned.ownership.reason;
+            llvm::errs() << planned.reason;
           llvm::errs() << " placement=" << (hoistedOutOf ? "exit" : "inline")
                        << " action=" << action << "\n";
         };
@@ -577,7 +499,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
                                                         tag, *planned.reduction,
                                                         mapping, actual)))
             return failure();
-          bool refresh = forceAliasSync || planned.broadcast;
+          bool refresh = planned.publishes(conservative);
           trace(refresh ? "reduce-refresh" : "reduce");
           if (refresh)
             toBroadcast.push_back(actual);
@@ -587,9 +509,9 @@ LogicalResult mlir::dhir::emitShardSchedule(
         if (printOwnership)
           llvm::errs() << "[ownership] repId=" << task->repId << " out#"
                        << writeIndex << " -> "
-                       << ownershipKindName(planned.ownership.kind) << " ("
-                       << planned.ownership.reason << ")\n";
-        if (planned.elide) {
+                       << ownershipKindName(planned.inlineDelivery()) << " ("
+                       << planned.reason << ")\n";
+        if (planned.local()) {
           trace("retain");
           continue;
         }
@@ -640,23 +562,18 @@ LogicalResult mlir::dhir::emitShardSchedule(
           rangeSize = rewriter.getIndexAttr(outRanges[1] - outRanges[0]);
         }
 
-        // If this base is being fused into an MPI_Allgatherv,
-        // record this node's shard offset/size and skip both the
-        // guarded point-to-point gather AND the later broadcast
-        // push.  The range values were just computed above exactly
-        // as the gather would use them, so the collective moves the
-        // same memory; the collective itself is emitted once, after
-        // this loop, at un-guarded block depth (all ranks reach it).
-        {
-          auto planIt = allgathervPlan.find(sourceBuffer);
-          if (planIt != allgathervPlan.end()) {
-            Value startV = materializeOpFoldResult(rangeStart, rewriter);
-            Value sizeV = materializeOpFoldResult(rangeSize, rewriter);
-            planIt->second.startByNode[targetNodeIdx] = startV;
-            planIt->second.sizeByNode[targetNodeIdx] = sizeV;
-            trace("allgather");
-            continue;
-          }
+        if (planned.allgather) {
+          auto &parts = allgathervPlan[sourceBuffer];
+          parts.startByNode.resize(numNodes);
+          parts.sizeByNode.resize(numNodes);
+          if (parts.startByNode[targetNodeIdx])
+            return taskOp.emitOpError("duplicate planned allgather slot");
+          parts.startByNode[targetNodeIdx] =
+              materializeOpFoldResult(rangeStart, rewriter);
+          parts.sizeByNode[targetNodeIdx] =
+              materializeOpFoldResult(rangeSize, rewriter);
+          trace("allgather");
+          continue;
         }
 
         if (sourceRank < 1 || sourceRank > 3) {
@@ -673,7 +590,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
           transferSlab(rewriter, loc, cluster, tag, targetNodeIdx, 0, slab);
         }
 
-        bool wantBroadcast = forceAliasSync || planned.broadcast;
+        bool wantBroadcast = planned.publishes(conservative);
         trace(wantBroadcast ? "refresh" : "gather");
         if (wantBroadcast)
           toBroadcast.push_back(sourceBuffer);
@@ -729,7 +646,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
           llvm::errs() << "[transfer] group=" << task->emissionGroup
                        << " version=" << task->repId << " out=" << i
                        << " proposed="
-                       << ownershipKindName(output.ownership.kind)
+                       << ownershipKindName(output.inlineDelivery())
                        << " placement=inline action=defer\n";
       }
     }

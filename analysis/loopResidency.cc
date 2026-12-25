@@ -109,16 +109,12 @@ class LoopProof {
       if (leader.op->getParentOp() != loop ||
           leader.op->hasAttr("partialReduce") ||
           graph.guardedGroups.contains(leader.emissionGroup) ||
-          group.size() != devices.size())
+          !graph.hasContiguousOwners(leader, devices))
         return false;
       groups.push_back(group);
       for (auto [node, info] : llvm::enumerate(group)) {
         auto task = cast<TaskOp>(info.op);
-        if (devices[node] != task.getTarget() || !hasStableCuts(task, loop))
-          return false;
-        if (node &&
-            !equalIndexExpressions(cuts(group[node - 1]).end, cuts(info).start)
-                 .isProven())
+        if (!hasStableCuts(task, loop))
           return false;
         placements.insert(task);
         for (const ShardRegion &region : regions.find(info.op)->second) {

@@ -2,6 +2,18 @@
 // RUN: %dhir_opt %s --convert-std-to-dhir --convert-dhir-to-mpi | FileCheck %s
 // RUN: %dhir_opt %s --convert-std-to-dhir --convert-dhir-to-mpi=print-ownership -o /dev/null 2>&1 | FileCheck %s --check-prefix=PLAN
 
+// Give the backedge a third, untouched cell. An allgather of just the two
+// owners cannot implement a whole-field refresh. The full mixed sibling
+// remains eligible in the unmodified schedule above.
+// RUN: sed '/^  func.func @backedge/,/^  }/s/memref<2xi32>/memref<3xi32>/g' %s > %t.partial
+// RUN: %dhir_opt %t.partial --convert-std-to-dhir --convert-dhir-to-mpi | FileCheck %s --check-prefix=TAIL
+// TAIL-LABEL: func.func @backedge
+// TAIL-NOT: call @dhir_comm_allgather_rows(
+// TAIL: mpi.send(
+// TAIL: call @dhir_comm_bcast(
+// TAIL-NOT: call @dhir_comm_allgather_rows(
+// TAIL: return
+
 #n0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
 #n1 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node1", "gpu_count" = 0 : i32>
 module attributes {dhir.target_devices = [#n0, #n1]} {

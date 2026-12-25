@@ -260,7 +260,11 @@ def stage1(ctx):
             assert r.stderr.count("placement=inline action=defer") == 4
             assert r.stderr.count("placement=exit action=gather") == 4
         if label == "different":
-            assert counts == {"allgatherv": 2, "retained": 0}, counts
+            # Neither upper bound proves full coverage of the dynamic
+            # descriptor. A prefix allgather would leave a stale tail.
+            assert counts == {"allgatherv": 0, "retained": 0}, counts
+            assert r.stdout.count("call @dhir_comm_bcast(") == 2
+            assert r.stdout.count("mpi.send(") == 2
     print("PASS [stage1]: equivalent shards retain ownership; mismatched shards still communicate", flush=True)
 
     if not ctx.args.skip_native:

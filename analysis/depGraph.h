@@ -108,6 +108,9 @@ struct DependencyGraph {
   // graph, one block and one emission region. Valid only after planShards.
   ArrayRef<TaskOpInfo> shards(const TaskOpInfo &member) const;
   const TaskOpInfo *owner(const TaskOpInfo &member, Attribute device) const;
+  // Exactly one interval per logical node, in order, with no internal gaps.
+  // Callers must still check the two outer endpoints for full coverage.
+  bool hasContiguousOwners(const TaskOpInfo &member, ArrayAttr devices) const;
   llvm::DenseMap<size_t, EmissionGroupPlan> guardedGroups;
   ScheduleGuards guards;
   LogicalResult planShards(ScheduleOp schedule, const ScheduleStage &stage,

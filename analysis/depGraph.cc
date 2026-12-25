@@ -367,6 +367,24 @@ const TaskOpInfo *DependencyGraph::owner(const TaskOpInfo &member,
   return it == group.placements.end() ? nullptr : &tasks[it->second];
 }
 
+bool DependencyGraph::hasContiguousOwners(const TaskOpInfo &member,
+                                          ArrayAttr devices) const {
+  auto group = shards(member);
+  if (!devices || group.size() != devices.size())
+    return false;
+  for (auto [node, info] : llvm::enumerate(group)) {
+    auto task = cast<TaskOp>(info.op);
+    if (task.getTarget() != devices[node])
+      return false;
+    // indexShards already proves equality of adjacent dynamic endpoints.
+    if (node && task.getRangeOperands().empty() &&
+        cast<TaskOp>(group[node - 1].op).getOutRanges()[1] !=
+            task.getOutRanges()[0])
+      return false;
+  }
+  return true;
+}
+
 // IDs propose membership only. Validate the common control point, interval
 // order, output correspondence and unique logical placements first.
 LogicalResult DependencyGraph::indexShards() {

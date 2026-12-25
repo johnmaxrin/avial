@@ -32,39 +32,6 @@
 
 namespace mlir {
 namespace dhir {
-// The strategies for handling a produced output version at level
-// synchronization, ordered from least to most communication overhead.
-enum class OwnershipKind {
-  RetainOwnedShard,  // zero communication: each rank retains its written slab
-  MaterializeOnRoot, // gather and assemble buffer onto root rank 0
-  MaterializeOnAllRanks // assemble on root, then broadcast to all participating
-                        // ranks
-};
-
-inline llvm::StringRef ownershipKindName(OwnershipKind k) {
-  switch (k) {
-  case OwnershipKind::RetainOwnedShard:
-    return "RetainOwnedShard";
-  case OwnershipKind::MaterializeOnRoot:
-    return "MaterializeOnRoot";
-  case OwnershipKind::MaterializeOnAllRanks:
-    return "MaterializeOnAllRanks";
-  }
-  return "MaterializeOnAllRanks";
-}
-
-// Ownership decision for a single (task, output-index) buffer version.
-struct OutputOwnership {
-  OwnershipKind kind = OwnershipKind::MaterializeOnAllRanks;
-  int64_t partitionDim = -1; // axis sharded by the producer
-
-  // Explicit emission directives so consumers do not need to infer intent.
-  bool needsRootGather = true; // send owner shards to root (assemble)
-  bool needsAllRanksBroadcast =
-      true; // broadcast assembled buffer from root to workers
-  std::string reason;
-};
-
 // ------------------------------------------------------------------
 // Structural helpers (alias-aware, dynamic-shape safe).
 // ------------------------------------------------------------------
