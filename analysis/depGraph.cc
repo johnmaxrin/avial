@@ -377,6 +377,10 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule, Block &body) {
       if (previous.getRangeOperands().empty() !=
           current.getRangeOperands().empty())
         return current.emitOpError("mixed static and dynamic shard intervals");
+      if (!current.getRangeOperands().empty() &&
+          !equalIndexExpressions(previous.getRangeOperands()[1],
+                                 current.getRangeOperands()[0]).isProven())
+        return current.emitOpError("unproven dynamic CPU shard boundary");
       if (current.getRangeOperands().empty() &&
           previous.getOutRanges()[1] > current.getOutRanges()[0])
         return current.emitOpError(

@@ -1,0 +1,5 @@
+# REQUIRES: tier1, mpi
+# The same numerical reference checks the saved task format and fresh lowering.
+# RUN: %dhir_opt %S/../../polybench/mvt.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate -o %t.tasks.mlir
+# RUN: env OMP_NUM_THREADS=1 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --lower-converge --dhir-to-mpi --lower-to-llvm" timeout 60 %run_mpi %t.tasks.mlir --driver %S/../../polybench/mvt_driver.c --np 2 --config %configs/system_config_2_cpu.json
+# RUN: env OMP_NUM_THREADS=1 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" timeout 60 %run_mpi %S/../../polybench/mvt.mlir --driver %S/../../polybench/mvt_driver.c --np 2 --config %configs/system_config_2_cpu.json

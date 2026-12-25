@@ -1689,6 +1689,23 @@ def stage8(ctx):
     patched_path = out / "reinterpret_patched.mlir"
     patched_path.write_text(patched)
     res = ctx.run(out, "reinterpret_step2", [ctx.dhir_opt, patched_path, cfg2, "--dhir-to-mpi", "--debug-depgraph"], check=False)
+    if res.returncode <= 0 or "region mismatch" not in res.stderr:
+        raise RuntimeError("inconsistent reinterpret_cast slice was not rejected by the verifier")
+    summary["structural"]["wrong_view_origin"] = {"rejected": True}
+
+    # A consistent logical destination still needs hard graph edges. Use
+    # both slices of an in-bounds reinterpretation. A span of the original
+    # descriptor cannot in general prove disjointness for a reinterpret_cast.
+    before, sep, body = task_ir.partition("    %subview =")
+    if not sep or body.count("%arg0") != 4:
+        raise RuntimeError("unexpected view and actualBuffer use count")
+    consistent = (before + "    %rc_base = memref.reinterpret_cast %arg0 to "
+                  "offset: [0], sizes: [8], strides: [1] : memref<8xi32> to memref<8xi32>\n"
+                  + sep + body.replace("%arg0", "%rc_base"))
+    hard_path = out / "reinterpret_consistent.mlir"
+    hard_path.write_text(consistent)
+    res = ctx.run(out, "reinterpret_hard", [ctx.dhir_opt, hard_path, cfg2, "--dhir-to-mpi",
+                                            "--debug-depgraph", "--print-ownership"], check=False)
     dg = res.stderr.count(_STAGE8_GUARD_MSG)
     hard_dep = res.stderr.count(_STAGE8_HARD_DEP_MSG)
     if res.returncode != 0 or dg != 0 or hard_dep < 2:

@@ -1056,11 +1056,16 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         SmallVector<OpFoldResult> offsets, sizes, strides;
         for (int64_t d = 0; d < memrefType.getRank(); ++d) {
           bool partitioned = d == partitionInfo.partitionDimension;
-          offsets.push_back(
-              partitioned ? (dynamicBounds ? OpFoldResult(startVal)
-                                           : OpFoldResult(rewriter.getIndexAttr(
-                                                 std::max<int64_t>(0, start))))
-                          : OpFoldResult(rewriter.getIndexAttr(0)));
+          // A trailing empty share may start one past the final element.
+          // Keep its endpoint as SSA so static subview checks do not require
+          // a dereferenceable offset for an empty domain.
+          if (partitioned && dynamicBounds)
+            offsets.push_back(startVal);
+          else if (partitioned && !chunk)
+            offsets.push_back(Value(rewriter.create<arith::ConstantIndexOp>(
+                op.getLoc(), start)));
+          else
+            offsets.push_back(rewriter.getIndexAttr(partitioned ? start : 0));
 
           if (partitioned)
             sizes.push_back(dynamicBounds

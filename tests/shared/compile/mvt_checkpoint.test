@@ -1,0 +1,8 @@
+# REQUIRES: tier0
+# Generate a real 14x9 MVT task checkpoint. Every corrupted checkpoint must
+# fail specifically because its written and declared regions disagree.
+# RUN: %dhir_opt %S/../../polybench/mvt.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate -o %t.tasks
+# RUN: %dhir_opt %t.tasks %configs/system_config_2_cpu.json --lower-converge --dhir-to-mpi -o %t.resume
+# RUN: %dhir_opt %S/../../polybench/mvt.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi -o %t.once
+# RUN: diff -u %t.once %t.resume
+# RUN: %python %S/mvt_checkpoint.py %dhir_opt %t.tasks

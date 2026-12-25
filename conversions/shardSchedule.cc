@@ -1,5 +1,6 @@
 #include "conversions/shardSchedule.h"
 #include "analysis/ownershipPlan.h"
+#include "analysis/shardRegion.h"
 #include "conversions/runtimeMemoryGuards.h"
 #include "conversions/reductionLowering.h"
 #include "mlir/Dialect/MPI/IR/MPI.h"
@@ -96,21 +97,11 @@ static void emitElementwiseAccumulate(
 // when a gather-then-broadcast is being fused into a single MPI_Allgatherv:
 // startByNode[i]/sizeByNode[i] are node i's shard's dim-0 offset and row count
 // in the base allocation's coordinates.  A slot is Value() until the task that
-// writes that node's shard fills it; `present[i]` records that it was.
+// writes that node's shard fills it.
 struct AllgathervEntry {
   llvm::SmallVector<mlir::Value> startByNode;
   llvm::SmallVector<mlir::Value> sizeByNode;
-  llvm::SmallVector<bool> present;
-  // Node 0 owns the first shard, so its partition-dim start is the loop's
-  // lower bound.  When that folds to a constant 0 the partition begins at the
-  // buffer origin; together with the replicate lowering's contiguous tiling
-  // this is what makes the assembled shards cover the whole leading
-  // dimension.  A non-zero origin (gaussian gathers [pivot+1, N)) means the
-  // untiled prefix would keep each rank's own data under an all-gather while
-  // the old broadcast shipped the root's -- a silent divergence, so such a
-  // buffer is not eligible and falls back to gather + broadcast.
-  bool originZero = false;
-  bool sawNode0 = false;
+  llvm::SmallVector<TaskOp> owners;
 };
 
 LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
@@ -136,8 +127,18 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
   using ReductionKinds =
       SmallVector<std::optional<mlir::dhir::IntegerReductionKind>>;
   llvm::DenseMap<Operation *, ReductionKinds> reductionPlan;
+  // Re-derive the logical regions on checkpoint reload before cloning any
+  // task. Neither allocation identity nor the written operand alone tells
+  // us where a relative interval starts.
+  DenseMap<Operation *, SmallVector<ShardRegion>> regions;
   const TaskOpInfo *previous = nullptr;
   for (const auto &task : dependencyGraph.tasks) {
+    for (unsigned i = 0; i < task.writes.size(); ++i) {
+      auto region = getShardRegion(cast<TaskOp>(task.op), i);
+      if (failed(region))
+        return failure();
+regions[task.op].push_back(*region);
+    }
     ReductionKinds kinds(task.writes.size());
     auto indices = task.op->getAttrOfType<DenseI64ArrayAttr>("partialReduce");
     auto attr = task.op->getAttr("partialReduceKinds");
@@ -327,17 +328,9 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
                               frame.newBody))
           return false;
 
-      for (Value writeOp : task->writes) {
-        Value buffer = mapping.lookupOrNull(writeOp);
-        if (!buffer)
-          return false;
-        // The gather addresses the base allocation the shard view
-        // was carved from; a base created inside the loop dies with
-        // the iteration.
-        while (auto subview =
-                   dyn_cast_or_null<memref::SubViewOp>(buffer.getDefiningOp()))
-          buffer = subview.getSource();
-        if (definedInsideBlock(buffer, frame.newBody))
+      for (const ShardRegion &region : regions[task->op]) {
+        Value buffer = mapping.lookupOrNull(region.logical);
+        if (!buffer || definedInsideBlock(buffer, frame.newBody))
           return false;
       }
     }
@@ -399,18 +392,9 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
                               frame.newBody))
           feasible = false;
 
-      Value buffer = mapping.lookupOrNull(task->writes[writeIndex]);
-      if (!buffer)
+      Value buffer = mapping.lookupOrNull(regions[task->op][writeIndex].logical);
+      if (!buffer || definedInsideBlock(buffer, frame.newBody))
         feasible = false;
-      else {
-        // The gather targets the base allocation, which must remain live
-        // outside the loop.
-        while (auto subview =
-                   dyn_cast_or_null<memref::SubViewOp>(buffer.getDefiningOp()))
-          buffer = subview.getSource();
-        if (definedInsideBlock(buffer, frame.newBody))
-          feasible = false;
-      }
       if (!feasible)
         continue; // try a loop further in
 
@@ -702,7 +686,7 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
                 rightTask.getActualBuffer()[output])
           continue;
 
-        Value baseBuffer = syncValue(leftTask.getActualBuffer()[output]);
+        Value baseBuffer = syncValue(regions[leftInfo->op][output].logical);
         if (rightHaloLeft > 0) {
           Value requested =
               rewriter.create<arith::ConstantIndexOp>(loc, rightHaloLeft);
@@ -767,23 +751,6 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
     if (allgathervContext) {
       llvm::DenseSet<Value> disqualified;
       llvm::MapVector<Value, AllgathervEntry> cand;
-      auto baseOf = [&](Value buf, int64_t partDim, bool &badView) {
-        Value base = buf;
-        while (Operation *def = base.getDefiningOp()) {
-          auto sv = dyn_cast<memref::SubViewOp>(def);
-          if (!sv)
-            break;
-          for (OpFoldResult s : sv.getMixedStrides())
-            if (getConstantIntValue(s) != std::optional<int64_t>(1))
-              badView = true;
-          for (auto [dim, off] : llvm::enumerate(sv.getMixedOffsets()))
-            if ((int64_t)dim != partDim &&
-                getConstantIntValue(off) != std::optional<int64_t>(0))
-              badView = true;
-          base = sv.getSource();
-        }
-        return base;
-      };
       for (auto task : level) {
         auto taskOp = dyn_cast<mlir::dhir::TaskOp>(task->op);
         if (!taskOp)
@@ -792,29 +759,11 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
         if (!nodeOpt || *nodeOpt < 0 || *nodeOpt >= numNodes)
           continue;
         int nodeIdx = *nodeOpt;
-        llvm::SmallVector<int64_t, 4> partDims(task->writes.size(), 0);
-        if (auto d = taskOp->getAttrOfType<mlir::DenseI64ArrayAttr>(
-                "outputPartitionDims"))
-          if (d.size() == task->writes.size())
-            partDims.assign(d.asArrayRef().begin(), d.asArrayRef().end());
-        llvm::SmallVector<int64_t, 4> preduce;
-        if (auto r =
-                taskOp->getAttrOfType<mlir::DenseI64ArrayAttr>("partialReduce"))
-          preduce.assign(r.asArrayRef().begin(), r.asArrayRef().end());
-        for (auto [wi, writeOp] : llvm::enumerate(task->writes)) {
-          if (endpointOnly &&
-              !llvm::is_contained(*endpointOnly,
-                                  std::make_pair(task, (size_t)wi)))
-            continue;
-          Value buf = mapping.lookupOrNull(writeOp);
-          if (!buf)
-            continue;
-          bool badView = false;
-          Value base = baseOf(buf, partDims[wi], badView);
+        for (auto [wi, region] : llvm::enumerate(regions[task->op])) {
+          Value base = mapping.lookupOrDefault(region.logical);
           auto disq = [&] { disqualified.insert(base); };
-          auto bt = dyn_cast<MemRefType>(base.getType());
-          if (llvm::is_contained(preduce, (int64_t)wi) || partDims[wi] != 0 ||
-              badView || !bt || !bt.getLayout().isIdentity() ||
+          auto bt = cast<MemRefType>(base.getType());
+          if (region.axis != 0 || !bt.getLayout().isIdentity() ||
               bt.getRank() < 1 || bt.getRank() > 3) {
             disq();
             continue;
@@ -829,39 +778,51 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
             continue;
           }
           AllgathervEntry &e = cand[base];
-          if (e.present.empty()) {
-            e.startByNode.assign(numNodes, Value());
-            e.sizeByNode.assign(numNodes, Value());
-            e.present.assign(numNodes, false);
+          if (e.owners.empty()) {
+            e.startByNode.resize(numNodes);
+            e.sizeByNode.resize(numNodes);
+            e.owners.resize(numNodes);
           }
-          if (e.present[nodeIdx]) // two shards, same node: ambiguous
+          if (e.owners[nodeIdx])
             disq();
-          e.present[nodeIdx] = true;
-          // Node 0 owns the first shard: its start is the loop
-          // lower bound.  Record whether that is a constant 0 --
-          // the origin-coverage test.
-          if (nodeIdx == 0) {
-            e.sawNode0 = true;
-            auto ro = taskOp.getRangeOperands();
-            if (ro.size() == 2)
-              e.originZero =
-                  (getConstantIntValue(ro[0]) == std::optional<int64_t>(0));
-            else {
-              ArrayRef<int64_t> sr = taskOp.getOutRanges();
-              e.originZero = (sr.size() >= 1 && sr[0] == 0);
-            }
-          }
+          e.owners[nodeIdx] = taskOp;
         }
       }
       for (auto &kv : cand) {
-        if (disqualified.count(kv.first))
+        if (disqualified.contains(kv.first))
           continue;
-        // Full node cover AND the partition begins at the buffer
-        // origin.  Without originZero the assembled shards would
-        // not cover the leading prefix, and an all-gather would
-        // silently disagree with the broadcast it replaces.
-        if (kv.second.sawNode0 && kv.second.originZero &&
-            llvm::all_of(kv.second.present, [](bool p) { return p; }))
+        // Prove a dense prefix in logical node order. The runtime also
+        // checks dynamic products and MPI count/displacement limits.
+        OpFoldResult end = rewriter.getIndexAttr(0);
+        bool dense = true;
+        for (TaskOp owner : kv.second.owners) {
+          if (!owner) {
+            dense = false;
+            break;
+          }
+          const auto &r = regions[owner].front();
+          if (!equalIndexExpressions(end, r.start).isProven()) {
+            dense = false;
+            break;
+          }
+          end = r.end;
+        }
+        if (!dense)
+          continue;
+        auto type = cast<MemRefType>(kv.first.getType());
+        if (auto last = getConstantIntValue(end)) {
+          int64_t count = *last;
+          for (int64_t d = 1; d < type.getRank(); ++d) {
+            if (type.isDynamicDim(d))
+              break;
+            if (llvm::MulOverflow(count, type.getDimSize(d), count) ||
+                count > INT_MAX) {
+              dense = false;
+              break;
+            }
+          }
+        }
+        if (dense)
           allgathervPlan.insert(kv);
       }
     }
@@ -878,17 +839,6 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
       int targetNodeIdx = deviceToIndex[targetDevice];
 
       llvm::ArrayRef outRanges = taskOp.getOutRanges();
-      llvm::SmallVector<int64_t, 4> outputPartitionDims(task->writes.size(), 0);
-      if (auto dimsAttr = taskOp->getAttrOfType<mlir::DenseI64ArrayAttr>(
-              "outputPartitionDims")) {
-        if (dimsAttr.size() != task->writes.size()) {
-          taskOp.emitError("outputPartitionDims must match task outputs");
-          return failure();
-        }
-        outputPartitionDims.assign(dimsAttr.asArrayRef().begin(),
-                                   dimsAttr.asArrayRef().end());
-      }
-
       // Which of this task's write operands are reduction targets
       // rather than row slabs.  Recorded by the replicate lowering.
       llvm::SmallVector<int64_t, 4> partialReduceWriteIdx;
@@ -1048,56 +998,10 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
             // moved out of it: assemble in place.
           }
         }
-        Value sourceBuffer = buffer;
-
-        // Unwrap subviews to get base buffer.
-        //
-        // The gather below is then rebuilt from raw loop ranges
-        // with unit strides and a zero offset on every
-        // non-partition axis, in the BASE allocation's
-        // coordinates.  That is only the same memory the task
-        // wrote when each peeled view was an identity slab.  Peel
-        // a view with a non-zero offset or a non-unit stride and
-        // the two disagree: view_gather.mlir computes through
-        // %subview[2][4][2] -> strided<[2], offset: 2>, so its
-        // shard writes a[6] and a[8], while the gather built on
-        // %arg0 addresses a[2] and a[3] -- it misses the results
-        // AND clobbers root-owned a[2].  (Older soundness finding
-        // 5, named a prerequisite for orders 2 and 3.)
-        //
-        // Conservative fix: notice that a non-identity view was
-        // peeled and REFUSE to build the raw-base gather, rather
-        // than emit a transfer at the wrong addresses.
-        bool peeledNonIdentityView = false;
-        while (auto defOp = sourceBuffer.getDefiningOp()) {
-          auto subviewOp = mlir::dyn_cast<memref::SubViewOp>(defOp);
-          if (!subviewOp)
-            break;
-          for (OpFoldResult stride : subviewOp.getMixedStrides())
-            if (getConstantIntValue(stride) != std::optional<int64_t>(1))
-              peeledNonIdentityView = true;
-          // A non-zero offset on any axis OTHER than the
-          // partition axis shifts the gather's address; the
-          // partition axis is re-derived from the shard range
-          // below, so an offset there is expected and fine.
-          llvm::SmallVector<OpFoldResult> peeledOffsets =
-              subviewOp.getMixedOffsets();
-          for (auto [dim, offset] : llvm::enumerate(peeledOffsets))
-            if ((int64_t)dim != outputPartitionDims[writeIndex] &&
-                getConstantIntValue(offset) != std::optional<int64_t>(0))
-              peeledNonIdentityView = true;
-          sourceBuffer = subviewOp.getSource();
-        }
-        if (peeledNonIdentityView) {
-          taskOp.emitError("cannot gather this output: its shard is a view "
-                           "with a non-unit stride or a shifted offset, and "
-                           "the gather would address the base allocation in "
-                           "different coordinates than the task wrote "
-                           "(soundness finding 5). Transfer the logical view "
-                           "in its own coordinates instead");
-          return failure();
-        }
-
+        const ShardRegion &region = regions[task->op][writeIndex];
+        Value sourceBuffer = syncValue(region.logical);
+        if (!sourceBuffer)
+          return taskOp.emitOpError("cannot rematerialize logical output");
         auto sourceType = cast<MemRefType>(sourceBuffer.getType());
         // The gather addresses this base allocation after the loop
         // the sync was lifted out of, so it has to outlive it.
@@ -1108,7 +1012,7 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
           return failure();
         }
         int64_t sourceRank = sourceType.getRank();
-        int64_t partitionDim = outputPartitionDims[writeIndex];
+        int64_t partitionDim = region.axis;
         if (partitionDim < 0 || partitionDim >= sourceRank) {
           taskOp.emitError("invalid output partition dimension for gather");
           return failure();
@@ -1182,8 +1086,12 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
           strides.push_back(rewriter.getIndexAttr(1));
         }
 
-        Value subBuffer = rewriter.create<memref::SubViewOp>(
-            loc, sourceBuffer, offsets, sizes, strides);
+        // Only rebuild for absolute-IV bodies and deferred assembly. The
+        // immediate slice already contains its origin and physical strides.
+        Value subBuffer = buffer;
+        if (!region.sliced() || hoistedOutOf)
+          subBuffer = rewriter.create<memref::SubViewOp>(
+              loc, sourceBuffer, offsets, sizes, strides);
 
         // gather non-root results onto node 0
         if (targetNodeIdx != 0) {
