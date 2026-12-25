@@ -231,6 +231,7 @@ static LogicalResult emitLevelCommunication(
     ConversionPatternRewriter &rewriter, Location loc,
     const ClusterValues &cluster, ArrayRef<TaskOpInfo *> level,
     const IRMapping &mapping,
+    const DenseSet<Operation *> &crossing,
     function_ref<FailureOr<int>(dhir::TaskOp)> resolveNodeIndex) {
   SmallVector<TaskOutputRegion> regions;
   for (const TaskOpInfo *task : level) {
@@ -246,7 +247,7 @@ static LogicalResult emitLevelCommunication(
     auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
     bool isPartitioned = !partAttr || partAttr.getValue();
     auto broadcastAttr = taskOp->getAttrOfType<BoolAttr>("needBroadcast");
-    bool toAllNodes = broadcastAttr && broadcastAttr.getValue();
+    bool toAllNodes = crossing.contains(taskOp) || (broadcastAttr && broadcastAttr.getValue());
 
     // The region the task wrote of each of its outputs, in output order. Every
     // one is communicated, except those of which linalg-to-dhir found that each
@@ -257,7 +258,7 @@ static LogicalResult emitLevelCommunication(
                                 static_cast<int64_t>(index));
     };
     for (auto [index, write] : llvm::enumerate(task->writes)) {
-      if (isIn(taskOp.getLocalOutputsAttr(), index))
+      if (!crossing.contains(taskOp) && isIn(taskOp.getLocalOutputsAttr(), index))
         continue;
       Value buffer = mapping.lookupOrNull(write);
       if (!buffer)
@@ -317,14 +318,13 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
   matchAndRewrite(mlir::dhir::ScheduleOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
 
-    bool shards = op.walk([](TaskOp task) {
-                      return task->hasAttr("outputPartitionDims")
-                                 ? WalkResult::interrupt()
-                                 : WalkResult::advance();
-                    }).wasInterrupted();
-    auto stages = shards ? SmallVector<ScheduleStage>() : getScheduleStages(op);
+    auto stages = getScheduleStages(op);
+    DenseSet<Operation *> crossing;
     std::vector<DependencyGraph> graphs(stages.size());
     for (auto [stage, graph] : llvm::zip_equal(stages, graphs)) {
+      if (stage.advanced)
+        continue;
+      crossing.insert(stage.crossing.begin(), stage.crossing.end());
       if (failed(graph.build(stage)))
         return failure();
       graph.printDiGraph();
@@ -526,7 +526,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         }
 
         if (failed(emitLevelCommunication(rewriter, loc, cluster, level,
-                                          mapping, resolveNodeIndex)))
+                                          mapping, crossing, resolveNodeIndex)))
           return failure();
       }
       return success();
@@ -588,7 +588,6 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     {
       OpBuilder::InsertionGuard insertion(rewriter);
       Block &entry = op.getBody().front();
-      Block *body = &entry;
       if (auto check = dyn_cast_or_null<DisjointOp>(
               entry.getTerminator()->getPrevNode())) {
         for (Operation &constant :
@@ -603,16 +602,18 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         for (Operation &child : check.getOrdered().front().without_terminator())
           rewriter.clone(child, ordered);
         rewriter.setInsertionPoint(version.thenYield());
-        body = &check.getDistributed().front();
       }
-      if (shards &&
-          failed(emitShardSchedule(op, *body, rewriter, mapping, cluster,
-                                   rankNode, printOwnership)))
-        return failure();
-      for (auto [stage, graph] : llvm::zip_equal(stages, graphs))
-        if (failed(stage.taskLoop ? emitTaskLoop(stage.taskLoop, graph)
-                                  : emitStraightLine(stage, graph)))
+      for (auto [stage, graph] : llvm::zip_equal(stages, graphs)) {
+        if (stage.advanced) {
+          for (Operation *member : stage.ops)
+            deferred.emitFor(member, rewriter, mapping);
+          if (failed(emitShardSchedule(op, stage, rewriter, mapping, cluster,
+                                       rankNode, printOwnership)))
+            return failure();
+        } else if (failed(stage.taskLoop ? emitTaskLoop(stage.taskLoop, graph)
+                                         : emitStraightLine(stage, graph)))
           return failure();
+      }
     }
 
     // The final barrier. The results do not need it, but without it a rank that

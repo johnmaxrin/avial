@@ -3,7 +3,8 @@
 #include "includes/mpiExchange.h"
 #include "mlir/Transforms/DialectConversion.h"
 namespace mlir::dhir {
-LogicalResult emitShardSchedule(ScheduleOp op, Block &body,
+struct ScheduleStage;
+LogicalResult emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                                 ConversionPatternRewriter &rewriter,
                                 IRMapping &mapping,
                                 const ClusterValues &cluster, Value rankNode,

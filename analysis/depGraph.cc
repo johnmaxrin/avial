@@ -247,15 +247,77 @@ getScheduleStages(mlir::dhir::ScheduleOp schedule) {
   if (auto guard =
           dyn_cast_or_null<DisjointOp>(body->getTerminator()->getPrevNode()))
     body = &guard.getDistributed().front();
-  for (mlir::Operation &op : body->without_terminator()) {
-    auto loop = mlir::dyn_cast<mlir::scf::ForOp>(op);
-    if (loop && containsTaskOp(op)) {
-      stages.push_back({loop, {}});
+  // Inventory whole top-level operations first, including every nested
+  // task. A loop/control region is indivisible. Preserve the indexed
+  // scheduler and its allocation deferral unchanged on ordinary entries.
+  DenseMap<Operation *, bool> routes;
+  bool ordinary = false, advanced = false;
+  for (Operation &op : body->without_terminator())
+    op.walk([&](TaskOp task) {
+      bool shard = task->hasAttr("outputPartitionDims");
+      routes[&op] |= shard;
+      ordinary |= !shard;
+      advanced |= shard;
+    });
+  bool route = advanced && !ordinary;
+  for (Operation &op : body->without_terminator()) {
+    auto it = routes.find(&op);
+    if (it != routes.end())
+      route = it->second;
+    if (!route && isa<scf::ForOp>(op) && it != routes.end()) {
+      stages.emplace_back().taskLoop = cast<scf::ForOp>(op);
       continue;
     }
-    if (stages.empty() || stages.back().taskLoop)
-      stages.emplace_back();
+    if (stages.empty() || stages.back().taskLoop ||
+        stages.back().advanced != route)
+      stages.emplace_back().advanced = route;
     stages.back().ops.push_back(&op);
+  }
+  if (ordinary && advanced) {
+    // Keep serial effects, captures and opaque calls in the inventory even
+    // when their enclosing operation is owned by a different emitter.
+    AliasAnalysis aliases(schedule);
+    aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
+    SmallVector<Value> later;
+    bool opaque = false;
+    for (auto &stage : llvm::reverse(stages)) {
+      auto visit = [&](auto fn) {
+        if (stage.taskLoop)
+          stage.taskLoop.walk(fn);
+        for (auto *op : stage.ops)
+          op->walk(fn);
+      };
+      visit([&](TaskOp task) {
+        for (Value v : task.getActualBuffer().empty() ? task.getOutputs()
+                                                      : task.getActualBuffer())
+          if (opaque || llvm::any_of(later, [&](Value use) {
+                return !disjointStorage(aliases, uniqueBufferBase(v),
+                                        uniqueBufferBase(use)).isProven();
+              }))
+            stage.crossing.insert(task);
+      });
+      visit([&](Operation *op) {
+        if (isa<TaskOp>(op)) {
+          for (Value v : op->getOperands())
+            if (isa<MemRefType>(v.getType()))
+              later.push_back(v);
+        } else if (!op->getNumRegions() && !op->getParentOfType<TaskOp>()) {
+          SmallVector<Value> reads, writes;
+          bool unknown = false;
+          collectMemoryEffects(op, reads, writes, unknown);
+          opaque |= unknown;
+          later.append(reads);
+          later.append(writes);
+        }
+        if (auto task = dyn_cast<TaskOp>(op)) {
+          llvm::SetVector<Value> used;
+          getUsedValuesDefinedAbove(task.getBody(), used);
+          for (auto v : used)
+            if (isa<MemRefType>(v.getType()))
+              later.push_back(v);
+        }
+      });
+    }
   }
   return stages;
 }
@@ -309,11 +371,15 @@ static TaskOpInfo makeTaskInfo(dhir::TaskOp task) {
 // Nested CPU groups keep source order across effects and control flow.
 // All edges point forward, so the longest predecessor path gives each
 // task's earliest level in one pass over the group.
-LogicalResult DependencyGraph::planShards(ScheduleOp schedule, Block &body) {
+LogicalResult DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage) {
+  Block &body = *stage.ops.front()->getBlock();
+  DenseSet<Operation *> members(stage.ops.begin(), stage.ops.end());
   size_t group = 0;
   std::function<LogicalResult(Block &)> collect =
       [&](Block &block) -> LogicalResult {
     for (Operation &op : block.without_terminator()) {
+      if (&block == &body && !members.contains(&op))
+        continue;
       if (auto task = dyn_cast<TaskOp>(op)) {
         auto info = makeTaskInfo(task);
         info.emissionGroup = group;
@@ -322,6 +388,9 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule, Block &body) {
               "expected CPU shards with matching shardGroup and repId");
         if (!info.capturedWrites.empty())
           return task.emitOpError("undeclared write in CPU shard");
+        if (stage.crossing.contains(task))
+          for (Value output : info.actualBuffer)
+            requireRefresh.insert(uniqueBufferBase(output));
         tasks.push_back(std::move(info));
         continue;
       }

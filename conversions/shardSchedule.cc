@@ -104,7 +104,7 @@ struct AllgathervEntry {
   llvm::SmallVector<TaskOp> owners;
 };
 
-LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
+LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                                             ConversionPatternRewriter &rewriter,
                                             IRMapping &mapping,
                                             const ClusterValues &cluster,
@@ -118,8 +118,10 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, Block &body,
   for (auto [i, d] : llvm::enumerate(
            cluster.module->getAttrOfType<ArrayAttr>("dhir.target_devices")))
     deviceToIndex[d] = i;
+  Block &body = *stage.ops.front()->getBlock();
+  DenseSet<Operation *> members(stage.ops.begin(), stage.ops.end());
   DependencyGraph dependencyGraph;
-  if (failed(dependencyGraph.planShards(op, body)))
+  if (failed(dependencyGraph.planShards(op, stage)))
     return failure();
   dependencyGraph.printDiGraph();
   // Validate reduction descriptors once before mutation; reject malformed or
@@ -1658,9 +1660,12 @@ regions[task.op].push_back(*region);
   // Order also settles nesting depth: a replicate that was a
   // sibling of the converge loop is reached before the loop is entered,
   // so it is emitted once rather than once per iteration.
+  Block *entry = &body;
   std::function<LogicalResult(Block &)> emitBody =
       [&](Block &body) -> LogicalResult {
     for (Operation &bodyOp : body) {
+      if (entry == &body && !members.contains(&bodyOp))
+        continue;
       // Terminators are re-created by their own handlers
       // (scf.for/scf.if yields, scf.while conditions); cloning them
       // here would leave the rebuilt block with two terminators.

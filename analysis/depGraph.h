@@ -76,6 +76,10 @@ struct ScheduleStage {
   // for a task loop.
   llvm::SmallVector<mlir::Operation *> ops;
 
+  bool advanced = false;
+  // Outputs whose next observer is outside this emitter's graph.
+  llvm::DenseSet<Operation *> crossing;
+
   bool hasTasks() const {
     return taskLoop || llvm::any_of(ops, llvm::IsaPred<TaskOp>);
   }
@@ -98,7 +102,7 @@ struct DependencyGraph {
   std::vector<TaskOpInfo> tasks;
   llvm::DenseMap<size_t, EmissionGroupPlan> guardedGroups;
   llvm::DenseSet<Value> requireRefresh;
-  LogicalResult planShards(ScheduleOp schedule, Block &body);
+  LogicalResult planShards(ScheduleOp schedule, const ScheduleStage &stage);
   // The levels schedule() makes, each the indices into `tasks` of the tasks
   // that run in it, in program order.
   std::vector<std::vector<size_t>> levels;
