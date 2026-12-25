@@ -204,7 +204,8 @@ public:
     ShardOwnership ownership(graph, regions, inventory);
     AliasAnalysis aliases(scope);
     aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
-    if (failed(plan.residency.build(scope, graph, regions, accesses, print)))
+    if (failed(plan.residency.build(scope, graph, regions, accesses, inventory,
+                                    print)))
       return failure();
     // An immediate whole-field broadcast would overwrite another owner's
     // still-dirty slab. Decide once per field, across all writers and groups,

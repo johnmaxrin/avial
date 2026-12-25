@@ -52,6 +52,10 @@ public:
         ScheduleObservations &observations, const ShardRegions &regions,
         const ShardAccesses &accesses, bool print);
 
+  ArrayRef<Value> initialPublications(Operation *loop) const {
+    return residency.initialPublications(loop);
+  }
+
   ArrayRef<InputHaloExchange> inputHalos(Operation *task) const {
     return residency.lookup(task);
   }

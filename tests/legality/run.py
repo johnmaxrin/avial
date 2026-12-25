@@ -762,19 +762,23 @@ def check_deliveries(ctx, out):
     assert len(rows) == 15
     # With one interior row across two owners, one cannot supply a face.
     # Both input fields need a full refresh each step, in addition to
-    # materializing four final fields once when the loop runs.
+    # publishing four initial fields and materializing two live final fields
+    # once when the loop runs.
     assert rows["narrow", "0"] == (0, 0, 0)
     for steps in (1, 3, 9):
         sent, bcast, remote = rows["narrow", str(steps)]
-        fields = 2 * steps + 4
-        assert bcast == fields * 3 * 4 * 4 and sent == remote == fields * 4 * 4, rows
+        # Two of the four final fields are private and dead at exit.
+        fields = 2 * steps + 6
+        # Only the fallback and final assemblies need point-to-point sends.
+        assert bcast == fields * 3 * 4 * 4 and sent == remote == (fields - 4) * 4 * 4, rows
     assert rows["hinted", "5"] == rows["observer", "5"]
     assert rows["observer", "5"][1] >= 5 * 31 * 4
-    assert rows["products", "1"] == (480, 0, 480)
+    # Alpha and beta are separately delivered f32 arguments.
+    assert rows["products", "1"] == (480, 2 * 4, 480)
     for name, faces in [("single", 2 * 4), ("multi", (2 + 1) * 4 * 4)]:
         assert rows[name, "0"] == (0, 0, 0)
         first, final, remote = rows[name, "1"]
-        assert remote and (first - faces, final) == ((512, 1088) if name == "multi" else (112, 0))
+        assert remote and (first - faces, final) == ((256, 6 * 17 * 4 * 4) if name == "multi" else (112, 0))
         for steps in (3, 9):
             sent, bcast, remote = rows[name, str(steps)]
             assert remote and bcast == final and sent - first == (steps - 1) * faces, rows
@@ -806,6 +810,7 @@ def stage5(ctx):
         assert active == resident, (name, active, resident)
         demands = re.findall(r"\[halo-demand\].*left=(\d+) right=(\d+)", r.stderr)
         if resident:
+            assert r.stderr.count("placement=preheader action=refresh fields=4") == 1, name
             assert demands.count(("1", "1")) == 2, (name, demands)
             assert demands.count(("2" if name == "wide_halo" else "1", "0")) == 2, (name, demands)
         row = {"resident": active, "demands": demands, "sha256": hashlib.sha256(text.encode()).hexdigest()}

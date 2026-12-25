@@ -2,12 +2,13 @@
 
 #include "analysis/accessProof.h"
 #include "analysis/depGraph.h"
-#include "analysis/bufferValidity.h"
+#include "analysis/bufferAvailability.h"
+#include "analysis/bodyWrites.h"
+#include "analysis/scheduleObservations.h"
 #include "analysis/scheduleAlias.h"
 #include "analysis/scheduleControl.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
-#include "mlir/Interfaces/CallInterfaces.h"
 #include "llvm/ADT/SetVector.h"
 
 namespace mlir::dhir {
@@ -45,31 +46,6 @@ bool matchesOwner(Value view, const ShardRegion &owner) {
   return matchesShardSlice(owner, view);
 }
 
-// Proves an unconditional full-buffer fill covering [0, dimSize(d)) on all
-// dims.
-static bool isFullFieldFillLoop(scf::ForOp root, Value field,
-                                AliasAnalysis &aliases,
-                                ArrayRef<Value> fields) {
-  bool initialized = false;
-  auto result = root.walk([&](Operation *op) {
-    if (auto store = dyn_cast<memref::StoreOp>(op)) {
-      if (store.getMemRef() != field || fullStoreDomain(store) != root)
-        return WalkResult::interrupt();
-      initialized = true;
-    } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
-      for (Value f : fields)
-        if (!disjointStorage(aliases, f, uniqueBufferBase(load.getMemRef()))
-                 .isProven())
-          return WalkResult::interrupt();
-    } else if (!isa<scf::ForOp>(op) &&
-               (op->getNumRegions() || !isMemoryEffectFree(op))) {
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
-  return initialized && !result.wasInterrupted();
-}
-
 // One proof for absolute and rebased tasks, regardless of field count. No
 // decisions are published until all readers, writers and backedges pass.
 class LoopProof {
@@ -80,12 +56,11 @@ class LoopProof {
   scf::ForOp loop;
   ArrayAttr devices;
   AliasAnalysis aliases;
-  DenseSet<Operation *> placements;
+  llvm::SetVector<Value> readOnly;
   SmallVector<Group> groups;
   llvm::SetVector<Value> fields;
   DenseMap<Value, unsigned> ids;
   DenseMap<Value, SmallVector<const ShardRegion *>> owners;
-  ValidityEvents events;
 
   bool disjoint(Value a, Value b) {
     return disjointStorage(aliases, a, b).isProven() ||
@@ -116,7 +91,6 @@ class LoopProof {
         auto task = cast<TaskOp>(info.op);
         if (!hasStableCuts(task, loop))
           return false;
-        placements.insert(task);
         for (const ShardRegion &region : regions.find(info.op)->second) {
           Value field = region.logical;
           if (uniqueBufferBase(field) != field ||
@@ -134,8 +108,6 @@ class LoopProof {
               (known->axis != region.axis || !sameCuts(*known, region)))
             return false;
           known = &region;
-          // Even a conditional store can dirty part of the slab.
-          events[task].write.push_back(ids[field]);
         }
       }
     }
@@ -166,12 +138,14 @@ class LoopProof {
                       !llvm::is_contained(info.reads, view)))
           return false;
         Value base = uniqueBufferBase(view);
-        if (!base)
+        if (!base || !isSameOrSafeViewOf(view, base))
           return false;
         if (!ids.contains(base)) {
           if (llvm::any_of(fields,
                            [&](Value field) { return !disjoint(field, base); }))
             return false;
+          if (node && isFreshAllocation(base))
+            readOnly.insert(base);
           continue;
         }
         auto owner = *owners[base][node];
@@ -228,109 +202,103 @@ class LoopProof {
     return true;
   }
 
-  bool checkValidity() {
-    // Only full replicated copies outside the loop establish initial validity.
-    auto invalidate = [&](Operation *op, Value value = {}) {
-      for (Value field : fields)
-        if (!value || !disjointStorage(aliases, field, uniqueBufferBase(value))
-                           .isProven())
-          events[op].invalidate.push_back(ids[field]);
-    };
-    bool serialObservation = false;
-    scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
-      if (op == scope || isa<DisjointOp, AllDisjointOp>(op))
-        return WalkResult::advance();
-      if (placements.count(op))
-        return WalkResult::skip();
-      if (auto copy = dyn_cast<memref::CopyOp>(op)) {
-        if (!loop->isAncestor(op) && ids.count(copy.getTarget())) {
-          bool independent = llvm::all_of(fields, [&](Value f) {
-            return disjointStorage(aliases, f,
-                                   uniqueBufferBase(copy.getSource()))
-                .isProven();
-          });
-          if (independent)
-            events[op].initialize.push_back(ids[copy.getTarget()]);
-          else
-            invalidate(op, copy.getTarget());
-        } else
-          invalidate(op, copy.getTarget());
-        if (loop->isAncestor(op))
-          serialObservation = true;
-        return WalkResult::skip();
-      }
-      if (auto forOp = dyn_cast<scf::ForOp>(op)) {
-        if (!loop->isAncestor(op) && forOp != loop) {
-          for (Value field : fields) {
-            if (isFullFieldFillLoop(forOp, field, aliases,
-                                    fields.getArrayRef())) {
-              events[forOp].initialize.push_back(ids[field]);
-              return WalkResult::skip();
-            }
-          }
-        }
-        return WalkResult::advance();
-      }
-      if (isa<scf::IfOp>(op))
-        return WalkResult::advance();
-      if (isa<TaskOp, CallOpInterface>(op)) {
-        invalidate(op);
-        return WalkResult::skip();
-      }
-      if (auto memory = dyn_cast<MemoryEffectOpInterface>(op)) {
-        SmallVector<MemoryEffects::EffectInstance> effects;
-        memory.getEffects(effects);
-        for (const auto &effect : effects) {
-          if (isa<MemoryEffects::Allocate>(effect.getEffect()))
-            continue;
-          Value value = effect.getValue();
-          if (!value || !isa<MemRefType>(value.getType())) {
-            invalidate(op);
-            continue;
-          }
-          if (isa<MemoryEffects::Read>(effect.getEffect())) {
-            if (loop->isAncestor(op))
-              for (Value field : fields)
-                if (!disjointStorage(aliases, field, uniqueBufferBase(value))
-                         .isProven())
-                  serialObservation = true;
-          } else
-            invalidate(op, value);
-        }
-      } else if (!isMemoryEffectFree(op) && !isa<dhir::YieldOp>(op)) {
-        invalidate(op);
-        return WalkResult::skip();
-      }
-      return WalkResult::advance();
-    });
-    if (serialObservation)
+  // A write-only field can start empty if the first group covers it. The
+  // owner partition only proves containment. Each actual store must visit
+  // every coordinate, unconditionally and with unit stride.
+  bool startsWithFullWrite(Value field) {
+    if (!ids.contains(field) ||
+        cast<MemRefType>(field.getType()).getRank() != 1)
       return false;
-    // Entry memref args start replicated; fresh local allocs start
-    // uninitialized.
-    SmallVector<unsigned> entryValid;
-    for (Value field : fields)
-      if (auto arg = dyn_cast<BlockArgument>(field);
-          arg && arg.getOwner() == &scope->getRegion(0).front())
-        entryValid.push_back(ids[field]);
-    DataFlowSolver solver(DataFlowConfig().setInterprocedural(false));
-    solver.load<dataflow::DeadCodeAnalysis>();
-    solver.load<dataflow::SparseConstantPropagation>();
-    solver.load<BufferValidityAnalysis>(events, entryValid);
-    if (failed(solver.initializeAndRun(scope)))
+    const auto &ranges = owners[field];
+    if (getConstantIntValue(ranges.front()->start) != 0 ||
+        !matchesDimension(ranges.back()->end, field, 0))
       return false;
-    // Every field has an owning writer in this loop and may be refreshed
-    // wholesale, including untouched borders and conditionally written cells.
-    // Requiring it to remain valid across each task also covers zero trips.
-    auto validAt = [&](ProgramPoint *point) {
-      auto *state = solver.lookupState<BufferValidityState>(point);
-      return state && state->ready && llvm::all_of(fields, [&](Value field) {
-               return state->valid.contains(ids[field]);
-             });
-    };
-    for (Operation *task : placements)
-      if (!validAt(solver.getProgramPointBefore(task)))
+    for (Group group : groups) {
+      bool writes = llvm::is_contained(group.front().actualBuffer, field);
+      for (auto [node, info] : llvm::enumerate(group)) {
+        auto task = cast<TaskOp>(info.op);
+        bool covers = false;
+        for (const auto &access : accesses.find(task)->second) {
+          Value view = resolveTaskOperand(task, access.memref);
+          if (uniqueBufferBase(view) != field)
+            continue;
+          if (!access.isWrite)
+            return false;
+          Operation *band = access.op->getParentOp();
+          auto parallel = dyn_cast<scf::ParallelOp>(band);
+          if (band->getParentOp() != task ||
+              !(isa<scf::ForOp>(band) ||
+                (parallel && parallel.getNumLoops() == 1)))
+            continue;
+          auto delta = getShardDisplacement(access.op, *ranges[node], view, {});
+          covers |= succeeded(delta) && *delta == 0;
+        }
+        if (writes && !covers)
+          return false;
+      }
+      if (writes)
+        return true;
+    }
+    return false;
+  }
+
+  // Read the preheader once. The inventory excludes serial clobbers on
+  // every iteration. Each subsequent version stays on its fixed owner,
+  // with the checked face exchanges supplying cross-owner reads. Include
+  // read-only inputs and old bytes of conditionally written fields.
+  bool checkInitialVersions(ScheduleObservations &inventory,
+                            const BufferAvailability &available,
+                            SmallVectorImpl<Value> &initial) {
+    for (Value field : llvm::concat<const Value>(fields, readOnly)) {
+      if (inventory.demand(groups.front().front().op, field, graph)
+              .serialConflictInLoop)
         return false;
-    return validAt(solver.getProgramPointAfter(loop));
+      // The ownership proof for external storage is relative to the eager
+      // schedule. It cannot authorize reading or publishing an entry buffer.
+      if (!isFreshAllocation(field)) {
+        // A previous modification (even through another argument) can
+        // invalidate eager owner rows before this loop. Do not retain them.
+        if (!isa<BlockArgument>(field))
+          return false;
+        for (const auto &use : inventory.all()) {
+          if (use.kind == BufferObservation::Read ||
+              use.kind == BufferObservation::RootRead ||
+              loop->isAncestor(use.op) || precedesVersion(use.op, loop) ||
+              inMutuallyExclusiveRankAgreedBranch(loop, use.op, scope,
+                                                  graph.guards))
+            continue;
+          // The schedule planner already requires a previous group to
+          // serve the same owner or to publish before a nonlocal reader.
+          // This says nothing about writes outside the task schedule.
+          if (use.kind == BufferObservation::Task && use.base == field &&
+              precedesVersion(loop, use.op))
+            continue;
+          if (!use.base || !disjoint(field, use.base))
+            return false;
+        }
+        continue;
+      }
+      if (!definedOutsideScope(field, loop))
+        return false;
+      if (startsWithFullWrite(field))
+        continue;
+      switch (available.before(loop, field)) {
+      case Availability::Replicated:
+        break;
+      case Availability::NodeZero:
+        if (!isPrivateAllocation(field, scope) ||
+            !cast<MemRefType>(field.getType()).getLayout().isIdentity() ||
+            !supportsRuntimeDisjointLayout(field))
+          return false;
+        if (devices.size() > 1)
+          initial.push_back(field);
+        break;
+      case Availability::Unknown:
+      case Availability::Scheduled:
+        return false;
+      }
+    }
+    return true;
   }
 
 public:
@@ -343,7 +311,9 @@ public:
   }
 
   FailureOr<bool> analyze(DenseMap<Operation *, Exchanges> &inputs,
-                          bool print) {
+                          ScheduleObservations &inventory,
+                          const BufferAvailability &available,
+                          SmallVectorImpl<Value> &initial, bool print) {
     if (!collectOwners()) {
       if (print)
         llvm::errs() << "[residency] unable to prove common owners\n";
@@ -367,21 +337,18 @@ public:
         pending[group.front().op] = std::move(actions);
       }
     }
-    // Without faces, no owner reads a different owner's version. Deferring
-    // assembly preserves the eager execution by induction on each slab,
-    // provided the output planner also excludes serial conflicts. This does
-    // not establish initial availability for the computation itself.
-    if (pending.empty())
-      return true;
-    if (!checkValidity()) {
+    if (!checkInitialVersions(inventory, available, initial)) {
       if (print)
-        llvm::errs() << "[residency] unproved field validity\n";
+        llvm::errs()
+            << "[residency] unproved field validity or serial conflict\n";
       return false;
     }
+    if (pending.empty())
+      return true;
     if (print) {
       llvm::errs() << "[residency] checked " << (multiple ? "multi" : "single")
                    << "-field loop: " << fields.size() << " owned buffers, "
-                   << placements.size() << " tasks\n";
+                   << groups.size() * devices.size() << " tasks\n";
       for (Group group : groups)
         for (auto &action : pending[group.front().op])
           for (auto [node, demand] : llvm::enumerate(action.owners))
@@ -410,6 +377,7 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
                                        const DependencyGraph &graph,
                                        const ShardRegions &regions,
                                        const ShardAccesses &accesses,
+                                       ScheduleObservations &inventory,
                                        bool print) {
   auto module = scope->getParentOfType<ModuleOp>();
   if (!module)
@@ -420,14 +388,21 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
     if (isa<scf::ForOp>(task.op->getParentOp()) &&
         !nearestEnclosingSerialLoop(task.op->getParentOp()))
       candidates.insert(task.op->getParentOp());
+  if (candidates.empty())
+    return success();
+  BufferAvailability available(scope);
   for (Operation *candidate : candidates) {
     LoopProof proof(scope, graph, regions, accesses,
                     cast<scf::ForOp>(candidate), devices);
-    auto resident = proof.analyze(inputs, print);
+    SmallVector<Value> initial;
+    auto resident = proof.analyze(inputs, inventory, available, initial, print);
     if (failed(resident))
       return failure();
-    if (*resident)
+    if (*resident) {
       loops.insert(candidate);
+      if (!initial.empty())
+        publications.try_emplace(candidate, std::move(initial));
+    }
   }
   return success();
 }

@@ -806,10 +806,42 @@ LogicalResult mlir::dhir::emitShardSchedule(
         forOp.walk([&](mlir::dhir::TaskOp) { wrapsTasks = true; });
 
         if (wrapsTasks) {
-
           Value lb = mapping.lookupOrDefault(forOp.getLowerBound());
           Value ub = mapping.lookupOrDefault(forOp.getUpperBound());
           Value step = mapping.lookupOrDefault(forOp.getStep());
+
+          // Entry and exit transfers share the loop's actual trip predicate.
+          // Keep both in the same enclosing control path as the original loop.
+          Value nonempty;
+          auto startTransferBlock = [&] {
+            if (!nonempty) {
+              auto predicate = forOp.getUnsignedCmp()
+                                   ? arith::CmpIPredicate::ult
+                                   : arith::CmpIPredicate::slt;
+              nonempty =
+                  arith::CmpIOp::create(rewriter, loc, predicate, lb, ub);
+            }
+            auto guard = scf::IfOp::create(rewriter, loc, nonempty, false);
+            rewriter.setInsertionPointToStart(guard.thenBlock());
+          };
+          auto initial = transferPlan->initialPublications(forOp);
+          if (!initial.empty()) {
+            SmallVector<Value> fields;
+            for (Value field : initial) {
+              Value mapped = mapping.lookupOrNull(field);
+              if (!mapped)
+                return forOp.emitOpError("unmapped initial resident field");
+              fields.push_back(mapped);
+            }
+            OpBuilder::InsertionGuard insertion(rewriter);
+            startTransferBlock();
+            if (failed(broadcast(fields)))
+              return failure();
+            if (printOwnership)
+              llvm::errs()
+                  << "[transfer] placement=preheader action=refresh fields="
+                  << fields.size() << "\n";
+          }
 
           SmallVector<Value> initArgs;
           for (Value init : forOp.getInitArgs())
@@ -859,17 +891,9 @@ LogicalResult mlir::dhir::emitShardSchedule(
 
           rewriter.setInsertionPointAfter(newForOp.getOperation());
 
-          // No version was produced on a zero-trip path. All exit transfers
-          // for this loop share the same nonempty guard.
           if (!frame.levels.empty()) {
             OpBuilder::InsertionGuard materializeGuard(rewriter);
-            Value ran = arith::CmpIOp::create(
-                rewriter, loc,
-                newForOp.getUnsignedCmp() ? arith::CmpIPredicate::ult
-                                          : arith::CmpIPredicate::slt,
-                newForOp.getLowerBound(), newForOp.getUpperBound());
-            auto guard = scf::IfOp::create(rewriter, loc, ran, false);
-            rewriter.setInsertionPointToStart(guard.thenBlock());
+            startTransferBlock();
             for (size_t levelIdx : frame.levels)
               if (failed(emitLevelSync(
                       dependencyGraph.tasksAt(dependencyGraph.levels[levelIdx]),
