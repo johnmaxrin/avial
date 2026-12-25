@@ -417,7 +417,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         return !task.isMemoryOp && task.isGPU();
       });
     });
-    GpuMemory gpuMemory(module, hasGpuTask);
+    GpuMemory gpuMemory(module, hasGpuTask, rankNode);
     DeferredAllocations deferred(gpuMemory);
     // Lowers the tasks and memory ops of a stage at the insertion point.
     auto emitLevels = [&](DependencyGraph &graph) -> LogicalResult {

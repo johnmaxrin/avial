@@ -21,8 +21,13 @@ void mgpuMemFree(void *ptr, void *stream);
 void mgpuMemcpy(void *dst, void *src, size_t sizeBytes, void *stream);
 void *__real_mgpuStreamCreate(void);
 void __real_mgpuStreamDestroy(void *stream);
-void __real_mgpuStreamSynchronize(void *stream);
-void __real_mgpuMemcpy(void *dst, void *src, size_t sizeBytes, void *stream);
+
+// The CUDA driver's. MLIR's wrappers of these print an error and go on, and the
+// program would end with wrong results.
+typedef unsigned long long DevicePtr;
+int cuMemcpyAsync(DevicePtr dst, DevicePtr src, size_t bytes, void *stream);
+int cuMemsetD32Async(DevicePtr dst, unsigned value, size_t count, void *stream);
+int cuStreamSynchronize(void *stream);
 
 // The PMPI profiler (libdhir_profile), when linked: it fills its GPU columns
 // from these.
@@ -249,6 +254,28 @@ static double nowMs(void) {
   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
+// Ends the program if `call` failed. The driver reports an error of a kernel or
+// a copy by a later call, at the latest when the host waits for the device.
+static void check(int error, const char *call) {
+  if (!error)
+    return;
+  fprintf(stderr,
+          "dhir_gpu: %s failed with CUDA error %d, which an earlier kernel or "
+          "copy may have caused\n",
+          call, error);
+  abort();
+}
+
+static void synchronize(void *s) {
+  check(cuStreamSynchronize(s), "cuStreamSynchronize");
+}
+
+static void copy(void *dst, void *src, size_t bytes, void *s) {
+  if (bytes)
+    check(cuMemcpyAsync((uintptr_t)dst, (uintptr_t)src, bytes, s),
+          "cuMemcpyAsync");
+}
+
 static void *getStream(void) {
   if (!stream && !(stream = __real_mgpuStreamCreate())) {
     fputs("dhir_gpu: cannot create a CUDA stream\n", stderr);
@@ -270,11 +297,11 @@ void __wrap_mgpuStreamDestroy(void *s) {
 
 static void synchronizeTimed(void *s) {
   if (!dhir_prof_gpu_sync) {
-    __real_mgpuStreamSynchronize(s);
+    synchronize(s);
     return;
   }
   double start = nowMs();
-  __real_mgpuStreamSynchronize(s);
+  synchronize(s);
   dhir_prof_gpu_sync(nowMs() - start);
 }
 
@@ -296,14 +323,14 @@ static void waitForDevice(void) {
 // kernels is in the GPU sync column and that of the copies in the other.
 void __wrap_mgpuMemcpy(void *dst, void *src, size_t sizeBytes, void *s) {
   if (!dhir_prof_gpu_memcpy) {
-    __real_mgpuMemcpy(dst, src, sizeBytes, s);
+    copy(dst, src, sizeBytes, s);
     return;
   }
   if (s && s == stream)
     waitForDevice();
   double start = nowMs();
-  __real_mgpuMemcpy(dst, src, sizeBytes, s);
-  __real_mgpuStreamSynchronize(s);
+  copy(dst, src, sizeBytes, s);
+  synchronize(s);
   dhir_prof_gpu_memcpy(nowMs() - start);
 }
 
@@ -822,6 +849,32 @@ void dhir_gpu_copy(void *dstBase, int64_t dstBaseBytes, void *dst, void *src,
   dhir_gpu_host_access(src, bytes, DHIR_GPU_READ);
   dhir_gpu_host_access(dst, bytes, DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE);
   memmove(dst, src, size);
+}
+
+int32_t dhir_gpu_fill(void *base, int64_t baseBytes, void *host, int64_t bytes,
+                      int32_t value) {
+  assert(!inTask && "between a GPU task's first and last call");
+  assert(bytes % 4 == 0 && "a fill of 32-bit elements");
+  init();
+  if (bytes <= 0 || residency != KEEP_ALL || !dhir_gpu_has_device())
+    return 0;
+  task++;
+  Buffer *b = getBuffer(base, (size_t)baseBytes, host, (size_t)bytes);
+  if (!b)
+    return 0;
+  b->lastTask = task;
+  // The host's memory does not change, so no copy from it has to end first.
+  dhir_gpu_host_access(host, bytes,
+                       DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE | DHIR_GPU_PAGEABLE);
+  Range range = partIn(b, host, (size_t)bytes);
+  check(cuMemsetD32Async((uintptr_t)(b->block.device + range.begin),
+                         (unsigned)value, (size_t)bytes / 4, getStream()),
+        "cuMemsetD32Async");
+  streamBusy = true;
+  addRange(&b->current, range);
+  addRange(&b->newer, range);
+  markHostStale(b, range, 1);
+  return 1;
 }
 
 int32_t dhir_gpu_copies_on_device(void *host, int64_t bytes) {

@@ -4,6 +4,7 @@
 
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 
 #include <memory>
 
@@ -34,6 +35,11 @@ Operation *linalgDistributionScope(Operation *producer);
 // cover the output.
 bool overwritesInit(linalg::LinalgOp op, OpOperand &init, int64_t parallelDim);
 
+// The dimension of the rows that `copy` is made of: the outermost one of more
+// than one element, or the last one; -1 if the copy has no dimensions, or their
+// sizes are not known.
+int64_t getCopyRowDim(memref::CopyOp copy);
+
 // How the linalg ops of a function are distributed, and which nodes need what
 // they write. Decided once, before any of the ops is converted.
 class LinalgDistribution {
@@ -43,8 +49,8 @@ public:
   enum class Need { None, NodeZero, EveryNode };
 
   // `devices`: the cluster's, which decide each node's share of a split op.
-  // `callWork`: the work that takes as long as a message without contents; 0
-  // for free communication, so that every op is split that can be.
+  // `callWork`: the work that a CPU node does in the time of a message without
+  // contents; 0 for free communication, so that every op is split that can be.
   static FailureOr<std::unique_ptr<LinalgDistribution>>
   get(Operation *scope, ArrayRef<TargetDeviceSpecAttr> devices,
       int64_t callWork);
@@ -62,6 +68,15 @@ public:
   // each.
   ArrayRef<Value> outputs(linalg::LinalgOp op) const;
   ArrayRef<Need> needs(linalg::LinalgOp op) const;
+
+  // A memref.copy that would run in full on every node, although each node uses
+  // only some rows of what it writes: those of getCopyRowDim, `rows` having
+  // the first one of each node and the one after its last.
+  struct PartialCopy {
+    memref::CopyOp copy;
+    SmallVector<int64_t> rows;
+  };
+  ArrayRef<PartialCopy> partialCopies() const;
 
 private:
   class Analysis;

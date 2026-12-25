@@ -106,7 +106,7 @@
 // UNKNOWN: error: system config '{{.*}}': node 'a' is in 'cluster.node_ids' but not in 'nodes'
 // CPU_ARCH: error: system config '{{.*}}': node 'a': 'cpu_arch' must be a non-empty string
 // TWICE: error: system config '{{.*}}': node 'a' is in 'cluster.node_ids' twice
-// SIZE: error: system config '{{.*}}': 'cluster.world_size' must equal the number of 'cluster.node_ids' (1)
+// SIZE: error: system config '{{.*}}': 'cluster.world_size' must equal the number of 'cluster.node_ids' (1): it counts nodes, not MPI ranks or GPUs
 // COST: error: system config '{{.*}}': node 'a': 'cost' must be a positive number that fits a 32-bit float
 // GPU: error: system config '{{.*}}': node 'a': each of 'gpus' needs a non-negative integer 'id', a non-empty string 'arch' and, if given, a string 'model'
 // INVALID: error: system config '{{.*}}invalid.json' is not valid JSON: parse error at line 1, column {{[0-9]+}}:
@@ -117,7 +117,7 @@
 // CLUSTER_KEY: error: system config '{{.*}}': unknown key 'size' in 'cluster'
 // UNLISTED: error: system config '{{.*}}': node 'b': not in 'cluster.node_ids', so it would be ignored
 
-// VALID: dhir.target_devices = [#dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 2.500000e+00 : f32, "node_id" = "g", "gpu_count" = 2 : i32, "gpu_arch" = ["sm_61", "sm_80"], "gpu_id" = [0 : i32, 1 : i32]>, #dlti.target_device_spec<"type" = "node", "arch" = "aarch64", "cost" = 1.000000e+00 : f32, "node_id" = "c", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>]
+// VALID: dhir.target_devices = [#dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 2.500000e+00 : f32, "node_id" = "g:gpu0", "gpu_count" = 2 : i32, "gpu_arch" = ["sm_61", "sm_80"], "gpu_id" = [0 : i32, 1 : i32]>, #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 2.500000e+00 : f32, "node_id" = "g:gpu1", "gpu_count" = 2 : i32, "gpu_arch" = ["sm_61", "sm_80"], "gpu_id" = [0 : i32, 1 : i32]>, #dlti.target_device_spec<"type" = "node", "arch" = "aarch64", "cost" = 1.000000e+00 : f32, "node_id" = "c", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>]
 
 func.func @f() {
   return

@@ -141,6 +141,7 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
 - `DHIR_GPU_ARCH`: the GPU architecture of the GPU tests. The GPU configs in `tests/configs` (`1_gpu`, `2_gpu`,
   `2_mixed`, `3_hetero`) are for the cluster's GPUs (sm_61, Pascal), and that is the default; with another one
   (e.g. `sm_75` for Colab's T4) lit copies them with that architecture and the tests use the copies.
+  The configs with several GPUs per node (`1_node_2_gpus`, `2_nodes_4_gpus`) are not retargeted, and
   `system_config_1_t4.json` describes Colab's Tesla T4 and is never retargeted; `gpu_sm61.mlir` and `gpu_t4.mlir`
   compile for each of the two whatever `DHIR_GPU_ARCH` is.
 - `DHIR_PIPELINE`: override the dhir-opt flags. Runtime tests pick their cluster config per test (`--config`,
@@ -149,7 +150,7 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
   `--task-parallel-min-work`; 0: every nest), added to the default `DHIR_PIPELINE`. The tests in `linalg/handwritten`
   and `shared/runtime`, whose nests are too small to get threads by default, use 0 unless it is set (their
   `lit.local.cfg`).
-- `DHIR_DISTRIBUTE_MIN_WORK`: the work that takes as long as one message between the nodes (dhir-opt's
+- `DHIR_DISTRIBUTE_MIN_WORK`: the work that a CPU node does in the time of one message between the nodes (dhir-opt's
   `--distribute-min-work`; 0: every op that can be split over the nodes is), added in the same way, and 0 in the same
   tests.
 - `DHIR_CONFIG_KIND`: `cpu` (default), `hetero` or `gpu`: the cluster of every runtime test that names no config
@@ -176,8 +177,12 @@ config, so its results are checked on every cluster kind), and a run fails if a 
 It also fails if a task reads data on the device that the host has changed since, or if the host wrote a buffer whose
 newer contents are on the device. Noticing that the host reads such a buffer needs AddressSanitizer: with
 `DHIR_MOCK_GPU_ASAN=1`, programs for the mock are built with it, and such an access is a use-after-poison error
-(clang's `compiler-rt` must be installed). `DHIR_MOCK_GPU_MEMORY=BYTES` limits the mock device's memory. The random
-test of libdhir_gpu's device memory (`tests/harness/gpu_memory_random.c`) has a device of its own that does compute.
+(clang's `compiler-rt` must be installed). `DHIR_MOCK_GPU_MEMORY=BYTES` limits the mock device's memory. For a config
+with several GPUs per node, set `DHIR_FAKE_GPU_COUNT` to that number: the mock then has as many devices, stops a rank
+that uses one before `libdhir_gpu` chose it, and names the device in the log's lines, except for the first.
+`DHIR_MOCK_GPU_CAPABILITY=6.1` gives it a compute capability, which programs then check; without it, they run whatever
+GPU they were built for. The random test of libdhir_gpu's device memory (`tests/harness/gpu_memory_random.c`) has a
+device of its own that does compute.
 `--gpu` links the real runtime (`DHIR_GPU_LDFLAGS`) instead. The models have run on real GPUs (T4s on Colab and Kaggle,
 through `tools/colab`): `GPU_PERFORMANCE.md` has their results and timings. The CI workflow
 `.github/workflows/gpu-mock-tests.yml` runs the whole suite under the mock, with MPICH (Ubuntu 26.04's Open MPI crashes

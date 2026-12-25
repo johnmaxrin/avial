@@ -13,24 +13,14 @@
 using namespace mlir;
 
 void attachDLTISpec(ModuleOp module, const SystemTopology &topology) {
-  OpBuilder builder(module.getContext());
+  Builder builder(module.getContext());
+  auto entry = [&](StringRef key, Attribute value) -> DataLayoutEntryInterface {
+    return DataLayoutEntryAttr::get(builder.getStringAttr(key), value);
+  };
 
   SmallVector<Attribute> deviceAttrs;
-
   for (const std::string &nodeID : topology.cluster.node_ids) {
     const NodeInfo &node = topology.nodes.at(nodeID);
-
-    auto typeEntry = DataLayoutEntryAttr::get(builder.getStringAttr("type"),
-                                              builder.getStringAttr("node"));
-    auto archEntry = DataLayoutEntryAttr::get(
-        builder.getStringAttr("arch"), builder.getStringAttr(node.cpu_arch));
-    auto costEntry = DataLayoutEntryAttr::get(
-        builder.getStringAttr("cost"), builder.getF32FloatAttr(node.cost));
-    auto nodeIDEntry = DataLayoutEntryAttr::get(
-        builder.getStringAttr("node_id"), builder.getStringAttr(nodeID));
-    auto gpuCountEntry =
-        DataLayoutEntryAttr::get(builder.getStringAttr("gpu_count"),
-                                 builder.getI32IntegerAttr(node.gpus.size()));
 
     SmallVector<Attribute> gpuArchs;
     SmallVector<Attribute> gpuIDs;
@@ -39,16 +29,26 @@ void attachDLTISpec(ModuleOp module, const SystemTopology &topology) {
       gpuIDs.push_back(builder.getI32IntegerAttr(gpu.id));
     }
 
-    auto gpuArch = DataLayoutEntryAttr::get(builder.getStringAttr("gpu_arch"),
-                                            builder.getArrayAttr(gpuArchs));
-    // "gpu_id" records the config's GPU ids for reference: no pass or
-    // runtime library reads it.
-    auto gpuId = DataLayoutEntryAttr::get(builder.getStringAttr("gpu_id"),
-                                          builder.getArrayAttr(gpuIDs));
-
-    deviceAttrs.push_back(TargetDeviceSpecAttr::get(
-        module.getContext(), {typeEntry, archEntry, costEntry, nodeIDEntry,
-                              gpuCountEntry, gpuArch, gpuId}));
+    // Each GPU of a node with several is a device, run by a rank of its own:
+    // MLIR's CUDA wrappers use one GPU per process. The devices keep the node's
+    // GPU count, by which the runtime matches ranks to them.
+    size_t numDevices = std::max<size_t>(node.gpus.size(), 1);
+    for (size_t i = 0; i < numDevices; ++i) {
+      std::string deviceID = nodeID;
+      if (numDevices > 1)
+        deviceID += ":gpu" + std::to_string(i);
+      deviceAttrs.push_back(TargetDeviceSpecAttr::get(
+          module.getContext(),
+          {entry("type", builder.getStringAttr("node")),
+           entry("arch", builder.getStringAttr(node.cpu_arch)),
+           entry("cost", builder.getF32FloatAttr(node.cost)),
+           entry("node_id", builder.getStringAttr(deviceID)),
+           entry("gpu_count", builder.getI32IntegerAttr(node.gpus.size())),
+           entry("gpu_arch", builder.getArrayAttr(gpuArchs)),
+           // The config's GPU ids, for reference: no pass or runtime library
+           // reads them.
+           entry("gpu_id", builder.getArrayAttr(gpuIDs))}));
+    }
   }
 
   module->setAttr(kTargetDevicesAttrName, builder.getArrayAttr(deviceAttrs));
@@ -391,7 +391,8 @@ std::optional<std::string> decodeConfig(const json &config,
   if (worldSize->get<int64_t>() != static_cast<int64_t>(seen.size()))
     return "'cluster.world_size' must equal the number of 'cluster.node_ids' "
            "(" +
-           std::to_string(seen.size()) + ")";
+           std::to_string(seen.size()) +
+           "): it counts nodes, not MPI ranks or GPUs";
 
   for (auto node = nodes->begin(); node != nodes->end(); ++node) {
     std::string where = "node '" + node.key() + "': ";

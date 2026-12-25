@@ -1,0 +1,35 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: GPU tasks under the mock GPU runtime
+# A node with two GPUs runs one rank on each: every module, buffer, copy and
+# launch of rank 1 is on GPU 1. Both ranks see both GPUs. The mock stops a
+# program that uses a GPU before choosing it, or chooses one that is not there.
+# RUN: env DHIR_FAKE_GPU_COUNT=2 %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 2 --config %configs/system_config_1_node_2_gpus.json --mock-gpu > %t.log
+# RUN: FileCheck %s --input-file=%t.log
+# RUN: grep 'rank 0:' %t.log | FileCheck %s --check-prefix=FIRST --implicit-check-not=device=
+# RUN: grep 'rank 1:' %t.log | FileCheck %s --check-prefix=SECOND
+# RUN: grep 'rank 1:' %t.log | not grep -v ' device=1$'
+# CHECK: MOCK-GPU-DONE
+# Rows 0-3 of 7 on GPU 0, and 4-6 on GPU 1.
+# FIRST:     alloc d1 bytes=168
+# FIRST:     launch matmul_odd_kernel
+# FIRST:     summary {{.*}} live=0 {{.*}} launches=1 {{.*}} modules_loaded=1
+# SECOND:     alloc d1 bytes=168 device=1{{$}}
+# SECOND:     module_load_jit {{.*}} device=1{{$}}
+# SECOND:     launch matmul_odd_kernel {{.*}} device=1{{$}}
+# SECOND:     summary {{.*}} live=0 {{.*}} launches=1 {{.*}} modules_loaded=1 {{.*}} device=1{{$}}
+
+# Two such nodes; under the mock, the ranks of both are on this host.
+# RUN: env DHIR_FAKE_GPU_COUNT=2 %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 4 --config %configs/system_config_2_nodes_4_gpus.json --mock-gpu | grep summary | FileCheck %s --check-prefix=NODES
+# NODES:      rank 0: summary {{.*}} launches=1 {{.*}} peak_bytes={{[0-9]+$}}
+# NODES-NEXT: rank 1: summary {{.*}} launches=1 {{.*}} device=1{{$}}
+# NODES-NEXT: rank 2: summary {{.*}} launches=1 {{.*}} peak_bytes={{[0-9]+$}}
+# NODES-NEXT: rank 3: summary {{.*}} launches=1 {{.*}} device=1{{$}}
+
+# One rank per node is too few.
+# RUN: env DHIR_FAKE_GPU_COUNT=2 %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 1 --config %configs/system_config_1_node_2_gpus.json --mock-gpu --expect-fail 2>&1 | FileCheck %s --check-prefix=RANKS
+# RANKS: dhir: 1 MPI ranks, but the cluster config needs 2: run one rank per GPU, and one on each node without GPUs
+
+# Ranks that see one GPU each do not match a node with two.
+# RUN: env DHIR_FAKE_GPU_COUNT=2 CUDA_VISIBLE_DEVICES=1 %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 2 --config %configs/system_config_1_node_2_gpus.json --mock-gpu --expect-fail 2>&1 | FileCheck %s --check-prefix=ONEEACH
+# ONEEACH: no node of the cluster config matches rank 0 ({{.*}}, 1 GPUs)
+# ONEEACH: each rank must see all GPUs of its node

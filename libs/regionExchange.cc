@@ -11,6 +11,8 @@
 //
 // All but dhir_comm_check_contiguous are collective over MPI_COMM_WORLD: every
 // rank calls them in the same order, also one that wrote nothing.
+#include "endJob.h"
+
 #include <mpi.h>
 
 #include <climits>
@@ -28,7 +30,7 @@ int mpiCount(int64_t elements) {
             "error: a task output's region has %lld elements, more than an MPI "
             "count (int) holds\n",
             (long long)elements);
-    MPI_Abort(MPI_COMM_WORLD, 1);
+    endJob();
   }
   return (int)elements;
 }
@@ -133,5 +135,5 @@ extern "C" void dhir_comm_check_contiguous(int32_t contiguous) {
     return;
   fprintf(stderr, "error: a task output's region is not contiguous in memory, "
                   "as MPI needs\n");
-  MPI_Abort(MPI_COMM_WORLD, 1);
+  endJob();
 }

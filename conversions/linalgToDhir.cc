@@ -1,6 +1,7 @@
 #include "conversions/linalgToDhir.h"
 
 #include "analysis/linalgPartition.h"
+#include "conversions/gpuStaging.h"
 #include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
@@ -207,6 +208,13 @@ struct ConvertLinalgToDhirPass
       if (failed(distributionOr))
         return signalPassFailure();
       distribution = std::move(*distributionOr);
+      if (!llvm::any_of(*devicesOr, deviceHasGpus))
+        continue;
+      for (const LinalgDistribution::PartialCopy &partial :
+           distribution->partialCopies())
+        partial.copy->setAttr(
+            kCopyRowsAttrName,
+            DenseI64ArrayAttr::get(&getContext(), partial.rows));
     }
 
     IRRewriter rewriter(&getContext());

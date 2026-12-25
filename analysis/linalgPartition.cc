@@ -289,6 +289,18 @@ bool overwritesInit(linalg::LinalgOp op, OpOperand &init, int64_t parallelDim) {
   return true;
 }
 
+int64_t getCopyRowDim(memref::CopyOp copy) {
+  auto source = dyn_cast<MemRefType>(copy.getSource().getType());
+  auto target = dyn_cast<MemRefType>(copy.getTarget().getType());
+  if (!source || !target || !source.hasStaticShape() ||
+      !target.hasStaticShape() || target.getRank() == 0)
+    return -1;
+  int64_t dim = 0;
+  while (dim + 1 < target.getRank() && target.getDimSize(dim) == 1)
+    ++dim;
+  return dim;
+}
+
 // What the op writes: its outs, then the buffers its body stores into. Only a
 // task's outputs reach the other nodes, so the latter are outputs too. A body
 // that may write memory it cannot name may write the op's own memref operands
@@ -367,17 +379,19 @@ static std::optional<ViewLayout> getViewLayout(Value view) {
 // chooseParallelDim finds a loop for that), runs on node 0, or is left to every
 // node, like the ops for which it does not hold. Splitting it saves work, but
 // may cost a message that running it in one place does not, and the reverse.
-// choosePlacements starts with every op split that can be, and moves one op, or
-// a few that pass on rows without messages, where that costs less in total.
+// choosePlacements starts with every op split that can be, and moves one op, a
+// few that pass on rows without messages, or all of them, where that costs less
+// in total.
 //
 // After a split op, each node has the rows it computed itself, and after an
 // unsplit one, node 0 has all of them. Later ops decide whether that is enough:
 // - A split op needs nothing more if each node uses only rows that it has;
 //   otherwise every node needs all rows.
-// - A memref.copy runs in full on every node. If its target is a buffer that
-//   only this function can reach, a node has the rows of the copy that it had
-//   of the source, and the readers of the copy decide; otherwise every node
-//   needs all rows.
+// - A memref.copy runs on every node. If its target is a buffer that only this
+//   function can reach, a node has the rows of the copy that it had of the
+//   source, and the readers of the copy decide; otherwise every node needs all
+//   rows. On a cluster with GPUs, if each node uses only its own share of the
+//   rows, each copies only those (partialCopies).
 // - An unsplit op needs all rows on node 0, and so does the caller, if the
 //   buffer is not one that only this function can reach.
 // - Any other op needs all rows on every node, as every node runs it.
@@ -415,6 +429,8 @@ public:
       if (info.placement != Placement::EveryNode)
         for (Value out : info.outputs)
           info.needs.push_back(result->need(info, out));
+    if (devices.size() > 1 && failed(result->findPartialCopies(scope)))
+      return failure();
     return result;
   }
 
@@ -434,6 +450,7 @@ public:
     return infoOf(op).outputs;
   }
   ArrayRef<Need> needs(linalg::LinalgOp op) const { return infoOf(op).needs; }
+  ArrayRef<PartialCopy> partialCopies() const { return copies; }
 
 private:
   enum class Placement { Split, NodeZero, EveryNode };
@@ -511,6 +528,7 @@ private:
   // Each node's share of a split loop dim, by its extent; empty for a node
   // without one.
   std::map<int64_t, SmallVector<Range>> shares;
+  SmallVector<PartialCopy> copies;
 
   explicit Analysis(ArrayRef<TargetDeviceSpecAttr> devices)
       : devices(devices) {}
@@ -579,17 +597,55 @@ private:
                      /*depth=*/0);
   }
 
+  // Adds the nodes' shares of a loop dim or buffer dimension of size `extent`.
+  LogicalResult computeShare(Operation *anchor, int64_t extent) {
+    if (shares.count(extent))
+      return success();
+    auto chunks = computeCostBasedChunks(anchor, devices, 0, extent);
+    if (failed(chunks))
+      return failure();
+    SmallVector<Range> &share = shares[extent];
+    share.assign(devices.size(), {0, 0});
+    for (const DeviceChunk &chunk : *chunks)
+      share[chunk.deviceIndex] = {chunk.start, chunk.end};
+    return success();
+  }
+
   LogicalResult computeShares(Operation *anchor) {
-    for (const LinalgInfo &info : linalgOps) {
-      if (info.splitDim < 0 || shares.count(info.extent))
-        continue;
-      auto chunks = computeCostBasedChunks(anchor, devices, 0, info.extent);
-      if (failed(chunks))
+    for (const LinalgInfo &info : linalgOps)
+      if (info.splitDim >= 0 && failed(computeShare(anchor, info.extent)))
         return failure();
-      SmallVector<Range> &share = shares[info.extent];
-      share.assign(devices.size(), {0, 0});
-      for (const DeviceChunk &chunk : *chunks)
-        share[chunk.deviceIndex] = {chunk.start, chunk.end};
+    return success();
+  }
+
+  // Finds the copies of which each node uses only the rows that it would have
+  // written if the copy were split over the nodes like a linalg op. It then
+  // need not copy the others, which may not be on its GPU, or not be current.
+  LogicalResult findPartialCopies(Operation *anchor) {
+    for (const Reader &reader : readers) {
+      if (!reader.copy)
+        continue;
+      memref::CopyOp copy = reader.copy;
+      int64_t dim = getCopyRowDim(copy);
+      if (dim < 0)
+        continue;
+      int64_t extent =
+          cast<MemRefType>(copy.getTarget().getType()).getDimSize(dim);
+      if (extent < 2)
+        continue;
+      if (failed(computeShare(anchor, extent)))
+        return failure();
+      Written written;
+      written.out = copy.getTarget();
+      written.dim = dim;
+      written.rows = shares.at(extent);
+      if (needAfter({reader.op, reader.position, reader.outerLoop}, written,
+                    /*depth=*/0) != Need::None)
+        continue;
+      PartialCopy partial{copy, {}};
+      for (Range rows : written.rows)
+        partial.rows.append({rows.first, rows.second});
+      copies.push_back(std::move(partial));
     }
     return success();
   }
@@ -1131,17 +1187,25 @@ private:
   void choosePlacements(int64_t callWork) {
     // In the time of a message without contents, about this many bytes move.
     constexpr double kBytesPerCall = 32768;
+    // How many units of work a GPU does in the time a CPU node needs for one: a
+    // rough, low estimate, as resnet18's kernels take about 1/60 of the time on
+    // a Tesla T4 that it takes on 4 vCPUs.
+    constexpr double kGpuSpeed = 32;
     // More than any program costs: what dhir-to-mpi would reject.
     constexpr double kUnsendable = 1e30;
     // The time a unit of work takes on each node, as a multiple of the least.
     SmallVector<double> slowness;
-    bool anyGpu = false;
+    bool anyGpu = false, allGpus = true;
     for (TargetDeviceSpecAttr device : devices) {
       auto cost =
           dyn_cast_or_null<FloatAttr>(getDeviceAttribute(device, "cost"));
       slowness.push_back(cost ? cost.getValueAsDouble() : 1.0);
       anyGpu |= deviceHasGpus(device);
+      allGpus &= deviceHasGpus(device);
     }
+    // With CPU nodes in the cluster too, a message counts as on a CPU cluster:
+    // only "cost" says how much faster the GPUs are, and few configs give it.
+    double messageWork = allGpus ? callWork * kGpuSpeed : callWork;
     double fastest = *llvm::min_element(slowness);
     for (double &s : slowness)
       s /= fastest;
@@ -1168,7 +1232,7 @@ private:
         // What a node receives if the shares are equal.
         if (info.isSplit())
           bytes -= bytes / devices.size();
-        cost += callWork * (1.0 + bytes / kBytesPerCall);
+        cost += messageWork * (1.0 + bytes / kBytesPerCall);
       }
       return cost;
     };
@@ -1289,15 +1353,28 @@ private:
 
     // A move may make another one pay off, of an op before or after it: hence
     // both directions. A few passes find most of them.
-    constexpr int kMaxPasses = 4;
-    for (int pass = 0; pass < kMaxPasses; ++pass) {
-      bool changed = false;
-      for (size_t i = 0; i < numOps; ++i)
-        changed |= moveOne(pass % 2 == 0 ? i : numOps - 1 - i);
-      changed |= moveChains();
-      if (!changed)
-        break;
-    }
+    auto improve = [&] {
+      constexpr int kMaxPasses = 4;
+      for (int pass = 0; pass < kMaxPasses; ++pass) {
+        bool changed = false;
+        for (size_t i = 0; i < numOps; ++i)
+          changed |= moveOne(pass % 2 == 0 ? i : numOps - 1 - i);
+        changed |= moveChains();
+        if (!changed)
+          break;
+      }
+    };
+    improve();
+
+    // In a program of several small chains, moving one of them to node 0 does
+    // not save its messages: the next one still needs its rows on every node.
+    // Moving all of them does. Then a large op may pay for its own messages.
+    SmallVector<size_t> split;
+    for (size_t i = 0; i < numOps; ++i)
+      if (linalgOps[i].isSplit())
+        split.push_back(i);
+    if (split.size() > 1 && moveToBest(split, Placement::NodeZero))
+      improve();
   }
 
   void visit(Operation *op, int64_t outerLoop) {
@@ -1385,6 +1462,11 @@ ArrayRef<Value> LinalgDistribution::outputs(linalg::LinalgOp op) const {
 ArrayRef<LinalgDistribution::Need>
 LinalgDistribution::needs(linalg::LinalgOp op) const {
   return analysis->needs(op);
+}
+
+ArrayRef<LinalgDistribution::PartialCopy>
+LinalgDistribution::partialCopies() const {
+  return analysis->partialCopies();
 }
 
 } // namespace dhir

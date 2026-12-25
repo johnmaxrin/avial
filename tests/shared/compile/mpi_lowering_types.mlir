@@ -196,6 +196,8 @@ func.func @reduction_ops(%a: memref<4xi32>, %b: memref<4xi32>, %d: memref<4xf64>
 // HELPER: ^[[MISMATCH]]:
 // HELPER: llvm.call @dprintf(%{{.*}}, %{{.*}}, %[[WHAT]], %[[ACT]], %[[EXP]]) vararg
 // HELPER: llvm.call @MPI_Abort(%[[COMM]], %{{.*}})
+// The process ends itself too, as MPI_Abort may return.
+// HELPER: llvm.call @_exit(%{{.*}})
 // HELPER-NEXT: llvm.unreachable
 // HELPER: ^[[MATCH]]:
 // HELPER-NEXT: llvm.return

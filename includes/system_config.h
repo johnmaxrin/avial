@@ -19,7 +19,8 @@ struct NodeInfo {
   float cost;
 };
 
-// The config's cluster.world_size must equal node_ids.size().
+// The config's cluster.world_size must equal node_ids.size(): it counts nodes,
+// not MPI ranks, of which a node with several GPUs has one for each.
 struct ClusterInfo {
   std::vector<std::string> node_ids;
 };

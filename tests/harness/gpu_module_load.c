@@ -33,13 +33,33 @@ void *__real_mgpuModuleGetFunction(void *module, const char *name) {
   return module;
 }
 void __real_mgpuModuleUnload(void *module) { free(module); }
-void __real_mgpuMemcpy(void *dst, void *src, size_t size, void *stream) {
-  (void)dst;
-  (void)src;
-  (void)size;
-  (void)stream;
+
+// Called only for another GPU than the first.
+void mgpuSetDefaultDevice(int32_t device) { (void)device; }
+void *__real_mgpuStreamCreate(void) { return NULL; }
+void __real_mgpuStreamDestroy(void *stream) { (void)stream; }
+
+// The CUDA driver's, which libdhir_gpu asks for the GPU's compute capability if
+// it knows what a module was built for; here it does not.
+int cuInit(unsigned flags) {
+  (void)flags;
+  fprintf(stderr, "cuInit\n");
+  return 1;
 }
-void __real_mgpuStreamSynchronize(void *stream) { (void)stream; }
+int cuDeviceGet(int *device, int ordinal) {
+  (void)device;
+  return ordinal;
+}
+int cuDeviceGetAttribute(int *value, int attribute, int device) {
+  (void)value;
+  (void)attribute;
+  return device;
+}
+int cuDevicePrimaryCtxGetState(int device, unsigned *flags, int *active) {
+  (void)flags;
+  (void)active;
+  return device;
+}
 
 // In libdhir_gpu's other object file, which this program does not link.
 int32_t dhir_gpu_free_unused(void) {

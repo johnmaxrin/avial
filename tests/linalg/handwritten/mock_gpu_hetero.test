@@ -19,3 +19,13 @@
 # CHECK-NOT:  rank 2: {{module|alloc|memcpy|launch}}
 # CHECK:      mock-gpu rank 2: summary allocs=0 frees=0 live=0 {{.*}} launches=0 {{.*}} modules_loaded=0
 # CHECK-NOT:  module
+
+# Nor do the CPU nodes fill or copy buffers on a GPU, if data stays there.
+# RUN: env DHIR_GPU_RESIDENCY=all %run_mpi %S/copy_rows.mlir --driver %S/copy_rows_driver.c --np 3 --config %config_3_hetero --mock-gpu --gpu-ranks 1 | FileCheck %s --check-prefix=FILL
+# FILL:     MOCK-GPU-DONE
+# FILL:     mock-gpu rank 0: memset
+# FILL:     mock-gpu rank 0: summary
+# FILL-NOT: rank 1: {{module|alloc|memcpy|memset|launch}}
+# FILL:     mock-gpu rank 1: summary allocs=0 {{.*}} launches=0
+# FILL-NOT: rank 2: {{module|alloc|memcpy|memset|launch}}
+# FILL:     mock-gpu rank 2: summary allocs=0 {{.*}} launches=0

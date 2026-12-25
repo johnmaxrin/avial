@@ -976,7 +976,8 @@ static Value getStringConstant(Location loc,
 
 /// Emits, at the rewriter's insertion point, code that prints `format` with
 /// `args` to stderr (format global `formatName`), calls MPI_Abort on `comm`
-/// and ends the block.
+/// and ends the block. As MPICH's MPI_Abort may return while its launcher is
+/// still stopping the ranks, the process then ends itself.
 static void emitAbort(Location loc, ConversionPatternRewriter &rewriter,
                       ModuleOp moduleOp, Value comm, StringRef formatName,
                       StringRef format, ValueRange args) {
@@ -996,6 +997,13 @@ static void emitAbort(Location loc, ConversionPatternRewriter &rewriter,
   rewriter.create<LLVM::CallOp>(
       loc, abortDecl,
       ValueRange{comm, rewriter.create<LLVM::ConstantOp>(loc, i32, 1)});
+  LLVM::LLVMFuncOp exitDecl = getOrDefineFunction(
+      moduleOp, loc, rewriter, "_exit",
+      LLVM::LLVMFunctionType::get(
+          LLVM::LLVMVoidType::get(rewriter.getContext()), {i32}));
+  rewriter.create<LLVM::CallOp>(
+      loc, exitDecl,
+      ValueRange{rewriter.create<LLVM::ConstantOp>(loc, i32, 1)});
   rewriter.create<LLVM::UnreachableOp>(loc);
 }
 

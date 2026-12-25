@@ -9,3 +9,19 @@
 # FAIL: dhir: cannot count this host's GPUs: hwloc_topology_load failed: Function not implemented
 # RUN: env DHIR_FAKE_GPU_COUNT=0 %mpirun -np 1 %t/hwloc threads | FileCheck %s
 # CHECK: 1 discoveries, 0 wrong maps
+
+# The ranks that see the same GPUs take them in turn. On a host with four GPUs,
+# as two nodes with two each, those are the ranks of one node. Three ranks that
+# see the same two GPUs are an error.
+# RUN: env -u DHIR_FAKE_GPU_COUNT %mpirun -np 4 %t/hwloc gpus %S/runtime_hwloc_4_gpus.xml 2 0,1 0,1 2,3 2,3 | sort | FileCheck %s --check-prefix=GPUS
+# RUN: env -u DHIR_FAKE_GPU_COUNT %mpirun -np 4 %t/hwloc gpus %S/runtime_hwloc_4_gpus.xml 2 2,3 0,1 2,3 0,1 | sort | FileCheck %s --check-prefix=INTURN
+# RUN: env -u DHIR_FAKE_GPU_COUNT not %mpirun -np 4 %t/hwloc gpus %S/runtime_hwloc_4_gpus.xml 2 0,1 0,1 0,1 2,3 2>&1 | FileCheck %s --check-prefix=TOOMANY --implicit-check-not='rank 2: GPU'
+# GPUS:      rank 0: GPU 0
+# GPUS-NEXT: rank 1: GPU 1
+# GPUS-NEXT: rank 2: GPU 0
+# GPUS-NEXT: rank 3: GPU 1
+# INTURN:      rank 0: GPU 0
+# INTURN-NEXT: rank 1: GPU 0
+# INTURN-NEXT: rank 2: GPU 1
+# INTURN-NEXT: rank 3: GPU 1
+# TOOMANY: dhir: rank 2 sees 2 GPUs, but 2 lower ranks on its host already use them: run one rank per GPU

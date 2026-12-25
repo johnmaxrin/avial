@@ -12,6 +12,10 @@
 // RUN: sed 's/"sm_80"\], "gpu_id" = \[0 : i32\]>\]/"sm_86"], "gpu_id" = [0 : i32]>]/' %s | not %dhir_opt --dhir-attach-gpu-target 2>&1 | FileCheck %s --check-prefix=MIXED --implicit-check-not="gpu.func" --implicit-check-not="see current operation"
 // MIXED: error: the GPUs of the cluster config have different architectures (sm_80 on node 'node0', sm_86 on node 'node1'), but a program embeds one GPU binary
 
+// A node with several GPUs is a device for each, which all list its GPUs.
+// RUN: sed 's/"node0", "gpu_count" = 1 : i32, "gpu_arch" = \["sm_80"\], "gpu_id" = \[0 : i32\]/"node0:gpu0", "gpu_count" = 2 : i32, "gpu_arch" = ["sm_80", "sm_86"], "gpu_id" = [0 : i32, 1 : i32]/' %s | not %dhir_opt --dhir-attach-gpu-target 2>&1 | FileCheck %s --check-prefix=ONENODE
+// ONENODE: error: the GPUs of the cluster config have different architectures (sm_80 on GPU 0 of node 'node0', sm_86 on GPU 1 of node 'node0'), but a program embeds one GPU binary
+
 // RUN: sed 's/, "gpu_arch" = \["sm_80"\]//' %s | %dhir_opt --dhir-attach-gpu-target | FileCheck %s --check-prefix=FALLBACK
 // FALLBACK: gpu.module @kernels [#nvvm.target<{{.*}}chip = "sm_61"{{.*}}>]
 

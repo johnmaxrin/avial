@@ -66,25 +66,23 @@
 # CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[A]] bytes=256
 # CHECK-NEXT: mock-gpu rank 0: launch loop_kernel
 # CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=256
-# padded: a kernel copies what the first task wrote (144 bytes) into the zeros,
-# so it does not leave the device.
+# padded: the device fills the buffer, and a kernel copies what the first task
+# wrote (144 bytes) into it, so neither leaves the device.
 # CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=144
 # CHECK-NEXT: mock-gpu rank 0: launch padded_kernel
-# CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=256
+# CHECK-NEXT: mock-gpu rank 0: memset {{d[0-9]\+0}} bytes=256 value=0
 # CHECK-NEXT: mock-gpu rank 0: launch padded_kernel
 # CHECK-NEXT: mock-gpu rank 0: launch padded_kernel
 # CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=256
-# part: the copy into rows 2-5 is made on the device too, without a kernel. The
-# other rows come from the host.
+# part: the copy into rows 2-5 is made on the device too, without a kernel.
 # CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=128
 # CHECK-NEXT: mock-gpu rank 0: launch part_kernel
-# CHECK-NEXT: mock-gpu rank 0: memcpy d2d [[P:d[0-9]]]+64 <- {{d[0-9]\+0}} bytes=128
-# CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[P]]+0 bytes=64
-# CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[P]]+192 bytes=64
+# CHECK-NEXT: mock-gpu rank 0: memset [[P:d[0-9]]]+0 bytes=256 value=0x40400000
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2d [[P]]+64 <- {{d[0-9]\+0}} bytes=128
 # CHECK-NEXT: mock-gpu rank 0: launch part_kernel
 # CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=256
 # CHECK-COUNT-5: mock-gpu rank 0: free d
-# CHECK-NEXT: mock-gpu rank 0: summary allocs=5 frees=5 live=0 live_bytes=0 h2d=16 d2h=10 d2d=1 {{.*}} launches=21 {{.*}} streams=1/1
+# CHECK-NEXT: mock-gpu rank 0: summary allocs=5 frees=5 live=0 live_bytes=0 h2d=13 d2h=10 d2d=1 {{.*}} launches=21 {{.*}} streams=1/1
 
 # On two GPU nodes, each has half of the rows. In views, node 0 writes rows 0
 # and 1 and sends them, and node 1 rows 2 and 3, which node 0's second task

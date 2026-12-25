@@ -1,8 +1,8 @@
 # REQUIRES: tier1
 # DHIR-CATEGORY: GPU runtime (device memory)
 # libdhir_gpu keeps buffers on the GPU between tasks and copies only what the
-# other side does not have. Random tasks, host accesses, copies, exchanges and
-# frees on a small device that computes, whose stream does its work only when
+# other side does not have. Random tasks, host accesses, copies, fills, exchanges
+# and frees on a small device that computes, whose stream does its work only when
 # the host waits for it: neither a kernel, the host, another node nor the caller
 # ever sees old contents. The same with a device too small for all buffers (400
 # and 250 bytes; the buffers have 480), with less kept on the device, and with
@@ -25,8 +25,8 @@
 # FULL: dhir_gpu: cannot allocate {{[0-9]+}} bytes of GPU memory: freeing data kept on the GPU, which will be copied again when it is needed
 # FULL-NOT: dhir_gpu:
 # CHECK: 40000 steps, copies: some
-# ALL-SAME: , on the device: some
-# LESS-SAME: , on the device: none
+# ALL-SAME: , on the device: some, fills: some
+# LESS-SAME: , on the device: none, fills: none
 # CHECK-NEXT: at exit: 0 bytes of device memory, 0 streams, 0 waiting
 
 # RUN: not env DHIR_GPU_RESIDENCY=weight %t/random 10 1 0 2>&1 | FileCheck %s --check-prefix=BAD
@@ -35,3 +35,12 @@
 # RUN: not --crash env DHIR_GPU_RESIDENCY=none %t/random 1000 1 20 2>&1 | FileCheck %s --check-prefix=TOOSMALL --implicit-check-not=DHIR_GPU_RESIDENCY
 # TOOSMALL: dhir_gpu: cannot allocate the {{[0-9]+}} bytes of GPU memory that a GPU task needs
 # HINT-NEXT: dhir_gpu: if other processes share the GPU, DHIR_GPU_RESIDENCY=none keeps none of its memory between tasks
+
+# An error of the CUDA driver ends the program, which would go on with wrong
+# data: when a copy or a fill is refused, and when the host waits, as errors of
+# kernels show then.
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random 1000 1 0 480 cuMemcpyAsync 2>&1 | FileCheck %s --check-prefix=ERROR -DCALL=cuMemcpyAsync --implicit-check-not=steps
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random 1000 1 0 480 cuMemsetD32Async 2>&1 | FileCheck %s --check-prefix=ERROR -DCALL=cuMemsetD32Async --implicit-check-not=steps
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random 1000 1 0 480 cuStreamSynchronize 2>&1 | FileCheck %s --check-prefix=ERROR -DCALL=cuStreamSynchronize --implicit-check-not=steps
+# RUN: not --crash env DHIR_GPU_RESIDENCY=none %t/random 1000 1 0 480 cuStreamSynchronize 2>&1 | FileCheck %s --check-prefix=ERROR -DCALL=cuStreamSynchronize --implicit-check-not=steps
+# ERROR: dhir_gpu: [[CALL]] failed with CUDA error 719, which an earlier kernel or copy may have caused

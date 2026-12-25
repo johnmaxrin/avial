@@ -18,6 +18,10 @@ namespace dhir {
 inline constexpr llvm::StringLiteral kDeviceMemoryAttrName =
     "dhir.device_memory";
 
+/// On a memref.copy: the rows of which each node uses the copy, two numbers per
+/// node, as in LinalgDistribution::PartialCopy.
+inline constexpr llvm::StringLiteral kCopyRowsAttrName = "dhir.copy_rows";
+
 /// Emits the calls that keep the buffers of a schedule on the device and in
 /// step with the host's. `mapping` maps the schedule's values to those of the
 /// generated function.
@@ -28,14 +32,17 @@ inline constexpr llvm::StringLiteral kDeviceMemoryAttrName =
 /// nothing is emitted, and the program does not need the library.
 class GpuMemory {
 public:
-  GpuMemory(ModuleOp module, bool enabled) : module(module), enabled(enabled) {}
+  /// `rankNode` is the node that runs the program, an i32.
+  GpuMemory(ModuleOp module, bool enabled, Value rankNode)
+      : module(module), enabled(enabled), rankNode(rankNode) {}
   // It remembers whether an error was reported.
   GpuMemory(const GpuMemory &) = delete;
   GpuMemory &operator=(const GpuMemory &) = delete;
 
   /// Emits `op`, which runs on the host outside any task, after telling the
   /// library what it uses. A memref.copy may become a call of the library or a
-  /// GPU task instead.
+  /// GPU task instead, a loop nest that fills a buffer a call, and a copy with
+  /// kCopyRowsAttrName copies only the rows that the node uses.
   void cloneHostOp(OpBuilder &b, Operation &op, IRMapping &mapping);
 
   /// Announces that the CPU task `task` is about to run.
@@ -76,17 +83,26 @@ private:
   Span getSpan(OpBuilder &b, Location loc, Value buffer, int64_t elementBytes);
   void syncHost(OpBuilder &b, Location loc);
   void hostAccess(OpBuilder &b, Location loc, Value buffer, int32_t access);
-  bool emitBlockCopy(OpBuilder &b, memref::CopyOp copy,
-                     const IRMapping &mapping);
-  bool emitCopyTask(OpBuilder &b, memref::CopyOp copy,
-                    const IRMapping &mapping);
+  bool emitFill(OpBuilder &b, Operation &op, IRMapping &mapping);
+  void emitCopy(OpBuilder &b, Location loc, Value source, Value target,
+                bool isPart = false);
+  void emitHostCopy(OpBuilder &b, Location loc, Value source, Value target);
+  bool emitPartialCopy(OpBuilder &b, memref::CopyOp copy,
+                       const IRMapping &mapping);
+  bool emitBlockCopy(OpBuilder &b, Location loc, Value source, Value target);
+  bool emitCopyTask(OpBuilder &b, Location loc, Value source, Value target,
+                    bool isPart);
   void beforeHostOp(OpBuilder &b, Operation &op, const IRMapping &mapping);
   void taskUses(OpBuilder &b, Location loc, Value buffer, Value root,
                 int32_t access);
+  Value acquirePtr(OpBuilder &b, Location loc, int index);
+  Value acquirePart(OpBuilder &b, Location loc, Value view, Value used,
+                    int index, StridedLayoutAttr layout);
   Value acquire(OpBuilder &b, Location loc, Value buffer, int index);
 
   ModuleOp module;
   bool enabled;
+  Value rankNode;
   bool failed = false;
 };
 

@@ -6,8 +6,9 @@
 // wrong value if a copy is missing, and also if the runtime does not wait for
 // one.
 //
-// Arguments: number of steps, seed, bytes of device memory (0: no limit), and
-// the most bytes a region has (default: a whole buffer).
+// Arguments: number of steps, seed, bytes of device memory (0: no limit), the
+// most bytes a region has (default: a whole buffer), and the function of the
+// CUDA driver that returns an error, if any.
 #include "../../libs/dhirGpuMemory.h"
 
 #include <stdbool.h>
@@ -50,7 +51,8 @@ typedef struct {
 
 enum { MAX_OPERANDS = 4 };
 
-// A copy, or a kernel if `operands` is not 0.
+// A copy, a kernel if `operands` is not 0, or without `src`, a fill with the
+// 32-bit `salt`.
 typedef struct {
   unsigned char *dst, *src, *staged;
   size_t bytes;
@@ -62,7 +64,7 @@ static Work queue[4096];
 static int queued;
 static size_t deviceBytes, deviceLimit;
 static int streams;
-static long copies, copiesOnDevice;
+static long copies, copiesOnDevice, fills;
 static int maxRegion;
 
 // Reads all inputs, then writes: all of an output that is overwritten, and
@@ -80,6 +82,11 @@ static void runKernel(const Operand *operand, int operands, int salt) {
           operand[i].memory[k] = (unsigned char)(sum + (unsigned)(k * 7 + i));
 }
 
+static void fill(unsigned char *memory, size_t bytes, int value) {
+  for (size_t k = 0; k + sizeof value <= bytes; k += sizeof value)
+    memcpy(memory + k, &value, sizeof value);
+}
+
 static Work *enqueue(void) {
   if (queued == sizeof queue / sizeof *queue)
     fail("the host never waits");
@@ -87,17 +94,27 @@ static Work *enqueue(void) {
   return &queue[queued++];
 }
 
-void __real_mgpuStreamSynchronize(void *stream) {
+// The driver function that fails, if any.
+static const char *failing;
+static int result(const char *call) {
+  return failing && !strcmp(failing, call) ? 719
+                                           : 0; // CUDA_ERROR_LAUNCH_FAILED
+}
+
+int cuStreamSynchronize(void *stream) {
   (void)stream;
   for (int i = 0; i < queued; i++) {
     Work *w = &queue[i];
     if (w->operands)
       runKernel(w->operand, w->operands, w->salt);
+    else if (!w->src)
+      fill(w->dst, w->bytes, w->salt);
     else
       memcpy(w->dst, w->staged ? w->staged : w->src, w->bytes);
     free(w->staged);
   }
   queued = 0;
+  return result("cuStreamSynchronize");
 }
 
 void *__real_mgpuStreamCreate(void) {
@@ -151,7 +168,9 @@ void mgpuMemFree(void *ptr, void *stream) {
   blocks[i].begin = NULL;
 }
 
-void __real_mgpuMemcpy(void *dst, void *src, size_t bytes, void *stream) {
+int cuMemcpyAsync(unsigned long long to, unsigned long long from, size_t bytes,
+                  void *stream) {
+  void *dst = (void *)(uintptr_t)to, *src = (void *)(uintptr_t)from;
   (void)stream;
   copies++;
   copiesOnDevice += findBlock(dst) >= 0 && findBlock(src) >= 0;
@@ -163,7 +182,25 @@ void __real_mgpuMemcpy(void *dst, void *src, size_t bytes, void *stream) {
     w->staged = malloc(bytes);
     memcpy(w->staged, src, bytes);
   }
+  return result("cuMemcpyAsync");
 }
+
+int cuMemsetD32Async(unsigned long long to, unsigned value, size_t count,
+                     void *stream) {
+  void *dst = (void *)(uintptr_t)to;
+  (void)stream;
+  if (findBlock(dst) < 0)
+    fail("what is filled is not device memory");
+  fills++;
+  Work *w = enqueue();
+  w->dst = dst;
+  w->bytes = 4 * count;
+  w->salt = (int)value;
+  return result("cuMemsetD32Async");
+}
+
+// In libdhir_gpu's other object file, which this program does not link.
+int dhir_gpu_has_device(void) { return 1; }
 
 void *__wrap_mgpuStreamCreate(void);
 void __wrap_mgpuStreamDestroy(void *stream);
@@ -322,6 +359,17 @@ static void copyRegion(void) {
   memcpy(model(to), model(from), (size_t)from.bytes);
 }
 
+static void fillRegion(void) {
+  Region r = pickRegion(0, BUFFERS);
+  r.bytes -= r.bytes % 4;
+  int value = pick(1 << 30);
+  if (!dhir_gpu_fill(memory[r.buffer], SIZE, host(r), r.bytes, value)) {
+    dhir_gpu_host_access(host(r), r.bytes, DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE);
+    fill(host(r), (size_t)r.bytes, value);
+  }
+  fill(model(r), (size_t)r.bytes, value);
+}
+
 static void exchange(void) {
   Region r = pickRegion(0, BUFFERS);
   int me = pick(3), owner = pick(3), toAllNodes = pick(2);
@@ -360,19 +408,20 @@ static void atEnd(void) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 4 && argc != 5)
+  if (argc < 4 || argc > 6)
     return 2;
   int steps = atoi(argv[1]);
   state = seed = (unsigned long)atol(argv[2]);
   deviceLimit = (size_t)atol(argv[3]);
-  maxRegion = argc == 5 ? atoi(argv[4]) : SIZE;
+  maxRegion = argc > 4 ? atoi(argv[4]) : SIZE;
+  failing = argc > 5 ? argv[5] : NULL;
   atexit(atEnd); // Runs after the runtime's own, which is registered later.
   for (int i = 0; i < BUFFERS + CONSTANTS; i++)
     for (int k = 0; k < SIZE; k++)
       memory[i][k] = expected[i][k] = (unsigned char)pick(256);
 
   for (; step < steps; step++) {
-    int kind = pick(40);
+    int kind = pick(42);
     if (kind < 20) {
       runTask();
     } else if (kind < 25) {
@@ -394,12 +443,15 @@ int main(int argc, char **argv) {
       replaceBuffer();
     } else if (kind < 39) {
       endCall();
-    } else {
+    } else if (kind < 40) {
       dhir_gpu_drop_constants();
+    } else {
+      fillRegion();
     }
   }
   endCall();
-  printf("%d steps, copies: %s, on the device: %s\n", steps,
-         copies ? "some" : "none", copiesOnDevice ? "some" : "none");
+  printf("%d steps, copies: %s, on the device: %s, fills: %s\n", steps,
+         copies ? "some" : "none", copiesOnDevice ? "some" : "none",
+         fills ? "some" : "none");
   return 0;
 }

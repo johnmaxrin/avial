@@ -89,6 +89,15 @@ class Launch(unittest.TestCase):
         self.assertFalse(bare_runner(gpus=2).own_gpus(1))
         self.assertTrue(bare_runner(gpus=2).own_gpus(2))
 
+    def test_ranks_of_a_node_with_two_gpus_see_both(self):
+        r = bare_runner(gpus=2)
+        self.assertEqual(r.launch("P", "node2", []), ["mpirun", "--oversubscribe", "-np", "2", "-x",
+                                                      "CUDA_VISIBLE_DEVICES=0,1", "P"])
+        self.assertFalse(r.lacks_gpus("node2"))
+        self.assertTrue(bare_runner(gpus=1, mock=False).lacks_gpus("node2"))
+        self.assertFalse(bare_runner(gpus=1, mock=False).lacks_gpus("gpu2"))  # whose ranks can share a GPU
+        self.assertFalse(bare_runner(gpus=1, mock=True).lacks_gpus("node2"))
+
     def test_mpich_and_a_wrapper(self):
         r = bare_runner(impl="mpich")
         self.assertEqual(r.set_env("A", "1"), ["-env", "A", "1"])
@@ -151,12 +160,56 @@ class Environment(unittest.TestCase):
         self.runner.run_prog(self.runner.new_check("a/k"), "P", "gpu1")
         self.assertEqual(self.calls[0][1]["DHIR_GPU_RESIDENCY"], "none")
 
+    def test_ranks_share_the_cores(self):
+        with mock.patch.object(os, "cpu_count", return_value=4), mock.patch.dict(os.environ):
+            os.environ.pop("OMP_NUM_THREADS", None)
+            for cfg, threads in (("gpu1", "4"), ("gpu2", "2"), ("node2", "2"), ("cpu3", "1")):
+                self.assertEqual(self.runner.program_env(cfg)["OMP_NUM_THREADS"], threads)
+            with mock.patch.dict(os.environ, {"OMP_NUM_THREADS": "3"}):
+                self.assertEqual(self.runner.program_env("gpu2")["OMP_NUM_THREADS"], "3")
+
+    def run_node2(self, peak, samples):
+        class Watch(gpu_checks.GpuMemoryWatch):
+            def __init__(self, enabled):
+                super().__init__(False)
+                self.peak, self.samples = peak, samples
+
+        check = self.runner.new_check("g/m.node2")
+        with mock.patch.object(gpu_checks, "GpuMemoryWatch", Watch):
+            self.runner.run_prog(check, "P", "node2")
+        return check
+
+    def test_a_gpu_that_no_rank_uses(self):
+        self.assertEqual(self.run_node2([900, 880], 20).status, "PASS")
+        check = self.run_node2([1800, 3], 20)
+        self.assertEqual((check.status, check.step), ("FAIL", "a GPU per rank"))
+        self.assertIn("[1800, 3]", check.tail)
+        # Too short to tell, which the report says.
+        self.assertEqual(self.run_node2([900, 880], 20).note, "")
+        check = self.run_node2([0, 0], 1)
+        self.assertEqual((check.status, check.note),
+                         ("PASS", "not checked that each rank used its own GPU: nvidia-smi answered 1 times"))
+
+    def test_the_watch_keeps_each_gpus_peak(self):
+        answers = iter(["5\n700\n", "300\n20\n"])
+        with gpu_checks.GpuMemoryWatch(False) as watch:
+            def command_output(cmd):
+                answer = next(answers)
+                if answer.startswith("300"):
+                    watch.stop.set()
+                return answer
+
+            with mock.patch.object(gpu_checks, "command_output", command_output), \
+                    mock.patch.object(watch.stop, "wait"):
+                watch.watch()
+        self.assertEqual((watch.peak, watch.samples), ([300, 700], 2))
+
 
 class Residency(unittest.TestCase):
     """Check (g), with builds and runs that only say what they were asked."""
 
-    def run_check(self, baseline, fail_in=None):
-        r = bare_runner(mock=False, iters=5, rounds=2)
+    def run_check(self, baseline, fail_in=None, cfg="gpu1", gpus=1, variants=None):
+        r = bare_runner(mock=False, iters=5, rounds=2, gpus=gpus)
         r.baseline, r.checks, r.timings, r.profiles = baseline, [], [], []
         r.results = r.models = pathlib.Path("/nowhere")
         r.repo = REPO
@@ -171,7 +224,7 @@ class Residency(unittest.TestCase):
         r.build = lambda check, mlir, driver, cfg, checkout=None: f"{driver}.{'old' if checkout else 'new'}"
         r.run_prog = run_prog
         with contextlib.redirect_stdout(io.StringIO()):
-            r.residency("mlp", "gpu1")
+            r.residency("mlp", cfg, variants)
         return r, runs
 
     def test_variants_take_turns(self):
@@ -187,6 +240,13 @@ class Residency(unittest.TestCase):
         r, runs = self.run_check(None)
         self.assertEqual([mode for _, mode in runs], 2 * ["none", "weights", "all"])
         self.assertNotIn("baseline", r.timings[0][1])
+
+    def test_a_node_with_two_gpus_has_no_baseline(self):
+        r, runs = self.run_check("/old", cfg="node2", gpus=2, variants=["baseline", "all"])
+        self.assertEqual(runs, 2 * [("driver20.new", "all")])
+        self.assertEqual(list(r.timings[0][1]), ["all"])
+        r, runs = self.run_check("/old", cfg="node2", gpus=1)
+        self.assertEqual((r.checks[0].status, r.checks[0].note, runs), ("SKIP", "needs 2 GPUs, nvidia-smi lists 1", []))
 
     def test_a_failing_run_ends_the_check(self):
         r, runs = self.run_check("/old", fail_in=2)
@@ -286,6 +346,16 @@ class MockProblems(unittest.TestCase):
         self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 3, 1), [])
         self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 3, 3),
                          ["rank 1: launched no kernel", "rank 2: launched no kernel"])
+
+    def test_ranks_on_one_gpu(self):
+        summary = "summary allocs=1 frees=1 live=0 launches=1"
+        self.rank_log(0, "launch k smem=0", summary)
+        self.rank_log(1, "launch k smem=0 device=1", summary + " device=1")
+        self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 2, 2, own_gpus=True), [])
+        self.rank_log(1, "launch k smem=0", summary)
+        self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 2, 2), [])
+        self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 2, 2, own_gpus=True),
+                         ["rank 1: launched kernels on GPU 0"])
 
     def test_problems(self):
         self.rank_log(0, "alloc d1 bytes=4", "error: host read of device memory d1", "summary allocs=1 live=0")
