@@ -16,8 +16,7 @@ NC='\033[0m' # No Color
 # Directories
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/tools/env.sh"
-TEST_DIR="${SCRIPT_DIR}/../tests"
-POLYBENCH_DIR="${TEST_DIR}/bench/polybench"
+POLYBENCH_DIR="${SCRIPT_DIR}/polybench"
 OUTPUT_DIR="${BUILD_DIR}/test_output"
 
 # Parse arguments

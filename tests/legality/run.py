@@ -39,7 +39,7 @@ FULL_FLAGS = [*MID_FLAGS, "--lower-to-llvm"]
 CORPUS_OPT_FLAGS = ["--uplift-while-to-for", "--profitability-fallback",
                     "--local-histogram", "--local-workshare"]
 sys.path.insert(0, str(ROOT / "tests/bench"))
-from kernels import SUITES, verified_corpus
+from kernels import SUITES, parse_mlir, verified_corpus
 
 
 def corpus_inputs():
@@ -1514,61 +1514,42 @@ int main(int argc, char **argv) {
   MPI_Init(&argc, &argv);
   int rank = 0;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  const int64_t n = 2000;
-  std::vector<float> y1(n), y2(n), A(n * n);
-  for (int64_t i = 0; i < n; ++i) {
-    y1[i] = float((i % 7) + 1) * 0.25f;
+  const int64_t m = MVT_ROWS, n = MVT_COLS;
+  std::vector<float> y1(n), y2(m), A(m * n);
+  for (int64_t j = 0; j < n; ++j)
+    y1[j] = float((j % 7) + 1) * 0.25f;
+  for (int64_t i = 0; i < m; ++i) {
     y2[i] = float((i % 5) + 1) * 0.5f;
     for (int64_t j = 0; j < n; ++j)
       A[i * n + j] = float(((i + j) % 11) - 5) * 0.01f;
   }
   int bad = 0;
-  {
-    std::vector<float> x1(n), x2(n), wx1(n), wx2(n);
-    for (int64_t i = 0; i < n; ++i) {
+  for (bool alias : {false, true}) {
+    // The second view aliases the first n elements in the overlap case.
+    std::vector<float> x1(m), x2(n), wx1(m), wx2(n);
+    for (int64_t i = 0; i < m; ++i)
       x1[i] = wx1[i] = float(i % 13) * 0.1f;
-      x2[i] = wx2[i] = float((i + 3) % 13) * 0.1f;
-    }
-    for (int64_t i = 0; i < n; ++i)
+    for (int64_t j = 0; j < n; ++j)
+      x2[j] = wx2[j] = float((j + 3) % 13) * 0.1f;
+    float *second = alias ? x1.data() : x2.data();
+    float *expected = alias ? wx1.data() : wx2.data();
+    for (int64_t i = 0; i < m; ++i)
       for (int64_t j = 0; j < n; ++j)
         wx1[i] += A[i * n + j] * y1[j];
-    for (int64_t i = 0; i < n; ++i)
-      for (int64_t j = 0; j < n; ++j)
-        wx2[i] += A[j * n + i] * y2[j];
+    for (int64_t j = 0; j < n; ++j)
+      for (int64_t i = 0; i < m; ++i)
+        expected[j] += A[i * n + j] * y2[i];
     kernel_mvt(n,
-               x1.data(), x1.data(), 0, n, 1,
-               x2.data(), x2.data(), 0, n, 1,
+               x1.data(), x1.data(), 0, m, 1,
+               second, second, 0, n, 1,
                y1.data(), y1.data(), 0, n, 1,
-               y2.data(), y2.data(), 0, n, 1,
-               A.data(), A.data(), 0, n, n, n, 1);
+               y2.data(), y2.data(), 0, m, 1,
+               A.data(), A.data(), 0, m, n, n, 1);
     if (rank == 0) {
-      for (int64_t i = 0; i < n; ++i)
-        if (std::fabs(x1[i] - wx1[i]) > 1e-2f || std::fabs(x2[i] - wx2[i]) > 1e-2f) {
-          printf("mvt disjoint mismatch at %ld\n", (long)i);
-          bad = 1;
-          break;
-        }
-    }
-  }
-  {
-    std::vector<float> x(n), wx(n);
-    for (int64_t i = 0; i < n; ++i) x[i] = wx[i] = float(i % 13) * 0.1f;
-    for (int64_t i = 0; i < n; ++i)
-      for (int64_t j = 0; j < n; ++j)
-        wx[i] += A[i * n + j] * y1[j];
-    for (int64_t i = 0; i < n; ++i)
-      for (int64_t j = 0; j < n; ++j)
-        wx[i] += A[j * n + i] * y2[j];
-    kernel_mvt(n,
-               x.data(), x.data(), 0, n, 1,
-               x.data(), x.data(), 0, n, 1,
-               y1.data(), y1.data(), 0, n, 1,
-               y2.data(), y2.data(), 0, n, 1,
-               A.data(), A.data(), 0, n, n, n, 1);
-    if (rank == 0) {
-      for (int64_t i = 0; i < n; ++i)
-        if (std::fabs(x[i] - wx[i]) > 1e-2f) {
-          printf("mvt aliased mismatch at %ld\n", (long)i);
+      for (int64_t i = 0; i < m; ++i)
+        if (!(std::fabs(x1[i] - wx1[i]) <= 1e-2f) ||
+            (i < n && !(std::fabs(second[i] - expected[i]) <= 1e-2f))) {
+          printf("mvt %s mismatch at %ld\n", alias ? "aliased" : "disjoint", (long)i);
           bad = 1;
           break;
         }
@@ -1635,9 +1616,17 @@ def stage8(ctx):
     cfg2 = ctx.config(2)
 
     if not ctx.args.skip_native:
+        mvt_root = ROOT / "tests/polybench" if ctx.args.small_mvt else SUITES["polybench"]
+        mvt = mvt_root / "mvt.mlir"
+        _, bounds, shapes = parse_mlir(mvt)
+        rows, cols = bounds[0][1], bounds[1][1]
+        assert rows >= cols > 0 and bounds == [(0, rows), (0, cols), (0, cols), (0, rows)]
+        assert shapes[-1] == [None, cols]
+        summary["mvt"] = {"input": str(mvt.relative_to(ROOT)), "rows": rows, "cols": cols}
+        mvt_driver = f"#define MVT_ROWS {rows}\n#define MVT_COLS {cols}\n" + _STAGE8_POLY_MVT_CC
         native_cases = [
             ("depgraph_mayalias_native", _STAGE8_MAYALIAS_MLIR, _STAGE8_MAYALIAS_CC, (1, 2, 4), (2, 4)),
-            ("poly_mvt_native", (SUITES["polybench"] / "mvt.mlir").read_text(), _STAGE8_POLY_MVT_CC, (2, 4), (2, 4)),
+            ("poly_mvt_native", mvt.read_text(), mvt_driver, (2, 4), (2, 4)),
         ]
         for name, mlir_src, cc_src, ranks, expect_guard_ranks in native_cases:
             cc_path = out / f"{name}_main.cc"
@@ -1765,6 +1754,8 @@ def main():
     parser.add_argument("--corpus", action="store_true",
                         help="also run 54-kernel corpus checks for selected stages 1-6")
     parser.add_argument("--skip-native", action="store_true", help="skip MPI/OpenMP native executions")
+    parser.add_argument("--small-mvt", action="store_true",
+                        help="stage 8: use the small rectangular CI fixture for native MVT")
     parser.add_argument("--tpacf-only", action="store_true", help="stage 4: run tpacf native check instead of synthetic")
     parser.add_argument("--measure-only", action="store_true", help="stage 5: run only the baseline traffic probe")
     parser.add_argument("--guards-only", action="store_true", help="stage 6: run only layout/alias guard checks")

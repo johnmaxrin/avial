@@ -63,10 +63,10 @@ Runs a single test file through each pass incrementally, saving intermediate res
 **Examples:**
 ```bash
 # Run all passes
-./test_per_pass.sh ../tests/bench/polybench/jacobi.mlir
+./test_per_pass.sh ../tests/polybench/jacobi.mlir
 
 # Stop after lower-converge
-./test_per_pass.sh ../tests/bench/polybench/jacobi.mlir --stop-at=lower-converge
+./test_per_pass.sh ../tests/polybench/jacobi.mlir --stop-at=lower-converge
 ```
 
 **Output:**
@@ -104,10 +104,10 @@ make test
 make test-single TEST=jacobi
 
 # Inspect intermediate outputs
-make test-pass FILE=../tests/bench/polybench/jacobi.mlir
+make test-pass FILE=../tests/polybench/jacobi.mlir
 
 # Stop at specific pass for debugging
-make test-pass-stop FILE=../tests/bench/polybench/jacobi.mlir STOP=lower-converge
+make test-pass-stop FILE=../tests/polybench/jacobi.mlir STOP=lower-converge
 
 # Clean up
 make clean
@@ -198,12 +198,12 @@ The full pipeline consists of these passes:
 
 ```bash
 # 1. Run per-pass test to see current state
-make test-pass FILE=../tests/bench/polybench/jacobi.mlir
+make test-pass FILE=../tests/polybench/jacobi.mlir
 
 # 2. Work on your pass implementation
 
 # 3. Test incrementally, stopping at your pass
-make test-pass-stop FILE=../tests/bench/polybench/jacobi.mlir STOP=your-pass
+make test-pass-stop FILE=../tests/polybench/jacobi.mlir STOP=your-pass
 
 # 4. Once working, test full pipeline
 make test-single TEST=jacobi
@@ -219,7 +219,7 @@ make test
 make test-single TEST=failing_test
 
 # 2. Run per-pass to find where it fails
-make test-pass FILE=../tests/bench/polybench/failing_test.mlir
+make test-pass FILE=../tests/polybench/failing_test.mlir
 
 # 3. Inspect intermediate output
 cat ../build/test_output/failing_test/3_lower-replicate.mlir
@@ -271,7 +271,13 @@ by suite. A synthetic Parboil fallback fails the standard run.
 
 ## Continuous Integration
 
-For CI systems, use:
+The lit suite and `make test` use the small inputs in `tests/polybench/`.
+The backend workflow uses the same 14×9 MVT and 13×7×11 GEMM dimensions
+for native checks. It also compiles the standard corpus and checks static
+cost reports without executing the benchmark workloads. Benchmark commands
+without size overrides use the original feature-branch sizes.
+
+To compile the small PolyBench cases locally, run
 
 ```bash
 cd tests
@@ -308,7 +314,7 @@ make test-verbose
 **Problem:** Want to inspect intermediate MLIR
 ```bash
 # Solution: Use per-pass runner
-make test-pass FILE=../tests/bench/polybench/your_test.mlir
+make test-pass FILE=../tests/polybench/your_test.mlir
 # Look in build/test_output/your_test/
 ```
 
@@ -347,7 +353,7 @@ PIPELINE=(
 For large test suites, use GNU parallel:
 
 ```bash
-find ../tests/bench/polybench -name "*.mlir" | \
+find ../tests/polybench -name "*.mlir" | \
     parallel --jobs 4 "./test_per_pass.sh {}"
 ```
 

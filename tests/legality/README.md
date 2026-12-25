@@ -8,7 +8,7 @@ analysis proofs, legality guards, and lowering transforms.
 ```bash
 cmake --build build --target dhir-opt dhir_runtime dhir-analysis-tests dhir-scatter-tests dhir-demand-tests dhir-workshare-tests -j$(nproc)
 ctest --test-dir build --output-on-failure
-python3 tests/legality/run.py --stages 1-8 --corpus
+python3 tests/legality/run.py --stages 1-8 --small-mvt --corpus
 python3 tests/legality/run.py --stages 4 --tpacf-only
 python3 tests/legality/run.py --stages 5 --measure-only
 ```
@@ -18,6 +18,7 @@ Common options for [run.py](run.py):
 - `--list` — list stages and exit.
 - `--stages SPEC` — run a subset (e.g. `--stages 8` or `--stages 1,3-5`).
 - `--corpus` — also lower the 54 Polybench/Rodinia/Parboil kernels for selected stages 1–6 (LLVM lowerings are cached across stages).
+- `--small-mvt` — run the stage 8 alias check with the 14×9 CI fixture in `tests/polybench/`. Without this flag, the same check uses the 2000×2000 benchmark input. Both cases test disjoint and overlapping outputs.
 - `--skip-native` — skip MPI/OpenMP execution checks.
 - `--dhir-opt PATH`, `--llvm-bin PATH`, `--baseline PATH` — override tool paths or compare against a baseline compiler.
 - `--tpacf-only` (stage 4), `--measure-only` (stage 5), `--guards-only` (stage 6) — stage-specific modes.

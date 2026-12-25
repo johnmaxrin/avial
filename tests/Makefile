@@ -39,16 +39,16 @@ endif
 	@$(TEST_SCRIPT) $(TEST) --verbose --keep-output
 
 # Run per-pass test
-# Usage: make test-pass FILE=../tests/bench/polybench/jacobi.mlir
+# Usage: make test-pass FILE=../tests/polybench/jacobi.mlir
 test-pass:
 ifndef FILE
-	$(error FILE is not set. Usage: make test-pass FILE=../tests/bench/polybench/jacobi.mlir)
+	$(error FILE is not set. Usage: make test-pass FILE=../tests/polybench/jacobi.mlir)
 endif
 	@chmod +x $(PER_PASS_SCRIPT)
 	@$(PER_PASS_SCRIPT) $(FILE)
 
 # Run per-pass test and stop at specific pass
-# Usage: make test-pass-stop FILE=../tests/bench/polybench/jacobi.mlir STOP=lower-converge
+# Usage: make test-pass-stop FILE=../tests/polybench/jacobi.mlir STOP=lower-converge
 test-pass-stop:
 ifndef FILE
 	$(error FILE is not set)
@@ -82,8 +82,8 @@ help:
 	@echo ""
 	@echo "Examples:"
 	@echo "  make test-single TEST=jacobi"
-	@echo "  make test-pass FILE=../tests/bench/polybench/jacobi.mlir"
-	@echo "  make test-pass-stop FILE=../tests/bench/polybench/jacobi.mlir STOP=lower-converge"
+	@echo "  make test-pass FILE=../tests/polybench/jacobi.mlir"
+	@echo "  make test-pass-stop FILE=../tests/polybench/jacobi.mlir STOP=lower-converge"
 	@echo ""
 	@echo "Available passes for STOP:"
 	@echo "  affine-to-dhir, std-to-dhir, lower-replicate, lower-converge"
