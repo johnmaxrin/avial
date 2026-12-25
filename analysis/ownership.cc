@@ -1,4 +1,5 @@
 #include "analysis/ownershipPlan.h"
+#include "analysis/scheduleObservations.h"
 #include "analysis/bufferDemand.h"
 #include "analysis/scheduleAlias.h"
 #include "mlir/IR/Dominance.h"
@@ -16,107 +17,36 @@ inline bool sameGroup(const TaskOpInfo &a, const TaskOpInfo &b) {
 // Indexed on one verified schedule revision. The conservative ownership
 // decision and the backward demand analysis consume the same observations.
 class ShardOwnership {
-  const DependencyGraph &graph;
   const ShardRegions &regions;
-  DenseMap<Value, SmallVector<Operation *>> serialReaders;
   DenseMap<std::pair<int64_t, Attribute>, const TaskOpInfo *> owners;
-  DenseMap<Operation *, SmallVector<Value>> observations;
+  DenseMap<Operation *, const TaskOpInfo *> tasks;
   DenseMap<Value, SmallVector<std::pair<const TaskOpInfo *, Value>>> readers;
 
 public:
   ShardOwnership(const DependencyGraph &graph, const ShardRegions &regions,
-                 const ShardAccesses &accesses);
-  ArrayRef<Value> observedBy(Operation *task) const {
-    auto it = observations.find(task);
-    return it == observations.end() ? ArrayRef<Value>() : it->second;
-  }
+                 const ScheduleObservations &inventory);
+  const TaskOpInfo *taskFor(Operation *op) const { return tasks.lookup(op); }
   bool covers(const TaskOpInfo &producer, unsigned index,
               const TaskOpInfo &consumer, Value view) const;
   OutputOwnership decide(const TaskOpInfo &producer, unsigned index,
-                         int64_t axis) const;
+                         int64_t axis, bool undistributed) const;
 };
-
-// Returns the enclosing ScheduleOp or FuncOp defining the compiled scope.
-// Values escaping this boundary belong to the caller.
-inline mlir::Operation *enclosingCompiledUnit(mlir::Operation *op) {
-  for (mlir::Operation *p = op; p; p = p->getParentOp())
-    if (mlir::isa<mlir::dhir::ScheduleOp, mlir::func::FuncOp>(p))
-      return p;
-  return nullptr;
-}
-
-// Checks whether `base` (or an alias) is referenced after `loop` finishes
-// execution. Post-loop deferred synchronizations can omit broadcasts if no
-// surviving readers exist following loop completion. Conservatively returns
-// true if the loop is nested in a recurring region or if any subsequent
-// operation references the base allocation.
-bool hasReaderAfterLoop(mlir::Operation *loop, mlir::Value base) {
-  if (!loop || !base)
-    return true;
-  mlir::Operation *unit = enclosingCompiledUnit(loop);
-  // Inspect successors both inside the selected arm and after its join.
-  // An enclosing loop or unknown control flow can revisit an earlier read.
-  for (Operation *anchor = loop; anchor && anchor != unit;
-       anchor = anchor->getParentOp()) {
-    Operation *parent = anchor->getParentOp();
-    if (!parent || (parent != unit && !isa<scf::IfOp, DisjointOp>(parent)))
-      return true;
-    for (Operation *next = anchor->getNextNode(); next;
-         next = next->getNextNode()) {
-      auto result = next->walk([&](Operation *op) {
-        for (Value operand : op->getOperands())
-          if (isa<MemRefType>(operand.getType()) &&
-              uniqueBufferBase(operand) == base &&
-              (opReadsMemref(op, operand) || isa<memref::DeallocOp>(op)))
-            return WalkResult::interrupt();
-        return WalkResult::advance();
-      });
-      if (result.wasInterrupted())
-        return true;
-    }
-  }
-  return !unit;
-}
 
 // Task identities are unique per verified group and logical placement.
 // Writes count as reads until a full overwrite has been proved. Otherwise
 // conditional updates and RMWs can transport stale cells from a new owner.
 ShardOwnership::ShardOwnership(const DependencyGraph &graph,
                                const ShardRegions &regions,
-                               const ShardAccesses &accesses)
-    : graph(graph), regions(regions) {
-  if (!graph.tasks.empty()) {
-    auto *scope = ownershipScope(graph.tasks.front().op);
-    scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
-      if (isa<TaskOp>(op))
-        return WalkResult::skip();
-      for (Value operand : op->getOperands())
-        if (isa<MemRefType>(operand.getType()) && opReadsMemref(op, operand))
-          serialReaders[uniqueBufferBase(operand)].push_back(op);
-      return WalkResult::advance();
-    });
-  }
+                               const ScheduleObservations &inventory)
+    : regions(regions) {
   for (const auto &task : graph.tasks) {
     owners.try_emplace(std::make_pair(task.repId, taskPlacement(task.op)),
                        &task);
-    llvm::SetVector<Value> seen;
-    for (Value value : task.reads)
-      if (isa<BaseMemRefType>(value.getType()))
-        seen.insert(value);
-    for (Value value : task.writes)
-      seen.insert(value);
-    for (Value value : task.reduceTargets)
-      seen.insert(value);
-    for (Value value : task.capturedReads)
-      seen.insert(value);
-    for (const auto &access : accesses.find(task.op)->second)
-      if (!access.isWrite)
-        seen.insert(resolveTaskOperand(cast<TaskOp>(task.op), access.memref));
-    for (Value view : seen) {
-      observations[task.op].push_back(view);
-      readers[uniqueBufferBase(view)].push_back({&task, view});
-    }
+    tasks[task.op] = &task;
   }
+  for (const auto &use : inventory.all())
+    if (auto *task = taskFor(use.op))
+      readers[use.base].push_back({task, use.view});
 }
 
 // A whole logical operand may itself be a subview. Only the owner's interval
@@ -138,7 +68,8 @@ bool ShardOwnership::covers(const TaskOpInfo &producer, unsigned index,
 
 OutputOwnership ShardOwnership::decide(const TaskOpInfo &producer,
                                        unsigned writeIndex,
-                                       int64_t partitionDim) const {
+                                       int64_t partitionDim,
+                                       bool undistributed) const {
   OutputOwnership decision;
   decision.partitionDim = partitionDim;
   auto *producerOp = producer.op;
@@ -166,20 +97,6 @@ OutputOwnership ShardOwnership::decide(const TaskOpInfo &producer,
       anySameOwner = true;
     }
   }
-  // A reader that runs outside every task sees the whole buffer.
-  bool undistributed = false;
-  auto *scope = ownershipScope(producerOp);
-  for (Value key : {base, Value()}) {
-    auto it = serialReaders.find(key);
-    if (it == serialReaders.end())
-      continue;
-    undistributed |= llvm::any_of(it->second, [&](Operation *observer) {
-      return !precedesVersion(producerOp, observer) &&
-             !inMutuallyExclusiveRankAgreedBranch(producerOp, observer, scope,
-                                                  &graph);
-    });
-  }
-
   const bool inSerialLoop = nearestEnclosingSerialLoop(producerOp) != nullptr;
 
   // Ghost rows are an input action planned by ResidentStencilPlan. Output
@@ -224,19 +141,10 @@ OutputOwnership ShardOwnership::decide(const TaskOpInfo &producer,
 } // namespace
 
 class OwnershipTransferPlan::Builder {
-  struct Observation {
-    Value buffer;
-    const TaskOpInfo *task = nullptr;
-    bool release = false;
-    Operation *op = nullptr;
-  };
   const DependencyGraph &graph;
   Operation *scope;
   OwnershipTransferPlan plan;
   bool print;
-  DemandEvents events;
-  SmallVector<Observation> observations;
-
   static Value baseOf(Value value) {
     return value ? uniqueBufferBase(value) : Value();
   }
@@ -270,12 +178,6 @@ class OwnershipTransferPlan::Builder {
         return false;
     return allocParent->isAncestor(taskOp);
   }
-  void add(Operation *op, Value buffer, const TaskOpInfo *task = nullptr,
-           bool release = false) {
-    events[op].push_back(observations.size());
-    observations.push_back({buffer, task, release, op});
-  }
-
   // True if base is allocated inside bound and never escapes via views,
   // handles, returns, or opaque ops.
   bool isPrivate(Value base, Operation *escapeScope = nullptr) const {
@@ -344,53 +246,6 @@ class OwnershipTransferPlan::Builder {
     return true;
   }
 
-  void collect(const ShardOwnership &ownership) {
-    DenseMap<Operation *, const TaskOpInfo *> tasks;
-    for (const auto &task : graph.tasks)
-      tasks[task.op] = &task;
-    scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
-      auto task = tasks.find(op);
-      if (task != tasks.end()) {
-        const TaskOpInfo &info = *task->second;
-        for (Value value : ownership.observedBy(op))
-          add(op, value, &info);
-        return WalkResult::skip(); // Task bodies are summarized atomically.
-      }
-      if (op == scope || isa<dhir::YieldOp, DisjointOp, AllDisjointOp>(op))
-        return WalkResult::advance();
-      if (isa<CallOpInterface>(op)) {
-        add(op, {});
-        return WalkResult::skip();
-      }
-      if (op->hasTrait<OpTrait::ReturnLike>())
-        for (Value value : op->getOperands())
-          if (isa<MemRefType>(value.getType()))
-            add(op, value);
-      if (isa<RegionBranchOpInterface>(op)) {
-        if (!isa<scf::IfOp, scf::ForOp, scf::WhileOp, scf::ExecuteRegionOp,
-                 scf::IndexSwitchOp>(op))
-          add(op, {});
-        return WalkResult::advance();
-      }
-      if (auto memory = dyn_cast<MemoryEffectOpInterface>(op)) {
-        SmallVector<MemoryEffects::EffectInstance> effects;
-        memory.getEffects(effects);
-        for (auto &effect : effects) {
-          if (isa<MemoryEffects::Allocate>(effect.getEffect()))
-            continue;
-          Value value = effect.getValue();
-          if (value && !isa<MemRefType>(value.getType()))
-            value = {};
-          add(op, value, nullptr, isa<MemoryEffects::Free>(effect.getEffect()));
-        }
-      } else if (!isMemoryEffectFree(op)) {
-        add(op, {});
-        return WalkResult::skip();
-      }
-      return WalkResult::advance();
-    });
-  }
-
   Operation *groupEnd(const TaskOpInfo &producer) const {
     Operation *first = producer.op, *last = producer.op;
     llvm::SmallPtrSet<Attribute, 8> placements;
@@ -454,9 +309,10 @@ public:
   Builder(const DependencyGraph &graph, Operation *scope, bool print)
       : graph(graph), scope(scope), print(print) {}
 
-  LogicalResult build(const ShardRegions &regions,
+  LogicalResult build(ScheduleObservations &inventory,
+                      const ShardRegions &regions,
                       const ShardAccesses &accesses) {
-    ShardOwnership ownership(graph, regions, accesses);
+    ShardOwnership ownership(graph, regions, inventory);
     if (failed(plan.residency.build(scope, graph, regions, accesses, print)))
       return failure();
     for (const auto &task : graph.tasks) {
@@ -473,13 +329,20 @@ public:
         bool reduction = partial && llvm::is_contained(partial.asArrayRef(), i);
         // A private partial has no partition axis. Classify reads of its
         // logical combine destination, which is a whole-buffer result.
+        auto demand = inventory.demand(task.op, task.actualBuffer[i], graph);
         entry.ownership =
-            ownership.decide(task, i, reduction ? 0 : partitionDim(task, i));
+            ownership.decide(task, i, reduction ? 0 : partitionDim(task, i),
+                             demand.serialReader || demand.laterStage);
         Value base = baseOf(i < task.actualBuffer.size() ? task.actualBuffer[i]
                                                          : task.writes[i]);
         if (entry.ownership.kind == OwnershipKind::RetainOwnedShard)
           entry.privateStorage = isPrivate(base);
         entry.refreshReason = task.refresh.lookup(base);
+        if (demand.serialReader)
+          entry.ownership.reason =
+              demand.serialReader->getName().getStringRef().str();
+        if (demand.laterStage)
+          entry.refreshReason = "stage-boundary";
         auto request = task.op->getAttrOfType<BoolAttr>("needBroadcast");
         auto explicitOutputs =
             task.op->getAttrOfType<DenseI64ArrayAttr>("broadcastOutputs");
@@ -494,19 +357,22 @@ public:
         // A saved deferSync hint can outlive the proof that produced it.
         // Without checked input halos, a replicated or cross-owner reader
         // needs this version before the loop exits.
-        entry.canDefer = loop && task.op->getParentOp() == loop &&
+        entry.canDefer = !demand.serialConflictInLoop && loop &&
+                         task.op->getParentOp() == loop &&
                          entry.refreshReason.empty() &&
                          (plan.residency.contains(loop) ||
                           (task.op->hasAttr("deferSync") && ordinary(task) &&
                            !entry.ownership.needsAllRanksBroadcast));
-        entry.terminalBroadcast =
-            !entry.refreshReason.empty() ||
-            (entry.broadcast && hasReaderAfterLoop(loop, base));
+        entry.terminalBroadcast = !entry.refreshReason.empty() ||
+                                  (entry.broadcast && demand.afterLoop);
       }
     }
-    collect(ownership);
+    auto observations = inventory.all();
     if (observations.size() > 4096)
       return success();
+    DemandEvents events;
+    for (auto [id, use] : llvm::enumerate(observations))
+      events[use.op].push_back(id);
     DataFlowSolver solver(DataFlowConfig().setInterprocedural(false));
     SymbolTableCollection symbols;
     solver.load<dataflow::DeadCodeAnalysis>();
@@ -556,10 +422,8 @@ public:
         // Skip if any task observation has an unresolved alias to another
         // buffer.
         for (const auto &use : observations)
-          if (use.task && (!use.buffer ||
-                           (baseOf(use.buffer) != base &&
-                            !disjointStorage(aliases, base, baseOf(use.buffer))
-                                 .isProven())))
+          if (use.kind == BufferObservation::Task && use.base != base &&
+              !disjointStorage(aliases, base, use.base).isProven())
             ordered = false;
         if (!ordered)
           continue;
@@ -572,16 +436,14 @@ public:
             if (anchor && anchor != use.op &&
                 dominance.properlyDominates(anchor, use.op))
               continue;
-            if (!use.buffer)
-              return false;
-            Value other = baseOf(use.buffer);
-            if (other != base &&
-                disjointStorage(aliases, base, other).isProven())
+            if (disjointStorage(aliases, base, use.base).isProven())
               continue;
-            if (other != base || (use.release && !privateBuffer) ||
-                (!use.release &&
-                 (!use.task || !ordinary(*use.task) ||
-                  !ownership.covers(task, index, *use.task, use.buffer))))
+            auto *reader = ownership.taskFor(use.op);
+            if (use.base != base ||
+                (use.kind == BufferObservation::Release
+                     ? !privateBuffer
+                     : (!reader || !ordinary(*reader) ||
+                        !ownership.covers(task, index, *reader, use.view))))
               return false;
           }
           return true;
@@ -669,10 +531,11 @@ public:
 
 FailureOr<OwnershipTransferPlan>
 OwnershipTransferPlan::build(const DependencyGraph &graph, Operation *scope,
+                             ScheduleObservations &inventory,
                              const ShardRegions &regions,
                              const ShardAccesses &accesses, bool print) {
   Builder builder(graph, scope, print);
-  if (failed(builder.build(regions, accesses)))
+  if (failed(builder.build(inventory, regions, accesses)))
     return failure();
   return builder.finish();
 }

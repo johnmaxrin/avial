@@ -104,7 +104,10 @@ func.func @loop(%a: memref<8xf32>, %out: memref<8xf32>) {
 // CHECK:         scf.for
 // CHECK-NOT:     memref.alloc()
 // CHECK:         return
-func.func @loop_without_dealloc(%a: memref<8xf32>, %out: memref<8xf32>) {
+func.func @loop_without_dealloc(%src: memref<8xf32>, %out: memref<8xf32>) {
+  // The next stage uses both input and output. Keep their storage distinct.
+  %a = memref.alloca() : memref<8xf32>
+  memref.copy %src, %a : memref<8xf32> to memref<8xf32>
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index
@@ -123,7 +126,10 @@ func.func @loop_without_dealloc(%a: memref<8xf32>, %out: memref<8xf32>) {
 // CHECK:         scf.for
 // CHECK:         memref.alloc() : memref<8xf32>
 // CHECK:         memref.dealloc
-func.func @used_after_loop(%a: memref<8xf32>, %out: memref<8xf32>) {
+func.func @used_after_loop(%src: memref<8xf32>, %out: memref<8xf32>) {
+  // The next stage uses both input and output. Keep their storage distinct.
+  %a = memref.alloca() : memref<8xf32>
+  memref.copy %src, %a : memref<8xf32> to memref<8xf32>
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index

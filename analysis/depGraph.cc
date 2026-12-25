@@ -3,7 +3,7 @@
 
 #include "analysis/bodyWrites.h"
 #include "analysis/syncHoisting.h"
-#include "includes/clusterConfig.h"
+#include "analysis/scheduleObservations.h"
 
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/SymbolTable.h"
@@ -146,12 +146,6 @@ bool collectMemoryEffects(mlir::Operation *op,
   return !reads.empty() || !writes.empty() || touchesUnknown;
 }
 
-// A task without a device spec, or whose spec has no GPUs, runs on the CPU.
-static TargetType getTargetTypeFromAttr(mlir::Attribute attr) {
-  auto spec = mlir::dyn_cast_or_null<mlir::TargetDeviceSpecAttr>(attr);
-  return spec && deviceHasGpus(spec) ? TargetType::GPU : TargetType::CPU;
-}
-
 // Whether two boxes, given by offsets and sizes per dim, overlap. Boxes whose
 // ranks differ cannot be compared, so they may overlap.
 static bool rangesOverlap(llvm::ArrayRef<int64_t> offset1,
@@ -278,54 +272,6 @@ getScheduleStages(mlir::dhir::ScheduleOp schedule) {
       stages.emplace_back().advanced = route;
     stages.back().ops.push_back(&op);
   }
-  if (ordinary && advanced) {
-    // Keep serial effects, captures and opaque calls in the inventory even
-    // when their enclosing operation is owned by a different emitter.
-    AliasAnalysis aliases(schedule);
-    aliases.addAnalysisImplementation(
-        ScheduleAllocationAliasAnalysis(schedule));
-    SmallVector<Value> later;
-    bool opaque = false;
-    for (auto &stage : llvm::reverse(stages)) {
-      auto visit = [&](auto fn) {
-        if (stage.taskLoop)
-          stage.taskLoop.walk(fn);
-        for (auto *op : stage.ops)
-          op->walk(fn);
-      };
-      visit([&](TaskOp task) {
-        for (Value v : task.getActualBuffer().empty() ? task.getOutputs()
-                                                      : task.getActualBuffer())
-          if (opaque || llvm::any_of(later, [&](Value use) {
-                return !disjointStorage(aliases, uniqueBufferBase(v),
-                                        uniqueBufferBase(use))
-                            .isProven();
-              }))
-            stage.crossing.insert(task);
-      });
-      visit([&](Operation *op) {
-        if (isa<TaskOp>(op)) {
-          for (Value v : op->getOperands())
-            if (isa<MemRefType>(v.getType()))
-              later.push_back(v);
-        } else if (!op->getNumRegions() && !op->getParentOfType<TaskOp>()) {
-          SmallVector<Value> reads, writes;
-          bool unknown = false;
-          collectMemoryEffects(op, reads, writes, unknown);
-          opaque |= unknown;
-          later.append(reads);
-          later.append(writes);
-        }
-        if (auto task = dyn_cast<TaskOp>(op)) {
-          llvm::SetVector<Value> used;
-          getUsedValuesDefinedAbove(task.getBody(), used);
-          for (auto v : used)
-            if (isa<MemRefType>(v.getType()))
-              later.push_back(v);
-        }
-      });
-    }
-  }
   return stages;
 }
 
@@ -345,36 +291,6 @@ Value uniqueBufferBase(Value value) {
              : Value();
 }
 
-static TaskOpInfo makeTaskInfo(dhir::TaskOp task) {
-  TaskOpInfo info;
-  info.target = getTargetTypeFromAttr(task->getAttr("target"));
-  info.op = task.getOperation();
-  auto repIdAttr = task->getAttrOfType<mlir::IntegerAttr>("repId");
-  info.repId = repIdAttr ? repIdAttr.getInt() : -1;
-  for (auto in : task.getInputs())
-    info.reads.push_back(in);
-  for (auto out : task.getOutputs())
-    info.writes.push_back(out);
-
-  info.actualBuffer.append(task.getActualBuffer().begin(),
-                           task.getActualBuffer().end());
-  info.shardGroup = getSignlessIntValue(task->getAttr("shardGroup"));
-  if (auto indices = task->getAttrOfType<DenseI64ArrayAttr>("partialReduce"))
-    for (auto index : indices.asArrayRef())
-      info.reduceTargets.push_back(info.actualBuffer[index]);
-  llvm::SetVector<mlir::Value> captured;
-  mlir::getUsedValuesDefinedAbove(task->getRegion(0), captured);
-  for (mlir::Value value : captured)
-    if (mlir::isa<mlir::MemRefType>(value.getType()) &&
-        !llvm::is_contained(info.reads, value) &&
-        !llvm::is_contained(info.writes, value))
-      info.capturedReads.push_back(value);
-  for (mlir::Value value : collectBodyWrites(task->getRegion(0)))
-    if (!llvm::is_contained(info.writes, value))
-      info.capturedWrites.push_back(value);
-  return info;
-}
-
 // Nested CPU groups keep source order across effects and control flow.
 // All edges point forward, so the longest predecessor path gives each
 // task's earliest level in one pass over the group.
@@ -388,10 +304,23 @@ bool DependencyGraph::provesDisjoint(Operation *origin, Value lhs,
     if (found == guards.end() ||
         !parent->getRegion(0).isAncestor(origin->getParentRegion()))
       continue;
-    for (auto [first, second] : found->second)
+    // These exclusions can be used for loop-carried demand as well as
+    // same-iteration conflicts. A vote over moving slices A[t] and B[t]
+    // says nothing about the intersection of A[t] and B[t+1]. Only the
+    // voted spans have to be fixed. Their contained views may move.
+    Operation *outer = nullptr;
+    for (auto *p = parent->getParentOp(); p && !isa<ScheduleOp>(p);
+         p = p->getParentOp())
+      if (isa<LoopLikeOpInterface>(p))
+        outer = p;
+    for (auto [first, second] : found->second) {
+      if (outer && (!definedOutsideScope(first, outer) ||
+                    !definedOutsideScope(second, outer)))
+        continue;
       if ((isSameOrSafeViewOf(lhs, first) && isSameOrSafeViewOf(rhs, second)) ||
           (isSameOrSafeViewOf(lhs, second) && isSameOrSafeViewOf(rhs, first)))
         return true;
+    }
   }
   return false;
 }
@@ -420,8 +349,9 @@ void DependencyGraph::indexEntryGuard(Block &body) {
   }
 }
 
-LogicalResult DependencyGraph::planShards(ScheduleOp schedule,
-                                          const ScheduleStage &stage) {
+LogicalResult
+DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
+                            const ScheduleObservations &inventory) {
   Block &body = *stage.ops.front()->getBlock();
   indexEntryGuard(body);
   body.walk([&](scf::IfOp branch) {
@@ -437,16 +367,13 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule,
       if (&block == &body && !members.contains(&op))
         continue;
       if (auto task = dyn_cast<TaskOp>(op)) {
-        auto info = makeTaskInfo(task);
+        auto info = inventory.taskInfo(task);
         info.emissionGroup = group;
         if (info.isGPU() || !info.shardGroup || *info.shardGroup != info.repId)
           return task.emitOpError(
               "expected CPU shards with matching shardGroup and repId");
         if (!info.capturedWrites.empty())
           return task.emitOpError("undeclared write in CPU shard");
-        if (stage.crossing.contains(task))
-          for (Value output : info.actualBuffer)
-            info.refresh[uniqueBufferBase(output)] = "stage-boundary";
         tasks.push_back(std::move(info));
         continue;
       }
@@ -521,40 +448,6 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule,
       if (tasks[k].op->getAttr("target") == t.op->getAttr("target"))
         return t.op->emitError("repeated CPU shard owner");
   }
-  // A serial reader may use another argument that aliases a shard.
-  // This obligation survives group boundaries, even with a hard edge.
-  SmallVector<std::pair<Operation *, Value>> readers;
-  body.walk<WalkOrder::PreOrder>([&](Operation *op) {
-    if (isa<TaskOp>(op))
-      return WalkResult::skip();
-    if (op->getNumRegions() || isa<memref::DeallocOp>(op))
-      return WalkResult::advance();
-    SmallVector<Value> r, w;
-    bool unknown = false;
-    collectMemoryEffects(op, r, w, unknown);
-    if (unknown)
-      readers.emplace_back(op, Value());
-    for (Value reader : r)
-      readers.emplace_back(op, reader);
-    return WalkResult::advance();
-  });
-  for (auto &t : tasks)
-    for (Value output : t.actualBuffer) {
-      Value base = uniqueBufferBase(output);
-      for (auto [observer, reader] : readers) {
-        if (precedesVersion(t.op, observer) ||
-            inMutuallyExclusiveRankAgreedBranch(t.op, observer, schedule, this))
-          continue;
-        Value other = uniqueBufferBase(reader);
-        if (!reader || !other || !base ||
-            (base != other &&
-             !disjointStorage(aliases, base, other).isProven() &&
-             !provesDisjoint(t.op, output, reader))) {
-          t.refresh[base] = observer->getName().getStringRef();
-          break;
-        }
-      }
-    }
   for (size_t begin = 0; begin < tasks.size();) {
     size_t end = begin;
     size_t id = tasks[begin].emissionGroup;
@@ -661,12 +554,14 @@ bool DependencyGraph::usesScheduledResult(
   return walkResult.wasInterrupted();
 }
 
-mlir::LogicalResult DependencyGraph::build(const ScheduleStage &stage) {
+mlir::LogicalResult
+DependencyGraph::build(const ScheduleStage &stage,
+                       const ScheduleObservations &inventory) {
   DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Building task dependency graph\n");
   if (stage.taskLoop)
     DHIR_DEPGRAPH_LOG(llvm::errs() << "Found tasks inside scf.for loop\n");
-  if (failed(stage.taskLoop ? collectLoopTasks(stage.taskLoop)
-                            : collectTasks(stage.ops)))
+  if (failed(stage.taskLoop ? collectLoopTasks(stage.taskLoop, inventory)
+                            : collectTasks(stage.ops, inventory)))
     return mlir::failure();
   DHIR_DEPGRAPH_LOG(llvm::errs() << "Collected " << tasks.size() << " tasks\n");
 
@@ -679,7 +574,8 @@ mlir::LogicalResult DependencyGraph::build(const ScheduleStage &stage) {
 }
 
 mlir::LogicalResult
-DependencyGraph::collectLoopTasks(mlir::scf::ForOp taskLoop) {
+DependencyGraph::collectLoopTasks(mlir::scf::ForOp taskLoop,
+                                  const ScheduleObservations &inventory) {
   mlir::Operation *lastTask = nullptr;
   for (mlir::Operation &o : taskLoop.getBody()->getOperations())
     if (mlir::isa<TaskOp>(&o))
@@ -688,7 +584,7 @@ DependencyGraph::collectLoopTasks(mlir::scf::ForOp taskLoop) {
   for (mlir::Operation &o : taskLoop.getBody()->getOperations()) {
     if (auto task = mlir::dyn_cast<TaskOp>(&o)) {
       seenTask = true;
-      tasks.push_back(makeTaskInfo(task));
+      tasks.push_back(inventory.taskInfo(task));
       continue;
     }
     if (o.hasTrait<mlir::OpTrait::IsTerminator>())
@@ -715,11 +611,12 @@ DependencyGraph::collectLoopTasks(mlir::scf::ForOp taskLoop) {
 }
 
 mlir::LogicalResult
-DependencyGraph::collectTasks(llvm::ArrayRef<mlir::Operation *> ops) {
+DependencyGraph::collectTasks(llvm::ArrayRef<mlir::Operation *> ops,
+                              const ScheduleObservations &inventory) {
   llvm::DenseSet<mlir::Operation *> scheduledOps;
   for (mlir::Operation *o : ops) {
     if (auto task = mlir::dyn_cast<TaskOp>(o)) {
-      tasks.push_back(makeTaskInfo(task));
+      tasks.push_back(inventory.taskInfo(task));
       scheduledOps.insert(o);
       continue;
     }

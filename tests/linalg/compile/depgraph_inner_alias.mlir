@@ -78,6 +78,8 @@ func.func @through_global(%x: memref<16xf32>, %y: memref<16xf32>) {
 // The loop loads the memref it stores into from %box: the stored buffer cannot be traced, and is none the loop uses
 // from outside (only %box), so it may be any buffer. The loop must come after rank 0 has gathered the second op's
 // rows of %a, or they overwrite its stores.
+// Keep the slot itself disjoint from the outputs so no broadcast of a
+// possibly aliased external descriptor is required to load the handle.
 // CHECK-LABEL: func.func @through_box(
 // CHECK:         call @dhir_comm_gather(
 // CHECK-NOT:     scf.for %{{.*}} to %c16
@@ -91,8 +93,8 @@ func.func @through_global(%x: memref<16xf32>, %y: memref<16xf32>) {
 // CHECK:         call @dhir_comm_gather(
 // CHECK-NOT:     call
 // CHECK:         mpi.barrier
-func.func @through_box(%x: memref<16xf32>, %t: memref<16xf32>, %a: memref<16xf32>, %y: memref<16xf32>,
-                       %box: memref<1xmemref<16xf32>>) {
+func.func @through_box(%x: memref<16xf32>, %t: memref<16xf32>, %a: memref<16xf32>, %y: memref<16xf32>) {
+  %box = memref.alloca() : memref<1xmemref<16xf32>>
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c16 = arith.constant 16 : index

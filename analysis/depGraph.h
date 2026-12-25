@@ -13,6 +13,8 @@
 namespace mlir {
 namespace dhir {
 
+class ScheduleObservations;
+
 enum class TargetType { CPU, GPU };
 
 struct TaskOpInfo {
@@ -78,9 +80,6 @@ struct ScheduleStage {
   llvm::SmallVector<mlir::Operation *> ops;
 
   bool advanced = false;
-  // Outputs whose next observer is outside this emitter's graph.
-  llvm::DenseSet<Operation *> crossing;
-
   bool hasTasks() const {
     return taskLoop || llvm::any_of(ops, llvm::IsaPred<TaskOp>);
   }
@@ -107,7 +106,8 @@ struct DependencyGraph {
   llvm::DenseMap<size_t, EmissionGroupPlan> guardedGroups;
   llvm::DenseMap<Operation *, GuardPairs> guards;
   bool provesDisjoint(Operation *origin, Value lhs, Value rhs) const;
-  LogicalResult planShards(ScheduleOp schedule, const ScheduleStage &stage);
+  LogicalResult planShards(ScheduleOp schedule, const ScheduleStage &stage,
+                           const ScheduleObservations &inventory);
   // The levels schedule() makes, each the indices into `tasks` of the tasks
   // that run in it, in program order.
   std::vector<std::vector<size_t>> levels;
@@ -132,7 +132,8 @@ struct DependencyGraph {
                       const llvm::DenseSet<mlir::Operation *> &scheduledOps);
 
   // Collects the tasks of `stage` and their dependences.
-  mlir::LogicalResult build(const ScheduleStage &stage);
+  mlir::LogicalResult build(const ScheduleStage &stage,
+                            const ScheduleObservations &inventory);
 
   // Groups the tasks into `levels`. buildDependencies() only adds
   // edges from a task to later ones, so the graph has no cycle; if that ever
@@ -150,13 +151,15 @@ private:
   // ahead of all tasks, except those after the last task from the first one
   // with memory effects on, which run after the tasks; only shapes where that
   // keeps program order are accepted.
-  mlir::LogicalResult collectLoopTasks(mlir::scf::ForOp taskLoop);
+  mlir::LogicalResult collectLoopTasks(mlir::scf::ForOp taskLoop,
+                                       const ScheduleObservations &inventory);
 
   // The tasks among `ops`, consecutive ops of the schedule's body, and those of
   // the other ops that must stay in order with them: the ones with memory
   // effects (including whole scf.for loops) or that use a result of one. The
   // rest are cloned ahead of all of these.
-  mlir::LogicalResult collectTasks(llvm::ArrayRef<mlir::Operation *> ops);
+  mlir::LogicalResult collectTasks(llvm::ArrayRef<mlir::Operation *> ops,
+                                   const ScheduleObservations &inventory);
 
   // Makes task j depend on an earlier task i if j uses a result of i, or if
   // they may touch the same memory and one of them writes it, unless they

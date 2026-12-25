@@ -257,6 +257,7 @@ struct AllgathervEntry {
 
 LogicalResult
 mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
+                              ScheduleObservations &observations,
                               ConversionPatternRewriter &rewriter,
                               IRMapping &mapping, const ClusterValues &cluster,
                               Value rankNode, bool printOwnership) {
@@ -275,7 +276,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
   Operation *before = stage.ops.front()->getPrevNode();
   Operation *after = stage.ops.back()->getNextNode();
   DependencyGraph dependencyGraph;
-  if (failed(dependencyGraph.planShards(op, stage)))
+  if (failed(dependencyGraph.planShards(op, stage, observations)))
     return failure();
   dependencyGraph.printDiGraph();
   // Validate reduction descriptors once before mutation; reject malformed or
@@ -335,8 +336,8 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
     previous = &task;
     reductionPlan[task.op] = std::move(kinds);
   }
-  auto transferPlan = OwnershipTransferPlan::build(dependencyGraph, op, regions,
-                                                   accesses, printOwnership);
+  auto transferPlan = OwnershipTransferPlan::build(
+      dependencyGraph, op, observations, regions, accesses, printOwnership);
   if (failed(transferPlan))
     return failure();
 

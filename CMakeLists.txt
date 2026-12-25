@@ -156,6 +156,7 @@ add_llvm_executable(dhir-opt
   analysis/shardRegion.cc
   analysis/collectiveControl.cc
   analysis/ownership.cc
+  analysis/scheduleObservations.cc
   analysis/residentStencilPlan.cc
   conversions/affineToDhir.cc
   conversions/cpuLoops.cc

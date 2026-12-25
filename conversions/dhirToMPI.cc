@@ -2,6 +2,7 @@
 #include "conversions/shardSchedule.h"
 
 #include "analysis/depGraph.h"
+#include "analysis/scheduleObservations.h"
 #include "analysis/collectiveControl.h"
 #include "conversions/gpuStaging.h"
 #include "conversions/runtimeMemoryGuards.h"
@@ -231,7 +232,7 @@ private:
 static LogicalResult emitLevelCommunication(
     ConversionPatternRewriter &rewriter, Location loc,
     const ClusterValues &cluster, ArrayRef<TaskOpInfo *> level,
-    const IRMapping &mapping, const DenseSet<Operation *> &crossing,
+    const IRMapping &mapping, const DirectTransfers &transfers,
     function_ref<FailureOr<int>(dhir::TaskOp)> resolveNodeIndex) {
   SmallVector<TaskOutputRegion> regions;
   for (const TaskOpInfo *task : level) {
@@ -246,21 +247,9 @@ static LogicalResult emitLevelCommunication(
 
     auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
     bool isPartitioned = !partAttr || partAttr.getValue();
-    auto broadcastAttr = taskOp->getAttrOfType<BoolAttr>("needBroadcast");
-    bool toAllNodes = crossing.contains(taskOp) ||
-                      (broadcastAttr && broadcastAttr.getValue());
-
-    // The region the task wrote of each of its outputs, in output order. Every
-    // one is communicated, except those of which linalg-to-dhir found that each
-    // node has what it needs.
-    auto isIn = [](Attribute list, size_t index) {
-      return list &&
-             llvm::is_contained(cast<DenseI64ArrayAttr>(list).asArrayRef(),
-                                static_cast<int64_t>(index));
-    };
+    const auto &outputs = transfers.find(taskOp)->second;
     for (auto [index, write] : llvm::enumerate(task->writes)) {
-      if (!crossing.contains(taskOp) &&
-          isIn(taskOp.getLocalOutputsAttr(), index))
+      if (outputs[index] == DirectDelivery::Local)
         continue;
       Value buffer = mapping.lookupOrNull(write);
       if (!buffer)
@@ -272,9 +261,7 @@ static LogicalResult emitLevelCommunication(
           return failure();
         buffer = *region;
       }
-      regions.push_back(
-          {buffer, *node,
-           toAllNodes || isIn(taskOp.getBroadcastOutputsAttr(), index)});
+      regions.push_back({buffer, *node, outputs[index] == DirectDelivery::All});
     }
   }
   return emitRegionExchange(rewriter, loc, cluster, regions);
@@ -325,13 +312,15 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                   ConversionPatternRewriter &rewriter) const override {
 
     auto stages = getScheduleStages(op);
-    DenseSet<Operation *> crossing;
+    ScheduleObservations observations(op, stages);
+    DirectTransfers transfers;
     std::vector<DependencyGraph> graphs(stages.size());
     for (auto [stage, graph] : llvm::zip_equal(stages, graphs)) {
       if (stage.advanced)
         continue;
-      crossing.insert(stage.crossing.begin(), stage.crossing.end());
-      if (failed(graph.build(stage)))
+      if (failed(graph.build(stage, observations)))
+        return failure();
+      if (failed(observations.planDirect(graph, transfers)))
         return failure();
       graph.printDiGraph();
       if (failed(graph.schedule(op)))
@@ -532,7 +521,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         }
 
         if (failed(emitLevelCommunication(rewriter, loc, cluster, level,
-                                          mapping, crossing, resolveNodeIndex)))
+                                          mapping, transfers, resolveNodeIndex)))
           return failure();
       }
       return success();
@@ -617,7 +606,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         if (stage.advanced) {
           for (Operation *member : stage.ops)
             deferred.emitFor(member, rewriter, mapping);
-          if (failed(emitShardSchedule(op, stage, rewriter, mapping, cluster,
+          if (failed(emitShardSchedule(op, stage, observations, rewriter, mapping, cluster,
                                        rankNode, printOwnership)))
             return failure();
         } else if (failed(stage.taskLoop ? emitTaskLoop(stage.taskLoop, graph)

@@ -5,6 +5,7 @@
 
 namespace mlir::dhir {
 
+class ScheduleObservations;
 struct OutputTransfer {
   OutputOwnership ownership;
   StringRef refreshReason;
@@ -30,7 +31,8 @@ class OwnershipTransferPlan {
 public:
   static FailureOr<OwnershipTransferPlan>
   build(const DependencyGraph &graph, Operation *scope,
-        const ShardRegions &regions, const ShardAccesses &accesses, bool print);
+        ScheduleObservations &observations, const ShardRegions &regions,
+        const ShardAccesses &accesses, bool print);
 
   ArrayRef<InputHaloExchange> inputHalos(Operation *task) const {
     return residency.lookup(task);
