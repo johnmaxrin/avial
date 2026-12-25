@@ -1,0 +1,162 @@
+# The models of the torch_stablehlo frontend and their tests; frontends/common/manifest.py describes the fields.
+# The builders are those of frontends/torch/models.py; the inputs and expected outputs are PyTorch's.
+
+[[model]]
+name = "mlp"
+source = "the torch frontend's mlp, through StableHLO"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+bench = true
+hetero = true
+peak_rss_gb = 0.43
+seconds = 8
+
+[[model]]
+name = "argmax_head"
+source = "the torch frontend's argmax_head, through StableHLO"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+peak_rss_gb = 0.43
+seconds = 6
+
+[[model]]
+name = "max_dim"
+source = "the torch frontend's max_dim, through StableHLO"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 2
+np = [4]
+peak_rss_gb = 0.43
+seconds = 5
+
+[[model]]
+name = "resnet18"
+source = "the torch frontend's resnet18, through StableHLO: convolutions as linalg.generic, not as named ops"
+upstream = "https://github.com/pytorch/vision"
+tier = 3
+np = [4]
+bench = true
+peak_rss_gb = 2.35
+seconds = 75
+
+[[model]]
+name = "transformer_block"
+source = "the torch frontend's transformer_block, through StableHLO"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 3
+np = [4]
+bench = true
+peak_rss_gb = 0.45
+seconds = 8
+
+[[model]]
+name = "mobilenet_v2"
+source = "the torch frontend's mobilenet_v2, through StableHLO"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 1.34
+seconds = 80
+
+[[model]]
+name = "vit_tiny"
+source = "the torch frontend's vit_tiny, through StableHLO"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 1.1
+seconds = 100
+
+[[model]]
+name = "norm_zoo"
+source = "the torch frontend's norm_zoo, through StableHLO"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [4]
+peak_rss_gb = 0.45
+seconds = 9
+
+[[model]]
+name = "convt_decoder"
+source = "the torch frontend's convt_decoder, through StableHLO"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 4
+np = [4]
+peak_rss_gb = 0.45
+seconds = 7
+
+[[model]]
+name = "convnext_small_cfg"
+source = "the torch frontend's convnext_small_cfg, through StableHLO"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 0.76
+seconds = 77
+
+[[model]]
+name = "regnet_x_400mf"
+source = "the torch frontend's regnet_x_400mf, through StableHLO"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 2.11
+seconds = 135
+
+[[model]]
+name = "lraspp_mbv3"
+source = "the torch frontend's lraspp_mbv3, through StableHLO"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+peak_rss_gb = 1.65
+seconds = 93
+
+[[model]]
+name = "bert_tiny"
+source = "the torch frontend's bert_tiny, through StableHLO"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.81
+seconds = 58
+
+[[model]]
+name = "gpt2_tiny"
+source = "the torch frontend's gpt2_tiny, through StableHLO"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.79
+seconds = 43
+
+[[model]]
+name = "t5_tiny"
+source = "the torch frontend's t5_tiny, through StableHLO"
+upstream = "https://github.com/huggingface/transformers"
+tier = 4
+np = [4]
+peak_rss_gb = 0.53
+seconds = 35
+
+[[model]]
+name = "gru"
+source = "the torch frontend's gru, through StableHLO"
+upstream = "https://github.com/pytorch/pytorch"
+tier = 3
+np = [4]
+peak_rss_gb = 0.6
+seconds = 52
+
+[[model]]
+name = "swin_small_cfg"
+source = "the torch frontend's swin_small_cfg, through StableHLO"
+upstream = "https://github.com/pytorch/vision"
+tier = 4
+np = [4]
+local = false
+status = "unsupported"
+stage = "export"
+# With its address space limited to 9 GB. Without a limit it takes all memory: at 4 GB plus 3 GB of swap it was killed.
+diagnostic = "MemoryError: std::bad_alloc"

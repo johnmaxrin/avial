@@ -121,10 +121,14 @@ def get(name, root=FRONTENDS):
 
 
 def requirements_files(frontend):
-    """The files CI installs a frontend's packages from, relative to the root of the repository: the one it names, and
-    every file included from there with -r or -c, directly or through another."""
+    """The files CI installs a frontend's packages from, relative to the root of the repository: the one it names, the
+    NAME-no-deps.txt beside that NAME.txt if there is one, and every file included from there with -r or -c, directly or
+    through another."""
     repo = frontend.dir.parent.parent
     found, todo = set(), [frontend.requirements]
+    no_deps = frontend.requirements.removesuffix(".txt") + "-no-deps.txt"  # .github/actions/setup-dhir installs it
+    if (repo / no_deps).is_file():
+        todo.append(no_deps)
     while todo:
         path = os.path.normpath(todo.pop())
         if path in found:

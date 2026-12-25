@@ -12,10 +12,14 @@ frontends/
   onnx/export.py          a torch/models.py model through torch.onnx.export and import_onnx.py
   onnxzoo/export.py       an ONNX file of the ONNX Model Zoo, with ONNX Runtime's results, through import_onnx.py
   tosa/export.py          a torch/models.py model through torch-mlir's TOSA and MLIR's lowering of it to linalg
+  jax/export.py           JAX, Flax and Keras models -> StableHLO -> tensor-level MLIR (torch-mlir's StableHLO passes)
+  jax/models.py           the models it knows by name
+  torch_stablehlo/export.py  a torch/models.py model through torch-mlir's StableHLO and the same passes
   <frontend>/frontend.toml  what the tools need to know of a frontend ("The registry" below)
   <frontend>/models.toml  the models it is tested on ("The manifests" below)
   <frontend>/README.md    how it works, its models' status, and what it cannot do yet
   common/artifacts.py     the files an exporter writes, golden-output checks, export cache
+  common/stablehlo_to_linalg.py  the passes that lower StableHLO to linalg, for the jax and torch_stablehlo exporters
   common/emit_driver.py   C driver for a model's entry function, from its signature
   common/conformance.py   models x rank counts: export, compile, run, compare
   common/bench.py         models x rank counts x threads: per-rank MPI tables and timings
@@ -46,7 +50,7 @@ The entry function takes and returns only tensors of `f32`, `f64`, `i64`, `i32`,
 `i1` (stored one byte per element), without encodings, and its name is a C identifier.
 `emit_driver.py` needs only `NAME.mlir`: after bufferization as the tests do it
 (`dhir-opt --dhir-bufferize`), the entry function takes every input and then every result as a
-memref descriptor, which the generated driver passes. A new frontend (ONNX, JAX, ...) that writes
+memref descriptor, which the generated driver passes. A new frontend that writes
 these files gets the driver and the conformance runs for free, and with a manifest also tests, CI jobs and benchmarks.
 
 Float results are compared with `rtol = atol = 1e-4`, integers exactly. A model of `torch/models.py` that needs
@@ -75,7 +79,9 @@ golden = "torch"              # what computes the expected outputs: torch, onnxr
 ```
 
 A frontend whose packages cannot share the environment of the others has an interpreter of its own (`python = "jax"`). In CI,
-the jobs of that frontend run everything with it, so its requirements file must also have `lit` and `psutil`.
+the jobs of that frontend run everything with it, so its requirements file must also have `lit` and `psutil`. If there is a
+`NAME-no-deps.txt` beside a requirements file `NAME.txt`, CI installs it afterwards with `pip install --no-deps`, for a
+package that requires more than the frontend needs (`jax/requirements-no-deps.txt`).
 
 ## The manifests
 
@@ -113,11 +119,13 @@ python3 frontends/common/bench.py --from-manifest --bench-only --frontend tosa -
 ```
 
 With `--from-manifest`, `conformance.py` and `bench.py` take the models that pass, and the rank counts, from the manifests
-(`--frontend`, `--tier`, `--filter` and `--local-only` choose among them), and also write their rows as JSON: `conformance.py`
-beside its `--report` file, with the suffix `.json`, and `bench.py` as `summary.json` in `--out`. They name the unsupported
-models they leave out; `conformance.py --from-manifest --unsupported` runs those, and fails unless each still fails as its
-entry says (one that times out or is killed first counts against it too). It does not limit their memory: use `--filter` to
-leave out one that takes too much, such as `efficientnet_b0_b24`, which only fails as recorded under the limit its test sets.
+(`--frontend`, `--tier`, `--filter` and `--local-only` choose among them), and also write their rows as JSON:
+`conformance.py` beside its `--report` file, with the suffix `.json`, and `bench.py` as `summary.json` in `--out`. They name
+the unsupported models they leave out; `conformance.py --from-manifest --unsupported` runs those, and fails unless each still
+fails as its entry says (one that times out or is killed first counts against it too). It does not limit their memory, and
+three of them fail as recorded only under a limit: `efficientnet_b0_b24`, `keras_nasnet_mobile` and `swin_small_cfg` through
+`torch_stablehlo`. Leave them out with `--local-only` (which also leaves out `resnet50_v1_12_int8`), or run one alone,
+selected with `--filter`, in a shell with the limit that its entry or test names (`ulimit -v`, in KB).
 
 ## The generated tests
 
@@ -187,10 +195,11 @@ and a build of `dhir-opt`.
 
 ## Usage
 
-An exporter needs the packages in the requirements file that its `frontend.toml` names; for `torch`, `onnx` and `tosa`,
-`tests/linalg/requirements.txt` is enough, except for models that take more (`tests/linalg/requirements-heavy.txt`).
-`onnxzoo` needs `requirements-heavy.txt` for every model: ONNX Runtime computes its expected outputs, and the client of the
-Hugging Face Hub fetches its files.
+An exporter needs the packages in the requirements file that its `frontend.toml` names; for `torch`, `onnx`, `tosa` and
+`torch_stablehlo`, `tests/linalg/requirements.txt` is enough, except for models that take more
+(`tests/linalg/requirements-heavy.txt`). `onnxzoo` needs `requirements-heavy.txt` for every model: ONNX Runtime computes its
+expected outputs, and the client of the Hugging Face Hub fetches its files. `jax` has an environment of its own, made of two
+files ([`jax/README.md`](jax/README.md)).
 
 ```sh
 python3 frontends/torch/export.py --model resnet18 --out /tmp/r18
@@ -294,10 +303,12 @@ that do not work yet. Each frontend's README has the models or says where they a
 | [`onnx`](onnx/README.md) | 18 | 1 | 2 |
 | [`onnxzoo`](onnxzoo/README.md) | 13 | 4 | 1 |
 | [`tosa`](tosa/README.md) | 20 | 1 | 2 |
+| [`jax`](jax/README.md) | 37 | 2 | 11 |
+| [`torch_stablehlo`](torch_stablehlo/README.md) | 16 | 0 | 1 |
 
-Ten of the CI-only models have not passed anywhere yet: tier 5 runs only when started by hand. They are `swin_t`,
+Eleven of the CI-only models have not passed anywhere yet: tier 5 runs only when started by hand. They are `swin_t`,
 `bert_base`, `gpt2_small`, `swin_tiny_timm`, `r3d_18`, `maxvit_t` and `inception_v3` through torch, `swin_t` through ONNX,
-`resnet50_v1_12` of `onnxzoo`, and `regnet_x_400mf` through TOSA.
+`resnet50_v1_12` of `onnxzoo`, `regnet_x_400mf` through TOSA, and `keras_resnet50` of `jax`.
 
 ## Model status of the torch frontend
 

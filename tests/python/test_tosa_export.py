@@ -1,27 +1,12 @@
 """The exporters' reading of errors (first_error of frontends/torch/exporting.py) and the TOSA exporter's search for
 leftover ops, on stand-ins: no torch needed."""
-import contextlib
-import importlib.util
-import io
-import pathlib
-import sys
-import tempfile
-import types
 import unittest
 from unittest import mock
 
-REPO = pathlib.Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("tosa_export", REPO / "frontends" / "tosa" / "export.py")
-export = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(export)
-import exporting  # noqa: E402  (of frontends/torch, which the exporter puts on the path)
+from exporter_stand_ins import REPO, exporter, op, run_main
 
-
-def op(name, *bodies):
-    """An op as torch-mlir's bindings show it: .operation, .name, .regions of blocks of ops."""
-    o = types.SimpleNamespace(name=name, regions=[[list(body)] for body in bodies])
-    o.operation = o
-    return o
+export = exporter("tosa")
+exporting = export.exporting
 
 
 class FirstError(unittest.TestCase):
@@ -58,29 +43,10 @@ class Main(unittest.TestCase):
         """What export.py --model NAME gives to sys.exit (None if it succeeds) and prints on stderr, with an op left
         after the passes or an error in them. self.written has the metadata of each artifacts.write, self.scripts the
         files that the cache key depends on."""
-        self.written, self.scripts = [], []
-        module = types.SimpleNamespace(operation=types.SimpleNamespace(get_asm=lambda: "asm"))
-        tensor = types.SimpleNamespace(numpy=lambda: "array")
-        modules = {
-            "torch": types.SimpleNamespace(__version__="1"),
-            "torch_mlir": types.SimpleNamespace(fx=types.SimpleNamespace(export_and_import=lambda *a, **k: module)),
-            "models": types.SimpleNamespace(MODELS={"m": None}, run=lambda name, seed: ("model", [tensor], [tensor]),
-                                            declared_checks=lambda *a: {"rtol": 5e-4})}
-        err, code = io.StringIO(), None
-        with tempfile.TemporaryDirectory() as out, mock.patch.dict(sys.modules, modules), \
-                mock.patch.object(sys, "path", list(sys.path)), \
-                mock.patch.multiple(export.artifacts, is_current=lambda *a: False,
-                                    cache_key=lambda scripts, *a, **k: self.scripts.extend(scripts),
-                                    write=lambda *a, **k: self.written.append(k)), \
-                mock.patch.object(exporting, "export_program", lambda model, inputs: model), \
-                mock.patch.multiple(export, run_passes=mock.Mock(side_effect=error), leftover=lambda op: left), \
-                mock.patch.object(sys, "argv", ["export.py", "--model", name, "--out", out]), \
-                contextlib.redirect_stderr(err):
-            try:
-                export.main()
-            except SystemExit as e:
-                code = e.code
-        return code, err.getvalue()
+        passes = mock.patch.multiple(export, run_passes=mock.Mock(side_effect=error), leftover=lambda op: left)
+        code, err, seen = run_main(export, name, passes)
+        self.written, self.scripts = seen.written, seen.scripts
+        return code, err
 
     def test_a_change_of_the_models_makes_an_export_stale(self):
         self.assertEqual(self.export("m"), (None, ""))

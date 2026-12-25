@@ -1,0 +1,10 @@
+name = "jax"
+description = "JAX, Flax and Keras 3 models: the StableHLO of jax.export, lowered to linalg with torch-mlir's bindings"
+exporter = "export.py"
+models_from = ""
+python = "jax"
+requirements = "frontends/jax/requirements.txt"
+# Not keras: it can only be imported with KERAS_BACKEND=jax in the environment, which export.py sets for itself.
+probe = ["jax", "flax", "torch_mlir"]
+uses = ["frontends/torch/exporting.py"]
+golden = "jax"

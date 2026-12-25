@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: Python tools (frontends/torch_stablehlo/export.py, frontends/common/stablehlo_to_linalg.py)
+# RUN: %python -B -m unittest discover -s %S -p test_torch_stablehlo_export.py -v

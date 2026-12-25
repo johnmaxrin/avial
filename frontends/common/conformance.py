@@ -24,7 +24,7 @@ the model timed out or was killed without that diagnostic, or passed on CPU node
 the recorded stage is "mock GPU" (which needs DHIR_CONFIG_KIND=hetero or gpu), else
 CHANGED: the entry is out of date. Nothing limits the memory they take, and one that is
 recorded because it takes too much needs a limit (ulimit -v) to fail as recorded;
---filter chooses among them.
+--filter chooses among them, and --local-only leaves those out.
 """
 import argparse
 import json
@@ -58,7 +58,8 @@ def run(cmd, timeout, env=None):
     The output goes to a temporary file, not a pipe, and bytes that are not UTF-8 are replaced. On a timeout the
     whole process group is killed, so mpirun and its ranks do not outlive the step; a descendant that left the
     group (setsid) cannot keep this function waiting, as it could on a pipe. The output of a command that was killed,
-    e.g. because the machine ran out of memory, ends with "Killed", as a shell reports it."""
+    e.g. because the machine ran out of memory, ends with "Killed", as a shell reports it. If another signal ended the
+    command, the output ends with an error line that names the signal and repeats the last line before it."""
     start = time.monotonic()
     with tempfile.TemporaryFile() as f:
         p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, env=env)
@@ -77,6 +78,9 @@ def run(cmd, timeout, env=None):
         out = f"timed out after {timeout}s\n{out}"
     elif rc == -signal.SIGKILL:
         out += "\nKilled\n"
+    elif rc < 0:
+        last = next((line.strip() for line in reversed(out.splitlines()) if line.strip()), "none")
+        out += f"\nerror: ended by {signal.Signals(-rc).name}; last line: {last}\n"
     return rc, out, time.monotonic() - start
 
 

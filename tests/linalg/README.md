@@ -90,7 +90,8 @@ Every workflow that builds with apt.llvm.org's MLIR installs it, and MPI, with t
 
 Tiers 2 and 3 need torch, torchvision and torch-mlir from `requirements.txt` (lit feature `torch`: without them,
 those tests are UNSUPPORTED); tiers 0 and 1 only need `lit`. The generated tests of the `onnxzoo` frontend need
-`requirements-heavy.txt` in these tiers too, for ONNX Runtime and the client of the Hugging Face Hub.
+`requirements-heavy.txt` in these tiers too, for ONNX Runtime and the client of the Hugging Face Hub, and those of the `jax`
+frontend an environment of their own, named by `DHIR_PYTHON_JAX` (`frontends/jax/README.md`).
 
 The heavier tiers are selected on their own, and need `requirements-heavy.txt`:
 
@@ -232,6 +233,10 @@ of "Known limits" below, which has the hand-written tests that check a limit.
 | dhir-bufferize | `scf.for` over the steps, with the hidden state as an iteration argument | `gru`, `lstm` | onnx |
 | export | `QLinearAdd` of ONNX Runtime's own operators, whose results have no type for the importer | `resnet50_v1_12_int8` | onnxzoo |
 | lower-to-llvm | 611 linalg ops on 16 ranks: out of memory | `efficientnet_b0_b24` | torch |
+| export | `stablehlo.scatter`, `stablehlo.sort`, `stablehlo.while`, `stablehlo.case` and `stablehlo.fft` have no lowering to linalg | `jax_ops_scatter`, `jax_ops_sort`, `jax_ops_topk`, `jax_ops_while`, `jax_ops_random`, `jax_ops_cond`, `jax_ops_fft`, `kh_mixtral_tiny`, `kh_fnet_tiny` | jax |
+| export | a tensor filled slice by slice: torch-mlir's lowering to StableHLO runs out of memory | `swin_small_cfg` | torch_stablehlo |
+| compare | `linalg.matmul` on `bf16` rounds after every addition, JAX once | `jax_ops_bfloat16` | jax |
+| lower-to-llvm | 2273 `linalg.generic` ops on 4 ranks: out of memory with an address space of 6 GB; without a limit, killed at 4 GB of RAM plus 3 GB of swap | `keras_nasnet_mobile` | jax |
 
 ## Known limits found by the model tests
 
