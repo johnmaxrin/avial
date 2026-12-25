@@ -1,0 +1,20 @@
+# REQUIRES: tier1, mpi
+# Keep the pure affine fixture and its ordered reference in lockstep with this case.
+# RUN: %python %S/mixed_alias.py %S/argument_alias.mlir %t.mlir
+# RUN: env OMP_NUM_THREADS=1 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %t.mlir --driver %S/argument_alias_driver.c --np 1 --config %configs/system_config_1_cpu.json
+# RUN: env OMP_NUM_THREADS=1 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %t.mlir --driver %S/argument_alias_driver.c --np 2 --config %configs/system_config_2_cpu.json
+# RUN: env OMP_NUM_THREADS=1 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %t.mlir --driver %S/argument_alias_driver.c --np 4 --config %configs/system_config_4_cpu.json
+# RUN: env OMP_NUM_THREADS=3 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %t.mlir --driver %S/argument_alias_driver.c --np 2 --config %configs/system_config_2_cpu.json
+# RUN: %dhir_opt %t.mlir %configs/system_config_2_cpu.json --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --lower-converge --task-parallel-min-work=0 --dhir-to-mpi --emit-mpi-init | FileCheck %s
+# CHECK-LABEL: func.func @shifted(
+# CHECK: mpi.init
+# CHECK-NOT: mpi.init
+# CHECK: mpi.allreduce({{.*}}MPI_MIN
+# CHECK: scf.if
+# CHECK-COUNT-2: omp.parallel
+# CHECK: call @dhir_comm_gather
+# CHECK: } else {
+# CHECK-NOT: omp.
+# CHECK-NOT: mpi.
+# CHECK-NOT: dhir_comm_
+# CHECK: mpi.barrier

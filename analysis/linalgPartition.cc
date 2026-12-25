@@ -1302,6 +1302,13 @@ private:
   }
 
   void visit(Operation *op, int64_t outerLoop) {
+    if (auto guard = dyn_cast<DisjointOp>(op)) {
+      // Only these ops participate in distributed placement. The ordered
+      // copy cannot observe their outputs or demand a broadcast.
+      for (Operation &child : guard.getDistributed().front())
+        visit(&child, outerLoop);
+      return;
+    }
     unsigned position = subtreeEnd.size();
     subtreeEnd.push_back(position);
     bool descend = true;

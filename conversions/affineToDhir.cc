@@ -38,6 +38,14 @@ void selectCpuLoops(func::FuncOp, int64_t &);
 bool splitCpuOutputs(func::FuncOp);
 
 namespace {
+static bool cpuTarget(func::FuncOp func) {
+  auto devices = func->getParentOfType<ModuleOp>()->getAttrOfType<ArrayAttr>(
+      kTargetDevicesAttrName);
+  return !devices || llvm::none_of(devices, [](Attribute device) {
+    return deviceHasGpus(cast<TargetDeviceSpecAttr>(device));
+  });
+}
+
 static bool eligibleCpuEntry(func::FuncOp func) {
   return !func.isDeclaration() && func.getBody().hasOneBlock() &&
          func.getNumResults() == 0 &&
@@ -83,36 +91,39 @@ static bool isIntegerScatter(affine::AffineForOp loop) {
   return seen && !check.wasInterrupted();
 }
 
-// Version one affine CPU entry as a group until the scheduler can prove
-// visibility through arbitrary aliases across individual stages. The ordered
-// copy must precede sharding and any introduction of parallel loops.
-static LogicalResult guardArgumentAliases(func::FuncOp func,
+enum class AliasDecision { Independent, Guarded, Unsupported };
+
+// Snapshot the ordered computation before introducing any parallelism.
+static AliasDecision guardArgumentAliases(func::FuncOp func,
                                           bool requireLayoutGuard,
                                           func::FuncOp original) {
+  using D = AliasDecision;
   if (!func.getBody().hasOneBlock() || func.getNumResults() != 0)
-    return failure(requireLayoutGuard); // std-to-dhir diagnoses these shapes.
-  auto module = func->getParentOfType<ModuleOp>();
-  if (auto devices = module->getAttrOfType<ArrayAttr>(kTargetDevicesAttrName))
-    for (Attribute device : devices)
-      if (deviceHasGpus(cast<TargetDeviceSpecAttr>(device)))
-        return failure(requireLayoutGuard);
-
-  // Leave mixed placement and user-supplied tasks to their own producers.
-  if (func.walk([](Operation *op) {
-            return isa<linalg::LinalgOp>(op) ||
-                           isa_and_nonnull<DhirDialect>(op->getDialect())
-                       ? WalkResult::interrupt()
-                       : WalkResult::advance();
-          })
-          .wasInterrupted())
-    return failure(requireLayoutGuard);
+    return D::Unsupported;
+  // Never copy a supplied task or communication into an ordered arm. A
+  // top-level user replicate with a plain captured loop can instead be
+  // expanded to its original loop in that arm.
+  if (func.walk([&](Operation *op) {
+        if (auto rep = dyn_cast<ReplicateOp>(op)) {
+          if (rep->getBlock() != &func.front() ||
+              rep.getRegion().front().getNumArguments())
+            return WalkResult::interrupt();
+          return WalkResult::advance();
+        }
+        if (isa<YieldOp>(op) && isa<ReplicateOp>(op->getParentOp()))
+          return WalkResult::advance();
+        return isa_and_nonnull<DhirDialect>(op->getDialect()) ||
+                       op->getName().getDialectNamespace() == "mpi"
+                   ? WalkResult::interrupt() : WalkResult::advance();
+      }).wasInterrupted())
+    return D::Unsupported;
 
   SmallVector<Value> args;
   for (auto arg : func.getArguments())
     if (isa<BaseMemRefType>(arg.getType()) && !arg.use_empty())
       args.push_back(arg);
   if (args.size() < 2)
-    return failure(requireLayoutGuard);
+    return requireLayoutGuard ? D::Unsupported : D::Independent;
 
   DenseSet<Value> written;
   bool unknown = false;
@@ -121,7 +132,7 @@ static LogicalResult guardArgumentAliases(func::FuncOp func,
     SmallVector<Value> reads, writes;
     // Serial copies and scalar stores already execute on every rank. Only
     // distributed writers can make an alias stale or carry a recurrence.
-    if (!isa<affine::AffineForOp>(op))
+    if (!isa<affine::AffineForOp, linalg::LinalgOp, ReplicateOp>(op))
       continue;
     collectMemoryEffects(&op, reads, writes, unknown);
     for (Value value : writes) {
@@ -139,19 +150,19 @@ static LogicalResult guardArgumentAliases(func::FuncOp func,
         continue;
       if (!supportsRuntimeDisjointLayout(a) ||
           !supportsRuntimeDisjointLayout(b))
-        return failure();
+        return D::Unsupported;
       pairs.push_back(a);
       pairs.push_back(b);
     }
   if (pairs.empty())
-    return failure(requireLayoutGuard);
+    return requireLayoutGuard ? D::Unsupported : D::Independent;
 
   // An arbitrary reinterpretation need not lie inside the descriptor used
   // for the span check. Do not justify a split using that check.
   if (func.walk(
               [](memref::ReinterpretCastOp) { return WalkResult::interrupt(); })
           .wasInterrupted())
-    return failure();
+    return D::Unsupported;
 
   OpBuilder builder(&entry.front());
   auto branch = DisjointOp::create(builder, func.getLoc(), pairs);
@@ -169,11 +180,16 @@ static LogicalResult guardArgumentAliases(func::FuncOp func,
   for (Operation &op : llvm::make_early_inc_range(
            llvm::make_range(std::next(branch->getIterator()),
                             entry.getTerminator()->getIterator()))) {
-    if (!original)
-      builder.clone(op, fallback);
+    if (!original) {
+      if (auto rep = dyn_cast<ReplicateOp>(op)) {
+        for (auto &child : rep.getRegion().front().without_terminator())
+          builder.clone(child, fallback);
+      } else
+        builder.clone(op, fallback);
+    }
     op.moveBefore(branch.getDistributed().front().getTerminator());
   }
-  return success();
+  return D::Guarded;
 }
 
 struct ConvertAffineToDhirPass
@@ -612,8 +628,9 @@ struct ConvertAffineToDhirPass
       shards = true;
     if ((original || !toReplicate.empty() || !timeLoops.empty() ||
          !bands.empty()) &&
-        failed(guardArgumentAliases(func, needsLayoutGuard || original,
-                                    original))) {
+        (cpuTarget(func) ? guardArgumentAliases(func, needsLayoutGuard || original,
+                                                original) == AliasDecision::Unsupported
+                         : needsLayoutGuard)) {
       for (auto &band : bands)
         reportUnsplit(band.loops.front(),
                       "argument disjointness cannot be checked safely");

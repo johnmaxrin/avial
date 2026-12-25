@@ -190,6 +190,9 @@ struct ConvertLinalgToDhirPass
     SmallVector<linalg::LinalgOp> ops;
     // Those in the body of another linalg op run as part of its tasks.
     module->walk<WalkOrder::PreOrder>([&](linalg::LinalgOp op) {
+      if (auto guard = op->getParentOfType<DisjointOp>())
+        if (guard.getOrdered().isAncestor(op->getParentRegion()))
+          return WalkResult::skip(); // converted by linalg-to-loops
       ops.push_back(op);
       return WalkResult::skip();
     });

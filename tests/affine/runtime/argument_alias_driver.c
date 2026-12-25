@@ -16,6 +16,15 @@ static int run(int rank, Kernel *kernel, const char *name, int offset) {
       ref[offset + (kernel == adjacent ? 2 : 0) + i] += 42;
   }
   kernel(MR1(buf, 8), MR1(buf + offset, 8));
+  // The final disjoint result is gathered to root. The last owner must
+  // have computed its tail and left another owner's head untouched.
+  int size;
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  if (kernel == shifted && offset == 8 && size > 1 && rank == size - 1 &&
+      (buf[8] != 0 || buf[15] != 1)) {
+    fprintf(stderr, "missing distributed disjoint work on rank %d\n", rank);
+    return 1;
+  }
   if (rank == 0) {
     for (int i = 0; i < 16; ++i) {
       if (buf[i] != ref[i]) {
