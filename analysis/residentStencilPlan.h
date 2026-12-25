@@ -22,6 +22,7 @@ class ResidentStencilPlan {
   ArrayAttr devices;
   DenseMap<Operation *, SmallVector<InputHaloDemand>> inputs;
   llvm::SmallPtrSet<Operation *, 8> loops;
+  llvm::SmallPtrSet<Operation *, 8> singleFieldLoops;
 
   static Value baseOf(Value value) { return uniqueBufferBase(value); }
   static OpFoldResult constant(MLIRContext *ctx, int64_t value) {
@@ -40,6 +41,11 @@ class ResidentStencilPlan {
   }
   static bool matchesRange(const SlabRegion &slab, TaskOp task) {
     auto bounds = range(task);
+    if (bounds && task.getRangeOperands().empty()) {
+      auto cuts = task.getOutRanges();
+      return getConstantIntValue(slab.offset) == cuts[0] &&
+             getConstantIntValue(slab.extent) == cuts[1] - cuts[0];
+    }
     if (!bounds ||
         !equalIndexExpressions(slab.offset, bounds->first).isProven())
       return false;
@@ -125,6 +131,98 @@ class ResidentStencilPlan {
     return ok && sawStore;
   }
 
+  bool singleFieldPlan(scf::ForOp loop) const {
+    if (!devices || devices.empty() || !loop.getInitArgs().empty() ||
+        !isResidentStencilLoop(loop))
+      return false;
+    // The legacy ping-pong path is for replicated entry fields only.
+    // Private fields need the initialization dataflow in analyze().
+    DenseMap<Attribute, TaskOp> owners;
+    DenseMap<int64_t, unsigned> counts;
+    DenseSet<Value> fields;
+    for (const auto &info : graph.tasks) {
+      if (!loop->isAncestor(info.op))
+        continue;
+      auto task = cast<TaskOp>(info.op);
+      if (task->getParentOp() != loop || info.actualBuffer.size() != 1 ||
+          task->hasAttr("partialReduce") || !info.capturedReads.empty() ||
+          !llvm::is_contained(devices, task.getTarget()))
+        return false;
+      Value field = info.actualBuffer.front();
+      auto arg = dyn_cast<BlockArgument>(field);
+      auto dims = task->getAttrOfType<DenseI64ArrayAttr>("outputPartitionDims");
+      if (!arg || arg.getOwner() != &scope->getRegion(0).front() || !dims ||
+          dims.size() != 1 || !range(task) ||
+          !cast<MemRefType>(field.getType()).getLayout().isIdentity() ||
+          info.refresh.contains(field) || hasUndistributedReaderIn(loop, field))
+        return false;
+      fields.insert(field);
+      for (Value bound : task.getRangeOperands())
+        if (!isInvariantAcrossLoop(bound, loop))
+          return false;
+      // Neighbor exchanges follow logical node order. Reject reordered
+      // owners and static gaps, even when both sweeps use the same cuts.
+      unsigned node = counts[info.repId]++;
+      if (node >= devices.size() || devices[node] != task.getTarget())
+        return false;
+      if (node) {
+        auto previous = range(owners.lookup(devices[node - 1]));
+        if (!previous ||
+            !equalIndexExpressions(previous->second, range(task)->first)
+                 .isProven())
+          return false;
+      }
+      auto [known, inserted] = owners.try_emplace(task.getTarget(), task);
+      if (!inserted) {
+        auto first = range(known->second), current = range(task);
+        if (!first || !current ||
+            task->getAttr("outputPartitionDims") !=
+                known->second->getAttr("outputPartitionDims") ||
+            !equalIndexExpressions(first->first, current->first).isProven() ||
+            !equalIndexExpressions(first->second, current->second).isProven())
+          return false;
+      }
+    }
+    if (fields.size() != 2 || counts.size() != 2 ||
+        llvm::any_of(
+            counts, [&](auto count) { return count.second != devices.size(); }))
+      return false;
+    for (const auto &info : graph.tasks) {
+      if (!loop->isAncestor(info.op))
+        continue;
+      auto task = cast<TaskOp>(info.op);
+      Value output = info.actualBuffer.front();
+      for (Value field : fields)
+        if (output != field && !graph.provesDisjoint(info.op, output, field))
+          return false;
+      for (auto input : info.reads) {
+        if (!isa<MemRefType>(input.getType()))
+          continue;
+        if (baseOf(input) == output ||
+            !graph.provesDisjoint(info.op, output, input))
+          return false;
+        if (!fields.contains(baseOf(input)))
+          continue;
+        if (task->hasAttr("stencil")) {
+          if (input != baseOf(input) ||
+              input != stencilCarriedInput(task, loop))
+            return false;
+        } else {
+          auto dims =
+              task->getAttrOfType<DenseI64ArrayAttr>("outputPartitionDims");
+          auto slab = getSlabRegion(input, dims[0]);
+          if (!slab || !matchesRange(*slab, task))
+            return false;
+        }
+      }
+    }
+    // Only tasks may modify or release carried storage during residency.
+    for (Operation &op : loop.getBody()->without_terminator())
+      if (!isa<TaskOp>(op) && !isMemoryEffectFree(&op))
+        return false;
+    return true;
+  }
+
   bool analyze(scf::ForOp loop) {
     if (!loop.getInitArgs().empty() || loop.getUnsignedCmp() ||
         getConstantIntValue(loop.getStep()) != std::optional<int64_t>(1) ||
@@ -147,6 +245,8 @@ class ResidentStencilPlan {
     AliasAnalysis aliases(scope);
     aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
     for (Value a : fields) {
+      if (!a)
+        return false;
       auto type = dyn_cast<MemRefType>(a.getType());
       if (!type || !type.getLayout().isIdentity() || type.getRank() < 1 ||
           !isInvariantAcrossLoop(a, loop))
@@ -477,7 +577,16 @@ public:
       devices = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
   }
   void build() {
-    scope->walk([&](scf::ForOp loop) { (void)analyze(loop); });
+    scope->walk([&](scf::ForOp loop) {
+      if (!analyze(loop) && singleFieldPlan(loop)) {
+        singleFieldLoops.insert(loop);
+        if (print)
+          llvm::errs() << "[residency] checked single-field loop\n";
+      }
+    });
+  }
+  bool singleField(Operation *loop) const {
+    return singleFieldLoops.contains(loop);
   }
   bool contains(Operation *loop) const { return loops.contains(loop); }
   ArrayRef<InputHaloDemand> lookup(Operation *task) const {

@@ -9,4 +9,4 @@ LogicalResult emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                                 IRMapping &mapping,
                                 const ClusterValues &cluster, Value rankNode,
                                 bool printOwnership);
-}
+} // namespace mlir::dhir

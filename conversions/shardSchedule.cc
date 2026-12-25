@@ -104,12 +104,11 @@ struct AllgathervEntry {
   llvm::SmallVector<TaskOp> owners;
 };
 
-LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
-                                            ConversionPatternRewriter &rewriter,
-                                            IRMapping &mapping,
-                                            const ClusterValues &cluster,
-                                            Value rankNode,
-                                            bool printOwnership) {
+LogicalResult
+mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
+                              ConversionPatternRewriter &rewriter,
+                              IRMapping &mapping, const ClusterValues &cluster,
+                              Value rankNode, bool printOwnership) {
   auto loc = op.getLoc();
   auto retVal = mpi::RetvalType::get(rewriter.getContext());
   Value nodeToRankMap = cluster.nodeToRank;
@@ -292,6 +291,10 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
       if (!taskOp)
         return false;
 
+      for (unsigned index = 0; index < task->writes.size(); ++index)
+        if (!transferPlan.lookup(task->op, index).refreshReason.empty())
+          return false;
+
       if (frame.resident) {
         // In resident-stencil loops, input ghost rows are exchanged
         // inline each iteration; only the final full-array gather is
@@ -311,15 +314,9 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
             return false;
         }
       } else {
-        // The barrier and the broadcast are per level, so a level
-        // that is not uniformly deferrable stays where it is.
-        if (!taskOp->hasAttr("deferSync"))
-          return false;
-
-        // Partial reductions and standard stencils require immediate
-        // per-iteration boundary or accumulation synchronization.
-        if (taskOp->hasAttr("partialReduce") || taskOp->hasAttr("stencil"))
-          return false;
+        for (unsigned index = 0; index < task->writes.size(); ++index)
+          if (!transferPlan.lookup(task->op, index).canDefer)
+            return false;
       }
 
       // The sync must land after the very loop the legality walk
@@ -330,7 +327,8 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
         return false;
 
       for (Value rangeOperand : taskOp.getRangeOperands())
-        if (!canRematerialize(mapping.lookupOrDefault(rangeOperand),
+        if (!isInvariantAcrossLoop(rangeOperand, frame.originalLoop) ||
+            !canRematerialize(mapping.lookupOrDefault(rangeOperand),
                               frame.newBody))
           return false;
 
@@ -394,11 +392,13 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
 
       bool feasible = true;
       for (Value rangeOperand : taskOp.getRangeOperands())
-        if (!canRematerialize(mapping.lookupOrDefault(rangeOperand),
+        if (!isInvariantAcrossLoop(rangeOperand, frame.originalLoop) ||
+            !canRematerialize(mapping.lookupOrDefault(rangeOperand),
                               frame.newBody))
           feasible = false;
 
-      Value buffer = mapping.lookupOrNull(regions[task->op][writeIndex].logical);
+      Value buffer =
+          mapping.lookupOrNull(regions[task->op][writeIndex].logical);
       if (!buffer || definedInsideBlock(buffer, frame.newBody))
         feasible = false;
       if (!feasible)
@@ -774,10 +774,9 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
             disq();
             continue;
           }
-          auto own = transferPlan.lookup(task->op, wi).ownership;
-          BoolAttr nb = mlir::dyn_cast_or_null<BoolAttr>(
-              taskOp->getAttr("needBroadcast"));
-          bool wantBcast = (nb && nb.getValue()) || own.needsAllRanksBroadcast;
+          const auto &planned = transferPlan.lookup(task->op, wi);
+          auto own = planned.ownership;
+          bool wantBcast = planned.broadcast;
           if (own.kind == mlir::dhir::OwnershipKind::RetainOwnedShard ||
               !wantBcast) {
             disq();
@@ -876,10 +875,30 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
             writeIndex < taskOp.getActualBuffer().size()
                 ? uniqueBufferBase(taskOp.getActualBuffer()[writeIndex])
                 : uniqueBufferBase(writeOp);
-        bool forceAliasSync =
-            dependencyGraph.requireRefresh.contains(origWriteBase) ||
-            (forceBroadcastBases &&
-             forceBroadcastBases->contains(origWriteBase));
+        const auto &planned = transferPlan.lookup(task->op, writeIndex);
+        bool forceAliasSync = !planned.refreshReason.empty() ||
+                              (forceBroadcastBases &&
+                               forceBroadcastBases->contains(origWriteBase));
+
+        auto trace = [&](StringRef action) {
+          if (!printOwnership)
+            return;
+          llvm::errs() << "[transfer] group=" << task->emissionGroup
+                       << " version=" << task->repId << " out=" << writeIndex
+                       << " guards=" << planned.guardDepth << " proposed="
+                       << ownershipKindName(planned.ownership.kind)
+                       << " hint=" << taskOp->hasAttr("dhir.refreshHint")
+                       << " reason=";
+          if (forceBroadcastBases &&
+              forceBroadcastBases->contains(origWriteBase))
+            llvm::errs() << "strict-alias";
+          else if (!planned.refreshReason.empty())
+            llvm::errs() << planned.refreshReason;
+          else
+            llvm::errs() << planned.ownership.reason;
+          llvm::errs() << " placement=" << (hoistedOutOf ? "exit" : "inline")
+                       << " action=" << action << "\n";
+        };
 
         if (llvm::is_contained(partialReduceWriteIdx, (int64_t)writeIndex)) {
           Value actualOut = syncValue(taskOp.getActualBuffer()[writeIndex]);
@@ -934,10 +953,9 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
             (void)sendIf.getElseBodyBuilder(elseBuilder.getListener());
           }
 
-          BoolAttr reduceBroadcast =
-              mlir::dyn_cast<mlir::BoolAttr>(taskOp->getAttr("needBroadcast"));
-          if (forceAliasSync ||
-              (reduceBroadcast && reduceBroadcast.getValue())) {
+          trace(forceAliasSync || planned.broadcast ? "reduce-refresh"
+                                                    : "reduce");
+          if (forceAliasSync || planned.broadcast) {
             auto actualTy = dyn_cast<MemRefType>(actualOut.getType());
             if (!actualTy || !actualTy.getLayout().isIdentity() ||
                 actualOut.getDefiningOp<memref::SubViewOp>())
@@ -971,7 +989,6 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
         // task-wide needBroadcast attribute.
         mlir::dhir::OutputOwnership ownership;
         if (!endpointOnly) {
-          const auto &planned = transferPlan.lookup(task->op, writeIndex);
           ownership = planned.ownership;
           if (printOwnership)
             llvm::errs() << "[ownership] repId=" << task->repId << " out#"
@@ -979,8 +996,10 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
                          << mlir::dhir::ownershipKindName(ownership.kind)
                          << " (" << ownership.reason << ")\n";
 
-          if (planned.elide && !forceAliasSync)
+          if (planned.elide && !forceAliasSync) {
+            trace("retain");
             continue; // Private, or a later matching writer owes the gather.
+          }
 
           if (!forceAliasSync &&
               ownership.kind == mlir::dhir::OwnershipKind::RetainOwnedShard) {
@@ -989,17 +1008,20 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
                                      : writeOp;
             bool observable = mlir::dhir::isObservableOutput(
                 task->op, uniqueBufferBase(ownedLogical));
-            if (!observable)
+            if (!observable) {
+              trace("retain");
               // A private intermediate: every rank already
               // holds exactly the slab its same-owner
               // consumer reads, and nothing outside can see
               // the final version.  Skip gather and
               // broadcast, as before.
               continue;
+            }
             if (!hoistedOutOf && allowEndpointDefer &&
-                deferEndpointGather(task, writeIndex))
-              // Elided here, assembled once after the loop.
+                deferEndpointGather(task, writeIndex)) {
+              trace("defer");
               continue;
+            }
             // Already past the loop, or the gather cannot be
             // moved out of it: assemble in place.
           }
@@ -1069,6 +1091,7 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
             Value sizeV = materializeOpFoldResult(rangeSize, rewriter);
             planIt->second.startByNode[targetNodeIdx] = startV;
             planIt->second.sizeByNode[targetNodeIdx] = sizeV;
+            trace("allgather");
             continue;
           }
         }
@@ -1142,72 +1165,14 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
           (void)sendIf.getElseBodyBuilder(elseBuilder.getListener());
         }
 
-        // Broadcast.
-        //
-        // needBroadcast is a TASK-WIDE attribute set by
-        // broadcastAnalysis.  The ownership decision above is
-        // per-output and alias-aware, and it was being computed and
-        // then thrown away here: OutputOwnership::needsRootGather
-        // and ::needsAllRanksBroadcast had no readers at all
-        // repo-wide, so a MaterializeOnAllRanks decision reached
-        // through an alias (a memref.cast, a subview) was silently
-        // overridden by needBroadcast = false, the gather ran, and
-        // no broadcast followed -- a consumer on another node then
-        // read stale data.  This is also the still-open older
-        // soundness finding 4, named a prerequisite for orders 2
-        // and 3.  Honour whichever of the two asks for the
-        // broadcast.
-        BoolAttr needBroadcast =
-            mlir::dyn_cast<mlir::BoolAttr>(taskOp->getAttr("needBroadcast"));
-        bool wantBroadcast = (needBroadcast && needBroadcast.getValue()) ||
-                             ownership.needsAllRanksBroadcast || forceAliasSync;
-
-        // ...but both of those were decided at the PRODUCER's
-        // position, inside the loop.  When this sync has been
-        // deferred, it is being emitted after the loop instead, and
-        // the reader that justified the broadcast is in most cases
-        // the next iteration -- which does not exist any more.
-        //
-        // jacobi2d is the whole of the argument: its two terminal
-        // materializations gather a 649x1300 shard each and then
-        // broadcast the FULL memref<?x1300xf32> to every rank, ~13.5
-        // MB of the kernel's remaining payload, at a point where the
-        // schedule holds nothing after the loop but its terminator.
-        // The gather is the externally observable result and stays;
-        // the broadcast ships it to ranks that provably never look
-        // at it again.
-        //
-        // Only a buffer with NO reachable reference after the loop
-        // qualifies, so the surviving consumer is the caller -- and
-        // assembling an observable terminal output on the root is
-        // already this compiler's contract, the same one the
-        // endpoint gathers below (`!endpointOnly`) have been keeping
-        // since the elision was repaid.  Anything else, including
-        // anything unprovable, keeps the broadcast.
-        if (wantBroadcast && deferredAfterLoop && !forceAliasSync) {
-          Value terminalBase = uniqueBufferBase(writeOp);
-          if (terminalBase && !mlir::dhir::hasReaderAfterLoop(deferredAfterLoop,
-                                                              terminalBase)) {
-            wantBroadcast = false;
-            if (printOwnership)
-              llvm::errs() << "[ownership] repId=" << task->repId << " out#"
-                           << writeIndex
-                           << " -> terminal gather only (deferred past"
-                              " the loop; no reference to this buffer"
-                              " survives it)\n";
-          }
-        }
-        // An endpoint gather repays an elision that was justified
-        // by "no task and no undistributed reader needs this
-        // buffer anywhere else".  Assembling it on the root is
-        // therefore enough; a broadcast would ship a whole array
-        // to ranks that provably never read it.
-        if (!endpointOnly && wantBroadcast)
-          // The gather above has assembled this task's shard in
-          // sourceBuffer on the root.  Broadcast the assembled
-          // base allocation, never a shard view: shard views
-          // lose the partition axis and cannot be concatenated
-          // correctly for column or higher-rank partitions.
+        // Deferred versions have a distinct post-loop reader set. Only
+        // the conservative arm of a graph vote adds a path-specific demand.
+        bool wantBroadcast =
+            !endpointOnly &&
+            (forceAliasSync || (deferredAfterLoop ? planned.terminalBroadcast
+                                                  : planned.broadcast));
+        trace(wantBroadcast ? "refresh" : "gather");
+        if (wantBroadcast)
           toBroadcast.push_back(sourceBuffer);
       }
     }
@@ -1534,8 +1499,8 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
         return failure();
     if (failed(emitLevelBodies(level)))
       return failure();
-    if (allowDefer && dependencyGraph.requireRefresh.empty() &&
-        !deferFrames.empty() && canHoistLevelSync(level, deferFrames.back())) {
+    if (allowDefer && !deferFrames.empty() &&
+        canHoistLevelSync(level, deferFrames.back())) {
       deferFrames.back().levels.push_back(levelIdx);
       return success();
     }
@@ -1758,9 +1723,7 @@ LogicalResult mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &
           // Check if the loop qualifies as a resident-stencil
           // loop based on IR properties (stencil tasks operating
           // on loop-carried state).
-          deferFrames.back().resident =
-              transferPlan.isResidentLoop(forOp) ||
-              mlir::dhir::isResidentStencilLoop(forOp.getOperation());
+          deferFrames.back().resident = transferPlan.usesInputHalos(forOp);
           // The region builder returns void, so a failure in the
           // recursion has to be carried out by hand; dropping it
           // left a half-built loop to fail obscurely later.

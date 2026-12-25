@@ -230,8 +230,7 @@ private:
 static LogicalResult emitLevelCommunication(
     ConversionPatternRewriter &rewriter, Location loc,
     const ClusterValues &cluster, ArrayRef<TaskOpInfo *> level,
-    const IRMapping &mapping,
-    const DenseSet<Operation *> &crossing,
+    const IRMapping &mapping, const DenseSet<Operation *> &crossing,
     function_ref<FailureOr<int>(dhir::TaskOp)> resolveNodeIndex) {
   SmallVector<TaskOutputRegion> regions;
   for (const TaskOpInfo *task : level) {
@@ -247,7 +246,8 @@ static LogicalResult emitLevelCommunication(
     auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
     bool isPartitioned = !partAttr || partAttr.getValue();
     auto broadcastAttr = taskOp->getAttrOfType<BoolAttr>("needBroadcast");
-    bool toAllNodes = crossing.contains(taskOp) || (broadcastAttr && broadcastAttr.getValue());
+    bool toAllNodes = crossing.contains(taskOp) ||
+                      (broadcastAttr && broadcastAttr.getValue());
 
     // The region the task wrote of each of its outputs, in output order. Every
     // one is communicated, except those of which linalg-to-dhir found that each
@@ -258,7 +258,8 @@ static LogicalResult emitLevelCommunication(
                                 static_cast<int64_t>(index));
     };
     for (auto [index, write] : llvm::enumerate(task->writes)) {
-      if (!crossing.contains(taskOp) && isIn(taskOp.getLocalOutputsAttr(), index))
+      if (!crossing.contains(taskOp) &&
+          isIn(taskOp.getLocalOutputsAttr(), index))
         continue;
       Value buffer = mapping.lookupOrNull(write);
       if (!buffer)

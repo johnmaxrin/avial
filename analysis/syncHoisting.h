@@ -11,6 +11,7 @@
 #include <cstdlib>
 
 #include "shardPartition.h"
+#include "depGraph.h"
 #include "includes/dhirOps.h"
 #include "includes/dhirDialect.h"
 
@@ -127,10 +128,10 @@ inline bool opReadsMemref(mlir::Operation *op, mlir::Value v,
     return false;
   if (auto meta = mlir::dyn_cast<mlir::memref::ExtractStridedMetadataOp>(op))
     return !meta.getBaseBuffer().use_empty();
-  if (mlir::isa<mlir::memref::DimOp, mlir::memref::RankOp,
-                mlir::memref::ExtractAlignedPointerAsIndexOp,
-                mlir::memref::AllocOp, mlir::memref::AllocaOp,
-                mlir::memref::DeallocOp>(op))
+  if (mlir::isa<
+          mlir::dhir::DisjointOp, mlir::memref::DimOp, mlir::memref::RankOp,
+          mlir::memref::ExtractAlignedPointerAsIndexOp, mlir::memref::AllocOp,
+          mlir::memref::AllocaOp, mlir::memref::DeallocOp>(op))
     return false;
   for (mlir::Value operand : op->getOperands())
     if (operand == v)
@@ -138,17 +139,38 @@ inline bool opReadsMemref(mlir::Operation *op, mlir::Value v,
   return false;
 }
 
-// True if candidate is in the opposite branch of a non-loop-nested rank-agreed
-// scf.if.
-inline bool inMutuallyExclusiveRankAgreedBranch(mlir::Operation *origin,
-                                                mlir::Operation *candidate,
-                                                mlir::Operation *scope) {
+inline bool precedesVersion(Operation *producer, Operation *observer) {
+  for (Operation *anchor = producer; anchor; anchor = anchor->getParentOp()) {
+    Block *block = anchor->getBlock();
+    if (!block)
+      return false;
+    auto *prior = block->findAncestorOpInBlock(*observer);
+    if (!prior)
+      continue;
+    if (prior == anchor || !prior->isBeforeInBlock(anchor))
+      return false;
+    for (auto *parent = block->getParentOp(); parent;
+         parent = parent->getParentOp()) {
+      if (isa<ScheduleOp>(parent))
+        return true;
+      if (!isa<scf::IfOp, DisjointOp>(parent))
+        return false;
+    }
+  }
+  return false;
+}
+
+inline bool inMutuallyExclusiveRankAgreedBranch(
+    mlir::Operation *origin, mlir::Operation *candidate, mlir::Operation *scope,
+    const DependencyGraph *graph = nullptr) {
   if (!origin || !candidate || !scope)
     return false;
   for (mlir::Operation *p = origin; p && p != scope; p = p->getParentOp()) {
+    if (auto entry = dyn_cast<DisjointOp>(p))
+      return entry.getDistributed().isAncestor(origin->getParentRegion()) &&
+             entry.getOrdered().isAncestor(candidate->getParentRegion());
     auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(p);
-    if (!ifOp || !ifOp->hasAttr("dhir.rankAgreedGuard") ||
-        ifOp.getElseRegion().empty())
+    if (!ifOp || !graph || !graph->guards.contains(p))
       continue;
     bool inLoop = false;
     for (mlir::Operation *anc = ifOp->getParentOp(); anc;

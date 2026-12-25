@@ -106,18 +106,20 @@ static AliasDecision guardArgumentAliases(func::FuncOp func,
   // top-level user replicate with a plain captured loop can instead be
   // expanded to its original loop in that arm.
   if (func.walk([&](Operation *op) {
-        if (auto rep = dyn_cast<ReplicateOp>(op)) {
-          if (rep->getBlock() != &func.front() ||
-              rep.getRegion().front().getNumArguments())
-            return WalkResult::interrupt();
-          return WalkResult::advance();
-        }
-        if (isa<YieldOp>(op) && isa<ReplicateOp>(op->getParentOp()))
-          return WalkResult::advance();
-        return isa_and_nonnull<DhirDialect>(op->getDialect()) ||
-                       op->getName().getDialectNamespace() == "mpi"
-                   ? WalkResult::interrupt() : WalkResult::advance();
-      }).wasInterrupted())
+            if (auto rep = dyn_cast<ReplicateOp>(op)) {
+              if (rep->getBlock() != &func.front() ||
+                  rep.getRegion().front().getNumArguments())
+                return WalkResult::interrupt();
+              return WalkResult::advance();
+            }
+            if (isa<YieldOp>(op) && isa<ReplicateOp>(op->getParentOp()))
+              return WalkResult::advance();
+            return isa_and_nonnull<DhirDialect>(op->getDialect()) ||
+                           op->getName().getDialectNamespace() == "mpi"
+                       ? WalkResult::interrupt()
+                       : WalkResult::advance();
+          })
+          .wasInterrupted())
     return D::Unsupported;
 
   SmallVector<Value> args;
@@ -134,7 +136,8 @@ static AliasDecision guardArgumentAliases(func::FuncOp func,
     SmallVector<Value> reads, writes;
     // Serial copies and scalar stores already execute on every rank. Only
     // distributed writers can make an alias stale or carry a recurrence.
-    if (!isa<affine::AffineForOp, scf::ForOp, linalg::LinalgOp, ReplicateOp>(op))
+    if (!isa<affine::AffineForOp, scf::ForOp, linalg::LinalgOp, ReplicateOp>(
+            op))
       continue;
     collectMemoryEffects(&op, reads, writes, unknown);
     for (Value value : writes) {
@@ -639,7 +642,8 @@ struct ConvertAffineToDhirPass
       };
       for (Operation &op : func.front().without_terminator()) {
         auto l = dyn_cast<affine::AffineForOp>(op);
-        if (!l || l.getStepAsInt() != 1 || !llvm::is_contained(toReplicate, l)) {
+        if (!l || l.getStepAsInt() != 1 ||
+            !llvm::is_contained(toReplicate, l)) {
           if (l || !isMemoryEffectFree(&op))
             finish();
           continue;
@@ -656,17 +660,19 @@ struct ConvertAffineToDhirPass
         run.push_back(l);
         scatter |= advanced.contains(l) && isIntegerScatter(l);
         inPlace &= io[1].size() == 1 && l.walk([&](affine::AffineLoadOp ld) {
-          return ld.getMemRef() == io[1][0] ? WalkResult::interrupt()
-                                             : WalkResult::advance();
-        }).wasInterrupted();
+                                           return ld.getMemRef() == io[1][0]
+                                                      ? WalkResult::interrupt()
+                                                      : WalkResult::advance();
+                                         }).wasInterrupted();
       }
       finish();
     }
-    if ((original || !siblings.empty() || !toReplicate.empty() || !timeLoops.empty() ||
-         !bands.empty()) &&
-        (cpuTarget(func) ? guardArgumentAliases(func, needsLayoutGuard || original,
-                                                original) == AliasDecision::Unsupported
-                         : needsLayoutGuard)) {
+    if ((original || !siblings.empty() || !toReplicate.empty() ||
+         !timeLoops.empty() || !bands.empty()) &&
+        (cpuTarget(func)
+             ? guardArgumentAliases(func, needsLayoutGuard || original,
+                                    original) == AliasDecision::Unsupported
+             : needsLayoutGuard)) {
       for (auto &band : bands)
         reportUnsplit(band.loops.front(),
                       "argument disjointness cannot be checked safely");

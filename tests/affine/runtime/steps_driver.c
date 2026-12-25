@@ -1,6 +1,7 @@
 #include "driver_utils.h"
 
-#define I32_MR2 int32_t *, int32_t *, int64_t, int64_t, int64_t, int64_t, int64_t
+#define I32_MR2                                                                \
+  int32_t *, int32_t *, int64_t, int64_t, int64_t, int64_t, int64_t
 extern void steps(I32_MR2, I32_MR2, I32_MR2);
 extern void steps_reversed(I32_MR2, I32_MR2, I32_MR2, int64_t);
 
@@ -35,8 +36,8 @@ int main(int argc, char **argv) {
         int want_b = row < n && row % 3 == 0 ? x : -1 - i;
         int want_c = 1 + i + 1000 * tag * (col >= 4);
         if (b[i] != want_b || c[i] != want_c) {
-          fprintf(stderr, "steps case %d at %d got %d,%d expected %d,%d\n",
-                  t, i, b[i], c[i], want_b, want_c);
+          fprintf(stderr, "steps case %d at %d got %d,%d expected %d,%d\n", t,
+                  i, b[i], c[i], want_b, want_c);
           bad = 1;
           break;
         }

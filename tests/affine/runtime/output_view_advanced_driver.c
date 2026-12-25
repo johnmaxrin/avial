@@ -64,7 +64,8 @@ int main(int argc, char **argv) {
         int written = j >= 0 && j % stride == 0 && j / stride < count;
         int want = written ? 1 + j / stride : -10 - i;
         if (b[i] != want) {
-          fprintf(stderr, "origin %d b[%d] got %d want %d\n", origin, i, b[i], want);
+          fprintf(stderr, "origin %d b[%d] got %d want %d\n", origin, i, b[i],
+                  want);
           bad = 1;
         }
       }

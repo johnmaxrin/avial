@@ -16,8 +16,10 @@ int main(int argc, char **argv) {
   }
   if (rank == 0) {
     for (int i = 0; i < 8; ++i) {
-      if (a[i] != 10 * i + 1 || b[i] != 10 * (7 - i) + 2 || c[i] != 10 * i + 4) {
-        fprintf(stderr, "mixed checkpoint at %d got %d,%d,%d\n", i, a[i], b[i], c[i]);
+      if (a[i] != 10 * i + 1 || b[i] != 10 * (7 - i) + 2 ||
+          c[i] != 10 * i + 4) {
+        fprintf(stderr, "mixed checkpoint at %d got %d,%d,%d\n", i, a[i], b[i],
+                c[i]);
         bad = 1;
       }
     }

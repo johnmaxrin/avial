@@ -41,8 +41,12 @@ struct ConvertConvergeOp : public OpConversionPattern<mlir::dhir::ConvergeOp> {
     if (maxRepId >= 0) {
       for (auto taskOp : allTasks) {
         auto repIdAttr = taskOp->getAttrOfType<mlir::IntegerAttr>("repId");
-        if (repIdAttr && repIdAttr.getInt() == maxRepId)
-          taskOp->setAttr("needBroadcast", rewriter.getBoolAttr(true));
+        if (repIdAttr && repIdAttr.getInt() == maxRepId) {
+          if (taskOp->hasAttr("outputPartitionDims"))
+            taskOp->setAttr("dhir.refreshHint", rewriter.getUnitAttr());
+          else
+            taskOp->setAttr("needBroadcast", rewriter.getBoolAttr(true));
+        }
       }
     }
 

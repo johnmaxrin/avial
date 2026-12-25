@@ -13,6 +13,11 @@ namespace mlir::dhir {
 
 struct OutputTransfer {
   OutputOwnership ownership;
+  StringRef refreshReason;
+  unsigned guardDepth = 0;
+  bool broadcast = false;
+  bool terminalBroadcast = false;
+  bool canDefer = false;
   bool elide = false;
   // Later writer whose gather materializes an observable version; null for
   // private storage.
@@ -345,9 +350,45 @@ public:
   LogicalResult build() {
     for (const auto &task : graph.tasks) {
       auto &list = outputs[task.op];
-      for (unsigned i = 0; i < task.writes.size(); ++i)
-        list.push_back(
-            {decideOutputOwnership(graph, task, i, partitionDim(task, i))});
+      for (unsigned i = 0; i < task.writes.size(); ++i) {
+        auto &entry = list.emplace_back();
+        for (auto *parent = task.op->getParentOp(); parent && parent != scope;
+             parent = parent->getParentOp())
+          if (graph.guards.contains(parent) &&
+              parent->getRegion(0).isAncestor(task.op->getParentRegion()))
+            ++entry.guardDepth;
+        auto partial =
+            task.op->getAttrOfType<DenseI64ArrayAttr>("partialReduce");
+        bool reduction = partial && llvm::is_contained(partial.asArrayRef(), i);
+        // A private partial has no partition axis. Classify reads of its
+        // logical combine destination, which is a whole-buffer result.
+        entry.ownership = decideOutputOwnership(
+            graph, task, i, reduction ? 0 : partitionDim(task, i));
+        Value base = baseOf(i < task.actualBuffer.size() ? task.actualBuffer[i]
+                                                         : task.writes[i]);
+        entry.refreshReason = task.refresh.lookup(base);
+        auto request = task.op->getAttrOfType<BoolAttr>("needBroadcast");
+        auto explicitOutputs =
+            task.op->getAttrOfType<DenseI64ArrayAttr>("broadcastOutputs");
+        if ((request && request.getValue()) ||
+            (explicitOutputs &&
+             llvm::is_contained(explicitOutputs.asArrayRef(), i)))
+          entry.refreshReason = "explicit-broadcast";
+        entry.broadcast = task.op->hasAttr("dhir.refreshHint") ||
+                          entry.ownership.needsAllRanksBroadcast ||
+                          !entry.refreshReason.empty();
+        auto *loop = nearestEnclosingSerialLoop(task.op);
+        // A saved deferSync hint can outlive the proof that produced it.
+        // Without checked input halos, a replicated or cross-owner reader
+        // needs this version before the loop exits.
+        entry.canDefer = loop && task.op->getParentOp() == loop &&
+                         task.op->hasAttr("deferSync") && ordinary(task) &&
+                         !entry.ownership.needsAllRanksBroadcast &&
+                         entry.refreshReason.empty();
+        entry.terminalBroadcast =
+            !entry.refreshReason.empty() ||
+            (entry.broadcast && hasReaderAfterLoop(loop, base));
+      }
     }
     collect();
     if (observations.size() > 4096)
@@ -455,6 +496,8 @@ public:
         if (privateBuffer ? !localUntil(nullptr) : !anchor)
           continue;
         auto &entry = outputs[task.op][index];
+        if (!entry.refreshReason.empty())
+          continue;
         entry.elide = true;
         entry.materializeAt = anchor;
         entry.ownership.kind = OwnershipKind::RetainOwnedShard;
@@ -508,6 +551,9 @@ public:
 
   bool isResidentLoop(Operation *loop) const {
     return residency.contains(loop);
+  }
+  bool usesInputHalos(Operation *loop) const {
+    return residency.contains(loop) || residency.singleField(loop);
   }
   ArrayRef<InputHaloDemand> inputHalos(Operation *task) const {
     return residency.lookup(task);

@@ -27,7 +27,7 @@
 // CHECK-COUNT-4: needBroadcast = false
 // CHECK-LABEL: scheduleName = "next_iteration"
 // CHECK-COUNT-4: needBroadcast = false
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: dhir.refreshHint
 // CHECK-COUNT-4: needBroadcast = false
 // CHECK-LABEL: scheduleName = "through_select"
 // CHECK-COUNT-4: needBroadcast = true

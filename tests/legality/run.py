@@ -253,10 +253,12 @@ def stage1(ctx):
     ]:
         r = ctx.run(out, f"ownership_{label}", [binary, source, ctx.config(2), *MID_FLAGS, "--print-ownership"])
         counts = {"allgatherv": r.stdout.count("call @dhir_comm_allgather_rows("),
-                  "retained": r.stderr.count("RetainOwnedShard")}
+                  "retained": r.stderr.count("-> RetainOwnedShard")}
         summary["ownership"][label] = counts
         if label == "equivalent":
             assert counts == {"allgatherv": 0, "retained": 4}, counts
+            assert r.stderr.count("placement=inline action=defer") == 4
+            assert r.stderr.count("placement=exit action=gather") == 4
         if label == "different":
             assert counts == {"allgatherv": 2, "retained": 0}, counts
     print("PASS [stage1]: equivalent shards retain ownership; mismatched shards still communicate", flush=True)
@@ -680,6 +682,75 @@ def _stage5_fixtures():
     yield "may_alias_fields", aliased, False, None
 
 
+def check_deliveries(ctx, out):
+    poly = ROOT / "tests/polybench"
+    single = (poly / "jacobi.mlir").read_text().replace(
+        "affine.for %arg4 = 0 to 5 {",
+        "%steps = arith.index_cast %arg0 : i32 to index\n    affine.for %arg4 = 0 to %steps {")
+    assert "0 to %steps" in single
+    # A replicated reader in the saved fast arm observes element one on
+    # both ranks. Neither an output halo nor a root-only gather suffices.
+    tasks = ctx.run(out, "single_tasks", [ctx.dhir_opt, poly / "jacobi.mlir",
+                    ctx.config(2), *FULL_FLAGS[:4]]).stdout
+    marker = "        %subview = memref.subview %arg3[1]"
+    assert tasks.count(marker) == 1
+    observed = tasks.replace(marker,
+        "        %seen = memref.load %arg3[%c1] : memref<?xf32>\n"
+        "        memref.store %seen, %arg3[%c0] : memref<?xf32>\n" + marker
+    ).replace('scheduleName = "kernel_jacobi"', 'scheduleName = "observed_jacobi"')
+    _, observer = ctx.lower_to_obj(out, "serial_reader", observed, 2, flags=FULL_FLAGS[-2:])
+    # The copy back to the input is consumed by the next stencil update.
+    # A saved deferral hint cannot override that cross-owner dependency
+    # when the observer prevents the use of input halos.
+    copies = ') <{name = '
+    assert observed.count(copies) == 2
+    hinted = observed.replace(copies, ') <{deferSync, name = ').replace(
+        'scheduleName = "observed_jacobi"', 'scheduleName = "hinted_jacobi"')
+    _, deferred = ctx.lower_to_obj(out, "hinted_reader", hinted, 2, flags=FULL_FLAGS[-2:])
+    sources = [single, (poly / "2mm.mlir").read_text(),
+               (LEGALITY_DIR / "multifield_stencil.mlir").read_text()]
+    objects = [ctx.lower_to_obj(out, f"delivery_{index}", text, 2)[1]
+               for index, text in enumerate(sources)]
+    exe = ctx.link_exe(out, "delivery", LEGALITY_DIR / "multifield_stencil_main.cc",
+                       objects[0], extra_objs=[*objects[1:], observer, deferred], runner_utils=True,
+                       defines=["-DMEASURE_HALO=1", "-DTRAFFIC_MATRIX=1"], fp_contract_off=True)
+    result = ctx.run_mpi(out, "delivery_run", exe, 2, 1)
+    assert "PASS: 8 multi-field cases" in result.stdout
+    rows = {}
+    for line in result.stdout.splitlines():
+        if not line.startswith("DELIVERY "):
+            continue
+        _, name, steps, *counts = line.split()
+        sent, bcast, gather, allgather, vote, maps, total, remote = map(int, counts)
+        assert total == sent + bcast + gather + allgather + vote + maps, line
+        assert maps == (16 if name == "products" else 0), line
+        assert vote == (0 if name in ("multi", "narrow") else 8), line
+        assert not allgather and not gather, line
+        assert (name, steps) not in rows
+        rows[name, steps] = (sent, bcast, remote)
+        print(line, flush=True)
+    assert len(rows) == 15
+    # With one interior row across two owners, one cannot supply a face.
+    # Both input fields need a full refresh each step, in addition to
+    # materializing four final fields once when the loop runs.
+    assert rows["narrow", "0"] == (0, 0, 0)
+    for steps in (1, 3, 9):
+        sent, bcast, remote = rows["narrow", str(steps)]
+        fields = 2 * steps + 4
+        assert bcast == fields * 3 * 4 * 4 and sent == remote == fields * 4 * 4, rows
+    assert rows["hinted", "5"] == rows["observer", "5"]
+    assert rows["observer", "5"][1] >= 5 * 31 * 4
+    assert rows["products", "1"] == (480, 0, 480)
+    for name, faces in [("single", 2 * 4), ("multi", (2 + 1) * 4 * 4)]:
+        assert rows[name, "0"] == (0, 0, 0)
+        first, final, remote = rows[name, "1"]
+        assert remote and (first - faces, final) == ((512, 1088) if name == "multi" else (112, 0))
+        for steps in (3, 9):
+            sent, bcast, remote = rows[name, str(steps)]
+            assert remote and bcast == final and sent - first == (steps - 1) * faces, rows
+    return result.stdout.splitlines()
+
+
 def stage5(ctx):
     out = ctx.stage_dir("stage5")
     summary = {"structural": {}, "native": [], "corpus": []}
@@ -725,6 +796,34 @@ def stage5(ctx):
     if not ctx.args.measure_only:
         task_ir = ctx.run(out, "tasks",
                           [ctx.dhir_opt, LEGALITY_DIR / "multifield_stencil.mlir", ctx.config(2), *FULL_FLAGS[:4]]).stdout
+        # Append a separate writer to an external argument and a serial
+        # reader through a second argument that may alias it. This refresh
+        # must leave the preceding private four-buffer loop resident.
+        targets = re.findall(r'target = (#dlti.target_device_spec<[^\n]+?>)\}', task_ir)
+        assert len(targets) == 4
+        side = ""
+        for node, target in enumerate(targets[:2]):
+            side += f'''    %piece{node} = memref.subview %arg0[{node}, 0] [1, 4] [1, 1] : memref<?x4xf32> to memref<1x4xf32, strided<[4, 1], offset: {4 * node}>>
+    %side{node} = "dhir.task"(%piece{node}, %arg0) <{{name = "{node}", needBroadcast = false, operandSegmentSizes = array<i32: 0, 1, 1, 0>, outRanges = array<i64: {node}, {node + 1}>, outputPartitionDims = array<i64: 0>, shardGroup = 3 : i64, target = {target}}}> ({{
+    ^bb0(%row: memref<1x4xf32, strided<[4, 1], offset: {4 * node}>>):
+      memref.store %cst, %piece{node}[%c0, %c0] : memref<1x4xf32, strided<[4, 1], offset: {4 * node}>>
+      "dhir.yield"() : () -> ()
+    }}) {{repId = 3 : i64}} : (memref<1x4xf32, strided<[4, 1], offset: {4 * node}>>, memref<?x4xf32>) -> !dhir.taskref
+'''
+        side += "    %seen = memref.load %arg1[%c1, %c0] : memref<?x4xf32>\n"
+        src = out / "unrelated_alias.mlir"
+        anchor = "    memref.dealloc %alloc :"
+        assert task_ir.count(anchor) == 1
+        src.write_text(task_ir.replace(anchor, side + anchor))
+        r = ctx.run(out, "unrelated_alias", [ctx.dhir_opt, src, ctx.config(2),
+                                             "--dhir-to-mpi", "--print-ownership"])
+        assert "[residency] checked multi-field" in r.stderr
+        assert r.stderr.count("placement=exit") == 8
+        assert r.stderr.count("reason=memref.load placement=inline action=refresh") == 2
+        assert r.stdout.rindex("call @dhir_comm_bcast(") < r.stdout.rindex("memref.load %arg1[")
+        summary["structural"]["unrelated_alias"] = {"resident": True, "refresh": True}
+        print("PASS [stage5]: independent alias refresh beside resident stencil", flush=True)
+
         match = re.search(r"(    scf.for [^\n]+ {\n)(.*?)(\n    }\n    memref.copy)", task_ir, re.S)
         conditional = (task_ir[:match.start()] +
             "    %four_stage5 = arith.constant 4 : index\n"
@@ -762,6 +861,8 @@ def stage5(ctx):
         assert traffic["after"]["payload_bytes"] < traffic["before"]["payload_bytes"], traffic
         summary["traffic"] = traffic
         print(f"PASS [stage5]: measured MPI payload: {traffic}", flush=True)
+        if ctx.args.measure_only:
+            summary["deliveries"] = check_deliveries(ctx, out)
 
     if ctx.args.corpus:
         inputs = corpus_inputs()
@@ -1533,6 +1634,7 @@ int main(int argc, char **argv) {
       x2[j] = wx2[j] = float((j + 3) % 13) * 0.1f;
     float *second = alias ? x1.data() : x2.data();
     float *expected = alias ? wx1.data() : wx2.data();
+    auto initial = x1;
     for (int64_t i = 0; i < m; ++i)
       for (int64_t j = 0; j < n; ++j)
         wx1[i] += A[i * n + j] * y1[j];
@@ -1545,6 +1647,13 @@ int main(int argc, char **argv) {
                y1.data(), y1.data(), 0, n, 1,
                y2.data(), y2.data(), 0, m, 1,
                A.data(), A.data(), 0, m, n, n, 1);
+    if (rank && !alias) {
+      int changed = 0;
+      for (int64_t i = 0; i < m; ++i)
+        changed += initial[i] != x1[i];
+      if (!changed || changed == m || initial.front() != x1.front())
+        bad = 1;
+    }
     if (rank == 0) {
       for (int64_t i = 0; i < m; ++i)
         if (!(std::fabs(x1[i] - wx1[i]) <= 1e-2f) ||
@@ -1555,6 +1664,7 @@ int main(int argc, char **argv) {
         }
     }
   }
+  MPI_Allreduce(MPI_IN_PLACE, &bad, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
   if (rank == 0) printf("poly_mvt_native bad=%d\n", bad);
   MPI_Finalize();
   return bad ? 1 : 0;
@@ -1623,10 +1733,19 @@ def stage8(ctx):
         assert rows >= cols > 0 and bounds == [(0, rows), (0, cols), (0, cols), (0, rows)]
         assert shapes[-1] == [None, cols]
         summary["mvt"] = {"input": str(mvt.relative_to(ROOT)), "rows": rows, "cols": cols}
+        tasks = ctx.run(out, "mvt_tasks", [ctx.dhir_opt, mvt, cfg2, *LOCAL_FLAGS]).stdout
+        pairs = re.search(r'"dhir.if_disjoint"\(([^)]+)\)', tasks).group(1).split(", ")
+        assert ("%arg1", "%arg2") in zip(pairs[::2], pairs[1::2])
+        assert tasks.split("\n    }, {", 1)[0].count('"dhir.task"') == 4
+        mid = ctx.run(out, "mvt_vote", [ctx.dhir_opt, mvt, cfg2, *MID_FLAGS]).stdout
+        assert re.search(r"mpi.allreduce\(%\w+, (%\w+), MPI_MIN, .*\n"
+                         r"\s*(%\w+) = memref.load \1\[.*\n\s*%\w+ = arith.constant 0 : i32\n"
+                         r"\s*(%\w+) = arith.cmpi ne, \2, .*\n\s*scf.if \3 \{", mid)
+        assert mid.index("mpi.allreduce(") < mid.index("mpi.send(") < mid.index("\n    } else {")
         mvt_driver = f"#define MVT_ROWS {rows}\n#define MVT_COLS {cols}\n" + _STAGE8_POLY_MVT_CC
         native_cases = [
             ("depgraph_mayalias_native", _STAGE8_MAYALIAS_MLIR, _STAGE8_MAYALIAS_CC, (1, 2, 4), (2, 4)),
-            ("poly_mvt_native", mvt.read_text(), mvt_driver, (2, 4), (2, 4)),
+            ("poly_mvt_native", mvt.read_text(), mvt_driver, (2, 4), ()),
         ]
         for name, mlir_src, cc_src, ranks, expect_guard_ranks in native_cases:
             cc_path = out / f"{name}_main.cc"

@@ -1062,8 +1062,8 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           if (partitioned && dynamicBounds)
             offsets.push_back(startVal);
           else if (partitioned && !chunk)
-            offsets.push_back(Value(rewriter.create<arith::ConstantIndexOp>(
-                op.getLoc(), start)));
+            offsets.push_back(Value(
+                rewriter.create<arith::ConstantIndexOp>(op.getLoc(), start)));
           else
             offsets.push_back(rewriter.getIndexAttr(partitioned ? start : 0));
 
@@ -1174,7 +1174,10 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           deviceVec[i], ValueRange(subViewIns), ValueRange(subViewOuts),
           outRanges, ValueRange{outsVec}, ValueRange(shardRangeStorage));
       taskOp->setAttr("name", rewriter.getStringAttr(std::to_string(i)));
-      taskOp->setAttr("needBroadcast", rewriter.getBoolAttr(needBroadcast));
+      if (needBroadcast)
+        taskOp->setAttr("dhir.refreshHint", rewriter.getUnitAttr());
+      else
+        taskOp->setAttr("needBroadcast", rewriter.getBoolAttr(needBroadcast));
 
       // dhir-to-mpi still has the last word: it emits the sync inline
       // anyway if the values the gather needs cannot leave the loop.

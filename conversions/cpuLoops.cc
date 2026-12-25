@@ -1,4 +1,5 @@
 #include "analysis/shardPartition.h"
+#include "analysis/depGraph.h"
 #include "analysis/insoutAnalysis.h"
 #include "analysis/polyhedralAnalysis.h"
 #include "analysis/integerScatterAnalysis.h"
@@ -1020,6 +1021,36 @@ struct CpuLoops {
           list.push_back(pair);
       }
     }
+    // A vote hoisted over cooperating sweeps also has to cover aliases
+    // across sweeps. For example, two writers with a common read-only
+    // input may still overlap one another. Check entry descriptors in the
+    // same vote, before any split. Unsupported pairs stay in the graph.
+    for (auto &[root, pairs] : hoistedGuards) {
+      llvm::SetVector<Value> buffers, writes;
+      unsigned sweeps = 0;
+      for (auto &candidate : scfCandidates) {
+        if (!root->isProperAncestor(candidate.loop))
+          continue;
+        ++sweeps;
+        auto io = InsOutsAnalysis::getInsandOut(candidate.loop);
+        buffers.insert(io[0].begin(), io[0].end());
+        buffers.insert(io[1].begin(), io[1].end());
+        writes.insert(io[1].begin(), io[1].end());
+      }
+      if (sweeps < 2)
+        continue;
+      auto available = [&](Value v) {
+        auto arg = dyn_cast<BlockArgument>(v);
+        return arg && arg.getOwner()->getParentOp() == module &&
+               isa<MemRefType>(v.getType()) && RuntimeMemoryGuards::supports(v);
+      };
+      for (Value a : writes)
+        for (Value b : buffers)
+          if (a != b && available(a) && available(b) &&
+              !llvm::is_contained(pairs, std::make_pair(a, b)) &&
+              !llvm::is_contained(pairs, std::make_pair(b, a)))
+            pairs.emplace_back(a, b);
+    }
     // Snapshot unmodified fallbacks before wrapping any SCF loop.
     for (auto &kv : hoistedGuards)
       savedFallbacks[kv.first] = kv.first->clone();
@@ -1041,6 +1072,16 @@ struct CpuLoops {
           thenOp->getLoc(), thenOp->getResultTypes(), safe,
           /*withElseRegion=*/true);
       branch->setAttr("dhir.rankAgreedGuard", guardRewriter.getUnitAttr());
+      SmallVector<int64_t> indices;
+      for (auto [lhs, rhs] : kv.second)
+        for (Value buffer : {lhs, rhs}) {
+          auto arg = dyn_cast<BlockArgument>(buffer);
+          if (arg && arg.getOwner()->getParentOp() == module)
+            indices.push_back(arg.getArgNumber());
+        }
+      if (indices.size() == 2 * kv.second.size())
+        branch->setAttr("dhir.guardArgs",
+                        guardRewriter.getDenseI64ArrayAttr(indices));
       if (!branch.thenBlock()->empty() &&
           branch.thenBlock()->back().hasTrait<OpTrait::IsTerminator>())
         branch.thenBlock()->back().erase();
@@ -1082,6 +1123,60 @@ struct CpuLoops {
   }
 };
 } // namespace
+GuardPairs verifyScfVote(scf::IfOp branch, ScheduleOp schedule) {
+  auto indices = branch->getAttrOfType<DenseI64ArrayAttr>("dhir.guardArgs");
+  if (!indices || !indices.size() || indices.size() % 2 ||
+      branch.getElseRegion().empty())
+    return {};
+  Block &entry = schedule.getBody().front();
+  GuardPairs pairs;
+  for (int64_t index : indices.asArrayRef()) {
+    if (index < 0 || index >= entry.getNumArguments() ||
+        !RuntimeMemoryGuards::supports(entry.getArgument(index)))
+      return {};
+    if (pairs.empty() || pairs.back().second)
+      pairs.emplace_back(entry.getArgument(index), Value());
+    else
+      pairs.back().second = entry.getArgument(index);
+  }
+  Block expected;
+  IRRewriter builder(branch.getContext());
+  builder.setInsertionPointToStart(&expected);
+  Value result =
+      CpuLoops{}.emitRankAgreedAliasGuard(builder, branch.getLoc(), pairs);
+  Operation *actual = branch;
+  for (auto &operation : expected) {
+    actual = actual->getPrevNode();
+    if (!actual)
+      return {};
+  }
+  IRMapping mapping;
+  for (auto &operation : expected) {
+    if (operation.getName() != actual->getName() ||
+        (!isa<memref::StoreOp, memref::LoadOp>(operation) &&
+         operation.getAttrDictionary() != actual->getAttrDictionary()) ||
+        operation.getResultTypes() != actual->getResultTypes() ||
+        operation.getNumOperands() != actual->getNumOperands()) {
+      DHIR_DEPGRAPH_LOG(llvm::errs()
+                        << "[guard] expected " << operation.getName()
+                        << operation.getAttrDictionary() << " got "
+                        << actual->getName() << actual->getAttrDictionary()
+                        << "\n");
+      return {};
+    }
+    for (auto [source, target] :
+         llvm::zip_equal(operation.getOperands(), actual->getOperands()))
+      if (mapping.lookupOrDefault(source) != target) {
+        DHIR_DEPGRAPH_LOG(llvm::errs() << "[guard] unexpected operand in "
+                                       << *actual << "\n");
+        return {};
+      }
+    mapping.map(operation.getResults(), actual->getResults());
+    actual = actual->getNextNode();
+  }
+  return mapping.lookup(result) == branch.getCondition() ? pairs : GuardPairs{};
+}
+
 void selectCpuLoops(func::FuncOp func, int64_t &repId) {
   CpuLoops{}.select(func, repId);
 }

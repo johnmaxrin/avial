@@ -34,6 +34,7 @@ struct TaskOpInfo {
   llvm::SmallVector<Value> actualBuffer, reduceTargets;
   std::optional<int64_t> shardGroup;
   size_t emissionGroup = 0;
+  llvm::DenseMap<Value, StringRef> refresh;
   TargetType target = TargetType::CPU;
 
   int64_t repId = -1; // Which replicate this task came from, or -1
@@ -97,11 +98,15 @@ struct EmissionGroupPlan {
 // Returns null for unknown or ambiguous storage.
 Value uniqueBufferBase(Value value);
 
+using GuardPairs = SmallVector<std::pair<Value, Value>>;
+GuardPairs verifyScfVote(scf::IfOp branch, ScheduleOp schedule);
+
 // The dependences between the tasks of one stage of a schedule.
 struct DependencyGraph {
   std::vector<TaskOpInfo> tasks;
   llvm::DenseMap<size_t, EmissionGroupPlan> guardedGroups;
-  llvm::DenseSet<Value> requireRefresh;
+  llvm::DenseMap<Operation *, GuardPairs> guards;
+  bool provesDisjoint(Operation *origin, Value lhs, Value rhs) const;
   LogicalResult planShards(ScheduleOp schedule, const ScheduleStage &stage);
   // The levels schedule() makes, each the indices into `tasks` of the tasks
   // that run in it, in program order.

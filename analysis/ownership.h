@@ -166,7 +166,8 @@ inline mlir::Operation *ownershipScope(mlir::Operation *op) {
 // and require full buffer contents. Unresolved operations conservatively return
 // true.
 inline bool hasUndistributedReaderIn(mlir::Operation *scope, mlir::Value base,
-                                     mlir::Operation *origin = nullptr) {
+                                     mlir::Operation *origin = nullptr,
+                                     const DependencyGraph *graph = nullptr) {
   if (!scope)
     return true;
   bool found = false;
@@ -175,7 +176,19 @@ inline bool hasUndistributedReaderIn(mlir::Operation *scope, mlir::Value base,
       return mlir::WalkResult::interrupt();
     if (mlir::isa<mlir::dhir::TaskOp>(op) || isInsideTask(op))
       return mlir::WalkResult::advance();
-    if (inMutuallyExclusiveRankAgreedBranch(origin, op, scope))
+    // Inspect every enclosing guard. A boundary check can nest the load
+    // several regions below a completed fallback. A shared loop backedge
+    // prevents precedesVersion from excluding a next-iteration reader.
+    bool earlierArm = false;
+    if (origin && graph && precedesVersion(origin, op))
+      for (auto *parent = op->getParentOp(); parent && parent != scope;
+           parent = parent->getParentOp())
+        if (graph->guards.contains(parent)) {
+          earlierArm = true;
+          break;
+        }
+    if (earlierArm ||
+        inMutuallyExclusiveRankAgreedBranch(origin, op, scope, graph))
       return mlir::WalkResult::advance();
     for (mlir::Value operand : op->getOperands()) {
       if (!mlir::isa<mlir::MemRefType>(operand.getType()))
@@ -195,8 +208,10 @@ inline bool hasUndistributedReaderIn(mlir::Operation *scope, mlir::Value base,
 // Checks whether any undistributed reader exists within the entire ownership
 // scope.
 inline bool hasUndistributedReader(mlir::Operation *producerOp,
-                                   mlir::Value base) {
-  return hasUndistributedReaderIn(ownershipScope(producerOp), base, producerOp);
+                                   mlir::Value base,
+                                   const DependencyGraph &graph) {
+  return hasUndistributedReaderIn(ownershipScope(producerOp), base, producerOp,
+                                  &graph);
 }
 
 // Returns the enclosing ScheduleOp or FuncOp defining the compiled scope.
@@ -243,27 +258,28 @@ inline bool hasReaderAfterLoop(mlir::Operation *loop, mlir::Value base) {
   if (!loop || !base)
     return true;
   mlir::Operation *unit = enclosingCompiledUnit(loop);
-  if (!unit || loop->getParentOp() != unit)
-    return true;
-
-  bool found = false;
-  for (mlir::Operation *next = loop->getNextNode(); next && !found;
-       next = next->getNextNode()) {
-    // Traverse subsequent operations and all nested regions to detect
-    // references.
-    next->walk([&](mlir::Operation *op) {
-      for (mlir::Value operand : op->getOperands()) {
-        if (!mlir::isa<mlir::MemRefType>(operand.getType()))
-          continue;
-        if (uniqueBufferBase(operand) != base)
-          continue;
-        found = true;
-        return mlir::WalkResult::interrupt();
-      }
-      return mlir::WalkResult::advance();
-    });
+  // Inspect successors both inside the selected arm and after its join.
+  // An enclosing loop or unknown control flow can revisit an earlier read.
+  for (Operation *anchor = loop; anchor && anchor != unit;
+       anchor = anchor->getParentOp()) {
+    Operation *parent = anchor->getParentOp();
+    if (!parent || (parent != unit && !isa<scf::IfOp, DisjointOp>(parent)))
+      return true;
+    for (Operation *next = anchor->getNextNode(); next;
+         next = next->getNextNode()) {
+      auto result = next->walk([&](Operation *op) {
+        for (Value operand : op->getOperands())
+          if (isa<MemRefType>(operand.getType()) &&
+              uniqueBufferBase(operand) == base &&
+              (opReadsMemref(op, operand) || isa<memref::DeallocOp>(op)))
+            return WalkResult::interrupt();
+        return WalkResult::advance();
+      });
+      if (result.wasInterrupted())
+        return true;
+    }
   }
-  return found;
+  return !unit;
 }
 
 // Computes the synchronization requirement for output `writeIndex` of
@@ -285,16 +301,6 @@ inline OutputOwnership decideOutputOwnership(const DependencyGraph &graph,
   decision.partitionDim = partitionDim;
 
   mlir::Operation *producerOp = producer.op;
-
-  // Stencil operations carry halo contracts; ghost exchanges are handled
-  // by dedicated stencil lowering logic (e.g. Jacobi2d).
-  if (producerOp && producerOp->hasAttr("stencil")) {
-    decision.kind = OwnershipKind::RefreshGhosts;
-    decision.needsRootGather = false;
-    decision.needsAllRanksBroadcast = false;
-    decision.reason = "stencil producer: neighbour halo exchange";
-    return decision;
-  }
 
   // No usable partition axis -> cannot reason about slabs; be safe.
   if (writeIndex >= producer.actualBuffer.size() || partitionDim < 0) {
@@ -323,7 +329,7 @@ inline OutputOwnership decideOutputOwnership(const DependencyGraph &graph,
   bool anySameOwner = false;
   bool anyCrossOwner = false;
   for (const TaskOpInfo &consumer : graph.tasks) {
-    if (&consumer == &producer)
+    if (&consumer == &producer || precedesVersion(producerOp, consumer.op))
       continue;
     // Sibling shards belonging to the same replicate are concurrent peers,
     // not consumer tasks.
@@ -387,14 +393,28 @@ inline OutputOwnership decideOutputOwnership(const DependencyGraph &graph,
     };
     for (mlir::Value r : consumer.reads)
       classify(r);
+    for (mlir::Value r : consumer.capturedReads)
+      classify(r);
     for (mlir::Value r : consumer.reduceTargets)
       classify(r);
   }
 
   // A reader that runs outside every task sees the whole buffer.
-  bool undistributed = hasUndistributedReader(producerOp, base);
+  bool undistributed = hasUndistributedReader(producerOp, base, graph);
 
   const bool inSerialLoop = nearestEnclosingSerialLoop(producerOp) != nullptr;
+
+  // A halo describes the stencil input. It cannot by itself discharge a
+  // replicated or cross-owner read of this output. Only a checked resident
+  // loop may defer that exchange until the reader's deadline.
+  if (producerOp->hasAttr("stencil")) {
+    decision.kind = OwnershipKind::RefreshGhosts;
+    decision.needsAllRanksBroadcast = anyCrossOwner || undistributed;
+    decision.reason = undistributed   ? "stencil with replicated reader"
+                      : anyCrossOwner ? "stencil with cross-owner reader"
+                                      : "stencil with local or terminal output";
+    return decision;
+  }
 
   if (anyCrossOwner || undistributed) {
     decision.kind = OwnershipKind::MaterializeOnAllRanks;
@@ -528,7 +548,8 @@ inline bool isInsideDistributedRegion(mlir::Operation *op) {
 // conservative retention of distribution.
 inline bool hasReplicatedReaderPreLowering(mlir::Operation *scope,
                                            mlir::Value base,
-                                           mlir::Operation *origin = nullptr) {
+                                           mlir::Operation *origin,
+                                           const DependencyGraph &graph) {
   if (!scope || !base)
     return false; // Precondition unverified; retain distribution.
   bool found = false;
@@ -538,7 +559,7 @@ inline bool hasReplicatedReaderPreLowering(mlir::Operation *scope,
     if (mlir::isa<mlir::dhir::TaskOp, mlir::dhir::ReplicateOp>(op) ||
         isInsideDistributedRegion(op))
       return mlir::WalkResult::advance();
-    if (inMutuallyExclusiveRankAgreedBranch(origin, op, scope))
+    if (inMutuallyExclusiveRankAgreedBranch(origin, op, scope, &graph))
       return mlir::WalkResult::advance();
     for (mlir::Value operand : op->getOperands()) {
       if (!mlir::isa<mlir::MemRefType>(operand.getType()))
@@ -765,9 +786,22 @@ decideDistribution(mlir::dhir::ReplicateOp op, llvm::ArrayRef<mlir::Value> outs,
   // PRECONDITION: All outputs must have replicated readers, requiring
   // complete buffer gathering and broadcasting if distributed.
   mlir::Operation *scope = ownershipScope(region);
+  // The task graph does not exist yet. Recheck enclosing SCF votes before
+  // excluding readers in the opposite arm, exactly as in planShards.
+  DependencyGraph graph;
+  if (auto schedule = dyn_cast<ScheduleOp>(scope)) {
+    for (auto *parent = region->getParentOp(); parent && parent != scope;
+         parent = parent->getParentOp()) {
+      if (auto branch = dyn_cast<scf::IfOp>(parent)) {
+        auto pairs = verifyScfVote(branch, schedule);
+        if (!pairs.empty())
+          graph.guards.try_emplace(branch, std::move(pairs));
+      }
+    }
+  }
   for (mlir::Value out : outs) {
     mlir::Value base = uniqueBufferBase(out);
-    if (!base || !hasReplicatedReaderPreLowering(scope, base, region)) {
+    if (!base || !hasReplicatedReaderPreLowering(scope, base, region, graph)) {
       keep.reason = "an output has no proven replicated reader; "
                     "its shard may not need materializing";
       return keep;

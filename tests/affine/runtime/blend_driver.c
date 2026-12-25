@@ -25,8 +25,8 @@ int main(int argc, char **argv) {
         int want_b = j + 1 + 100 * tag * (j >= 32);
         int want_c = i + 1 + 100 * tag * (i >= 32);
         if (b[i] != want_b || c[i] != want_c) {
-          fprintf(stderr, "blend case %d at %d got %d,%d expected %d,%d\n",
-                  t, i, b[i], c[i], want_b, want_c);
+          fprintf(stderr, "blend case %d at %d got %d,%d expected %d,%d\n", t,
+                  i, b[i], c[i], want_b, want_c);
           bad = 1;
           break;
         }
@@ -43,8 +43,8 @@ int main(int argc, char **argv) {
       if (i)
         sum += i + 1;
       if (b[i] != i + 1 || c[i] != sum) {
-        fprintf(stderr, "blend recurrence at %d got %d,%d expected %d,%d\n",
-                i, b[i], c[i], i + 1, sum);
+        fprintf(stderr, "blend recurrence at %d got %d,%d expected %d,%d\n", i,
+                b[i], c[i], i + 1, sum);
         bad = 1;
         break;
       }

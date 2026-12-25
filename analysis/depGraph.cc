@@ -2,6 +2,7 @@
 #include "analysis/depGraph.h"
 
 #include "analysis/bodyWrites.h"
+#include "analysis/syncHoisting.h"
 #include "includes/clusterConfig.h"
 
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -277,7 +278,8 @@ getScheduleStages(mlir::dhir::ScheduleOp schedule) {
     // Keep serial effects, captures and opaque calls in the inventory even
     // when their enclosing operation is owned by a different emitter.
     AliasAnalysis aliases(schedule);
-    aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
+    aliases.addAnalysisImplementation(
+        ScheduleAllocationAliasAnalysis(schedule));
     SmallVector<Value> later;
     bool opaque = false;
     for (auto &stage : llvm::reverse(stages)) {
@@ -292,7 +294,8 @@ getScheduleStages(mlir::dhir::ScheduleOp schedule) {
                                                       : task.getActualBuffer())
           if (opaque || llvm::any_of(later, [&](Value use) {
                 return !disjointStorage(aliases, uniqueBufferBase(v),
-                                        uniqueBufferBase(use)).isProven();
+                                        uniqueBufferBase(use))
+                            .isProven();
               }))
             stage.crossing.insert(task);
       });
@@ -371,8 +374,37 @@ static TaskOpInfo makeTaskInfo(dhir::TaskOp task) {
 // Nested CPU groups keep source order across effects and control flow.
 // All edges point forward, so the longest predecessor path gives each
 // task's earliest level in one pass over the group.
-LogicalResult DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage) {
+bool DependencyGraph::provesDisjoint(Operation *origin, Value lhs,
+                                     Value rhs) const {
+  if (!lhs || !rhs || lhs == rhs)
+    return false;
+  for (Operation *parent = origin->getParentOp(); parent;
+       parent = parent->getParentOp()) {
+    auto found = guards.find(parent);
+    if (found == guards.end() ||
+        !parent->getRegion(0).isAncestor(origin->getParentRegion()))
+      continue;
+    for (auto [first, second] : found->second)
+      if ((isSameOrSafeViewOf(lhs, first) && isSameOrSafeViewOf(rhs, second)) ||
+          (isSameOrSafeViewOf(lhs, second) && isSameOrSafeViewOf(rhs, first)))
+        return true;
+  }
+  return false;
+}
+
+LogicalResult DependencyGraph::planShards(ScheduleOp schedule,
+                                          const ScheduleStage &stage) {
   Block &body = *stage.ops.front()->getBlock();
+  if (auto check = dyn_cast<DisjointOp>(body.getParentOp())) {
+    auto buffers = check.getBuffers();
+    for (unsigned index = 0; index < buffers.size(); index += 2)
+      guards[check].emplace_back(buffers[index], buffers[index + 1]);
+  }
+  body.walk([&](scf::IfOp branch) {
+    auto pairs = verifyScfVote(branch, schedule);
+    if (!pairs.empty())
+      guards.try_emplace(branch, std::move(pairs));
+  });
   DenseSet<Operation *> members(stage.ops.begin(), stage.ops.end());
   size_t group = 0;
   std::function<LogicalResult(Block &)> collect =
@@ -390,7 +422,7 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule, const ScheduleSta
           return task.emitOpError("undeclared write in CPU shard");
         if (stage.crossing.contains(task))
           for (Value output : info.actualBuffer)
-            requireRefresh.insert(uniqueBufferBase(output));
+            info.refresh[uniqueBufferBase(output)] = "stage-boundary";
         tasks.push_back(std::move(info));
         continue;
       }
@@ -448,7 +480,8 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule, const ScheduleSta
         return current.emitOpError("mixed static and dynamic shard intervals");
       if (!current.getRangeOperands().empty() &&
           !equalIndexExpressions(previous.getRangeOperands()[1],
-                                 current.getRangeOperands()[0]).isProven())
+                                 current.getRangeOperands()[0])
+               .isProven())
         return current.emitOpError("unproven dynamic CPU shard boundary");
       if (current.getRangeOperands().empty() &&
           previous.getOutRanges()[1] > current.getOutRanges()[0])
@@ -466,8 +499,7 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule, const ScheduleSta
   }
   // A serial reader may use another argument that aliases a shard.
   // This obligation survives group boundaries, even with a hard edge.
-  SmallVector<Value> readers;
-  bool opaque = false;
+  SmallVector<std::pair<Operation *, Value>> readers;
   body.walk<WalkOrder::PreOrder>([&](Operation *op) {
     if (isa<TaskOp>(op))
       return WalkResult::skip();
@@ -476,19 +508,28 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule, const ScheduleSta
     SmallVector<Value> r, w;
     bool unknown = false;
     collectMemoryEffects(op, r, w, unknown);
-    opaque |= unknown;
-    readers.append(r);
+    if (unknown)
+      readers.emplace_back(op, Value());
+    for (Value reader : r)
+      readers.emplace_back(op, reader);
     return WalkResult::advance();
   });
   for (auto &t : tasks)
     for (Value output : t.actualBuffer) {
       Value base = uniqueBufferBase(output);
-      if (opaque || llvm::any_of(readers, [&](Value reader) {
-            Value other = uniqueBufferBase(reader);
-            return base != other &&
-                   !disjointStorage(aliases, base, other).isProven();
-          }))
-        requireRefresh.insert(base);
+      for (auto [observer, reader] : readers) {
+        if (precedesVersion(t.op, observer) ||
+            inMutuallyExclusiveRankAgreedBranch(t.op, observer, schedule, this))
+          continue;
+        Value other = uniqueBufferBase(reader);
+        if (!reader || !other || !base ||
+            (base != other &&
+             !disjointStorage(aliases, base, other).isProven() &&
+             !provesDisjoint(t.op, output, reader))) {
+          t.refresh[base] = observer->getName().getStringRef();
+          break;
+        }
+      }
     }
   for (size_t begin = 0; begin < tasks.size();) {
     size_t end = begin;
@@ -509,7 +550,8 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule, const ScheduleSta
               continue;
             Value x = uniqueBufferBase(a), y = uniqueBufferBase(b);
             auto proof = disjointStorage(aliases, x, y);
-            if (proof.isProven())
+            if (proof.isProven() || (provesDisjoint(tasks[i].op, a, b) &&
+                                     provesDisjoint(tasks[j].op, a, b)))
               continue;
             if (x && x == y) {
               if (i >= begin &&
@@ -522,10 +564,11 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule, const ScheduleSta
                 !supportsRuntimeDisjointLayout(x) ||
                 !supportsRuntimeDisjointLayout(y)) {
               hard = true;
-              if (wa)
-                requireRefresh.insert(x);
-              if (wb)
-                requireRefresh.insert(y);
+              if (wa && !provesDisjoint(tasks[i].op, a, b))
+                tasks[i].refresh[x] = "task-alias";
+              if (wb && !precedesVersion(tasks[j].op, tasks[i].op) &&
+                  !provesDisjoint(tasks[j].op, a, b))
+                tasks[j].refresh[y] = "task-alias";
             } else
               pairs.emplace_back(x, y);
           }
@@ -539,8 +582,8 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule, const ScheduleSta
                             << "Memory dependency detected between CPU tasks "
                             << i << " and " << j << "\n");
           for (auto [a, b] : pairs) {
-            requireRefresh.insert(a);
-            requireRefresh.insert(b);
+            tasks[i].refresh[a] = "ordered-alias";
+            tasks[j].refresh[b] = "ordered-alias";
           }
         } else
           for (auto [a, b] : pairs)
@@ -560,8 +603,10 @@ LogicalResult DependencyGraph::planShards(ScheduleOp schedule, const ScheduleSta
                    strict.begin() + begin)) {
       // Even a pre-existing hard edge cannot make a remote reader current.
       for (auto [a, b] : plan.guardPairs) {
-        requireRefresh.insert(a);
-        requireRefresh.insert(b);
+        for (size_t index = begin; index < end; ++index) {
+          tasks[index].refresh[a] = "suppressed-guard";
+          tasks[index].refresh[b] = "suppressed-guard";
+        }
       }
       plan.guardPairs.clear();
     }
