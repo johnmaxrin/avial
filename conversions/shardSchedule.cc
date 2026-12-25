@@ -249,12 +249,11 @@ struct AllgathervEntry {
   llvm::SmallVector<TaskOp> owners;
 };
 
-LogicalResult
-mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
-                              ScheduleObservations &observations,
-                              ConversionPatternRewriter &rewriter,
-                              IRMapping &mapping, const ClusterValues &cluster,
-                              Value rankNode, bool printOwnership) {
+LogicalResult mlir::dhir::emitShardSchedule(
+    ScheduleOp op, const ScheduleStage &stage,
+    ScheduleObservations &observations, ConversionPatternRewriter &rewriter,
+    IRMapping &mapping, const ClusterValues &cluster, Value rankNode,
+    bool printOwnership, ScalarBindings &bindings) {
   auto loc = op.getLoc();
   auto retVal = mpi::RetvalType::get(rewriter.getContext());
   int numNodes = cluster.numNodes;
@@ -310,14 +309,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
     for (size_t li : plan.optimisticLevels)
       levelToGuardedGroup[li] = group;
   size_t nextLevelToEmit = 0;
-
-  auto cloneAndMapResults = [&](OpBuilder &builder, Operation &source,
-                                IRMapping &valueMapping) {
-    Operation *cloned = builder.clone(source, valueMapping);
-    for (auto pair : llvm::zip(source.getResults(), cloned->getResults()))
-      valueMapping.map(std::get<0>(pair), std::get<1>(pair));
-    return cloned;
-  };
 
   // ------------------------------------------------------------------
   // Record planned exits while scf.for is being built. Only the body block
@@ -383,13 +374,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
       auto rankIf = rewriter.create<scf::IfOp>(
           loc, selected, [&](OpBuilder &b, Location loc) {
             IRMapping local = mapping;
-            Block &block = taskOp.getBody().front();
-            for (auto [arg, value] :
-                 llvm::zip(block.getArguments(),
-                           llvm::concat<Value>(task->reads, task->writes)))
-              local.map(arg, mapping.lookupOrDefault(value));
-            for (Operation &child : block.without_terminator())
-              b.clone(child, local);
+            cloneTaskBody(b, taskOp, local, bindings);
             b.create<scf::YieldOp>(loc);
           });
       rankIf->setAttr("dhir.local_cpu_region", rewriter.getUnitAttr());
@@ -1104,7 +1089,8 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
         return failure();
       }
 
-      cloneAndMapResults(rewriter, bodyOp, mapping);
+      if (failed(bindings.cloneSerial(rewriter, bodyOp, mapping)))
+        return failure();
     }
     return success();
   };

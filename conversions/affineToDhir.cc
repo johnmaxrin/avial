@@ -357,8 +357,10 @@ struct ConvertAffineToDhirPass
     std::optional<size_t> firstLinalg, lastLinalg;
     for (Operation &op : loop.getBody()->without_terminator()) {
       if (auto inner = dyn_cast<affine::AffineForOp>(op)) {
-        if (!hasUniformDistributionDomain(inner)) {
-          unsplit.push_back({inner, "its domain may differ between ranks"});
+        if (!hasUniformDistributionDomain(inner) ||
+            !hasSupportedScalarSources(inner)) {
+          unsplit.push_back(
+              {inner, "its domain or scalar sources may differ between ranks"});
         } else {
           SplitCheck check = checkSplit(inner);
           if (check.canSplit)
@@ -563,14 +565,21 @@ struct ConvertAffineToDhirPass
       hoistGlobals(loop);
       lookThroughCasts(loop);
       SplitCheck check = checkSplit(loop, singleCPU);
-      if (cpu && !check.canSplit &&
+      // An unsupported operation can keep the outer loop ordered while
+      // independent children still have a valid scalar source proof.
+      bool supported = hasSupportedScalarSources(loop);
+      if (!supported && !check.carriesDependence) {
+        reportUnsplit(loop, "its scalar sources may differ between ranks");
+        continue;
+      }
+      if (supported && cpu && !check.canSplit &&
           (isIntegerScatter(loop) ||
            (!check.carriesDependence && canShardAxis(loop)))) {
         advanced.insert(loop);
         toReplicate.push_back(loop);
         continue;
       }
-      if (check.canSplit) {
+      if (supported && check.canSplit) {
         needsLayoutGuard |= check.needsLayoutGuard;
         toReplicate.push_back(loop);
         continue;
@@ -592,6 +601,7 @@ struct ConvertAffineToDhirPass
           if (entryPairs && original.size() == plan.loops.size()) {
             unsigned root = affine::permuteLoops(plan.loops, plan.permutation);
             if (hasUniformDistributionDomain(plan.loops[root]) &&
+                hasSupportedScalarSources(plan.loops[root]) &&
                 checkSplit(plan.loops[root]).canSplit) {
               bool guarded = !plan.runtimeDisjoint.empty();
               needsLayoutGuard |= guarded;

@@ -18,6 +18,10 @@ int main(int argc, char **argv) {
     std::vector<float> a(n + 4), expected(n + 4);
     for (int64_t i = 0; i < n + 4; ++i)
       a[i] = expected[i] = i * 0.25f + 0.5f;
+    // The captured bias belongs to logical node zero. Changing its peer
+    // copies must not change any owner's result or require a field refresh.
+    if (rank)
+      a[0] += rank * 8.0f;
     for (int64_t i = 1; i < n; ++i)
       expected[i] += expected[0];
     float factor = 2.0f;

@@ -55,11 +55,13 @@ func.func @traced(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>, %t: m
   return
 }
 
-// No buffer from outside is written: the op is distributed as before. An assert's and a print's effects are on no
-// buffer, a call on scalars takes none, %s is only read, and %tmp is the body's own.
+// An opaque scalar call may return a different value on each node even
+// when it writes no named buffer. Preserve the call and print on node zero.
 // CHECK-LABEL: func.func @none(
-// CHECK-COUNT-4: partitioned = true
-// CHECK-NOT:     partitioned = false
+// CHECK: name = "unpartitioned",{{.*}} partitioned = false
+// CHECK: call @scalar
+// CHECK: vector.print
+// CHECK-NOT: "dhir.task"
 func.func @none(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>) {
   %c8 = arith.constant 8 : index
   %c0 = arith.constant 0 : index

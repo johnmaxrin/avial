@@ -436,7 +436,11 @@ def stage3(ctx):
         # root. A serial reader needs the assembled version on every rank,
         # as does each transition between incompatible owner intervals.
         exchanges = 3 - retained // 2
-        broadcasts = {"post_reader": 1, "middle_reader": 1,
+        # The bias is a snapshot of an entry buffer, not an agreed argument.
+        # It must be published exactly once, plus the mid-chain snapshot
+        # when that scalar feeds a task. Count these separately from fields.
+        snapshots = 1 + (name == "middle_reader")
+        broadcasts = snapshots + {"post_reader": 1, "middle_reader": 1,
                       "different_ranges": 2}.get(name, 0)
         assert after == {"retained": retained, "sends": exchanges, "receives": exchanges,
                          "broadcasts": broadcasts, "allgatherv": 0}, (name, after)
@@ -488,7 +492,7 @@ def stage3(ctx):
         result = counts(res)
         # The hidden whole-buffer read forces a refresh of the first version.
         # The last pair may still coalesce the remaining owner-local updates.
-        assert result["broadcasts"] == 1 and result["retained"] == 2, (name, result)
+        assert result["broadcasts"] == 2 and result["retained"] == 2, (name, result)
         summary["structural"][name] = {"after": result}
         print(f"PASS [stage3]: {name} refuses new elision", flush=True)
 

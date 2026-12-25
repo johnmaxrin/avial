@@ -15,7 +15,6 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
@@ -214,15 +213,6 @@ static bool readsUnnamedBuffers(Operation *op) {
   });
 }
 
-static bool isConstantGlobal(Value base) {
-  auto get = base.getDefiningOp<memref::GetGlobalOp>();
-  if (!get)
-    return false;
-  auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
-      get, get.getNameAttr());
-  return global && global.getConstant();
-}
-
 // Ops that read only constant globals (through views) are not turned into
 // tasks either, so that their result is neither gathered nor broadcast: every
 // rank computes it, as for a pure initializer. That is torch-mlir's transpose
@@ -238,7 +228,7 @@ static bool isConstantInputLinalgOp(linalg::LinalgOp op) {
     SmallVector<Value> bases;
     if (!isa<BaseMemRefType>(in.getType()) ||
         !collectUnderlyingMemRefs(in, bases) ||
-        !llvm::all_of(bases, isConstantGlobal))
+        !llvm::all_of(bases, isDefinedConstantGlobal))
       return false;
   }
   for (Value out : op.getDpsInits()) {
@@ -250,7 +240,10 @@ static bool isConstantInputLinalgOp(linalg::LinalgOp op) {
 }
 
 bool becomesLinalgTasks(linalg::LinalgOp op) {
-  return !isPureInitLinalgOp(op) && !isConstantInputLinalgOp(op);
+  // Running an initializer everywhere also duplicates its scalar payload.
+  // A rank-local source needs an authoritative producer and a delivery.
+  return (!isPureInitLinalgOp(op) && !isConstantInputLinalgOp(op)) ||
+         !hasSupportedScalarSources(op, PayloadPlacement::EveryNode);
 }
 
 // The memrefs `op` takes as operands or that ops nested in it use from outside
@@ -886,7 +879,9 @@ private:
     // An operation left ordered because control can diverge still needs all
     // of its inputs on every rank. Retain it as a reader, unlike pure init.
     bool distribute = isTasks && hasUniformDistributionDomain(op);
-    info.splitDim = distribute ? chooseParallelDim(op) : -1;
+    info.splitDim = distribute && hasSupportedScalarSources(op)
+                        ? chooseParallelDim(op)
+                        : -1;
     info.placement = !distribute          ? Placement::EveryNode
                      : info.splitDim >= 0 ? Placement::Split
                                           : Placement::NodeZero;
@@ -931,44 +926,6 @@ private:
     linalgOps.push_back(std::move(info));
   }
 
-  // Whether every node has the same `v`, which is not a memref: it is computed
-  // from constants, from the function's scalar arguments, which every node is
-  // called with, and from what is loaded from buffers that are computed here.
-  bool isSameOnEveryNode(Value v, llvm::DenseSet<Value> &visited) {
-    if (!visited.insert(v).second)
-      return true;
-    if (auto arg = dyn_cast<BlockArgument>(v))
-      return arg.getOwner()->isEntryBlock() &&
-             isa<func::FuncOp, dhir::ScheduleOp>(arg.getOwner()->getParentOp());
-    Operation *def = v.getDefiningOp();
-    if (auto load = dyn_cast<memref::LoadOp>(def)) {
-      const Access from = access(load.getMemRef());
-      if (from.unknown || !llvm::all_of(from.bases, [&](Value base) {
-            return isComputedHere(base, visited);
-          }))
-        return false;
-    } else if (!isa<memref::DimOp, affine::AffineApplyOp>(def) &&
-               !isa_and_nonnull<arith::ArithDialect, math::MathDialect>(
-                   def->getDialect())) {
-      return false;
-    }
-    return llvm::all_of(def->getOperands(), [&](Value operand) {
-      return isa<BaseMemRefType>(operand.getType()) ||
-             isSameOnEveryNode(operand, visited);
-    });
-  }
-
-  // Whether that holds for every value but memrefs that `op` or its body takes
-  // from outside.
-  bool usesSameScalars(linalg::LinalgOp op, llvm::DenseSet<Value> &visited) {
-    llvm::SetVector<Value> used;
-    used.insert(op->operand_begin(), op->operand_end());
-    getUsedValuesDefinedAbove(op->getRegion(0), used);
-    return llvm::all_of(used, [&](Value v) {
-      return isa<BaseMemRefType>(v.getType()) || isSameOnEveryNode(v, visited);
-    });
-  }
-
   // Whether `base` only ever holds what this function computes from values that
   // every node has, or what linalg tasks write to it. The nodes then have the
   // same contents wherever need() says so. A buffer that the caller passes may
@@ -977,7 +934,7 @@ private:
   bool isComputedHere(Value base, llvm::DenseSet<Value> &visited) {
     if (auto it = computedCache.find(base); it != computedCache.end())
       return it->second;
-    if (!visited.insert(base).second || isConstantGlobal(base))
+    if (!visited.insert(base).second || isDefinedConstantGlobal(base))
       return true;
     // What `visited` cuts short may still turn out to be false, so only that is
     // known for sure.
@@ -995,8 +952,7 @@ private:
         if (auto op = dyn_cast<linalg::LinalgOp>(user)) {
           // Every node runs those that never become tasks.
           if (op.isDpsInit(&use)) {
-            if (!hasUniformDistributionDomain(op) ||
-                (!becomesLinalgTasks(op) && !usesSameScalars(op, visited)))
+            if (!hasUniformDistributionDomain(op))
               return no();
           }
           continue;
@@ -1032,7 +988,7 @@ private:
       return false;
     llvm::DenseSet<Value> visited;
     bool can =
-        usesSameScalars(op, visited) &&
+        hasSupportedScalarSources(op, PayloadPlacement::EveryNode) &&
         llvm::all_of(info.operands, [&](const LinalgOperand &opd) {
           const Access read = access(opd.value);
           return !read.unknown && llvm::all_of(read.bases, [&](Value base) {

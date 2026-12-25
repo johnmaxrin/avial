@@ -18,7 +18,7 @@ namespace mlir::dhir {
 namespace {
 struct CpuLoops {
   std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards) {
-    if (!hasUniformDistributionDomain(loop))
+    if (!hasUniformDistributionDomain(loop) || !hasSupportedScalarSources(loop))
       return std::nullopt;
     auto plan = analyzeScfShard(loop);
     if (!plan || (!allowGuards && (!plan->runtimeDisjoint.empty() ||
@@ -407,7 +407,7 @@ struct CpuLoops {
     if (loop.walk([](ReplicateOp) { return WalkResult::interrupt(); })
             .wasInterrupted())
       return false;
-    if (!hasUniformDistributionDomain(loop))
+    if (!hasUniformDistributionDomain(loop) || !hasSupportedScalarSources(loop))
       return false;
     auto plan = mlir::dhir::analyzeSCCDistribution(loop, canEmitMpiGuard);
     if (!plan.proof.isProven())

@@ -1,23 +1,74 @@
 #include "analysis/collectiveControl.h"
 
+#include "analysis/accessDependence.h"
+#include "analysis/depGraph.h"
+#include "includes/clusterConfig.h"
 #include "includes/dhirOps.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MPI/IR/MPI.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 
 namespace mlir::dhir {
+bool isDefinedConstantGlobal(Value base) {
+  auto get = base ? base.getDefiningOp<memref::GetGlobalOp>() : nullptr;
+  if (!get)
+    return false;
+  auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
+      get, get.getNameAttr());
+  return global && global.isPrivate() && global.getConstant() &&
+         isa_and_nonnull<ElementsAttr>(global.getInitialValueAttr());
+}
+
 namespace {
+bool scalarComputation(Operation *op) {
+  return op->isRegistered() &&
+         isa_and_nonnull<arith::ArithDialect, math::MathDialect>(
+             op->getDialect());
+}
+
+// A pure operation can still inspect rank-local information (for example,
+// a pointer or descriptor stride). Check registered semantics throughout
+// nested regions, including the operations computing indices and predicates.
+// Region arguments denote the same logical IV, a checked incoming value,
+// or a memory input whose availability is a separate obligation.
+bool supportedPayloadOp(Operation *op) {
+  if (!op->isRegistered())
+    return false;
+  if (scalarComputation(op))
+    return true;
+  if (auto execute = dyn_cast<scf::ExecuteRegionOp>(op))
+    return execute.getRegion().hasOneBlock();
+  return isa<affine::AffineApplyOp, affine::AffineMinOp, affine::AffineMaxOp,
+             affine::AffineForOp, affine::AffineParallelOp, affine::AffineIfOp,
+             affine::AffineYieldOp, cf::AssertOp, affine::AffineLoadOp,
+             affine::AffineStoreOp, scf::ForOp, scf::IfOp, scf::ParallelOp,
+             scf::ReduceOp, scf::ReduceReturnOp, scf::YieldOp, scf::WhileOp,
+             scf::ConditionOp, memref::LoadOp, memref::StoreOp, memref::CopyOp,
+             memref::AllocOp, memref::AllocaOp, memref::DeallocOp,
+             memref::GetGlobalOp, memref::DimOp, memref::RankOp, memref::CastOp,
+             memref::ReinterpretCastOp, memref::SubViewOp,
+             memref::ExpandShapeOp, memref::CollapseShapeOp,
+             memref::TransposeOp, linalg::IndexOp, linalg::YieldOp,
+             linalg::LinalgOp, dhir::YieldOp>(op);
+}
 
 // Facts are local to one root-to-site path on unchanged IR. In particular,
 // induction variables are available only after their loop domain is checked.
 // Equality of logical input shapes says nothing about pointers or strides.
 class RankAgreement {
+  // Use a fresh instance for payloads. These facts must never enter a
+  // control or transfer-domain proof.
+  bool checkingPayload = false;
   DenseSet<Value> uniform;
   unsigned budget = 4096;
   unsigned depth = 0;
@@ -28,13 +79,15 @@ class RankAgreement {
 
   bool derive(Value v) {
     auto type = dyn_cast<MemRefType>(v.getType());
-    if (!type && !v.getType().isIntOrIndex())
+    if (!type && !v.getType().isIntOrIndex() &&
+        !(checkingPayload && isa<FloatType>(v.getType())))
       return false;
     Operation *op = v.getDefiningOp();
     if (auto arg = dyn_cast<BlockArgument>(v)) {
       op = arg.getOwner()->getParentOp();
       if (isa<ScheduleOp, func::FuncOp>(op))
-        return true;
+        return arg.getOwner()->isEntryBlock() &&
+               (type || v.getType().isIntOrIndex());
       if (!isa<scf::ForOp, affine::AffineForOp>(op))
         return false;
     }
@@ -77,12 +130,25 @@ class RankAgreement {
     if (isa<memref::DimOp, affine::AffineApplyOp, affine::AffineMinOp,
             affine::AffineMaxOp>(op))
       return all(op->getOperands());
+    if (checkingPayload) {
+      if (auto access = getAccessOperands(op); access && !access->writes) {
+        // A captured load snapshots memory at its definition. Do not
+        // discharge it from later tasks or a whole-function writer list.
+        Value base = uniqueBufferBase(access->buffer);
+        return isDefinedConstantGlobal(base) &&
+               isSameOrSafeViewOf(access->buffer, base) &&
+               all(op->getOperands());
+      }
+      if (scalarComputation(op))
+        return all(op->getOperands());
+    }
     // Even an entry load can read a prior schedule's root-only result.
     // Propagating agreement through loads requires a visibility proof.
     // Integer arith operations on defined operands are deterministic. Do not
     // propagate through general pure operations (pointer extraction is pure),
     // floating-point calculations or reads of descriptor offsets/strides.
-    if (isa_and_nonnull<arith::ArithDialect>(op->getDialect()) &&
+    if (op->isRegistered() &&
+        isa_and_nonnull<arith::ArithDialect>(op->getDialect()) &&
         llvm::all_of(op->getOperandTypes(),
                      [](Type t) { return t.isIntOrIndex(); }))
       return all(op->getOperands());
@@ -158,6 +224,72 @@ public:
     return false;
   }
 
+  // Only a top-level snapshot from an entry buffer can be delivered
+  // here. The serial load remains an observation for the transfer plan.
+  // Its coordinates must be valid independently of any payload delivery.
+  static bool canPublishSnapshot(Value v) {
+    Operation *op = v.getDefiningOp();
+    if (!op || !(v.getType().isF32() || v.getType().isF64() ||
+                 v.getType().isSignlessInteger(32) ||
+                 v.getType().isSignlessInteger(64)))
+      return false;
+    auto access = getAccessOperands(op);
+    if (!access || access->writes)
+      return false;
+    auto arg = dyn_cast<BlockArgument>(access->buffer);
+    if (!arg || !arg.getOwner()->isEntryBlock() ||
+        !isa<ScheduleOp, func::FuncOp>(arg.getOwner()->getParentOp()))
+      return false;
+    Operation *scope = op->getParentOp();
+    if (auto guard = dyn_cast<DisjointOp>(scope)) {
+      if (op->getParentRegion() != &guard.getDistributed())
+        return false;
+      scope = guard->getParentOp();
+    }
+    return scope == arg.getOwner()->getParentOp() &&
+           RankAgreement().all(op->getOperands());
+  }
+
+  bool payload(Operation *op, DenseSet<Value> *deliveries,
+               bool stagedAtRoot = false) {
+    checkingPayload = true;
+    llvm::SetVector<Value> captured;
+    captured.insert(op->operand_begin(), op->operand_end());
+    for (Region &region : op->getRegions()) {
+      auto walk = region.walk([](Operation *nested) {
+        return supportedPayloadOp(nested) ? WalkResult::advance()
+                                          : WalkResult::interrupt();
+      });
+      if (walk.wasInterrupted())
+        return false;
+      getUsedValuesDefinedAbove(region, captured);
+    }
+    for (Value v : captured) {
+      // Root GPU tasks may take host-computed scalars by value. Operations
+      // inside the task still see staged descriptors and were checked above.
+      if (stagedAtRoot &&
+          (v.getType().isIntOrIndex() || isa<FloatType>(v.getType())))
+        continue;
+      // Delivery only changes the task mapping. An expression evaluated
+      // earlier on a peer cannot use this premise, even if it also captures
+      // the very same entry argument directly.
+      auto arg = dyn_cast<BlockArgument>(v);
+      if (deliveries && arg && (v.getType().isF32() || v.getType().isF64()) &&
+          arg.getOwner()->isEntryBlock() &&
+          isa<ScheduleOp, func::FuncOp>(arg.getOwner()->getParentOp())) {
+        deliveries->insert(v);
+        continue;
+      }
+      if (deliveries && canPublishSnapshot(v)) {
+        deliveries->insert(v);
+        continue;
+      }
+      if (!prove(v))
+        return false;
+    }
+    return true;
+  }
+
   bool candidate(Operation *op) {
     if (!path(isa<scf::ForOp, affine::AffineForOp>(op) ? op
                                                        : op->getParentOp()))
@@ -184,7 +316,17 @@ bool hasUniformDistributionDomain(Operation *op) {
   return RankAgreement().candidate(op);
 }
 
-LogicalResult verifyCollectiveControl(ScheduleOp schedule) {
+bool hasSupportedScalarSources(Operation *op, PayloadPlacement placement) {
+  DenseSet<Value> deliveries;
+  return RankAgreement().payload(
+      op, placement == PayloadPlacement::Task ? &deliveries : nullptr);
+}
+
+FailureOr<ScalarDeliveryPlan> verifyCollectiveControl(ScheduleOp schedule) {
+  DenseSet<Value> deliveries;
+  auto devices = getTargetDevices(schedule);
+  if (failed(devices))
+    return failure();
   auto result = schedule.walk([&](Operation *op) {
     if (!isa<TaskOp, AllDisjointOp, mpi::Barrier, mpi::CommSplitOp,
              mpi::AllGatherOp, mpi::AllReduceOp, mpi::ReduceScatterBlockOp,
@@ -199,8 +341,31 @@ LogicalResult verifyCollectiveControl(ScheduleOp schedule) {
       op->emitOpError("cannot prove uniform transfer ranges across MPI ranks");
       return WalkResult::interrupt();
     }
+    if (auto task = dyn_cast<TaskOp>(op)) {
+      // A local CPU task on the authoritative node may use its own local
+      // values. A remote task and a staged GPU task cannot rely on them.
+      bool root = task.getTarget() == devices->front();
+      if ((!root ||
+           deviceHasGpus(cast<TargetDeviceSpecAttr>(task.getTarget()))) &&
+          !RankAgreement().payload(task, &deliveries, root)) {
+        task.emitOpError(
+            "cannot establish scalar sources for distributed payload");
+        return WalkResult::interrupt();
+      }
+    }
     return WalkResult::advance();
   });
-  return failure(result.wasInterrupted());
+  if (result.wasInterrupted())
+    return failure();
+  ScalarDeliveryPlan publish;
+  for (Value arg : schedule.getBody().front().getArguments())
+    if (deliveries.erase(arg))
+      publish.arguments.push_back(arg);
+  for (Value v : deliveries) {
+    if (!v.getDefiningOp())
+      return schedule.emitOpError("unmapped entry scalar");
+    publish.snapshots.insert(v.getDefiningOp());
+  }
+  return publish;
 }
 } // namespace mlir::dhir

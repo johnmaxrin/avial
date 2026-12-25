@@ -237,10 +237,13 @@ func.func @address_kept(%x: memref<16xf32>, %res: memref<1xf32>) {
   return
 }
 
-// The body of the second op calls a function, which may read the global.
+// The call can read the global and return a rank-local scalar. The whole
+// consumer runs on node zero, so only that node needs the assembled result.
 // CHECK-LABEL: func.func @call_in_body(
-// CHECK-COUNT-4: needBroadcast = true
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK-COUNT-4: needBroadcast = false,{{.*}} partitioned = true
+// CHECK: name = "unpartitioned", needBroadcast = false,{{.*}} partitioned = false
+// CHECK: call @next
+// CHECK-NOT: "dhir.task"
 func.func @call_in_body(%x: memref<16xf32>, %out: memref<16xf32>) {
   %g = memref.get_global @state : memref<16xf32>
   linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%g : memref<16xf32>)

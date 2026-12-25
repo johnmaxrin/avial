@@ -97,6 +97,14 @@ initializes MPI before calling the generated function. A guarded CPU entry
 checks argument ranges on every rank and uses a collective vote before
 choosing distributed work or the original ordered loops.
 
+All ranks enter a schedule with matching integer and index arguments and
+logical buffer sizes. Local addresses, strides and offsets may differ. When
+remote tasks directly use floating-point arguments (f32 or f64), the compiler
+broadcasts those inputs from logical node zero. It can also deliver a direct
+scalar load of an entry buffer at the original load site. Serial code retains
+its local inputs. These deliveries do not establish equality of other buffer
+contents or of control flow.
+
 Counted-loop uplift, integer histogram privatization and local worksharing
 are enabled for eligible CPU loops. Disable them individually with
 `--uplift-while-to-for=false`, `--local-histogram=false` and

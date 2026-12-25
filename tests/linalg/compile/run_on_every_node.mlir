@@ -7,14 +7,39 @@
 // RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir | FileCheck %s --check-prefix=GPU
 // RUN: %dhir_opt %s %config_2_mixed --linalg-to-dhir | FileCheck %s --check-prefix=GPU
 
-// Constants, a scalar argument, and a scalar from a buffer that the function computes.
+// Integer arguments and defined constant globals are available to replicated
+// initializers without delivery.
+memref.global "private" constant @weight : memref<1xf32> = dense<0.5>
 // CHECK-LABEL: func.func @same_scalars(
 // CHECK-NOT:     "dhir.task"
 // CHECK:         return
 // GPU-LABEL:   func.func @same_scalars(
 // GPU-NOT:       "dhir.task"
 // GPU:           return
-func.func @same_scalars(%s: f32, %first: memref<1xf32>) {
+func.func @same_scalars(%s: i32, %first: memref<1xf32>) {
+  %c0 = arith.constant 0 : index
+  %w = memref.get_global @weight : memref<1xf32>
+  %half = memref.load %w[%c0] : memref<1xf32>
+  %v = arith.sitofp %s : i32 to f32
+  %scaled = arith.mulf %v, %half : f32
+  %t = memref.alloc() : memref<8xf32>
+  linalg.fill ins(%scaled : f32) outs(%t : memref<8xf32>)
+  linalg.add ins(%t, %t : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
+  %x = memref.load %t[%c0] : memref<8xf32>
+  memref.store %x, %first[%c0] : memref<1xf32>
+  memref.dealloc %t : memref<8xf32>
+  return
+}
+
+// A floating argument can be published directly to tasks. That does not
+// change an expression computed before the tasks or justify replicating it.
+// CHECK-LABEL: func.func @computed_before_tasks(
+// CHECK:         arith.mulf
+// CHECK:         name = "unpartitioned",{{.*}} partitioned = false
+// CHECK:         needBroadcast = true
+// GPU-LABEL:   func.func @computed_before_tasks(
+// GPU:           name = "unpartitioned",{{.*}} partitioned = false
+func.func @computed_before_tasks(%s: f32, %first: memref<1xf32>) {
   %c0 = arith.constant 0 : index
   %half = arith.constant 0.5 : f32
   %scaled = arith.mulf %s, %half : f32

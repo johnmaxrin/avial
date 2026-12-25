@@ -29,21 +29,32 @@
 // CHECK-COUNT-4: needBroadcast = false
 // CHECK-COUNT-4: dhir.refreshHint
 // CHECK-COUNT-4: needBroadcast = false
+// The first writers still publish for the serial readers. The last loops
+// capture scalar loads through ambiguous views, loop results or raw pointers.
+// They stay ordered unless the actual snapshot can be delivered.
 // CHECK-LABEL: scheduleName = "through_select"
 // CHECK-COUNT-4: needBroadcast = true
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK: arith.select
+// CHECK: scf.for
+// CHECK-NOT: "dhir.task"
 // CHECK-LABEL: scheduleName = "through_if"
 // CHECK-COUNT-4: needBroadcast = true
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK: scf.if
+// CHECK: scf.for
+// CHECK-NOT: "dhir.task"
 // CHECK-LABEL: scheduleName = "through_iter_arg"
 // CHECK-COUNT-4: needBroadcast = true
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK: iter_args
+// CHECK: scf.for
+// CHECK-NOT: "dhir.task"
 // CHECK-LABEL: scheduleName = "through_call"
 // CHECK-COUNT-4: needBroadcast = true
 // CHECK-COUNT-4: needBroadcast = false
 // CHECK-LABEL: scheduleName = "through_pointer"
 // CHECK-COUNT-4: needBroadcast = true
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK: llvm.load
+// CHECK: scf.for
+// CHECK-NOT: "dhir.task"
 
 // Bounds that are the same value outside any loop give two loops the same rows; two arguments, or a value computed in the
 // time loop, which is another one in its next iteration, do not.

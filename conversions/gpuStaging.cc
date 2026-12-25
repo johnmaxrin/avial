@@ -62,7 +62,10 @@ SmallVector<StagedBuffer> stageGpuBuffers(OpBuilder &b, Location loc,
   // kernel cannot read them on the host.
   llvm::SetVector<Value> originals;
   originals.insert(task.writes.begin(), task.writes.end());
-  originals.insert(task.reads.begin(), task.reads.end());
+  // Scalar inputs already have an SSA mapping and require no device buffer.
+  for (Value value : task.reads)
+    if (isa<MemRefType>(value.getType()))
+      originals.insert(value);
   originals.insert(task.capturedReads.begin(), task.capturedReads.end());
 
   SmallVector<StagedBuffer> staged;

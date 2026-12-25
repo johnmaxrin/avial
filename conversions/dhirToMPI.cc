@@ -25,6 +25,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/MapVector.h"
 
 #include <algorithm>
 #include <string>
@@ -35,6 +36,86 @@ namespace dhir {
 
 #define GEN_PASS_DEF_CONVERTDHIRTOMPIPASS
 #include "dialect/Passes.h.inc"
+
+void cloneTaskBody(OpBuilder &builder, TaskOp task, IRMapping &local,
+                   ScalarBindings &bindings) {
+  for (auto [arg, value] : bindings.values)
+    local.map(arg, value);
+  Block &body = task.getBody().front();
+  for (BlockArgument arg : body.getArguments())
+    local.map(arg, local.lookupOrDefault(task->getOperand(arg.getArgNumber())));
+  for (Operation &op : body.without_terminator())
+    builder.clone(op, local);
+}
+
+// An argument pack and a captured load use the same mapped broadcast.
+// Only the owner evaluates a task-only load. Never reload the buffer at a
+// consumer or replace the value of an unrelated serial use.
+static LogicalResult publishScalars(ScalarBindings &bindings, OpBuilder &b,
+                                    Location loc, IRMapping &mapping,
+                                    ArrayRef<Value> fields,
+                                    Operation *load = nullptr) {
+  auto type = MemRefType::get({static_cast<int64_t>(fields.size())},
+                              fields.front().getType());
+  Value slot = memref::AllocaOp::create(b, loc, type);
+  SmallVector<Value> indices;
+  for (size_t i = 0; i < fields.size(); ++i)
+    indices.push_back(arith::ConstantIndexOp::create(b, loc, i));
+  Value zero = arith::ConstantIntOp::create(b, loc, 0, 32);
+  Value root = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
+                                     bindings.rankNode, zero);
+  auto branch = scf::IfOp::create(b, loc, root, false);
+  {
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPoint(branch.thenYield());
+    if (load) {
+      IRMapping local = mapping;
+      Value result = b.clone(*load, local)->getResult(0);
+      memref::StoreOp::create(b, loc, result, slot,
+                              ValueRange{indices.front()});
+    } else {
+      for (auto [arg, index] : llvm::zip_equal(fields, indices))
+        memref::StoreOp::create(b, loc, mapping.lookup(arg), slot,
+                                ValueRange{index});
+    }
+  }
+  if (failed(emitRegionExchange(b, loc, bindings.cluster, {{slot, 0, true}})))
+    return failure();
+  for (auto [arg, index] : llvm::zip_equal(fields, indices)) {
+    Value published = memref::LoadOp::create(b, loc, slot, ValueRange{index});
+    if (load)
+      mapping.map(arg, published);
+    else
+      bindings.values.emplace_back(arg, published);
+  }
+  return success();
+}
+
+LogicalResult ScalarBindings::publishArguments(OpBuilder &builder, Location loc,
+                                               IRMapping &mapping) {
+  llvm::MapVector<Type, SmallVector<Value>> groups;
+  for (Value arg : plan.arguments)
+    groups[arg.getType()].push_back(arg);
+  for (const auto &group : groups)
+    if (failed(publishScalars(*this, builder, loc, mapping, group.second)))
+      return failure();
+  return success();
+}
+
+LogicalResult ScalarBindings::cloneSerial(OpBuilder &builder, Operation &op,
+                                          IRMapping &mapping) {
+  if (!plan.snapshots.contains(&op)) {
+    builder.clone(op, mapping);
+    return success();
+  }
+  bool taskOnly = llvm::all_of(op.getResult(0).getUsers(), [](Operation *user) {
+    return isa<TaskOp>(user) || user->getParentOfType<TaskOp>();
+  });
+  if (!taskOnly)
+    builder.clone(op, mapping);
+  return publishScalars(*this, builder, op.getLoc(), mapping, {op.getResult(0)},
+                        taskOnly ? &op : nullptr);
+}
 
 namespace {
 
@@ -311,6 +392,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
   matchAndRewrite(mlir::dhir::ScheduleOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
 
+    auto scalars = verifyCollectiveControl(op);
+    if (failed(scalars))
+      return failure();
     auto stages = getScheduleStages(op);
     ScheduleObservations observations(op, stages);
     DirectTransfers transfers;
@@ -421,6 +505,10 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     ClusterValues cluster{module,        comm->getResult(0), rank.getResult(0),
                           nodeToRankMap, nodeMapPtr,         numNodes};
 
+    ScalarBindings bindings{*scalars, cluster, rankNode, {}};
+    if (failed(bindings.publishArguments(rewriter, loc, mapping)))
+      return failure();
+
     // we take target device information from the taskOp rather than relying on
     // ordering in the DLTI attributes
     DenseMap<Attribute, int> deviceToIndex;
@@ -464,7 +552,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           // Run non-task memory ops unconditionally on every node in scheduled
           // level order.
           if (task->isMemoryOp) {
-            rewriter.clone(*task->op, mapping);
+            if (failed(bindings.cloneSerial(rewriter, *task->op, mapping)))
+              return failure();
             continue;
           }
 
@@ -492,26 +581,12 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
           auto rankIf = rewriter.create<mlir::scf::IfOp>(
               loc, cond, [&](OpBuilder &ifbuilder, Location loc) {
-                Block &taskBlock = task->op->getRegion(0).front();
                 IRMapping rankMapping = mapping;
                 SmallVector<StagedBuffer> staged;
                 if (task->isGPU())
                   staged = stageGpuBuffers(ifbuilder, loc, *task, rankMapping);
 
-                // The body's arguments, if it has any, stand for the task's
-                // inputs and outputs (on a GPU node, for their device copies).
-                for (BlockArgument arg : taskBlock.getArguments())
-                  rankMapping.map(arg,
-                                  rankMapping.lookupOrDefault(
-                                      taskOp->getOperand(arg.getArgNumber())));
-
-                for (auto &op : taskBlock) {
-                  if (mlir::isa<mlir::dhir::YieldOp>(op))
-                    continue;
-
-                  ifbuilder.clone(op, rankMapping);
-                }
-
+                cloneTaskBody(ifbuilder, taskOp, rankMapping, bindings);
                 unstageGpuBuffers(ifbuilder, loc, *task, staged);
 
                 ifbuilder.create<mlir::scf::YieldOp>(loc);
@@ -540,7 +615,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       if (stages.size() > 1 && !stage.hasTasks()) {
         for (Operation *o : stage.ops) {
           deferred.emitFor(o, rewriter, mapping);
-          rewriter.clone(*o, mapping);
+          if (failed(bindings.cloneSerial(rewriter, *o, mapping)))
+            return failure();
         }
         return success();
       }
@@ -606,8 +682,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         if (stage.advanced) {
           for (Operation *member : stage.ops)
             deferred.emitFor(member, rewriter, mapping);
-          if (failed(emitShardSchedule(op, stage, observations, rewriter, mapping, cluster,
-                                       rankNode, printOwnership)))
+          if (failed(emitShardSchedule(op, stage, observations, rewriter,
+                                       mapping, cluster, rankNode,
+                                       printOwnership, bindings)))
             return failure();
         } else if (failed(stage.taskLoop ? emitTaskLoop(stage.taskLoop, graph)
                                          : emitStraightLine(stage, graph)))
@@ -727,13 +804,6 @@ struct ConvertDhirToMPIPass
       return WalkResult::interrupt();
     });
     if (topology.wasInterrupted())
-      return signalPassFailure();
-
-    if (module.walk([](ScheduleOp schedule) {
-          return failed(verifyCollectiveControl(schedule))
-                     ? WalkResult::interrupt()
-                     : WalkResult::advance();
-        }).wasInterrupted())
       return signalPassFailure();
 
     // A task loop is rebuilt without iter_args, so loop-carried values would be

@@ -185,6 +185,11 @@ def ScheduleOp : Op<DhirDialect, "schedule", [AutomaticAllocationScope,
     same integer and index arguments and logical memref extents. Addresses,
     descriptor offsets and strides, and alias relationships are local. A
     load by itself does not prove agreement, including at schedule entry.
+    A task may directly capture f32 and f64 arguments. Before remote
+    execution, the lowering distributes those inputs from logical node
+    zero. Supported scalar loads captured by tasks are delivered at their
+    original load sites. Scalar delivery applies only to task uses and
+    cannot justify collective participation or transfer sizes.
     convert-dhir-to-mpi turns it back into a function of that name, with
     those attributes, so the name must not be that of another symbol of the
     module.

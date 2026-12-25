@@ -1,6 +1,9 @@
 #pragma once
 
+#include "mlir/IR/Value.h"
 #include "mlir/Support/LogicalResult.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
 
 namespace mlir {
 class Operation;
@@ -12,7 +15,23 @@ class ScheduleOp;
 // descriptors.
 bool hasUniformDistributionDomain(Operation *op);
 
-// Recompute on the actual schedule before any communication is emitted.
-LogicalResult verifyCollectiveControl(ScheduleOp schedule);
+// Only immutable globals with a known initializer supply the same value
+// without a reaching version proof.
+bool isDefinedConstantGlobal(Value base);
+
+// Check explicit scalar operands and implicit captures for the same logical
+// iteration. Only task bodies can receive entry scalars from logical node zero.
+// Nested buffer accesses still require their own memory and ownership proof.
+enum class PayloadPlacement { Task, EveryNode };
+bool hasSupportedScalarSources(
+    Operation *op, PayloadPlacement placement = PayloadPlacement::Task);
+
+// Direct captures requiring delivery from logical node zero. A snapshot
+// belongs to the original load site, never to a later use of the buffer.
+struct ScalarDeliveryPlan {
+  SmallVector<Value> arguments;
+  DenseSet<Operation *> snapshots;
+};
+FailureOr<ScalarDeliveryPlan> verifyCollectiveControl(ScheduleOp schedule);
 } // namespace dhir
 } // namespace mlir
