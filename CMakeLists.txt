@@ -157,7 +157,7 @@ add_llvm_executable(dhir-opt
   analysis/collectiveControl.cc
   analysis/ownership.cc
   analysis/scheduleObservations.cc
-  analysis/residentStencilPlan.cc
+  analysis/loopResidency.cc
   conversions/affineToDhir.cc
   conversions/cpuLoops.cc
   conversions/checkDeviceAccess.cc

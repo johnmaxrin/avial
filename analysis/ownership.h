@@ -19,7 +19,8 @@
 
 #include "analysis/depGraph.h"
 #include "analysis/accessProof.h"
-#include "analysis/syncHoisting.h" // nearestEnclosingSerialLoop
+#include "analysis/scheduleControl.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -201,7 +202,8 @@ inline bool hasReplicatedReaderPreLowering(mlir::Operation *scope,
         continue;
       if (uniqueBufferBase(operand) != base)
         continue;
-      if (opReadsMemref(op, operand)) {
+      auto memory = dyn_cast<MemoryEffectOpInterface>(op);
+      if (memory && memory.getEffectOnValue<MemoryEffects::Read>(operand)) {
         found = true;
         return mlir::WalkResult::interrupt();
       }

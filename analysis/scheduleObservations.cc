@@ -4,7 +4,7 @@
 #include "analysis/bodyWrites.h"
 #include "analysis/shardRegion.h"
 #include "includes/clusterConfig.h"
-#include "analysis/syncHoisting.h"
+#include "analysis/scheduleControl.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -162,6 +162,11 @@ ScheduleObservations::ScheduleObservations(ScheduleOp schedule,
 OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
                                           const DependencyGraph &graph) {
   OutputDemand result;
+  // Only a delivery to a different node can overwrite storage with a
+  // different alias topology. Local conflicts still constrain motion.
+  auto devices = scope->getParentOfType<ModuleOp>()->getAttrOfType<ArrayAttr>(
+      kTargetDevicesAttrName);
+  bool hasPeers = !devices || devices.size() != 1;
   Value base = uniqueBufferBase(output);
   Operation *loop = nearestEnclosingSerialLoop(producer);
   unsigned stage = stages.find(producer)->second;
@@ -183,7 +188,8 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     if (use.kind == BufferObservation::Release ||
         use.kind == BufferObservation::Write)
       return;
-    if (use.kind != BufferObservation::Escape && (!base || base != use.base))
+    if (hasPeers && use.kind != BufferObservation::Escape &&
+        (!base || base != use.base))
       result.unresolvedAlias = true;
     result.laterStage |= task && stages.lookup(use.op) > stage;
     if (!task && use.kind != BufferObservation::Escape && !result.serialReader)

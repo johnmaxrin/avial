@@ -1,7 +1,7 @@
 #pragma once
 
 #include "analysis/ownership.h"
-#include "analysis/residentStencilPlan.h"
+#include "analysis/loopResidency.h"
 
 namespace mlir::dhir {
 
@@ -11,9 +11,9 @@ struct OutputTransfer {
   StringRef refreshReason;
   unsigned guardDepth = 0;
   bool broadcast = false;
-  bool terminalBroadcast = false;
-  bool canDefer = false;
-  bool privateStorage = false;
+  // Non-null only for an unconditional owner in this exact loop. The
+  // broadcast flag then describes the nonempty exit, not an iteration.
+  Operation *exitLoop = nullptr;
   bool elide = false;
   // Later writer whose gather materializes an observable version; null for
   // private storage.
@@ -24,7 +24,7 @@ struct OutputTransfer {
 // baseline transfers.
 class OwnershipTransferPlan {
   class Builder;
-  ResidentStencilPlan residency;
+  LoopResidencyPlan residency;
   DenseMap<Operation *, SmallVector<OutputTransfer>> outputs;
   OwnershipTransferPlan() = default;
 

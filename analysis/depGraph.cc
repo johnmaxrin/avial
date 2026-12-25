@@ -2,11 +2,12 @@
 #include "analysis/depGraph.h"
 
 #include "analysis/bodyWrites.h"
-#include "analysis/syncHoisting.h"
+#include "analysis/scheduleControl.h"
 #include "analysis/scheduleObservations.h"
 
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "llvm/ADT/STLExtras.h"
@@ -18,6 +19,76 @@
 
 namespace mlir {
 namespace dhir {
+
+// The nearest serial loop enclosing `op`, or null.  This is the loop a
+// deferred sync would be emitted after.
+mlir::Operation *nearestEnclosingSerialLoop(mlir::Operation *op) {
+  for (mlir::Operation *p = op->getParentOp(); p; p = p->getParentOp()) {
+    if (isa<LoopLikeOpInterface>(p))
+      return p;
+    if (mlir::isa<mlir::dhir::ScheduleOp>(p))
+      return nullptr;
+  }
+  return nullptr;
+}
+
+bool precedesVersion(Operation *producer, Operation *observer) {
+  for (Operation *anchor = producer; anchor; anchor = anchor->getParentOp()) {
+    Block *block = anchor->getBlock();
+    if (!block)
+      return false;
+    auto *prior = block->findAncestorOpInBlock(*observer);
+    if (!prior)
+      continue;
+    if (prior == anchor || !prior->isBeforeInBlock(anchor))
+      return false;
+    for (auto *parent = block->getParentOp(); parent;
+         parent = parent->getParentOp()) {
+      if (isa<ScheduleOp>(parent))
+        return true;
+      if (!isa<scf::IfOp, DisjointOp>(parent))
+        return false;
+    }
+  }
+  return false;
+}
+
+bool inMutuallyExclusiveRankAgreedBranch(mlir::Operation *origin,
+                                         mlir::Operation *candidate,
+                                         mlir::Operation *scope,
+                                         const DependencyGraph *graph) {
+  if (!origin || !candidate || !scope)
+    return false;
+  for (mlir::Operation *p = origin; p && p != scope; p = p->getParentOp()) {
+    if (auto entry = dyn_cast<DisjointOp>(p))
+      return entry.getDistributed().isAncestor(origin->getParentRegion()) &&
+             entry.getOrdered().isAncestor(candidate->getParentRegion());
+    auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(p);
+    if (!ifOp || !graph || !graph->guards.contains(p))
+      continue;
+    bool inLoop = false;
+    for (mlir::Operation *anc = ifOp->getParentOp(); anc;
+         anc = anc->getParentOp()) {
+      if (mlir::isa<mlir::LoopLikeOpInterface>(anc)) {
+        inLoop = true;
+        break;
+      }
+    }
+    if (inLoop)
+      continue;
+    bool origInThen =
+        ifOp.getThenRegion().isAncestor(origin->getParentRegion());
+    bool origInElse =
+        ifOp.getElseRegion().isAncestor(origin->getParentRegion());
+    bool candInThen =
+        ifOp.getThenRegion().isAncestor(candidate->getParentRegion());
+    bool candInElse =
+        ifOp.getElseRegion().isAncestor(candidate->getParentRegion());
+    if ((origInThen && candInElse) || (origInElse && candInThen))
+      return true;
+  }
+  return false;
+}
 
 static bool isDefinedInside(mlir::Operation *op, mlir::Value val) {
   mlir::Operation *owner = val.getDefiningOp()

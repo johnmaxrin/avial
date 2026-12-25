@@ -1,9 +1,11 @@
-#include "analysis/residentStencilPlan.h"
+#include "analysis/loopResidency.h"
 
 #include "analysis/accessProof.h"
+#include "analysis/depGraph.h"
 #include "analysis/bufferValidity.h"
 #include "analysis/scheduleAlias.h"
-#include "analysis/syncHoisting.h"
+#include "analysis/scheduleControl.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/ValueBoundsOpInterface.h"
@@ -14,6 +16,25 @@ namespace mlir::dhir {
 namespace {
 using Group = SmallVector<const TaskOpInfo *>;
 using Exchanges = SmallVector<InputHaloExchange, 1>;
+
+// The exit transfer rebuilds the cut from loop-external operands. A load,
+// region argument, or effectful producer cannot be replayed after the loop.
+// verifyCollectiveControl has already checked the range expression language.
+bool hasStableCuts(TaskOp task, scf::ForOp loop) {
+  llvm::SmallSetVector<Value, 8> work;
+  for (Value bound : task.getRangeOperands())
+    work.insert(bound);
+  for (size_t i = 0; i < work.size(); ++i) {
+    Value value = work[i];
+    if (loop.isDefinedOutsideOfLoop(value))
+      continue;
+    Operation *def = value.getDefiningOp();
+    if (!def || def->getNumRegions() || !isPure(def))
+      return false;
+    work.insert(def->operand_begin(), def->operand_end());
+  }
+  return true;
+}
 
 bool sameCuts(const ShardRegion &a, const ShardRegion &b) {
   return equalIndexExpressions(a.start, b.start).isProven() &&
@@ -146,9 +167,8 @@ class LoopProof {
         unsigned node = group.size();
         if (node >= devices.size() || devices[node] != task.getTarget())
           return false;
-        for (Value bound : task.getRangeOperands())
-          if (!isInvariantAcrossLoop(bound, loop))
-            return false;
+        if (!hasStableCuts(task, loop))
+          return false;
         if (node &&
             !equalIndexExpressions(cuts(group.back()).end, cuts(&info).start)
                  .isProven())
@@ -407,10 +427,15 @@ public:
         pending[entry.second.front()->op] = std::move(actions);
       }
     }
-    if (pending.empty() || !checkValidity()) {
+    // Without faces, no owner reads a different owner's version. Deferring
+    // assembly preserves the eager execution by induction on each slab,
+    // provided the output planner also excludes serial conflicts. This does
+    // not establish initial availability for the computation itself.
+    if (pending.empty())
+      return true;
+    if (!checkValidity()) {
       if (print)
-        llvm::errs()
-            << "[residency] missing carried halo or unproved field validity\n";
+        llvm::errs() << "[residency] unproved field validity\n";
       return false;
     }
     if (print) {
@@ -441,18 +466,19 @@ public:
 };
 } // namespace
 
-LogicalResult ResidentStencilPlan::build(Operation *scope,
-                                         const DependencyGraph &graph,
-                                         const ShardRegions &regions,
-                                         const ShardAccesses &accesses,
-                                         bool print) {
+LogicalResult LoopResidencyPlan::build(Operation *scope,
+                                       const DependencyGraph &graph,
+                                       const ShardRegions &regions,
+                                       const ShardAccesses &accesses,
+                                       bool print) {
   auto module = scope->getParentOfType<ModuleOp>();
   if (!module)
     return success();
   auto devices = module->getAttrOfType<ArrayAttr>("dhir.target_devices");
   llvm::SetVector<Operation *> candidates;
   for (const auto &task : graph.tasks)
-    if (task.op->hasAttr("stencil") && isa<scf::ForOp>(task.op->getParentOp()))
+    if (isa<scf::ForOp>(task.op->getParentOp()) &&
+        !nearestEnclosingSerialLoop(task.op->getParentOp()))
       candidates.insert(task.op->getParentOp());
   for (Operation *candidate : candidates) {
     LoopProof proof(scope, graph, regions, accesses,

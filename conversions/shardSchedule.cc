@@ -368,26 +368,12 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
   };
 
   // ------------------------------------------------------------------
-  // Deferred synchronization.
-  //
-  // A shard nested in a serial loop is synced once per iteration because
-  // its output may feed the next one.  When the replicate lowering has
-  // proved the shard slab-local (it sets `deferSync`; see
-  // analysis/syncHoisting.h) that is pure waste: the rank only touches
-  // its own slab, so one sync after the loop is enough.  The loop op is
-  // not addressable while its body is built -- scf.for's body builder
-  // runs off an OperationState -- so a frame records the body *block*,
-  // collects the levels owing a sync, and is flushed once the rebuilt
-  // loop materializes.
-  // ------------------------------------------------------------------
+  // Record planned exits while scf.for is being built. Only the body block
+  // is available until the builder returns the loop operation.
   struct DeferFrame {
     Operation *originalLoop = nullptr; // the loop in the schedule IR
     Block *newBody = nullptr;          // the block being filled
     llvm::SmallVector<size_t> levels;  // levels owing a sync
-    // Tracks (task, outputIndex) pairs whose intermediate in-loop transfers
-    // were elided under RetainOwnedShard, but whose final value must be
-    // gathered once after loop exit.
-    llvm::SmallVector<std::pair<TaskOpInfo *, size_t>> endpointGathers;
   };
   llvm::SmallVector<DeferFrame> deferFrames;
 
@@ -407,133 +393,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
         return true;
       Operation *parent = cur->getParentOp();
       cur = parent ? parent->getBlock() : nullptr;
-    }
-    return false;
-  };
-
-  // Could `value` be rebuilt after the loop whose body is `block`? Only
-  // pure computation qualifies: a load could observe a later store, and a
-  // value that bottoms out in the loop's induction variable or one of its
-  // iteration arguments has no meaning outside the loop at all.
-  std::function<bool(Value, Block *)> canRematerialize =
-      [&](Value value, Block *block) -> bool {
-    if (!definedInsideBlock(value, block))
-      return true;
-    Operation *def = value.getDefiningOp();
-    if (!def || def->getNumRegions() || !mlir::isPure(def))
-      return false;
-    for (Value operand : def->getOperands())
-      if (!canRematerialize(operand, block))
-        return false;
-    return true;
-  };
-
-  // May this level's sync move out of `frame`'s loop? Slab locality was
-  // settled by the replicate lowering; what is checked here is that the
-  // emission can follow — the level defers as a whole, its shape is one a
-  // single post-loop exchange still models, and every value the gather
-  // needs survives outside the loop.
-  auto canHoistLevelSync = [&](const std::vector<TaskOpInfo *> &level,
-                               const DeferFrame &frame) -> bool {
-    if (level.empty() || !frame.newBody || !frame.originalLoop)
-      return false;
-
-    for (TaskOpInfo *task : level) {
-      auto taskOp = dyn_cast<dhir::TaskOp>(task->op);
-      if (!taskOp)
-        return false;
-
-      for (unsigned index = 0; index < task->writes.size(); ++index)
-        if (!transferPlan->lookup(task->op, index).canDefer)
-          return false;
-
-      // The sync must land after the very loop the legality walk
-      // inspected. Levels are released in topological order, which
-      // can be a different place than where the task sits.
-      if (mlir::dhir::nearestEnclosingSerialLoop(task->op) !=
-          frame.originalLoop)
-        return false;
-
-      for (Value rangeOperand : taskOp.getRangeOperands())
-        if (!isInvariantAcrossLoop(rangeOperand, frame.originalLoop) ||
-            !canRematerialize(mapping.lookupOrDefault(rangeOperand),
-                              frame.newBody))
-          return false;
-
-      for (const ShardRegion &region : regions[task->op]) {
-        Value buffer = mapping.lookupOrNull(region.logical);
-        if (!buffer || definedInsideBlock(buffer, frame.newBody))
-          return false;
-      }
-    }
-    return true;
-  };
-
-  // Registers an endpoint gather for an output whose recurring in-loop
-  // transfers were elided under RetainOwnedShard, ensuring its final observable
-  // state is gathered post-loop. Pushes the gather to the outermost enclosing
-  // loop where required operands and base allocations remain valid; falls back
-  // to in-place gathering if cannot be deferred.
-  auto loopEncloses = [](Operation *loop, Operation *op) -> bool {
-    for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
-      if (p == loop)
-        return true;
-    return false;
-  };
-
-  // Checks whether a loop is statically guaranteed to execute at least once,
-  // ensuring deferred post-loop gathers are guarded against zero-trip
-  // executions.
-  auto provablyRuns = [](Operation *loop) -> bool {
-    auto forOp = dyn_cast_or_null<scf::ForOp>(loop);
-    if (!forOp)
-      return false;
-    std::optional<int64_t> lb = getConstantIntValue(forOp.getLowerBound());
-    std::optional<int64_t> ub = getConstantIntValue(forOp.getUpperBound());
-    std::optional<int64_t> step = getConstantIntValue(forOp.getStep());
-    return lb && ub && step && *step > 0 && *lb < *ub;
-  };
-
-  auto deferEndpointGather = [&](TaskOpInfo *task, size_t writeIndex) -> bool {
-    auto taskOp = dyn_cast<dhir::TaskOp>(task->op);
-    if (!taskOp || writeIndex >= task->writes.size())
-      return false;
-
-    // Target the outermost enclosing frame to minimize synchronization
-    // frequency.
-    for (size_t i = 0; i < deferFrames.size(); ++i) {
-      DeferFrame &frame = deferFrames[i];
-      if (!frame.newBody || !frame.originalLoop)
-        continue;
-      // Verify that the candidate loop encloses the task operation.
-      if (!loopEncloses(frame.originalLoop, task->op))
-        continue;
-
-      bool innerLoopsCertain = true;
-      for (size_t j = i + 1; j < deferFrames.size(); ++j)
-        if (deferFrames[j].originalLoop &&
-            loopEncloses(deferFrames[j].originalLoop, task->op) &&
-            !provablyRuns(deferFrames[j].originalLoop))
-          innerLoopsCertain = false;
-      if (!innerLoopsCertain)
-        continue; // try a loop further in
-
-      bool feasible = true;
-      for (Value rangeOperand : taskOp.getRangeOperands())
-        if (!isInvariantAcrossLoop(rangeOperand, frame.originalLoop) ||
-            !canRematerialize(mapping.lookupOrDefault(rangeOperand),
-                              frame.newBody))
-          feasible = false;
-
-      Value buffer =
-          mapping.lookupOrNull(regions[task->op][writeIndex].logical);
-      if (!buffer || definedInsideBlock(buffer, frame.newBody))
-        feasible = false;
-      if (!feasible)
-        continue; // try a loop further in
-
-      frame.endpointGathers.emplace_back(task, writeIndex);
-      return true;
     }
     return false;
   };
@@ -596,25 +455,10 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
   // deferred it is the body block of the loop it was lifted out of: the
   // shared mapping still holds that loop's in-flight clones, so every
   // value the exchange needs is rebuilt here instead of read from it.
-  //
-  // `endpointOnly`: when non-null, restricts emission to the specified (task,
-  // outputIndex) pairs, gathering each unconditionally as a post-loop endpoint
-  // repayment. `deferredAfterLoop`: enclosing loop operation from which this
-  // sync was hoisted, allowing post-loop reader analysis (hasReaderAfterLoop)
-  // to prune redundant broadcasts.
-  //
-  // `deferredAfterLoop`, when set, is the SCHEDULE-IR loop this sync was
-  // lifted out of, i.e. the proof that we are emitting at a position the
-  // broadcast decision was never computed for.  It lets the broadcast site
-  // ask the position-specific question (hasReaderAfterLoop) instead of
-  // trusting a fact derived at the producer's in-loop position.
-  using EndpointList = llvm::SmallVectorImpl<std::pair<TaskOpInfo *, size_t>>;
-  auto emitLevelSync =
-      [&](const std::vector<TaskOpInfo *> &level, Block *hoistedOutOf,
-          const EndpointList *endpointOnly = nullptr,
-          Operation *deferredAfterLoop = nullptr,
-          const llvm::DenseSet<Value> *forceBroadcastBases = nullptr,
-          bool allowEndpointDefer = true) -> LogicalResult {
+  auto emitLevelSync = [&](const std::vector<TaskOpInfo *> &level,
+                           Block *hoistedOutOf,
+                           const llvm::DenseSet<Value> *forceBroadcastBases =
+                               nullptr) -> LogicalResult {
     llvm::SmallVector<Value> toBroadcast;
 
     llvm::DenseMap<Value, Value> rematerialized;
@@ -663,35 +507,10 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
       return it->second;
     };
 
-    // -------- Allgatherv eligibility pre-pass (read-only) -----------
-    // A buffer gathered from every node and then broadcast back to
-    // every node is exactly MPI_Allgatherv, and fusing the two legs
-    // removes the root as a serial bottleneck on both -- the primary
-    // Order 9 win for cfd, whose `variables` buffer is assembled once
-    // per Runge-Kutta stage (6000x).
-    //
-    // This pass only DECIDES; it emits nothing, so a buffer it rejects
-    // keeps the exact gather+broadcast IR it had before.  The gates are
-    // deliberately strict, because a wrong decision here is a silent
-    // wrong answer or a deadlock, not a crash:
-    //   * per-iteration in-loop sync only (deferFrames non-empty) and
-    //     never an after-loop / endpoint gather -- those deliberately
-    //     assemble on the root without broadcasting (jacobi2d, D1), and
-    //     an allgatherv would re-ship the array the hasReaderAfterLoop
-    //     fix removed;
-    //   * dim-0 partition of an identity-layout buffer of rank 1..3, so
-    //     each shard is a contiguous slab and rank-order concatenation
-    //     reproduces the whole array;
-    //   * genuinely broadcast to all (needsAllRanksBroadcast or the
-    //     needBroadcast attribute), never RetainOwnedShard;
-    //   * EVERY node contributes exactly one shard.  A missing node
-    //     would leave an unwritten gap in the assembled buffer, so a
-    //     partial cover disqualifies the buffer and it falls back to
-    //     the guarded gather + broadcast.
-    // Any disqualifying write to a base disqualifies the whole base.
+    // Only fuse immediate broadcasts with one contiguous contribution per
+    // node. A single ineligible output disqualifies its entire buffer.
     llvm::MapVector<Value, AllgathervEntry> allgathervPlan;
-    const bool allgathervContext =
-        !endpointOnly && !deferredAfterLoop && !deferFrames.empty();
+    const bool allgathervContext = !hoistedOutOf && !deferFrames.empty();
     if (allgathervContext) {
       llvm::DenseSet<Value> disqualified;
       llvm::MapVector<Value, AllgathervEntry> cand;
@@ -792,14 +611,9 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
 
       // Get the base buffer from mapping (now subviews are in mapping!)
       for (auto [writeIndex, writeOp] : llvm::enumerate(task->writes)) {
-        // An endpoint pass owes a gather to specific outputs only;
-        // everything else in the level was already synchronized at
-        // its own position inside the loop.
-        if (endpointOnly &&
-            !llvm::is_contained(*endpointOnly,
-                                std::make_pair(task, (size_t)writeIndex)))
+        const auto &planned = transferPlan->lookup(task->op, writeIndex);
+        if (bool(planned.exitLoop) != bool(hoistedOutOf))
           continue;
-
         Value buffer = mapping.lookupOrNull(writeOp);
 
         if (!buffer) {
@@ -813,7 +627,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
             writeIndex < taskOp.getActualBuffer().size()
                 ? uniqueBufferBase(taskOp.getActualBuffer()[writeIndex])
                 : uniqueBufferBase(writeOp);
-        const auto &planned = transferPlan->lookup(task->op, writeIndex);
         bool forceAliasSync = !planned.refreshReason.empty() ||
                               (forceBroadcastBases &&
                                forceBroadcastBases->contains(origWriteBase));
@@ -905,59 +718,14 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
           continue;
         }
 
-        // -------- Per-output ownership decision (alias-aware) -----
-        // Decide whether this shard even has to move.  Only a
-        // provably same-owner, loop-carried intermediate is kept in
-        // place; everything else keeps the existing
-        // assemble-then-maybe-broadcast path below.
-        //
-        // Keeping the shard in place removes the RECURRING
-        // transfer, not the result: when the buffer is observable
-        // outside the schedule, the version the last iteration
-        // leaves behind still has to be assembled, so this records
-        // one endpoint gather to emit after the enclosing loop.  If
-        // that cannot be arranged we fall through and gather here,
-        // exactly as the pre-elision compiler did.
-        //
-        // An endpoint pass is that repayment and must not consult
-        // the decision again -- it would elide the same output a
-        // second time.
-        // Kept in scope down to the broadcast site below, which has
-        // to honour it rather than re-deriving intent from the
-        // task-wide needBroadcast attribute.
-        mlir::dhir::OutputOwnership ownership;
-        if (!endpointOnly) {
-          ownership = planned.ownership;
-          if (printOwnership)
-            llvm::errs() << "[ownership] repId=" << task->repId << " out#"
-                         << writeIndex << " -> "
-                         << mlir::dhir::ownershipKindName(ownership.kind)
-                         << " (" << ownership.reason << ")\n";
-
-          if (planned.elide && !forceAliasSync) {
-            trace("retain");
-            continue; // Private, or a later matching writer owes the gather.
-          }
-
-          if (!forceAliasSync &&
-              ownership.kind == mlir::dhir::OwnershipKind::RetainOwnedShard) {
-            if (planned.privateStorage) {
-              trace("retain");
-              // A private intermediate: every rank already
-              // holds exactly the slab its same-owner
-              // consumer reads, and nothing outside can see
-              // the final version.  Skip gather and
-              // broadcast, as before.
-              continue;
-            }
-            if (!hoistedOutOf && allowEndpointDefer &&
-                deferEndpointGather(task, writeIndex)) {
-              trace("defer");
-              continue;
-            }
-            // Already past the loop, or the gather cannot be
-            // moved out of it: assemble in place.
-          }
+        if (printOwnership)
+          llvm::errs() << "[ownership] repId=" << task->repId << " out#"
+                       << writeIndex << " -> "
+                       << ownershipKindName(planned.ownership.kind) << " ("
+                       << planned.ownership.reason << ")\n";
+        if (planned.elide && !forceAliasSync) {
+          trace("retain");
+          continue;
         }
         const ShardRegion &region = regions[task->op][writeIndex];
         Value sourceBuffer = syncValue(region.logical);
@@ -1039,12 +807,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
           transferSlab(rewriter, loc, cluster, tag, targetNodeIdx, 0, slab);
         }
 
-        // Deferred versions have a distinct post-loop reader set. Only
-        // the conservative arm of a graph vote adds a path-specific demand.
-        bool wantBroadcast =
-            !endpointOnly &&
-            (forceAliasSync || (deferredAfterLoop ? planned.terminalBroadcast
-                                                  : planned.broadcast));
+        bool wantBroadcast = forceAliasSync || planned.broadcast;
         trace(wantBroadcast ? "refresh" : "gather");
         if (wantBroadcast)
           toBroadcast.push_back(sourceBuffer);
@@ -1065,11 +828,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
     return success();
   };
 
-  // Emit level `levelIdx` here. Its sync follows immediately unless the
-  // level is slab-local across the rebuilt loop we are inside, in which
-  // case the enclosing frame collects it and emits it once after the loop.
-  auto emitLevelOrDefer = [&](size_t levelIdx,
-                              bool allowDefer = true) -> LogicalResult {
+  auto emitLevelOrDefer = [&](size_t levelIdx) -> LogicalResult {
     const std::vector<TaskOpInfo *> &level =
         dependencyGraph.tasksAt(dependencyGraph.levels[levelIdx]);
     // Each planned exchange has exactly one trigger in this level.
@@ -1088,16 +847,31 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
     }
     if (failed(emitLevelBodies(level)))
       return failure();
-    if (allowDefer && !deferFrames.empty() &&
-        canHoistLevelSync(level, deferFrames.back())) {
-      deferFrames.back().levels.push_back(levelIdx);
-      return success();
+    bool immediate = false, deferred = false;
+    for (auto *task : level) {
+      for (unsigned i = 0; i < task->writes.size(); ++i) {
+        const auto &output = transferPlan->lookup(task->op, i);
+        if (!output.exitLoop) {
+          immediate = true;
+          continue;
+        }
+        if (deferFrames.empty() ||
+            deferFrames.back().originalLoop != output.exitLoop)
+          return task->op->emitError("missing planned loop exit");
+        deferred = true;
+        if (printOwnership)
+          llvm::errs() << "[transfer] group=" << task->emissionGroup
+                       << " version=" << task->repId << " out=" << i
+                       << " proposed="
+                       << ownershipKindName(output.ownership.kind)
+                       << " placement=inline action=defer\n";
+      }
     }
-    return emitLevelSync(level, /*hoistedOutOf=*/nullptr,
-                         /*endpointOnly=*/nullptr,
-                         /*deferredAfterLoop=*/nullptr,
-                         /*forceBroadcastBases=*/nullptr,
-                         /*allowEndpointDefer=*/allowDefer);
+    if (deferred)
+      deferFrames.back().levels.push_back(levelIdx);
+    if (!immediate && deferred)
+      return success();
+    return emitLevelSync(level, /*hoistedOutOf=*/nullptr);
   };
 
   auto emitGuardedGroup = [&](const EmissionGroupPlan &plan) -> LogicalResult {
@@ -1126,10 +900,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                 ? &guardBases
                 : nullptr;
         if (failed(emitLevelBodies(consLvl)) ||
-            failed(emitLevelSync(consLvl, /*hoistedOutOf=*/nullptr,
-                                 /*endpointOnly=*/nullptr,
-                                 /*deferredAfterLoop=*/nullptr, syncBases,
-                                 false)))
+            failed(emitLevelSync(consLvl, nullptr, syncBases)))
           return failure();
       }
       return success();
@@ -1154,7 +925,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
           OpBuilder::InsertionGuard ig(rewriter);
           rewriter.setInsertionPointToEnd(tb.getInsertionBlock());
           for (size_t li : plan.optimisticLevels)
-            if (failed(emitLevelOrDefer(li, /*allowDefer=*/false))) {
+            if (failed(emitLevelOrDefer(li))) {
               thenRes = failure();
               break;
             }
@@ -1171,10 +942,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                     ? &guardBases
                     : nullptr;
             if (failed(emitLevelBodies(consLvl)) ||
-                failed(emitLevelSync(consLvl, /*hoistedOutOf=*/nullptr,
-                                     /*endpointOnly=*/nullptr,
-                                     /*deferredAfterLoop=*/nullptr, syncBases,
-                                     /*allowEndpointDefer=*/false))) {
+                failed(emitLevelSync(consLvl, nullptr, syncBases))) {
               elseRes = failure();
               break;
             }
@@ -1327,58 +1095,22 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
 
           rewriter.setInsertionPointAfter(newForOp.getOperation());
 
-          // Emit deferred level synchronizations after loop completion.
-          // frame.originalLoop allows evaluating post-loop buffer references
-          // to prune unnecessary broadcasts.
-          //
-          // frame.originalLoop is handed down so the broadcast
-          // site can tell that it is emitting PAST a loop and ask
-          // whether the buffer still has a reader there, rather
-          // than reusing a decision taken at the producer's
-          // in-loop position.
-          {
+          // No version was produced on a zero-trip path. All exit transfers
+          // for this loop share the same nonempty guard.
+          if (!frame.levels.empty()) {
             OpBuilder::InsertionGuard materializeGuard(rewriter);
-            if (!frame.levels.empty()) {
-              Value ran = rewriter.create<arith::CmpIOp>(
-                  loc,
-                  newForOp.getUnsignedCmp() ? arith::CmpIPredicate::ult
-                                            : arith::CmpIPredicate::slt,
-                  newForOp.getLowerBound(), newForOp.getUpperBound());
-              auto guard =
-                  rewriter.create<scf::IfOp>(loc, TypeRange{}, ran, false);
-              rewriter.setInsertionPointToStart(guard.thenBlock());
-            }
-            for (size_t levelIdx : frame.levels)
-              if (failed(emitLevelSync(
-                      dependencyGraph.tasksAt(dependencyGraph.levels[levelIdx]),
-                      frame.newBody, /*endpointOnly=*/nullptr,
-                      frame.originalLoop)))
-                return failure();
-          }
-
-          // Assemble observable outputs whose recurring in-loop transfers were
-          // elided. Guarded by the loop trip condition to prevent assembling
-          // unwritten buffers.
-          if (!frame.endpointGathers.empty()) {
-            Value ran = rewriter.create<arith::CmpIOp>(
-                loc,
+            Value ran = arith::CmpIOp::create(
+                rewriter, loc,
                 newForOp.getUnsignedCmp() ? arith::CmpIPredicate::ult
                                           : arith::CmpIPredicate::slt,
                 newForOp.getLowerBound(), newForOp.getUpperBound());
-            auto ranIf = rewriter.create<mlir::scf::IfOp>(
-                loc, mlir::TypeRange{}, ran, /*withElse=*/false);
-
-            // Collect unique producer tasks for the endpoint gather pass.
-            std::vector<TaskOpInfo *> endpointTasks;
-            for (auto &pending : frame.endpointGathers)
-              if (!llvm::is_contained(endpointTasks, pending.first))
-                endpointTasks.push_back(pending.first);
-
-            OpBuilder::InsertionGuard endpointGuard(rewriter);
-            rewriter.setInsertionPointToStart(ranIf.thenBlock());
-            if (failed(emitLevelSync(endpointTasks, frame.newBody,
-                                     &frame.endpointGathers)))
-              return failure();
+            auto guard = scf::IfOp::create(rewriter, loc, ran, false);
+            rewriter.setInsertionPointToStart(guard.thenBlock());
+            for (size_t levelIdx : frame.levels)
+              if (failed(emitLevelSync(
+                      dependencyGraph.tasksAt(dependencyGraph.levels[levelIdx]),
+                      frame.newBody)))
+                return failure();
           }
           continue;
         }

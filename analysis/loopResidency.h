@@ -26,7 +26,7 @@ using ShardAccesses = DenseMap<Operation *, SmallVector<BufferAccess>>;
 
 // Loop membership and complete input exchanges, frozen before MPI lowering.
 // Each exchange runs once, at the level containing its group's first owner.
-class ResidentStencilPlan {
+class LoopResidencyPlan {
   DenseMap<Operation *, SmallVector<InputHaloExchange, 1>> inputs;
   llvm::SmallPtrSet<Operation *, 8> loops;
 

@@ -3,7 +3,7 @@
 #include "analysis/bufferDemand.h"
 #include "analysis/scheduleAlias.h"
 #include "mlir/IR/Dominance.h"
-#include "mlir/Interfaces/LoopLikeInterface.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "llvm/ADT/SetVector.h"
 
 namespace mlir::dhir {
@@ -79,6 +79,13 @@ OutputOwnership ShardOwnership::decide(const TaskOpInfo &producer,
     return decision;
   }
 
+  // A member of the producing group can observe the previous iteration.
+  // Without a stationary ownership certificate, even identical SSA slices
+  // need not designate the same cells on a backedge.
+  if (nearestEnclosingSerialLoop(producerOp)) {
+    decision.reason = "loop-carried version requires checked residency";
+    return decision;
+  }
   bool anySameOwner = false, anyCrossOwner = false;
   // Alias hazards between distinct bases are accounted for in planShards
   // (strict schedule refreshes or a checked guard). Unknown bases still count.
@@ -97,10 +104,6 @@ OutputOwnership ShardOwnership::decide(const TaskOpInfo &producer,
       anySameOwner = true;
     }
   }
-  const bool inSerialLoop = nearestEnclosingSerialLoop(producerOp) != nullptr;
-
-  // Ghost rows are an input action planned by ResidentStencilPlan. Output
-  // visibility follows exactly the same rule for stencil and ordinary tasks.
   if (anyCrossOwner || undistributed) {
     decision.kind = OwnershipKind::MaterializeOnAllRanks;
     decision.needsRootGather = true;
@@ -112,22 +115,6 @@ OutputOwnership ShardOwnership::decide(const TaskOpInfo &producer,
     return decision;
   }
 
-  if (anySameOwner && inSerialLoop) {
-    // Every consumer reads exclusively this rank's local slab along the same
-    // dimension, and the producer sits inside a serial loop that updates the
-    // buffer on subsequent timesteps. Shards can safely remain local.
-    decision.kind = OwnershipKind::RetainOwnedShard;
-    decision.needsRootGather = false;
-    decision.needsAllRanksBroadcast = false;
-    decision.reason = "loop-carried intermediate read only as a same-"
-                      "owner shard; retain owned slab";
-    return decision;
-  }
-
-  // Same-owner slab read outside an iterative loop, or terminal output without
-  // subsequent consumers: assemble on root to ensure external visibility.
-  // (Broadcast follows only if needBroadcast is set, matching existing
-  // behavior.)
   decision.kind = OwnershipKind::MaterializeOnRoot;
   decision.needsRootGather = true;
   decision.needsAllRanksBroadcast = false;
@@ -195,7 +182,9 @@ class OwnershipTransferPlan::Builder {
       for (Operation *user : value.getUsers()) {
         if (!bound->isAncestor(user))
           return false;
-        if (isViewFormingOp(user)) {
+        if (auto view = dyn_cast<ViewLikeOpInterface>(user)) {
+          if (view.getViewSource() != value)
+            return false;
           for (Value result : user->getResults())
             if (isa<MemRefType>(result.getType()))
               work.push_back(result);
@@ -315,6 +304,14 @@ public:
     ShardOwnership ownership(graph, regions, inventory);
     if (failed(plan.residency.build(scope, graph, regions, accesses, print)))
       return failure();
+    // An immediate whole-field broadcast would overwrite another owner's
+    // still-dirty slab. Decide once per field, across all writers and groups,
+    // while allowing independent fields in the same level to differ.
+    struct FieldDemand {
+      bool immediate = false, afterLoop = false;
+      SmallVector<std::pair<Operation *, unsigned>> outputs;
+    };
+    DenseMap<std::pair<Operation *, Value>, FieldDemand> fields;
     for (const auto &task : graph.tasks) {
       auto &list = plan.outputs[task.op];
       for (unsigned i = 0; i < task.writes.size(); ++i) {
@@ -335,8 +332,6 @@ public:
                              demand.serialReader || demand.laterStage);
         Value base = baseOf(i < task.actualBuffer.size() ? task.actualBuffer[i]
                                                          : task.writes[i]);
-        if (entry.ownership.kind == OwnershipKind::RetainOwnedShard)
-          entry.privateStorage = isPrivate(base);
         entry.refreshReason = task.refresh.lookup(base);
         if (demand.serialReader)
           entry.ownership.reason =
@@ -354,22 +349,40 @@ public:
                           entry.ownership.needsAllRanksBroadcast ||
                           !entry.refreshReason.empty();
         auto *loop = nearestEnclosingSerialLoop(task.op);
-        // A saved deferSync hint can outlive the proof that produced it.
-        // Without checked input halos, a replicated or cross-owner reader
-        // needs this version before the loop exits.
-        entry.canDefer = !demand.serialConflictInLoop && loop &&
-                         task.op->getParentOp() == loop &&
-                         entry.refreshReason.empty() &&
-                         (plan.residency.contains(loop) ||
-                          (task.op->hasAttr("deferSync") && ordinary(task) &&
-                           !entry.ownership.needsAllRanksBroadcast));
-        entry.terminalBroadcast = !entry.refreshReason.empty() ||
-                                  (entry.broadcast && demand.afterLoop);
+        if (!loop)
+          continue;
+        if (demand.unresolvedAlias)
+          return task.op->emitOpError()
+                 << "cannot establish loop-carried visibility of output " << i
+                 << " across possibly aliased descriptors";
+        if (!plan.residency.contains(loop))
+          continue;
+        auto &field = fields[{loop, base}];
+        field.outputs.emplace_back(task.op, i);
+        field.immediate |=
+            demand.serialConflictInLoop || !entry.refreshReason.empty();
+        field.afterLoop |= demand.afterLoop;
+      }
+    }
+    for (auto &[key, field] : fields) {
+      if (field.immediate)
+        continue;
+      auto [loop, base] = key;
+      bool elide = !field.afterLoop && isPrivate(base);
+      for (auto [task, index] : field.outputs) {
+        auto &entry = plan.outputs.find(task)->second[index];
+        entry.exitLoop = loop;
+        entry.broadcast = field.afterLoop;
+        entry.elide = elide;
+        entry.ownership.kind = OwnershipKind::RetainOwnedShard;
+        entry.ownership.needsRootGather = !elide;
+        entry.ownership.needsAllRanksBroadcast = entry.broadcast;
+        entry.ownership.reason = "fixed owners until loop exit";
       }
     }
     auto observations = inventory.all();
     if (observations.size() > 4096)
-      return success();
+      return verify();
     DemandEvents events;
     for (auto [id, use] : llvm::enumerate(observations))
       events[use.op].push_back(id);
@@ -490,9 +503,23 @@ public:
   }
 
   LogicalResult verify() const {
+    DenseMap<std::pair<Operation *, Value>, Operation *> placements;
     for (const auto &task : graph.tasks)
       for (unsigned i = 0; i < task.writes.size(); ++i) {
         const auto &entry = plan.lookup(task.op, i);
+        auto *loop = task.op->getParentOp();
+        if (plan.residency.contains(loop)) {
+          auto key = std::make_pair(loop, task.actualBuffer[i]);
+          auto [it, inserted] = placements.try_emplace(key, entry.exitLoop);
+          if (!inserted && it->second != entry.exitLoop)
+            return task.op->emitError("inconsistent field transfer placement");
+        }
+        if (entry.exitLoop &&
+            (task.op->getParentOp() != entry.exitLoop ||
+             !plan.residency.contains(entry.exitLoop) ||
+             !entry.refreshReason.empty() ||
+             graph.guardedGroups.contains(task.emissionGroup)))
+          return task.op->emitError("unverified loop exit transfer");
         if (!entry.elide)
           continue;
         if (!entry.materializeAt) {

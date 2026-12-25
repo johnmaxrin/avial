@@ -97,9 +97,13 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
     nodes receive the region `outRanges` = [start, end) of them, one range
     that all the outputs share: rows of dimension 0 of the buffer, unless the
     output is a memref.subview, which is then the region. `actualBuffer` lists
-    the memrefs the outputs are views of; the lowering does not read them.
+    the memrefs the outputs are views of. Direct tasks transfer the
+    outputs themselves.
 
     For an advanced shard, outputPartitionDims identifies each output axis.
+    The corresponding actualBuffer is the logical destination for assembly
+    or reduction. A saved deferSync is a hint only. Moving a transfer needs
+    a fresh proof on the scheduled tasks.
     A pair of index operands gives runtime [start, end) in the base buffer.
     With that pair, outRanges must be [0, 0] and is only a placeholder.
 
