@@ -12,12 +12,6 @@
 #include "includes/memrefLayout.h"
 #include "includes/workSplit.h"
 
-#include "mlir/Dialect/Affine/IR/AffineOps.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Math/IR/Math.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
@@ -137,72 +131,7 @@ static bool isPureInitLinalgOp(linalg::LinalgOp op) {
 static bool collectOwnAllocations(Value v, SmallVectorImpl<Value> &bases) {
   return collectUnderlyingMemRefs(v, bases, nullptr, nullptr,
                                   ViewTraversal::Contained) &&
-         llvm::all_of(bases, [](Value base) {
-           return base.getDefiningOp<memref::AllocOp>() ||
-                  base.getDefiningOp<memref::AllocaOp>();
-         });
-}
-
-// If the user of `use`, a memref, only gives the buffer another name that
-// collectUnderlyingMemRefs traces back, adds that name to `aliases` and returns
-// true.
-static bool addAliasMadeBy(OpOperand &use, SmallVectorImpl<Value> &aliases) {
-  Operation *user = use.getOwner();
-  if (auto view = dyn_cast<ViewLikeOpInterface>(user);
-      view && view.getViewSource() == use.get()) {
-    aliases.append(user->result_begin(), user->result_end());
-    return true;
-  }
-  if (auto select = dyn_cast<arith::SelectOp>(user)) {
-    aliases.push_back(select.getResult());
-    return true;
-  }
-  if (auto ifOp = dyn_cast<scf::IfOp>(user->getParentOp());
-      ifOp && isa<scf::YieldOp>(user)) {
-    aliases.push_back(ifOp.getResult(use.getOperandNumber()));
-    return true;
-  }
-  if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(user)) {
-    aliases.push_back(meta.getBaseBuffer());
-    return true;
-  }
-  return false;
-}
-
-// Whether an op may read `base`, a buffer as collectUnderlyingMemRefs names it,
-// that does not use it: a called function reaches a global, or a buffer that
-// the caller or someone else has kept the address of. Only a buffer that the
-// function allocates and whose address no op takes is safe from that.
-static bool mayBeReadUnnamed(Value base) {
-  if (!base.getDefiningOp<memref::AllocOp>() &&
-      !base.getDefiningOp<memref::AllocaOp>())
-    return true;
-  SmallVector<Value> aliases{base};
-  llvm::DenseSet<Value> visited;
-  while (!aliases.empty()) {
-    Value v = aliases.pop_back_val();
-    if (!visited.insert(v).second)
-      continue;
-    for (OpOperand &use : v.getUses()) {
-      Operation *user = use.getOwner();
-      if (isa<linalg::LinalgOp, memref::DimOp, func::ReturnOp>(user) ||
-          addAliasMadeBy(use, aliases))
-        continue;
-      // Effects on a descriptor do not exclude capturing it as well.
-      // Only uses with known non-escaping semantics are harmless here.
-      if (isa<memref::LoadOp, memref::CopyOp, memref::DeallocOp,
-              affine::AffineLoadOp>(user))
-        continue;
-      if (auto store = dyn_cast<affine::AffineStoreOp>(user);
-          store && store.getMemRef() == v)
-        continue;
-      if (auto store = dyn_cast<memref::StoreOp>(user);
-          store && store.getMemRef() == v)
-        continue;
-      return true;
-    }
-  }
-  return false;
+         llvm::all_of(bases, isFreshAllocation);
 }
 
 // Whether `op` itself (not an op nested in it) may read buffers that it does
@@ -347,7 +276,7 @@ static SmallVector<Value> collectOutputs(linalg::LinalgOp op) {
 // Aliases are traced through views, arith.select and scf.if; a dhir.task reads
 // its operands and whatever its body uses; an op with unknown effects reads
 // every buffer used in it, and those it may reach without using them
-// (mayBeReadUnnamed), as does an op that reads through a pointer.
+// (unknown allocation escape), as does an op that reads through a pointer.
 //
 // One walk of the scope, before any of its linalg ops is converted, records
 // the readers by the buffers they read; a query then looks only at the readers
@@ -357,7 +286,7 @@ public:
   static FailureOr<std::unique_ptr<Analysis>>
   get(Operation *scope, ArrayRef<TargetDeviceSpecAttr> devices,
       int64_t callWork) {
-    std::unique_ptr<Analysis> result(new Analysis(devices));
+    std::unique_ptr<Analysis> result(new Analysis(scope, devices));
     for (Region &region : scope->getRegions())
       for (Block &block : region)
         for (Operation &op : block)
@@ -366,7 +295,7 @@ public:
       DenseSet<Value> unescaped;
       for (auto &entry : result->accessCache)
         for (Value base : entry.second.bases)
-          if (!result->isReadUnnamed(base))
+          if (result->escape(base) != AllocationEscape::Unknown)
             unescaped.insert(base);
       BufferAvailability available(scope, result->writers, unescaped);
       result->checkPrivateInputs(available);
@@ -458,6 +387,7 @@ private:
     SmallVector<Range> rows;   // and those each node has
   };
 
+  Operation *scope;
   SmallVector<TargetDeviceSpecAttr> devices;
   std::vector<LinalgInfo> linalgOps;
   BufferWriters writers;
@@ -472,13 +402,13 @@ private:
   std::vector<unsigned> subtreeEnd; // By position: last position in the op
   llvm::DenseMap<Value, Access> accessCache;
   llvm::DenseMap<Value, std::optional<StaticViewLayout>> layoutCache;
-  llvm::DenseMap<Value, bool> unnamedCache, privateCache;
+  DenseMap<Value, AllocationEscape> escapes;
   // Each node's share of a split loop dim, by its extent; empty for a node
   // without one.
   std::map<int64_t, SmallVector<Range>> shares;
 
-  explicit Analysis(ArrayRef<TargetDeviceSpecAttr> devices)
-      : devices(devices) {}
+  Analysis(Operation *scope, ArrayRef<TargetDeviceSpecAttr> devices)
+      : scope(scope), devices(devices) {}
 
   const LinalgInfo &infoOf(linalg::LinalgOp op) const {
     assert(becomesTasks(op) && "an op that does not become tasks");
@@ -505,35 +435,11 @@ private:
     return it->second;
   }
 
-  // mayBeReadUnnamed, which looks at every use of the buffer.
-  bool isReadUnnamed(Value base) {
-    auto [it, inserted] = unnamedCache.try_emplace(base);
+  AllocationEscape escape(Value base) {
+    auto [it, inserted] = escapes.try_emplace(base);
     if (inserted)
-      it->second = mayBeReadUnnamed(base);
+      it->second = classifyAllocationEscape(base, scope);
     return it->second;
-  }
-
-  // Whether only this function can reach the buffer, by ops that use it.
-  bool isPrivate(Value base) {
-    auto [it, inserted] = privateCache.try_emplace(base);
-    if (inserted)
-      it->second = !isReadUnnamed(base) && !isReturned(base);
-    return it->second;
-  }
-
-  static bool isReturned(Value base) {
-    SmallVector<Value> aliases{base};
-    llvm::DenseSet<Value> visited;
-    while (!aliases.empty()) {
-      Value v = aliases.pop_back_val();
-      if (!visited.insert(v).second)
-        continue;
-      for (OpOperand &use : v.getUses())
-        if (!addAliasMadeBy(use, aliases) &&
-            isa<func::ReturnOp>(use.getOwner()))
-          return true;
-    }
-    return false;
   }
 
   Need need(LinalgInfo &info, Value out) {
@@ -682,7 +588,10 @@ private:
     };
     auto byIndex = [&](unsigned r) -> const Reader & { return readers[r]; };
 
-    if (llvm::any_of(bases, [&](Value base) { return isReadUnnamed(base); }) &&
+    if (llvm::any_of(bases,
+                     [&](Value base) {
+                       return escape(base) == AllocationEscape::Unknown;
+                     }) &&
         !visitIn(
             unnamedReads, [](const Reader &r) -> const Reader & { return r; },
             /*unnamed=*/true))
@@ -703,8 +612,9 @@ private:
 
     std::optional<unsigned> next = nextWriter(producer, written.out);
     Need need = Need::Local;
-    if (!next &&
-        !llvm::all_of(out.bases, [&](Value base) { return isPrivate(base); }))
+    if (!next && !llvm::all_of(out.bases, [&](Value base) {
+          return escape(base) == AllocationEscape::Private;
+        }))
       need = Need::NodeZero;
     forEachReader(producer, written.out, out.bases, next,
                   [&](const Reader &reader, bool sameView, bool unnamed) {
@@ -855,8 +765,7 @@ private:
         return collectUnderlyingMemRefs(view, bases, nullptr, nullptr,
                                         ViewTraversal::Contained) &&
                llvm::all_of(bases, [&](Value base) {
-                 if (!isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(
-                         base.getDefiningOp()))
+                 if (!isFreshAllocation(base))
                    return true;
                  return available.canSupply(info.op, view, base);
                });

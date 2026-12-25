@@ -10,6 +10,17 @@
 namespace mlir {
 namespace dhir {
 
+// Freshness concerns the origin of the storage. Privacy additionally requires
+// that every descriptor derived from it stays inside the given boundary.
+bool isFreshAllocation(Value base);
+bool isPrivateAllocation(Value base, Operation *bound);
+
+// A returned descriptor makes the final version observable by the caller,
+// without exposing it to unnamed readers before the return. Unknown covers
+// both nonlocal storage and uses that may capture an address or descriptor.
+enum class AllocationEscape { Private, Returned, Unknown };
+AllocationEscape classifyAllocationEscape(Value base, Operation *bound);
+
 // Storage follows the underlying allocation even across reinterpretation.
 // Contained requires every path to stay within the named logical elements.
 enum class ViewTraversal { Storage, Contained };

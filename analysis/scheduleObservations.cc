@@ -50,12 +50,6 @@ static TaskOpInfo makeTaskInfo(dhir::TaskOp task) {
   return info;
 }
 
-// A fresh local allocation cannot be another allocation or an entry buffer.
-// Unknown provenance must still be checked against every such allocation.
-bool isFresh(Value base) {
-  return base && isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(
-                     base.getDefiningOp());
-}
 } // namespace
 
 void ScheduleObservations::add(Operation *op, Value view,
@@ -67,7 +61,7 @@ void ScheduleObservations::add(Operation *op, Value view,
   observations.push_back({kind, op, view, base});
   if (!base)
     unknown.push_back(id);
-  else if (isFresh(base))
+  else if (isFreshAllocation(base))
     byBase[base].push_back(id);
   else
     external.push_back(id);
@@ -104,7 +98,8 @@ void ScheduleObservations::collectTask(TaskOp task, unsigned stage) {
       Value base = uniqueBufferBase(value);
       if (!base)
         opaque = true;
-      else if (!isFresh(base) || !task->isAncestor(base.getDefiningOp()))
+      else if (!isFreshAllocation(base) ||
+               !task->isAncestor(base.getDefiningOp()))
         views.insert(value);
     }
   });
@@ -237,7 +232,7 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
         inspect(observations[id]);
     };
     visit(unknown);
-    if (isFresh(base)) {
+    if (isFreshAllocation(base)) {
       auto found = byBase.find(base);
       if (found != byBase.end())
         visit(found->second);

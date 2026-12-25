@@ -29,10 +29,6 @@ bool replicatedFill(scf::ForOp loop, Value target) {
          hasSupportedScalarSources(loop, PayloadPlacement::EveryNode);
 }
 
-bool fresh(Value base) {
-  return isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(
-      base.getDefiningOp());
-}
 } // namespace
 
 class BufferAvailability::Analysis {
@@ -115,7 +111,7 @@ class BufferAvailability::Analysis {
                                     ViewTraversal::Contained))
         return kill(op);
       for (Value base : bases) {
-        if (!fresh(base))
+        if (!isFreshAllocation(base))
           continue;
         auto it = fields.find(base);
         if (it == fields.end())

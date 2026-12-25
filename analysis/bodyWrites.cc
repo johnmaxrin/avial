@@ -1,4 +1,5 @@
 #include "analysis/bodyWrites.h"
+#include "analysis/accessDependence.h"
 #include "analysis/accessProof.h"
 
 #include "includes/dhirOps.h"
@@ -8,6 +9,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
@@ -19,6 +21,83 @@
 
 namespace mlir {
 namespace dhir {
+
+bool isFreshAllocation(Value base) {
+  return base && isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(
+                     base.getDefiningOp());
+}
+
+AllocationEscape classifyAllocationEscape(Value base, Operation *bound) {
+  if (!bound || !isFreshAllocation(base) ||
+      !bound->isProperAncestor(base.getDefiningOp()))
+    return AllocationEscape::Unknown;
+
+  AllocationEscape result = AllocationEscape::Private;
+  llvm::SmallSetVector<Value, 8> aliases;
+  aliases.insert(base);
+  for (size_t i = 0; i < aliases.size(); ++i) {
+    Value value = aliases[i];
+    for (OpOperand &use : value.getUses()) {
+      Operation *user = use.getOwner();
+      if (!bound->isProperAncestor(user))
+        return AllocationEscape::Unknown;
+      if (isa<func::ReturnOp>(user) && user->getParentOp() == bound) {
+        result = AllocationEscape::Returned;
+        continue;
+      }
+      // Escape follows storage, independent of whether a view preserves
+      // element coordinates or stays inside the source's logical extent.
+      if (auto meta = dyn_cast<memref::ExtractStridedMetadataOp>(user)) {
+        aliases.insert(meta.getBaseBuffer());
+        continue;
+      }
+      if (isa<memref::TransposeOp>(user)) {
+        aliases.insert(user->getResult(0));
+        continue;
+      }
+      if (auto view = dyn_cast<ViewLikeOpInterface>(user)) {
+        if (view.getViewSource() != value ||
+            !(isContainedView(user) ||
+              isa<memref::ReinterpretCastOp, memref::ViewOp, memref::ReshapeOp>(
+                  user)))
+          return AllocationEscape::Unknown;
+        aliases.insert(user->getResult(0));
+        continue;
+      }
+      if (auto select = dyn_cast<arith::SelectOp>(user)) {
+        aliases.insert(select.getResult());
+        continue;
+      }
+      if (auto branch = dyn_cast<scf::IfOp>(user->getParentOp());
+          branch && isa<scf::YieldOp>(user) && branch.getOperation() != bound) {
+        aliases.insert(branch.getResult(use.getOperandNumber()));
+        continue;
+      }
+      if (auto task = dyn_cast<TaskOp>(user)) {
+        // The block arguments correspond to inputs and outputs only.
+        // Captures are already direct SSA uses. Metadata has no body arg.
+        auto args = task.getBody().front().getArguments();
+        if (use.getOperandNumber() < args.size())
+          aliases.insert(args[use.getOperandNumber()]);
+        continue;
+      }
+      // A read or write effect alone does not exclude capturing an address.
+      // In particular, storing the descriptor as a value escapes it.
+      if (auto access = getAccessOperands(user);
+          access && access->buffer == value)
+        continue;
+      if (isa<linalg::LinalgOp, memref::DimOp, memref::RankOp, memref::CopyOp,
+              memref::DeallocOp, AllDisjointOp, DisjointOp>(user))
+        continue;
+      return AllocationEscape::Unknown;
+    }
+  }
+  return result;
+}
+
+bool isPrivateAllocation(Value base, Operation *bound) {
+  return classifyAllocationEscape(base, bound) == AllocationEscape::Private;
+}
 
 // The value that stands for the buffer of `get`'s global, so that two
 // memref.get_global ops of one global give the same buffer: the first

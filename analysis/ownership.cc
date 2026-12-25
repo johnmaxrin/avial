@@ -1,15 +1,13 @@
 #include "analysis/ownershipPlan.h"
-#include "analysis/accessDependence.h"
+#include "analysis/accessProof.h"
+#include "analysis/bodyWrites.h"
 #include "includes/clusterConfig.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
-#include "mlir/Interfaces/CallInterfaces.h"
 #include "llvm/Support/MathExtras.h"
 #include "analysis/scheduleObservations.h"
 #include "analysis/bufferDemand.h"
 #include "analysis/scheduleAlias.h"
 #include "mlir/IR/Dominance.h"
-#include "mlir/Interfaces/ViewLikeInterface.h"
-#include "llvm/ADT/SetVector.h"
 
 namespace mlir::dhir {
 namespace {
@@ -140,10 +138,9 @@ class OwnershipTransferPlan::Builder {
   }
   static bool isLoopLocalPrivate(Operation *taskOp, Value base,
                                  Operation *scope) {
-    Operation *def = base ? base.getDefiningOp() : nullptr;
-    if (!def || !isa<memref::AllocOp, memref::AllocaOp>(def))
+    if (!isFreshAllocation(base))
       return false;
-    Operation *allocParent = def->getParentOp();
+    Operation *allocParent = base.getDefiningOp()->getParentOp();
     if (!allocParent || allocParent == scope || !scope->isAncestor(allocParent))
       return false;
     for (Operation *p = taskOp->getParentOp(); p && p != allocParent;
@@ -151,68 +148,6 @@ class OwnershipTransferPlan::Builder {
       if (!isa<scf::IfOp, DisjointOp>(p))
         return false;
     return allocParent->isAncestor(taskOp);
-  }
-  // True if base is allocated inside bound and never escapes via views,
-  // handles, returns, or opaque ops.
-  bool isPrivate(Value base, Operation *escapeScope = nullptr) const {
-    Operation *bound = escapeScope ? escapeScope : scope;
-    Operation *def = base ? base.getDefiningOp() : nullptr;
-    if (!def || !isa<memref::AllocOp, memref::AllocaOp>(def) ||
-        !bound->isAncestor(def))
-      return false;
-    SmallVector<Value> work{base};
-    llvm::SmallPtrSet<Value, 16> seen;
-    while (!work.empty()) {
-      Value value = work.pop_back_val();
-      if (!seen.insert(value).second)
-        continue;
-      for (Operation *user : value.getUsers()) {
-        if (!bound->isAncestor(user))
-          return false;
-        if (auto view = dyn_cast<ViewLikeOpInterface>(user)) {
-          if (view.getViewSource() != value)
-            return false;
-          for (Value result : user->getResults())
-            if (isa<MemRefType>(result.getType()))
-              work.push_back(result);
-          continue;
-        }
-        if (isa<TaskOp, AllDisjointOp, memref::DimOp, memref::RankOp,
-                memref::DeallocOp>(user))
-          continue;
-        if (isa<CallOpInterface>(user) || user->getNumRegions() ||
-            user->hasTrait<OpTrait::ReturnLike>())
-          return false;
-        if (isMemoryEffectFree(user)) {
-          // Pure ops with results derived from the buffer may escape storage
-          // identity.
-          if (user->getNumResults() > 0)
-            return false;
-          continue;
-        }
-        auto mem = dyn_cast<MemoryEffectOpInterface>(user);
-        if (!mem)
-          return false;
-        SmallVector<MemoryEffects::EffectInstance> effects;
-        mem.getEffects(effects);
-        for (const auto &effect : effects) {
-          if (isa<MemoryEffects::Write>(effect.getEffect())) {
-            // Storing the memref handle itself escapes it.
-            if (auto access = getAccessOperands(user)) {
-              if (access->buffer != value)
-                return false;
-            } else if (effect.getValue() != value &&
-                       !isa<memref::CopyOp>(user)) {
-              return false;
-            }
-          }
-          if (!isa<MemoryEffects::Read, MemoryEffects::Write,
-                   MemoryEffects::Free>(effect.getEffect()))
-            return false;
-        }
-      }
-    }
-    return true;
   }
 
   // A later gather can discharge this obligation only if it covers every
@@ -343,7 +278,8 @@ public:
       if (field.immediate)
         continue;
       auto [loop, base] = key;
-      bool elide = !field.afterLoop && !field.rootReader && isPrivate(base);
+      bool elide = !field.afterLoop && !field.rootReader &&
+                   isPrivateAllocation(base, scope);
       for (auto [task, index] : field.outputs) {
         auto &entry = plan.outputs.find(task)->second[index];
         entry.exitLoop = loop;
@@ -416,9 +352,9 @@ public:
         bool loopLocal = !topLevel && isLoopLocalPrivate(task.op, base, scope);
         if (!topLevel && !loopLocal)
           continue;
-        Operation *escapeScope =
-            loopLocal ? base.getDefiningOp()->getParentOp() : nullptr;
-        bool privateBuffer = isPrivate(base, escapeScope), ordered = true;
+        Operation *bound =
+            loopLocal ? base.getDefiningOp()->getParentOp() : scope;
+        bool privateBuffer = isPrivateAllocation(base, bound), ordered = true;
         // Skip if any task observation has an unresolved alias to another
         // buffer.
         for (const auto &use : observations)
@@ -566,9 +502,10 @@ public:
           return task.op->emitError("cannot publish an unassembled output");
         if (!entry.materializeAt) {
           Value base = baseOf(task.actualBuffer[i]);
-          if (isPrivate(base, isLoopLocalPrivate(task.op, base, scope)
-                                  ? base.getDefiningOp()->getParentOp()
-                                  : nullptr))
+          Operation *bound = isLoopLocalPrivate(task.op, base, scope)
+                                 ? base.getDefiningOp()->getParentOp()
+                                 : scope;
+          if (isPrivateAllocation(base, bound))
             continue;
           return task.op->emitError(
               "retained output has no materialization obligation");
