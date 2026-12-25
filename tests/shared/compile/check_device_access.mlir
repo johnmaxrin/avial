@@ -90,7 +90,7 @@ module attributes {gpu.container_module} {
   func.func @host_operand(%host: memref<8xf32>) {
     %c1 = arith.constant 1 : index
     %table = memref.get_global @table : memref<8xf32>
-    // expected-error @below {{kernel operand #0 is not device memory (from gpu.alloc): the kernel would read host memory}}
+    // expected-error @below {{kernel operand #0 is not device memory (from gpu.alloc or libdhir_gpu): the kernel would read host memory}}
     gpu.launch_func @k::@k blocks in (%c1, %c1, %c1) threads in (%c1, %c1, %c1) args(%table : memref<8xf32>)
     return
   }
@@ -107,4 +107,35 @@ func.func @twice() {
   memref.copy %dev, %dev : memref<8xf32> to memref<8xf32>
   gpu.dealloc %dev : memref<8xf32>
   return
+}
+
+// -----
+
+// Memory from the runtime library (libdhir_gpu), as dhir-to-mpi marks it, is
+// device memory too.
+module attributes {gpu.container_module} {
+  gpu.module @k {
+    gpu.func @k(%m: memref<8xf32>) kernel {
+      gpu.return
+    }
+  }
+  func.func @runtime_memory(%desc: !llvm.struct<(ptr, ptr, i64)>, %v: f32) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    // expected-note @below {{device buffer allocated here}}
+    %first = builtin.unrealized_conversion_cast %desc : !llvm.struct<(ptr, ptr, i64)> to memref<f32> {dhir.device_memory}
+    %dev = memref.reinterpret_cast %first to offset: [0], sizes: [8], strides: [1] : memref<f32> to memref<8xf32>
+    gpu.launch_func @k::@k blocks in (%c1, %c1, %c1) threads in (%c1, %c1, %c1) args(%dev : memref<8xf32>)
+    // expected-error @below {{'memref.store' uses device memory on the host; only gpu.memcpy may copy between host and device}}
+    memref.store %v, %dev[%c0] : memref<8xf32>
+    return
+  }
+  func.func @other_memory(%desc: !llvm.struct<(ptr, ptr, i64)>) {
+    %c1 = arith.constant 1 : index
+    %first = builtin.unrealized_conversion_cast %desc : !llvm.struct<(ptr, ptr, i64)> to memref<f32>
+    %host = memref.reinterpret_cast %first to offset: [0], sizes: [8], strides: [1] : memref<f32> to memref<8xf32>
+    // expected-error @below {{kernel operand #0 is not device memory (from gpu.alloc or libdhir_gpu): the kernel would read host memory}}
+    gpu.launch_func @k::@k blocks in (%c1, %c1, %c1) threads in (%c1, %c1, %c1) args(%host : memref<8xf32>)
+    return
+  }
 }

@@ -5,9 +5,9 @@ Colab gets everything from a bundle made here, so it needs neither access to thi
 
 | File | Where it runs | What it does |
 |---|---|---|
-| `make_bundle.sh` | here | `build/colab/dhir-bundle-<sha>.tar.gz`: the source at HEAD plus the exported models (MLIR, inputs, PyTorch goldens); `--diff-since SHA` makes a small diff for a later round |
+| `make_bundle.sh` | here | `build/colab/dhir-bundle-<sha>.tar.gz`: the source at HEAD plus the exported models (MLIR, inputs, PyTorch goldens); `--diff-since SHA` makes a small diff for a later round, and `--baseline SHA` adds an older commit to compare with |
 | `setup.sh` | Colab | installs LLVM/MLIR 23 (apt.llvm.org), Open MPI and hwloc, builds `libmlir_cuda_runtime` and DHIR; prints `SETUP OK` or `SETUP FAILED in step <name>` |
-| `run_gpu_checks.sh` | Colab | runs checks (a) to (f) (see `gpu_checks.py`); writes `gpu_report.txt` and `gpu_logs.zip` |
+| `run_gpu_checks.sh` | Colab | runs checks (a) to (g) (see `gpu_checks.py`); writes `gpu_report.txt` and `gpu_logs.zip` |
 
 ## Here
 
@@ -50,7 +50,7 @@ Open a new notebook, choose **Runtime > Change runtime type > T4 GPU**, then run
 
    Both take the newest bundle in `/content`, so an older one may stay there.
 
-4. Run the checks (about 10 minutes):
+4. Run the checks (about 15 minutes):
 
    ```
    !bash /content/dhir/avial/tools/colab/run_gpu_checks.sh
@@ -132,23 +132,34 @@ its output and, for a GPU run, compute-sanitizer's summary of the same run, then
 `max_abs_diff` is the largest difference from PyTorch per output for the models; the small kernels' drivers check
 against their C reference with a tolerance and print only PASS or FAIL.
 
-Checks: (a) small kernels on one GPU node, plus `matmul_odd` with a fatbin; (b) the same on two GPU nodes, both
+Checks: (a) small kernels on one GPU node, plus `matmul_odd` with a fatbin (every op is split over the nodes in (a) to
+(c), as in lit; by default, ops this small would all run on the first node); (b) the same on two GPU nodes, both
 ranks sharing the T4 (on a host with two GPUs, such as Kaggle's, a GPU per rank: the header says which); (c) one
 GPU rank and two CPU ranks in one MPMD launch (if mpirun cannot launch MPMD, as Ubuntu 26.04's Open MPI cannot,
 these fail and say so); (d) mlp, resnet18 and transformer_block on those three
 configs and on CPU-only configs of 1 and 3 ranks; (e) compute-sanitizer memcheck on `matmul_odd`;
-(f) the profiler tables of the (d) runs, in the paper's column order.
+(f) the profiler tables of the (d) runs, in the paper's column order; (g) the time per call of the models on the GPU
+configs with more and less kept on the GPU, below.
 
 The GPU configs in `tests/configs` are for the cluster's sm_61 GPUs. `setup.sh` reads the Colab GPU's compute
 capability (7.5 on a T4) and sets `DHIR_GPU_ARCH=sm_75` in `colab_env.sh`, so the checks (and lit, run from there)
 compile for the T4; the report header then says "GPU configs retargeted to sm_75". `run_gpu_checks.sh --gpu-arch
 sm_NN` overrides it.
 
-The weights are copied to the GPU on every call: device-resident weights are out of scope. The profiler's GPU
-memcpy column has the time of all copies, and of the kernels, since a task's copy back also waits for its kernel.
+A program keeps nothing on the GPU between tasks unless `DHIR_GPU_RESIDENCY` says so. The checks (a) to (f) set it to
+`all`, which tests the most of `libdhir_gpu`; to run them with another setting, set the variable before
+`run_gpu_checks.sh`. The report's header names it.
 
-`tests/linalg/GPU_PERFORMANCE.md` has the numbers of the runs of 2026-12-22 on Colab and Kaggle, and compares them with
-the earlier ones.
+Check (g) times the models without the profiler, which waits for every copy: with `DHIR_GPU_RESIDENCY` set to `none`,
+`weights` and `all` in turns, 3 runs of 20 calls each (`--rounds`, and four times `--iters`), after which one more call
+is checked. A bundle made with `tools/colab/make_bundle.sh --baseline SHA` also holds commit SHA; setup then builds its
+compiler and runtimes too (which takes as long again), and check (g) runs its programs in the same turns. It stays that
+commit when a diff is applied to the bundle.
+
+In the profiler tables, the GPU memcpy column has the time of the copies and GPU sync that of the kernels the host
+waited for.
+
+`tests/linalg/GPU_PERFORMANCE.md` has the numbers of the latest runs on Colab and Kaggle.
 
 Optionally, to keep a free runtime from disconnecting during a long run, run this cell first: a background thread
 that queries the GPU every 30 seconds (run it again after the runtime restarts).

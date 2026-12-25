@@ -64,11 +64,13 @@ no other one.
 `common/bench.py` times models and writes the per-rank tables of the paper (MPI Send/Recv/Barrier
 counts and times, other MPI calls, bytes, GPU memcpy count and time, GPU sync time, wall time). It
 needs the profiler library: `ninja -C build dhir-opt dhir_runtime dhir_profile`. The GPU columns come
-from `libdhir_gpu`, which programs with GPU tasks link: each copy is timed until its stream is
-synchronized (the profiler adds that synchronization), so a task's copy back also has the time of its
-kernel, launched just before on the same stream. GPU sync is the time spent in the generated code's own
-calls of `mgpuStreamSynchronize`, which then have little left to wait for; the `gpu_sync_n` field of the
-`DHIR_PROF` lines counts them. For CPU-only programs the GPU columns are `n/a`.
+from `libdhir_gpu`, which programs with GPU tasks link: the profiler waits for the kernels before each
+copy, which counts as GPU sync, and then for the copy, which is the GPU memcpy time. So GPU sync is
+mostly the kernels' time, as far as the host waited for it; the `gpu_sync_n` field of the `DHIR_PROF`
+lines counts the waits. Without the profiler, the host waits only when it needs what the GPU has
+computed, so a program can be faster than its profile. How much is copied depends on `DHIR_GPU_RESIDENCY`
+(default: everything, for every task; see the main README). `bench.py` itself runs on CPU nodes only; the
+Colab kit (`tools/colab`) times the models on GPUs, with every setting. For CPU-only programs the GPU columns are `n/a`.
 
 ```sh
 python3 frontends/common/bench.py --models mlp,resnet18,transformer_block --np 1,2,3,4 --threads 1,2 \

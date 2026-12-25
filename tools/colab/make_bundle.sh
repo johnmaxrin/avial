@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Makes the bundle the Colab kit runs from (see COLAB.md). Runs here, not on Colab.
 #
-#   tools/colab/make_bundle.sh [-o DIR] [--no-export]
+#   tools/colab/make_bundle.sh [-o DIR] [--no-export] [--baseline SHA]
 #       DIR/dhir-bundle-<sha>.tar.gz: the source tree at HEAD (git archive; uncommitted changes are left out, and
 #       the script says so), plus the exported models (MLIR, inputs, PyTorch goldens) from $DHIR_MODEL_CACHE
 #       (default ~/.cache/dhir-models), so Colab needs neither access to this branch nor torch-mlir. The models are
 #       exported first if they are missing or stale (frontends/torch/export.py, a no-op when current; it needs the
 #       Python with torch-mlir: $DHIR_PYTHON, default python3). --no-export takes the cache
-#       as it is.
+#       as it is. With --baseline, Colab also builds the compiler and runtimes of commit SHA, and check (g) times
+#       their programs next to HEAD's.
 #   tools/colab/make_bundle.sh --diff-since SHA [-o DIR]
 #       DIR/dhir-update-<sha>-<head>.diff: the source changes from SHA to HEAD (git diff --binary), small enough to
 #       paste into a Colab cell; setup.sh --apply FILE applies it to an unpacked bundle of SHA.
@@ -15,7 +16,7 @@
 # Layout of the bundle: avial/ (the source, with avial/BUNDLE_INFO: commit, branch, date) and models/<model>/.
 set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-out=$repo/build/colab; export_models=1; since=""
+out=$repo/build/colab; export_models=1; since=""; baseline=""
 MODELS=(mlp resnet18 transformer_block)
 # Before the cd below: a relative -o DIR is the caller's.
 while [[ $# -gt 0 ]]; do
@@ -23,7 +24,8 @@ while [[ $# -gt 0 ]]; do
     -o) case $2 in /*) out=$2 ;; *) out=$PWD/$2 ;; esac; shift 2;;
     --no-export) export_models=0; shift;;
     --diff-since) since=$2; shift 2;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0;;
+    --baseline) baseline=$2; shift 2;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0;;
     *) echo "make_bundle.sh: unknown argument $1" >&2; exit 2;;
   esac
 done
@@ -76,6 +78,11 @@ git archive --format=tar --prefix=avial/ HEAD | tar -x -C "$stage"
   echo "made=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "models=${MODELS[*]}"
 } > "$stage/avial/BUNDLE_INFO"
+if [[ -n $baseline ]]; then
+  # Turns the source into the baseline's.
+  git diff --binary HEAD "$baseline" > "$stage/avial/BASELINE.diff"
+  echo "baseline=$(git rev-parse "$baseline")" >> "$stage/avial/BUNDLE_INFO"
+fi
 bundle=$out/dhir-bundle-$head.tar.gz
 tar -C "$stage" -czf "$bundle" avial models
 echo "$bundle ($(du -h "$bundle" | cut -f1))"

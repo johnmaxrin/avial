@@ -29,8 +29,10 @@ module attributes {dhir.target_devices = [#node0]} {
 //--- gpu.mlir
 // GPU-LABEL: func.func @f(%arg0: memref<4xf32>, %arg1: memref<4xf32>)
 // GPU:       scf.if
-// GPU-DAG:     %[[OUT:.*]] = gpu.alloc () : memref<4xf32>
-// GPU-DAG:     %[[IN:.*]] = gpu.alloc () : memref<4xf32>
+// GPU:         func.call @dhir_gpu_acquire(
+// GPU:         %[[OUT:.*]] = memref.reinterpret_cast {{.*}} to memref<4xf32>
+// GPU:         func.call @dhir_gpu_acquire(
+// GPU:         %[[IN:.*]] = memref.reinterpret_cast {{.*}} to memref<4xf32>
 // GPU:         %[[X:.*]] = memref.load %[[IN]][%{{.*}}] : memref<4xf32>
 // GPU:         memref.store %[[X]], %[[OUT]][%{{.*}}] : memref<4xf32>
 #gpu_node = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 1 : i32, "gpu_arch" = ["sm_61"]>

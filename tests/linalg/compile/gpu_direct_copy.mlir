@@ -1,10 +1,10 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: gpu-kernels
-// A GPU task's buffer that is contiguous, such as a whole buffer or some of its
-// rows, is copied straight to and from the device; only one with gaps goes
-// through a host copy. An output of which the task writes every element without
-// reading any is not copied to the device. Before, every buffer went through a
-// host copy, both ways, and every output was copied in.
+// A GPU task gets its device memory from the runtime library, which copies what
+// the device does not have. It is told where a contiguous buffer, such as a
+// whole buffer or some of its rows, lies and which buffer it is part of; only
+// one with gaps goes through a host copy. An output of which the task writes
+// every element without reading any is not copied to the device.
 // RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=TASKS
 // RUN: %dhir_opt %s %config_2_gpu --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s
 // RUN: %dhir_opt %s %config_2_gpu --mpi-impl=mpich --gpu-binary-format=isa --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi --lower-to-llvm | FileCheck %s --check-prefix=LLVM
@@ -26,22 +26,27 @@
 // CHECK-NOT:       memref.copy
 // CHECK:           memref.extract_aligned_pointer_as_index %[[OUT]]
 // CHECK:           arith.constant 512 : index
-// CHECK:           %[[HOUT:.*]] = builtin.unrealized_conversion_cast {{.*}} to memref<8x16xf32>
-// CHECK-NEXT:      %[[DOUT:.*]] = gpu.alloc () : memref<8x16xf32>
-// CHECK-NOT:       gpu.memcpy
+// CHECK:           memref.extract_aligned_pointer_as_index %[[O]]
+// CHECK:           arith.constant 1024 : index
+// 6: writes, and overwrites all of it.
+// CHECK:           func.call @dhir_gpu_task_uses({{.*}}, %c6_i32{{[_0-9]*}})
 // CHECK:           memref.extract_aligned_pointer_as_index %[[IN]]
-// CHECK:           %[[HIN:.*]] = builtin.unrealized_conversion_cast {{.*}} to memref<8x16xf32>
-// CHECK-NEXT:      %[[DIN:.*]] = gpu.alloc () : memref<8x16xf32>
-// CHECK-NEXT:      gpu.memcpy %[[DIN]], %[[HIN]]
-// CHECK-NOT:       gpu.memcpy
-// CHECK:           gpu.launch_func
-// CHECK-NEXT:      gpu.memcpy %[[HOUT]], %[[DOUT]]
-// CHECK-NEXT:      gpu.dealloc %[[DOUT]]
-// CHECK-NEXT:      gpu.dealloc %[[DIN]]
+// CHECK:           memref.extract_aligned_pointer_as_index %[[A]]
+// 1: reads.
+// CHECK:           func.call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// The library knows all that the task uses before the first pointer.
+// CHECK-NOT:       @dhir_gpu_task_uses
+// CHECK:           func.call @dhir_gpu_acquire(%c0_i32{{[_0-9]*}})
+// CHECK:           %[[DOUT:.*]] = memref.reinterpret_cast {{.*}} to memref<8x16xf32>
+// CHECK:           func.call @dhir_gpu_acquire(%c1_i32{{[_0-9]*}})
+// CHECK:           %[[DIN:.*]] = memref.reinterpret_cast {{.*}} to memref<8x16xf32>
+// CHECK:           gpu.launch_func {{.*}}%[[DIN]] : memref<8x16xf32>, %[[DOUT]] : memref<8x16xf32>
+// CHECK-NEXT:      func.call @dhir_gpu_task_done()
 // CHECK-NEXT:    }
 // LLVM-LABEL: llvm.func @rows(
-// LLVM-COUNT-4: llvm.call @mgpuMemcpy(
-// LLVM-NOT:   llvm.call @mgpuMemcpy(
+// LLVM-NOT:   llvm.call @mgpuMem
+// LLVM-COUNT-4: llvm.call @dhir_gpu_acquire(
+// LLVM-NOT:   llvm.call @{{dhir_gpu_acquire|mgpuMem}}
 // LLVM-LABEL: llvm.func @accumulate(
 func.func @rows(%a: memref<16x16xf32>, %o: memref<16x16xf32>) {
   linalg.generic {indexing_maps = [affine_map<(i, j) -> (i, j)>, affine_map<(i, j) -> (i, j)>], iterator_types = ["parallel", "parallel"]}
@@ -60,27 +65,35 @@ func.func @rows(%a: memref<16x16xf32>, %o: memref<16x16xf32>) {
 // CHECK:         scf.if
 // CHECK-NOT:       memref.alloc(
 // CHECK-NOT:       memref.copy
-// CHECK:           %[[HOUT:.*]] = builtin.unrealized_conversion_cast {{.*}} to memref<2x4xf32>
-// CHECK-NEXT:      %[[DOUT:.*]] = gpu.alloc () : memref<2x4xf32>
-// CHECK-NEXT:      gpu.memcpy %[[DOUT]], %[[HOUT]]
-// CHECK:           %[[DB:.*]] = gpu.alloc () : memref<4x4xf32>
-// CHECK-NEXT:      gpu.memcpy %[[DB]], %[[B]]
+// 3: reads and writes.
+// CHECK:           func.call @dhir_gpu_task_uses({{.*}}, %c3_i32{{[_0-9]*}})
+// CHECK:           func.call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// CHECK:           memref.extract_aligned_pointer_as_index %[[B]]
+// CHECK:           func.call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// CHECK:           memref.reinterpret_cast {{.*}} to memref<2x4xf32>
+// CHECK:           memref.reinterpret_cast {{.*}} to memref<2x4xf32>
+// CHECK:           memref.reinterpret_cast {{.*}} to memref<4x4xf32>
 // CHECK:           gpu.launch_func
-// CHECK-NEXT:      gpu.memcpy %[[HOUT]], %[[DOUT]]
+// CHECK-NEXT:      func.call @dhir_gpu_task_done()
 func.func @accumulate(%a: memref<4x4xf32>, %b: memref<4x4xf32>, %o: memref<4x4xf32>) {
   linalg.matmul ins(%a, %b : memref<4x4xf32>, memref<4x4xf32>) outs(%o : memref<4x4xf32>)
   return
 }
 
-// The first 3 of 8 columns have gaps between their rows.
+// The first 3 of 8 columns have gaps between their rows: the host reads them
+// (1), 11 elements from the first to the last, and the device gets the
+// temporary copy (17: reads a temporary).
 // CHECK-LABEL: func.func @columns(
 // CHECK:         scf.if
-// CHECK:           gpu.alloc () : memref<2x3xf32>
+// CHECK:           func.call @dhir_gpu_task_uses({{.*}}, %c6_i32{{[_0-9]*}})
 // CHECK:           %[[TMP:.*]] = memref.alloc() : memref<2x3xf32>
+// CHECK:           arith.constant 44 : index
+// CHECK:           func.call @dhir_gpu_host_access({{.*}}, %c1_i32{{[_0-9]*}})
 // CHECK-NEXT:      memref.copy %{{.*}}, %[[TMP]]
-// CHECK-NEXT:      %[[DEV:.*]] = gpu.alloc () : memref<2x3xf32>
-// CHECK-NEXT:      gpu.memcpy %[[DEV]], %[[TMP]]
+// CHECK:           memref.extract_aligned_pointer_as_index %[[TMP]]
+// CHECK:           func.call @dhir_gpu_task_uses({{.*}}, %c17_i32{{[_0-9]*}})
 // CHECK:           gpu.launch_func
+// CHECK-NEXT:      func.call @dhir_gpu_task_done()
 // CHECK:           memref.dealloc %[[TMP]]
 func.func @columns(%a: memref<4x8xf32>, %o: memref<4x3xf32>) {
   %cols = memref.subview %a[0, 0] [4, 3] [1, 1] : memref<4x8xf32> to memref<4x3xf32, strided<[8, 1]>>

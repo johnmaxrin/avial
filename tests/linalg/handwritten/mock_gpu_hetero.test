@@ -7,7 +7,8 @@
 # RUN: %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 3 --config %config_3_hetero --mock-gpu --gpu-ranks 1 | FileCheck %s
 # CHECK:      MOCK-GPU-DONE
 # Rows 0-2 of 7 on the GPU node (equal costs: 3, 2, 2 rows).
-# CHECK:      mock-gpu rank 0: alloc d1 bytes=72
+# CHECK:      mock-gpu rank 0: alloc d1 bytes=168
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d d1+0 bytes=72
 # CHECK:      mock-gpu rank 0: module_load_jit
 # CHECK-NEXT: mock-gpu rank 0: get_function matmul_odd_kernel
 # CHECK-NEXT: mock-gpu rank 0: launch matmul_odd_kernel

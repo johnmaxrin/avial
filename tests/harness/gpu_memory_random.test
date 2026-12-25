@@ -1,0 +1,37 @@
+# REQUIRES: tier1
+# DHIR-CATEGORY: GPU runtime (device memory)
+# libdhir_gpu keeps buffers on the GPU between tasks and copies only what the
+# other side does not have. Random tasks, host accesses, copies, exchanges and
+# frees on a small device that computes, whose stream does its work only when
+# the host waits for it: neither a kernel, the host, another node nor the caller
+# ever sees old contents. The same with a device too small for all buffers (400
+# and 250 bytes; the buffers have 480), with less kept on the device, and with
+# tasks of up to four parts of 11 bytes on devices with room for these parts (44
+# bytes), but not for the whole buffers of 48 bytes, or not for all of them.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %cc %S/gpu_memory_random.c %dhir_build/libdhir_gpu.a -o %t/random
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 1 0 | FileCheck %s --check-prefixes=CHECK,ALL
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 2 400 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,ALL
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 3 250 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,ALL
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 4 44 11 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 5 60 11 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 6 150 11 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK
+# RUN: env DHIR_GPU_RESIDENCY=weights %t/random 40000 7 0 | FileCheck %s --check-prefixes=CHECK,LESS
+# RUN: env DHIR_GPU_RESIDENCY=weights %t/random 40000 8 250 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,LESS
+# RUN: env DHIR_GPU_RESIDENCY=weights %t/random 40000 9 44 11 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,LESS
+# RUN: env DHIR_GPU_RESIDENCY=none %t/random 40000 10 0 | FileCheck %s --check-prefixes=CHECK,LESS
+# RUN: env DHIR_GPU_RESIDENCY=none %t/random 40000 11 44 11 2>&1 | FileCheck %s --check-prefixes=CHECK,LESS
+# The message comes once.
+# FULL: dhir_gpu: cannot allocate {{[0-9]+}} bytes of GPU memory: freeing data kept on the GPU, which will be copied again when it is needed
+# FULL-NOT: dhir_gpu:
+# CHECK: 40000 steps, copies: some
+# ALL-SAME: , on the device: some
+# LESS-SAME: , on the device: none
+# CHECK-NEXT: at exit: 0 bytes of device memory, 0 streams, 0 waiting
+
+# RUN: not env DHIR_GPU_RESIDENCY=weight %t/random 10 1 0 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD: dhir_gpu: DHIR_GPU_RESIDENCY is 'weight', but must be none, weights or all
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random 1000 1 20 2>&1 | FileCheck %s --check-prefixes=TOOSMALL,HINT
+# RUN: not --crash env DHIR_GPU_RESIDENCY=none %t/random 1000 1 20 2>&1 | FileCheck %s --check-prefix=TOOSMALL --implicit-check-not=DHIR_GPU_RESIDENCY
+# TOOSMALL: dhir_gpu: cannot allocate the {{[0-9]+}} bytes of GPU memory that a GPU task needs
+# HINT-NEXT: dhir_gpu: if other processes share the GPU, DHIR_GPU_RESIDENCY=none keeps none of its memory between tasks

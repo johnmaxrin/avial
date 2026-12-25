@@ -1,0 +1,47 @@
+# REQUIRES: tier1
+# DHIR-CATEGORY: mock GPU runtime
+# The mock GPU runtime stops a program in which libdhir_gpu was not told that
+# the host changes a buffer: once a task reads the old device copy, or once what
+# is newer on the device is copied back over the change. With AddressSanitizer,
+# it also stops one whose host code reads a buffer that is newer on the device.
+# DEFINE: %{link} = %S/gpu_memory_stale.c %dhir_build/libdhir_gpu.a %dhir_build/libdhir_mock_gpu.a -Wl,--wrap=mgpuModuleLoad,--wrap=mgpuModuleLoadJIT,--wrap=mgpuModuleGetFunction,--wrap=mgpuModuleUnload,--wrap=mgpuMemcpy,--wrap=mgpuStreamCreate,--wrap=mgpuStreamDestroy,--wrap=mgpuStreamSynchronize
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %cc -g %{link} -o %t/stale
+# RUN: %cc -g -fsanitize=address %{link} -o %t/stale_asan
+# RUN: env DHIR_GPU_RESIDENCY=all %t/stale 2>&1 | FileCheck %s
+# CHECK:      memcpy h2d d1+0 bytes=64
+# CHECK-NEXT: memcpy h2d d1+20 bytes=4
+# CHECK-NEXT: memcpy d2h d1+12 bytes=4
+# CHECK-NEXT: memcpy d2h d1+0 bytes=12
+# CHECK-NEXT: memcpy d2h d1+16 bytes=48
+# CHECK:      summary allocs=1 frees=1 live=0
+
+# RUN: not env DHIR_GPU_RESIDENCY=all %t/stale device 2>&1 | FileCheck %s --check-prefix=DEVICE
+# DEVICE: mock GPU: error: a task reads stale device memory: the host changed the buffer copied to d1, at byte 22, without telling libdhir_gpu
+# RUN: not env DHIR_GPU_RESIDENCY=all %t/stale write 2>&1 | FileCheck %s --check-prefix=WRITE
+# WRITE: mock GPU: error: the host changed byte {{[0-9]+}} of a {{[0-9]+}}-byte region whose newer contents are on the device, without telling libdhir_gpu
+# The options are the test's own: CI's sanitizer job turns poisoning off.
+# RUN: not env DHIR_GPU_RESIDENCY=all ASAN_OPTIONS=detect_leaks=0:allow_user_poisoning=1 %t/stale_asan host 2>&1 | FileCheck %s --check-prefix=HOST
+# HOST: ERROR: AddressSanitizer: use-after-poison
+# HOST: gpu_memory_stale.c
+
+# If nothing stays on the device, there is nothing to forget.
+# RUN: env DHIR_GPU_RESIDENCY=none %t/stale device 2>&1 | FileCheck %s --check-prefix=NONE
+# RUN: env -u DHIR_GPU_RESIDENCY %t/stale device 2>&1 | FileCheck %s --check-prefix=NONE
+# NONE: summary allocs=3 frees=3 live=0 live_bytes=0 h2d=2 d2h=1
+
+# Constants do not outlive their module: the device gets the new one's.
+# RUN: env DHIR_GPU_RESIDENCY=all %t/stale unload 2>&1 | FileCheck %s --check-prefix=UNLOAD
+# UNLOAD-COUNT-2: memcpy h2d d1+0 bytes=64
+# UNLOAD-NOT:     error
+
+# RUN: not env DHIR_MOCK_GPU_MEMORY=1k %t/stale 2>&1 | FileCheck %s --check-prefix=LIMIT
+# LIMIT: mock GPU: error: DHIR_MOCK_GPU_MEMORY is '1k', but must be a number of bytes
+
+# Wrong calls, which libdhir_gpu asserts against (a Release build of it does
+# not).
+# RUN: %cc -g -UNDEBUG %S/../../libs/dhirGpuMemory.c %{link} -o %t/stale_assert
+# RUN: not --crash %t/stale_assert midtask 2>&1 | FileCheck %s --check-prefix=MIDTASK
+# MIDTASK: the host writes memory in the middle of a GPU task
+# RUN: not --crash %t/stale_assert partial 2>&1 | FileCheck %s --check-prefix=PARTIAL
+# PARTIAL: a task that does not overwrite all it writes has to read it

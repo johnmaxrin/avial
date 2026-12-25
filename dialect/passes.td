@@ -55,8 +55,9 @@ def ConvertDhirToMPIPass : Pass<"convert-dhir-to-mpi", "::mlir::ModuleOp"> {
   ];
 
   // What the lowered function is built from: scf/arith/memref/func/mpi for
-  // the rank logic, LLVM for the runtime topology, gpu for staging GPU
-  // tasks' buffers (math and cf for the task bodies it clones).
+  // the rank logic, LLVM for the runtime topology and the device memory of GPU
+  // tasks, gpu for mapping the copies that the device makes to threads (math
+  // and cf for the task bodies it clones).
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::gpu::GPUDialect",
                            "mlir::memref::MemRefDialect",
                            "mlir::arith::ArithDialect", "mlir::scf::SCFDialect",
@@ -316,8 +317,9 @@ def CheckDeviceAccessPass
   let summary = "Check that host code uses device buffers only through GPU "
                 "copies, frees and kernel launches";
   let description = [{
-    Follows every buffer from gpu.alloc, through views of it (ops with
-    ViewLikeOpInterface), outside device code (gpu.launch bodies and
+    Follows every buffer from gpu.alloc or, marked dhir.device_memory, from
+    the runtime library, through views of it (ops with ViewLikeOpInterface),
+    outside device code (gpu.launch bodies and
     gpu.modules). Its uses there must be gpu.memcpy, gpu.memset, gpu.dealloc,
     gpu.launch_func operands or memref.dim; any other op (a load, a store, a
     copy, a linalg op, a call or return the buffer escapes through) would

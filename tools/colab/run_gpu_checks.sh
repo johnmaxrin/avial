@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs the GPU checks (a)-(f) on Colab, after setup.sh; see gpu_checks.py for what each check does, and COLAB.md.
+# Runs the GPU checks (a)-(g) on Colab, after setup.sh; see gpu_checks.py for what each check does, and COLAB.md.
 #
-#   bash run_gpu_checks.sh [--only REGEX] [--iters N] [--mock] [--gpu-arch sm_NN]
+#   bash run_gpu_checks.sh [--only REGEX] [--iters N] [--rounds N] [--mock] [--gpu-arch sm_NN]
 #
 # DIR, where the kit's files go: $DHIR_COLAB if set, else the directory setup.sh set up around this checkout (the
 # one that holds colab_env.sh, e.g. /content/dhir). Outside Colab, --mock (testing the kit) uses

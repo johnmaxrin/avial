@@ -97,6 +97,56 @@ class GpuChecksOnly(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("git"), "no git")
+class UnpackBaseline(unittest.TestCase):
+    """setup.sh's unpack_baseline, on a small source tree."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        (self.root / "avial" / "build").mkdir(parents=True)
+        (self.root / "avial" / "build" / "big").write_text("x\n")
+        self.source = self.root / "avial" / "f.txt"
+        self.source.write_text("new\n")
+        (self.root / "avial" / "BUNDLE_INFO").write_text("commit=2\nbaseline=1\n")
+        self.diff = self.root / "avial" / "BASELINE.diff"
+        self.diff.write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-new\n+old\n")
+        script = (REPO / "tools" / "colab" / "setup.sh").read_text()
+        start = script.index("unpack_baseline() {")
+        self.function = script[start:script.index("\n}\n", start) + 3]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def unpack(self):
+        r = subprocess.run(["bash", "-euo", "pipefail", "-c",
+                            f'logged() {{ "$@"; }}; fail() {{ echo "$1"; exit 1; }}\n{self.function}\nunpack_baseline'],
+                           env=dict(os.environ, ROOT=str(self.root)), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_source_is_kept_when_the_bundle_is_patched(self):
+        self.unpack()
+        baseline = self.root / "baseline"
+        self.assertEqual((baseline / "f.txt").read_text(), "old\n")
+        self.assertEqual((baseline / "commit").read_text(), "1\n")
+        self.assertFalse((baseline / "build").exists())
+        self.source.write_text("patched, so that BASELINE.diff no longer applies\n")
+        self.unpack()
+        self.assertEqual((baseline / "f.txt").read_text(), "old\n")
+
+    def test_a_bundle_without_one_removes_it(self):
+        self.unpack()
+        self.diff.unlink()
+        self.unpack()
+        self.assertFalse((self.root / "baseline").exists())
+
+    def test_a_directory_of_another_origin_is_kept(self):
+        self.diff.unlink()
+        (self.root / "baseline").mkdir()
+        self.unpack()
+        self.assertTrue((self.root / "baseline").exists())
+
+
+@unittest.skipUnless(shutil.which("git"), "no git")
 class MakeBundle(unittest.TestCase):
     """make_bundle.sh in a throwaway repository, with a model cache made by hand (--no-export)."""
 
@@ -174,7 +224,9 @@ class SetupUnpack(unittest.TestCase):
         lines = (REPO / "tools" / "colab" / "setup.sh").read_text().splitlines()
         start = next(i for i, line in enumerate(lines) if line.strip().startswith("step unpack"))
         end = next(i for i in range(start, len(lines)) if lines[i].strip().startswith('echo "$(basename'))
-        script = "\n".join(["set -euo pipefail", 'ROOT=$1 bundle=$2 LOGS=$ROOT', 'logged() { "$@"; }',
+        function = lines.index("unpack_baseline() {")
+        script = "\n".join(["set -euo pipefail", *lines[function:lines.index("}", function) + 1],
+                            'ROOT=$1 bundle=$2 LOGS=$ROOT', 'logged() { "$@"; }',
                             'fail() { echo "fail: $*"; exit 1; }', *lines[start + 1:end]])
         r = subprocess.run(["bash", "-c", script, "unpack", str(self.root), str(self.bundle)], capture_output=True,
                            text=True, timeout=60)

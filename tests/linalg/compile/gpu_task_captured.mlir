@@ -8,10 +8,11 @@
 // CHECK-LABEL: func.func @lookup(
 // CHECK:         %[[TABLE:.*]] = memref.get_global @table : memref<3x2xf32>
 // CHECK:         scf.if
-// CHECK:           %[[DEV:.*]] = gpu.alloc () : memref<3x2xf32>
-// CHECK-NEXT:      gpu.memcpy %[[DEV]], %[[TABLE]] : memref<3x2xf32>, memref<3x2xf32>
+// CHECK:           memref.extract_aligned_pointer_as_index %[[TABLE]]
+// 9: reads a constant.
+// CHECK:           func.call @dhir_gpu_task_uses({{.*}}, %c9_i32{{[_0-9]*}})
+// CHECK:           %[[DEV:.*]] = memref.reinterpret_cast {{.*}} to memref<3x2xf32>
 // CHECK:           gpu.launch_func {{.*}} args({{.*}}%[[DEV]] : memref<3x2xf32>
-// CHECK:           gpu.dealloc %[[DEV]] : memref<3x2xf32>
 
 memref.global "private" constant @table : memref<3x2xf32> = dense<[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]>
 #in = affine_map<(d0, d1) -> (d0)>
@@ -30,15 +31,16 @@ func.func @lookup(%idx: memref<4xi64>, %o: memref<4x2xf32>) {
 }
 
 // A buffer the body writes without taking it as an operand is an output of the
-// task, so it is copied back after the kernel; otherwise the write would stay
-// on the device.
+// task, so the runtime library is told that the task writes it (3: reads and
+// writes); otherwise the write would stay on the device.
 // CHECK-LABEL: func.func @side_write(
 // CHECK-SAME:    %[[SIDE:[^:]*]]: memref<5xf32>
 // CHECK:         scf.if
-// CHECK:           %[[SDEV:.*]] = gpu.alloc () : memref<5xf32>
-// CHECK-NEXT:      gpu.memcpy %[[SDEV]], %[[SIDE]] : memref<5xf32>, memref<5xf32>
+// CHECK:           memref.extract_aligned_pointer_as_index %[[SIDE]]
+// CHECK:           func.call @dhir_gpu_task_uses({{.*}}, %c3_i32{{[_0-9]*}})
+// CHECK:           %[[SDEV:.*]] = memref.reinterpret_cast {{.*}} to memref<5xf32>
 // CHECK:           gpu.launch_func {{.*}}%[[SDEV]] : memref<5xf32>
-// CHECK:           gpu.memcpy %[[SIDE]], %[[SDEV]] : memref<5xf32>, memref<5xf32>
+// CHECK-NEXT:      func.call @dhir_gpu_task_done()
 #id = affine_map<(d0) -> (d0)>
 func.func @side_write(%in: memref<4xf32>, %o: memref<4xf32>, %side: memref<5xf32>) {
   linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}

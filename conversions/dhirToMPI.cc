@@ -193,6 +193,8 @@ createRuntimeTopology(ModuleOp module, ConversionPatternRewriter &rewriter,
 // would become dynamic allocations.
 class DeferredAllocations {
 public:
+  explicit DeferredAllocations(GpuMemory &gpuMemory) : gpuMemory(gpuMemory) {}
+
   // Takes `op`, one of the schedule's unscheduled ops, visited in program
   // order, if it is to be emitted later.
   bool take(Operation &op) {
@@ -214,12 +216,13 @@ public:
         if (!def || !pending.erase(def))
           continue;
         emitFor(def, rewriter, mapping);
-        rewriter.clone(*def, mapping);
+        gpuMemory.cloneHostOp(rewriter, *def, mapping);
       }
     });
   }
 
 private:
+  GpuMemory &gpuMemory;
   llvm::DenseSet<Operation *> pending;
 };
 
@@ -227,8 +230,8 @@ private:
 // node 0, or to every node if a later task needs it there.
 static LogicalResult emitLevelCommunication(
     ConversionPatternRewriter &rewriter, Location loc,
-    const ClusterValues &cluster, ArrayRef<TaskOpInfo *> level,
-    const IRMapping &mapping,
+    const ClusterValues &cluster, GpuMemory &gpuMemory, Value rankNode,
+    ArrayRef<TaskOpInfo *> level, const IRMapping &mapping,
     function_ref<FailureOr<int>(dhir::TaskOp)> resolveNodeIndex) {
   SmallVector<TaskOutputRegion> regions;
   for (const TaskOpInfo *task : level) {
@@ -272,7 +275,11 @@ static LogicalResult emitLevelCommunication(
            toAllNodes || isIn(taskOp.getBroadcastOutputsAttr(), index)});
     }
   }
-  return emitRegionExchange(rewriter, loc, cluster, regions);
+  return emitRegionExchange(
+      rewriter, loc, cluster, regions, [&](const TaskOutputRegion &region) {
+        gpuMemory.beforeExchange(rewriter, loc, region.buffer, region.node,
+                                 rankNode, region.toAllNodes);
+      });
 }
 
 struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
@@ -405,7 +412,13 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       return devIt->second;
     };
 
-    DeferredAllocations deferred;
+    bool hasGpuTask = llvm::any_of(graphs, [](const DependencyGraph &graph) {
+      return llvm::any_of(graph.tasks, [](const TaskOpInfo &task) {
+        return !task.isMemoryOp && task.isGPU();
+      });
+    });
+    GpuMemory gpuMemory(module, hasGpuTask);
+    DeferredAllocations deferred(gpuMemory);
     // Lowers the tasks and memory ops of a stage at the insertion point.
     auto emitLevels = [&](DependencyGraph &graph) -> LogicalResult {
       DHIR_DEPGRAPH_LOG(llvm::errs()
@@ -423,7 +436,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           // Outside every rank's scf.if, so that later levels can use it.
           deferred.emitFor(task->op, rewriter, mapping);
           if (isDealloc(task))
-            rewriter.clone(*task->op, mapping);
+            gpuMemory.cloneHostOp(rewriter, *task->op, mapping);
         }
 
         for (auto task : level) {
@@ -433,7 +446,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           // Run non-task memory ops unconditionally on every node in scheduled
           // level order.
           if (task->isMemoryOp) {
-            rewriter.clone(*task->op, mapping);
+            gpuMemory.cloneHostOp(rewriter, *task->op, mapping);
             continue;
           }
 
@@ -461,34 +474,34 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
           rewriter.create<mlir::scf::IfOp>(
               loc, cond, [&](OpBuilder &ifbuilder, Location loc) {
-                Block &taskBlock = task->op->getRegion(0).front();
-                IRMapping rankMapping = mapping;
-                SmallVector<StagedBuffer> staged;
-                if (task->isGPU())
-                  staged = stageGpuBuffers(ifbuilder, loc, *task, rankMapping);
-
-                // The body's arguments, if it has any, stand for the task's
-                // inputs and outputs (on a GPU node, for their device copies).
-                for (BlockArgument arg : taskBlock.getArguments())
-                  rankMapping.map(arg,
-                                  rankMapping.lookupOrDefault(
-                                      taskOp->getOperand(arg.getArgNumber())));
-
-                for (auto &op : taskBlock) {
-                  if (mlir::isa<mlir::dhir::YieldOp>(op))
-                    continue;
-
-                  ifbuilder.clone(op, rankMapping);
+                auto emitBody = [&](IRMapping &rankMapping) {
+                  Block &taskBlock = task->op->getRegion(0).front();
+                  // The body's arguments, if it has any, stand for the task's
+                  // inputs and outputs (on a GPU node, for their device
+                  // copies).
+                  for (BlockArgument arg : taskBlock.getArguments())
+                    rankMapping.map(
+                        arg, rankMapping.lookupOrDefault(
+                                 taskOp->getOperand(arg.getArgNumber())));
+                  for (Operation &op : taskBlock)
+                    if (!isa<dhir::YieldOp>(op))
+                      ifbuilder.clone(op, rankMapping);
+                };
+                if (task->isGPU()) {
+                  gpuMemory.emitGpuTask(ifbuilder, loc, *task, mapping,
+                                        emitBody);
+                } else {
+                  gpuMemory.beforeCpuTask(ifbuilder, loc, *task, mapping);
+                  IRMapping rankMapping = mapping;
+                  emitBody(rankMapping);
                 }
-
-                unstageGpuBuffers(ifbuilder, loc, *task, staged);
-
                 ifbuilder.create<mlir::scf::YieldOp>(loc);
               });
         }
 
-        if (failed(emitLevelCommunication(rewriter, loc, cluster, level,
-                                          mapping, resolveNodeIndex)))
+        if (failed(emitLevelCommunication(rewriter, loc, cluster, gpuMemory,
+                                          rankNode, level, mapping,
+                                          resolveNodeIndex)))
           return failure();
       }
       return success();
@@ -507,7 +520,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       if (stages.size() > 1 && !stage.hasTasks()) {
         for (Operation *o : stage.ops) {
           deferred.emitFor(o, rewriter, mapping);
-          rewriter.clone(*o, mapping);
+          gpuMemory.cloneHostOp(rewriter, *o, mapping);
         }
         return success();
       }
@@ -516,7 +529,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         scheduled.insert(info.op);
       for (Operation *o : stage.ops)
         if (!scheduled.contains(o) && !deferred.take(*o))
-          rewriter.clone(*o, mapping);
+          gpuMemory.cloneHostOp(rewriter, *o, mapping);
       return emitLevels(graph);
     };
 
@@ -538,12 +551,12 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       rewriter.setInsertionPoint(newLoop.getBody()->getTerminator());
       for (Operation &o : loop.getBody()->without_terminator())
         if (!isa<dhir::TaskOp>(o) && !graph.inLoopEpilogue(&o))
-          rewriter.clone(o, mapping);
+          gpuMemory.cloneHostOp(rewriter, o, mapping);
       if (failed(emitLevels(graph)))
         return failure();
       for (Operation &o : loop.getBody()->without_terminator())
         if (graph.inLoopEpilogue(&o))
-          rewriter.clone(o, mapping);
+          gpuMemory.cloneHostOp(rewriter, o, mapping);
       return success();
     };
 
@@ -551,6 +564,11 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       if (failed(stage.taskLoop ? emitTaskLoop(stage.taskLoop, graph)
                                 : emitStraightLine(stage, graph)))
         return failure();
+
+    // The caller reads the results, and may change the arguments before the
+    // next call.
+    if (failed(gpuMemory.finish(rewriter, loc)))
+      return failure();
 
     // The final barrier. The results do not need it, but without it a rank that
     // only sends could run any number of calls ahead of node 0's, which would
@@ -585,7 +603,7 @@ struct ConvertDhirToMPIPass
     target.addLegalDialect<mlir::math::MathDialect>();
     target.addLegalDialect<mlir::cf::ControlFlowDialect>();
 
-    // From an LLVM descriptor (getIdentityLayoutView in gpuStaging.cc).
+    // From an LLVM descriptor (GpuMemory::acquire in gpuStaging.cc).
     target.addLegalOp<UnrealizedConversionCastOp>();
 
     target.addIllegalOp<dhir::ScheduleOp>();
@@ -671,9 +689,9 @@ struct ConvertDhirToMPIPass
     RewritePatternSet patterns(context);
     patterns.add<ConvertScheduleOp>(context, emitMpiInit);
 
-    if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
+    if (failed(applyPartialConversion(module, target, std::move(patterns))) ||
+        failed(mapDeviceCopies(module)))
       signalPassFailure();
-    }
   }
 };
 
