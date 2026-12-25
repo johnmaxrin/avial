@@ -9,12 +9,11 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/ValueBoundsOpInterface.h"
-#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 
 namespace mlir::dhir {
 namespace {
-using Group = SmallVector<const TaskOpInfo *>;
+using Group = ArrayRef<TaskOpInfo>;
 using Exchanges = SmallVector<InputHaloExchange, 1>;
 
 // The exit transfer rebuilds the cut from loop-external operands. A load,
@@ -127,8 +126,8 @@ class LoopProof {
   scf::ForOp loop;
   ArrayAttr devices;
   AliasAnalysis aliases;
-  DenseMap<Operation *, unsigned> placements;
-  llvm::MapVector<int64_t, Group> groups;
+  DenseSet<Operation *> placements;
+  SmallVector<Group> groups;
   llvm::SetVector<Value> fields;
   DenseMap<Value, unsigned> ids;
   DenseMap<Value, SmallVector<const ShardRegion *>> owners;
@@ -139,42 +138,35 @@ class LoopProof {
            graph.provesDisjoint(loop, a, b);
   }
 
-  const ShardRegion &cuts(const TaskOpInfo *task) const {
-    return regions.find(task->op)->second.front();
+  const ShardRegion &cuts(const TaskOpInfo &task) const {
+    return regions.find(task.op)->second.front();
   }
 
   bool collectOwners() {
     if (!loop.getInitArgs().empty() || loop.getUnsignedCmp() || !devices ||
         devices.empty())
       return false;
-    DenseMap<int64_t, unsigned> groupLevel;
-    for (auto [level, members] : llvm::enumerate(graph.levels)) {
-      for (size_t index : members) {
-        const auto &info = graph.tasks[index];
-        if (!loop->isAncestor(info.op))
-          continue;
+    // The scheduler has already established a common block, a single
+    // completion level and corresponding destinations in each group.
+    for (const auto &leader : graph.tasks) {
+      auto group = graph.shards(leader);
+      if (&leader != &group.front() || !loop->isAncestor(leader.op))
+        continue;
+      if (leader.op->getParentOp() != loop ||
+          leader.op->hasAttr("partialReduce") ||
+          graph.guardedGroups.contains(leader.emissionGroup) ||
+          group.size() != devices.size())
+        return false;
+      groups.push_back(group);
+      for (auto [node, info] : llvm::enumerate(group)) {
         auto task = cast<TaskOp>(info.op);
-        if (task->getParentOp() != loop || !info.shardGroup || info.isGPU() ||
-            task->hasAttr("partialReduce") || info.actualBuffer.empty() ||
-            graph.guardedGroups.contains(info.emissionGroup))
-          return false;
-        // The input action and its full-refresh alternative must both run
-        // before *any* owner in this group starts consuming the field.
-        auto [it, inserted] = groupLevel.try_emplace(info.repId, level);
-        if (!inserted && it->second != level)
-          return false;
-        auto &group = groups[info.repId];
-        unsigned node = group.size();
-        if (node >= devices.size() || devices[node] != task.getTarget())
-          return false;
-        if (!hasStableCuts(task, loop))
+        if (devices[node] != task.getTarget() || !hasStableCuts(task, loop))
           return false;
         if (node &&
-            !equalIndexExpressions(cuts(group.back()).end, cuts(&info).start)
+            !equalIndexExpressions(cuts(group[node - 1]).end, cuts(info).start)
                  .isProven())
           return false;
-        group.push_back(&info);
-        placements[task] = node;
+        placements.insert(task);
         for (const ShardRegion &region : regions.find(info.op)->second) {
           Value field = region.logical;
           if (uniqueBufferBase(field) != field ||
@@ -197,9 +189,7 @@ class LoopProof {
         }
       }
     }
-    if (fields.empty() || llvm::any_of(groups, [&](const auto &entry) {
-          return entry.second.size() != devices.size();
-        }))
+    if (fields.empty())
       return false;
     for (Value a : fields) {
       for (auto *owner : owners[a])
@@ -214,16 +204,16 @@ class LoopProof {
 
   // A missing relation disables residency. A proven contradiction in a saved
   // task is an error and must not be treated as a declined optimization.
-  FailureOr<bool> collectReads(const Group &group, Exchanges &actions) {
+  FailureOr<bool> collectReads(Group group, Exchanges &actions) {
     DenseMap<Value, unsigned> byField;
     for (auto [node, info] : llvm::enumerate(group)) {
-      auto task = cast<TaskOp>(info->op);
+      auto task = cast<TaskOp>(info.op);
       for (const auto &access : accesses.find(task)->second) {
         if (access.isWrite)
           continue; // Already checked by verifyShardWriters.
         Value view = resolveTaskOperand(task, access.memref);
-        if (!view || (!llvm::is_contained(info->writes, view) &&
-                      !llvm::is_contained(info->reads, view)))
+        if (!view || (!llvm::is_contained(info.writes, view) &&
+                      !llvm::is_contained(info.reads, view)))
           return false;
         Value base = uniqueBufferBase(view);
         if (!base)
@@ -251,7 +241,7 @@ class LoopProof {
           return false;
         if (*delta == 0)
           continue;
-        if (view != base || llvm::is_contained(info->actualBuffer, base))
+        if (view != base || llvm::is_contained(info.actualBuffer, base))
           return false;
         if (!task->hasAttr("stencil") ||
             task->getAttrOfType<IntegerAttr>("stencilPartitionDim").getInt() !=
@@ -273,9 +263,9 @@ class LoopProof {
               actions.emplace_back(InputHaloExchange{base, owner.axis, {}});
           // Always use values defined before this level. An adjacent owner
           // might never read this field, but can still owe its neighbor data.
-          for (auto *member : group) {
+          for (auto [ownerNode, member] : llvm::enumerate(group)) {
             const auto &range = cuts(member);
-            if (!sameCuts(range, *owners[base][placements[member->op]]))
+            if (!sameCuts(range, *owners[base][ownerNode]))
               return false;
             action.owners.push_back({range.start, range.end});
           }
@@ -387,8 +377,8 @@ class LoopProof {
                return state->valid.contains(ids[field]);
              });
     };
-    for (const auto &entry : placements)
-      if (!validAt(solver.getProgramPointBefore(entry.first)))
+    for (Operation *task : placements)
+      if (!validAt(solver.getProgramPointBefore(task)))
         return false;
     return validAt(solver.getProgramPointAfter(loop));
   }
@@ -411,20 +401,20 @@ public:
     }
     DenseMap<Operation *, Exchanges> pending;
     bool multiple = false;
-    for (auto &entry : groups) {
+    for (Group group : groups) {
       Exchanges actions;
-      auto legal = collectReads(entry.second, actions);
+      auto legal = collectReads(group, actions);
       if (failed(legal))
         return failure();
       if (!*legal) {
         if (print)
           llvm::errs() << "[residency] unable to prove read footprint of group "
-                       << entry.first << "\n";
+                       << group.front().repId << "\n";
         return false;
       }
       if (!actions.empty()) {
         multiple |= actions.size() > 1;
-        pending[entry.second.front()->op] = std::move(actions);
+        pending[group.front().op] = std::move(actions);
       }
     }
     // Without faces, no owner reads a different owner's version. Deferring
@@ -442,10 +432,10 @@ public:
       llvm::errs() << "[residency] checked " << (multiple ? "multi" : "single")
                    << "-field loop: " << fields.size() << " owned buffers, "
                    << placements.size() << " tasks\n";
-      for (auto &entry : groups)
-        for (auto &action : pending[entry.second.front()->op])
+      for (Group group : groups)
+        for (auto &action : pending[group.front().op])
           for (auto [node, demand] : llvm::enumerate(action.owners))
-            llvm::errs() << "[halo-demand] repId=" << entry.first
+            llvm::errs() << "[halo-demand] repId=" << group.front().repId
                          << " node=" << node << " field=" << ids[action.base]
                          << " left=" << demand.left << " right=" << demand.right
                          << "\n";

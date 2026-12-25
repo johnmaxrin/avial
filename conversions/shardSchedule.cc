@@ -289,7 +289,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
   // us where a relative interval starts.
   ShardRegions regions;
   ShardAccesses accesses;
-  const TaskOpInfo *previous = nullptr;
   for (const auto &task : dependencyGraph.tasks) {
     for (unsigned i = 0; i < task.writes.size(); ++i) {
       auto region = getShardRegion(cast<TaskOp>(task.op), i);
@@ -327,13 +326,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
           return task.op->emitError("unsupported integer reduction descriptor");
         kinds[index] = kind;
       }
-    // planShards verifies that all members of a group are contiguous.
-    if (previous && task.shardGroup == previous->shardGroup &&
-        (indices != previous->op->getAttr("partialReduce") ||
-         kinds != reductionPlan[previous->op]))
-      return task.op->emitError(
-          "inconsistent reduction descriptors across shards");
-    previous = &task;
     reductionPlan[task.op] = std::move(kinds);
   }
   auto transferPlan = OwnershipTransferPlan::build(
@@ -457,8 +449,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
   // value the exchange needs is rebuilt here instead of read from it.
   auto emitLevelSync = [&](const std::vector<TaskOpInfo *> &level,
                            Block *hoistedOutOf,
-                           const llvm::DenseSet<Value> *forceBroadcastBases =
-                               nullptr) -> LogicalResult {
+                           bool conservative = false) -> LogicalResult {
     llvm::SmallVector<Value> toBroadcast;
 
     llvm::DenseMap<Value, Value> rematerialized;
@@ -531,7 +522,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
             disq();
             continue;
           }
-          const auto &planned = transferPlan->lookup(task->op, wi);
+          const auto &planned = transferPlan->lookup(*task, wi);
           auto own = planned.ownership;
           bool wantBcast = planned.broadcast;
           if (own.kind == mlir::dhir::OwnershipKind::RetainOwnedShard ||
@@ -611,7 +602,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
 
       // Get the base buffer from mapping (now subviews are in mapping!)
       for (auto [writeIndex, writeOp] : llvm::enumerate(task->writes)) {
-        const auto &planned = transferPlan->lookup(task->op, writeIndex);
+        const auto &planned = transferPlan->lookup(*task, writeIndex);
         if (bool(planned.exitLoop) != bool(hoistedOutOf))
           continue;
         Value buffer = mapping.lookupOrNull(writeOp);
@@ -621,16 +612,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
           return failure();
         }
 
-        // Combine shard partials using the validated reduction descriptor
-        // (legacy SUM if unset).
-        Value origWriteBase =
-            writeIndex < taskOp.getActualBuffer().size()
-                ? uniqueBufferBase(taskOp.getActualBuffer()[writeIndex])
-                : uniqueBufferBase(writeOp);
-        bool forceAliasSync = !planned.refreshReason.empty() ||
-                              (forceBroadcastBases &&
-                               forceBroadcastBases->contains(origWriteBase));
-
+        bool forceAliasSync = conservative && planned.broadcastOnAlias;
         auto trace = [&](StringRef action) {
           if (!printOwnership)
             return;
@@ -640,8 +622,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                        << ownershipKindName(planned.ownership.kind)
                        << " hint=" << taskOp->hasAttr("dhir.refreshHint")
                        << " reason=";
-          if (forceBroadcastBases &&
-              forceBroadcastBases->contains(origWriteBase))
+          if (forceAliasSync)
             llvm::errs() << "strict-alias";
           else if (!planned.refreshReason.empty())
             llvm::errs() << planned.refreshReason;
@@ -723,7 +704,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                        << writeIndex << " -> "
                        << ownershipKindName(planned.ownership.kind) << " ("
                        << planned.ownership.reason << ")\n";
-        if (planned.elide && !forceAliasSync) {
+        if (planned.elide) {
           trace("retain");
           continue;
         }
@@ -850,7 +831,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
     bool immediate = false, deferred = false;
     for (auto *task : level) {
       for (unsigned i = 0; i < task->writes.size(); ++i) {
-        const auto &output = transferPlan->lookup(task->op, i);
+        const auto &output = transferPlan->lookup(*task, i);
         if (!output.exitLoop) {
           immediate = true;
           continue;
@@ -887,24 +868,17 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
       }
       mappedPairs.emplace_back(ma, mb);
     }
-    llvm::DenseSet<Value> guardBases;
-    for (auto [a, b] : plan.guardPairs) {
-      guardBases.insert(a);
-      guardBases.insert(b);
-    }
-    if (!allMapped) {
-      for (size_t ci = 0; ci < plan.conservativeLevels.size(); ++ci) {
-        auto consLvl = dependencyGraph.tasksAt(plan.conservativeLevels[ci]);
-        const llvm::DenseSet<Value> *syncBases =
-            (!deferFrames.empty() || ci + 1 < plan.conservativeLevels.size())
-                ? &guardBases
-                : nullptr;
-        if (failed(emitLevelBodies(consLvl)) ||
-            failed(emitLevelSync(consLvl, nullptr, syncBases)))
+    auto emitConservative = [&]() -> LogicalResult {
+      for (const auto &indices : plan.conservativeLevels) {
+        auto level = dependencyGraph.tasksAt(indices);
+        if (failed(emitLevelBodies(level)) ||
+            failed(emitLevelSync(level, nullptr, /*conservative=*/true)))
           return failure();
       }
       return success();
-    }
+    };
+    if (!allMapped)
+      return emitConservative();
 
     SmallVector<Value> buffers;
     for (auto [a, b] : mappedPairs)
@@ -934,19 +908,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
         [&](OpBuilder &eb, Location eloc) {
           OpBuilder::InsertionGuard ig(rewriter);
           rewriter.setInsertionPointToEnd(eb.getInsertionBlock());
-          for (size_t ci = 0; ci < plan.conservativeLevels.size(); ++ci) {
-            auto consLvl = dependencyGraph.tasksAt(plan.conservativeLevels[ci]);
-            const llvm::DenseSet<Value> *syncBases =
-                (!deferFrames.empty() ||
-                 ci + 1 < plan.conservativeLevels.size())
-                    ? &guardBases
-                    : nullptr;
-            if (failed(emitLevelBodies(consLvl)) ||
-                failed(emitLevelSync(consLvl, nullptr, syncBases))) {
-              elseRes = failure();
-              break;
-            }
-          }
+          elseRes = emitConservative();
           eb.create<scf::YieldOp>(eloc);
         });
     rewriter.setInsertionPointAfter(branch);

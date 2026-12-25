@@ -69,12 +69,6 @@ struct OutputOwnership {
 // Structural helpers (alias-aware, dynamic-shape safe).
 // ------------------------------------------------------------------
 
-inline mlir::Attribute taskPlacement(mlir::Operation *op) {
-  if (auto taskOp = mlir::dyn_cast_or_null<mlir::dhir::TaskOp>(op))
-    return taskOp.getTarget();
-  return mlir::Attribute();
-}
-
 // Locates the enclosing operation scope that encapsulates all potential
 // readers: the parent ScheduleOp if available, or the outermost ancestor below
 // ModuleOp.

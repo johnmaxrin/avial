@@ -75,8 +75,8 @@ void ScheduleObservations::collectTask(TaskOp task, unsigned stage) {
   stages[task] = stage;
   auto &info = tasks.try_emplace(task, makeTaskInfo(task)).first->second;
   llvm::SetVector<Value> views;
-  for (Value value : llvm::concat<Value>(
-           info.reads, info.writes, info.capturedReads, info.reduceTargets))
+  for (Value value :
+       llvm::concat<Value>(info.reads, info.capturedReads, info.reduceTargets))
     if (isa<BaseMemRefType>(value.getType()))
       views.insert(value);
   // An unnamed read or a global fetched inside the task need not appear in
@@ -110,6 +110,10 @@ void ScheduleObservations::collectTask(TaskOp task, unsigned stage) {
     info.touchesUnknownMemory = true;
     add(task, {}, BufferObservation::Task);
   }
+  info.memoryReads.append(views.begin(), views.end());
+  // Until a complete overwrite is proved, the outgoing slab also observes
+  // every untouched cell. It is already a write for dependency purposes.
+  views.insert(info.writes.begin(), info.writes.end());
   for (Value view : views)
     add(task, view, BufferObservation::Task);
 }

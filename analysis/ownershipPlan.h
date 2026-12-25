@@ -11,6 +11,9 @@ struct OutputTransfer {
   StringRef refreshReason;
   unsigned guardDepth = 0;
   bool broadcast = false;
+  // The checked alias fallback may require a publication even if the fast
+  // schedule does not. Both paths share a single completion per output.
+  bool broadcastOnAlias = false;
   // Non-null only for an unconditional owner in this exact loop. The
   // broadcast flag then describes the nonempty exit, not an iteration.
   Operation *exitLoop = nullptr;
@@ -25,7 +28,8 @@ struct OutputTransfer {
 class OwnershipTransferPlan {
   class Builder;
   LoopResidencyPlan residency;
-  DenseMap<Operation *, SmallVector<OutputTransfer>> outputs;
+  // One row per validated group, shared by every contributing owner.
+  DenseMap<int64_t, SmallVector<OutputTransfer>> outputs;
   OwnershipTransferPlan() = default;
 
 public:
@@ -38,8 +42,8 @@ public:
     return residency.lookup(task);
   }
 
-  const OutputTransfer &lookup(Operation *task, unsigned index) const {
-    return outputs.find(task)->second[index];
+  const OutputTransfer &lookup(const TaskOpInfo &task, unsigned index) const {
+    return outputs.find(task.repId)->second[index];
   }
 };
 

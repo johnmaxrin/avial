@@ -420,6 +420,67 @@ void DependencyGraph::indexEntryGuard(Block &body) {
   }
 }
 
+ArrayRef<TaskOpInfo> DependencyGraph::shards(const TaskOpInfo &member) const {
+  const auto &group = shardGroups.find(member.repId)->second;
+  return ArrayRef<TaskOpInfo>(tasks).slice(group.first,
+                                           group.placements.size());
+}
+
+const TaskOpInfo *DependencyGraph::owner(const TaskOpInfo &member,
+                                         Attribute device) const {
+  const auto &group = shardGroups.find(member.repId)->second;
+  auto it = group.placements.find(device);
+  return it == group.placements.end() ? nullptr : &tasks[it->second];
+}
+
+// IDs propose membership only. Validate the common control point, interval
+// order, output correspondence and unique logical placements first.
+LogicalResult DependencyGraph::indexShards() {
+  for (auto [i, t] : llvm::enumerate(tasks)) {
+    auto [it, fresh] = shardGroups.try_emplace(
+        t.repId, ShardGroup{i, DenseMap<Attribute, size_t>()});
+    auto &first = tasks[it->second.first];
+    if (!fresh && (first.emissionGroup != t.emissionGroup ||
+                   first.op->getBlock() != t.op->getBlock() ||
+                   tasks[i - 1].repId != t.repId ||
+                   first.actualBuffer != t.actualBuffer ||
+                   first.op->getAttr("outputPartitionDims") !=
+                       t.op->getAttr("outputPartitionDims")))
+      return t.op->emitError("inconsistent CPU shard group");
+    if (!fresh) {
+      auto current = cast<TaskOp>(t.op);
+      auto previous = cast<TaskOp>(tasks[i - 1].op);
+      if (previous.getRangeOperands().empty() !=
+          current.getRangeOperands().empty())
+        return current.emitOpError("mixed static and dynamic shard intervals");
+      if (!current.getRangeOperands().empty() &&
+          !equalIndexExpressions(previous.getRangeOperands()[1],
+                                 current.getRangeOperands()[0])
+               .isProven())
+        return current.emitOpError("unproven dynamic CPU shard boundary");
+      if (current.getRangeOperands().empty() &&
+          previous.getOutRanges()[1] > current.getOutRanges()[0])
+        return current.emitOpError(
+            "overlapping or unordered CPU shard intervals");
+      if (first.op->getAttr("partialReduce") !=
+              t.op->getAttr("partialReduce") ||
+          first.op->getAttr("partialReduceKinds") !=
+              t.op->getAttr("partialReduceKinds"))
+        return current.emitOpError(
+            "inconsistent reduction descriptors across shards");
+      for (StringRef attr :
+           {"stencil", "stencilPartitionDim", "haloLeft", "haloRight"})
+        if (first.op->getAttr(attr) != t.op->getAttr(attr))
+          return current.emitOpError(
+              "inconsistent stencil descriptors across shards");
+    }
+    if (!it->second.placements.try_emplace(cast<TaskOp>(t.op).getTarget(), i)
+             .second)
+      return t.op->emitError("repeated CPU shard owner");
+  }
+  return success();
+}
+
 LogicalResult
 DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
                             const ScheduleObservations &inventory) {
@@ -465,11 +526,10 @@ DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
     }
     return success();
   };
-  if (failed(collect(body)))
+  if (failed(collect(body)) || failed(indexShards()))
     return failure();
   AliasAnalysis aliases(schedule);
   aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
-  DenseMap<int64_t, size_t> firstShard;
   std::vector<size_t> fast(tasks.size()), strict(tasks.size());
   std::vector<SmallVector<std::pair<Value, bool>>> uses(tasks.size());
   for (size_t i = 0; i < tasks.size(); ++i) {
@@ -478,46 +538,16 @@ DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
       if (isa<MemRefType>(value.getType()))
         uses[i].emplace_back(value, write);
     };
-    for (auto v : t.reads)
-      add(v, false);
-    for (auto v : t.capturedReads)
+    for (auto v : t.memoryReads)
       add(v, false);
     for (auto v : t.writes)
       add(v, true);
-    for (auto v : t.reduceTargets)
-      add(v, true);
-    auto [it, fresh] = firstShard.try_emplace(t.repId, i);
-    auto &first = tasks[it->second];
-    if (!fresh && (first.emissionGroup != t.emissionGroup ||
-                   tasks[i - 1].repId != t.repId ||
-                   first.actualBuffer != t.actualBuffer ||
-                   first.op->getAttr("outputPartitionDims") !=
-                       t.op->getAttr("outputPartitionDims")))
-      return t.op->emitError("inconsistent CPU shard group");
-    if (!fresh) {
-      auto current = cast<TaskOp>(t.op);
-      auto previous = cast<TaskOp>(tasks[i - 1].op);
-      if (previous.getRangeOperands().empty() !=
-          current.getRangeOperands().empty())
-        return current.emitOpError("mixed static and dynamic shard intervals");
-      if (!current.getRangeOperands().empty() &&
-          !equalIndexExpressions(previous.getRangeOperands()[1],
-                                 current.getRangeOperands()[0])
-               .isProven())
-        return current.emitOpError("unproven dynamic CPU shard boundary");
-      if (current.getRangeOperands().empty() &&
-          previous.getOutRanges()[1] > current.getOutRanges()[0])
-        return current.emitOpError(
-            "overlapping or unordered CPU shard intervals");
-      for (StringRef attr :
-           {"stencil", "stencilPartitionDim", "haloLeft", "haloRight"})
-        if (first.op->getAttr(attr) != t.op->getAttr(attr))
-          return current.emitOpError(
-              "inconsistent stencil descriptors across shards");
-    }
-    for (size_t k = it->second; k < i; ++k)
-      if (tasks[k].op->getAttr("target") == t.op->getAttr("target"))
-        return t.op->emitError("repeated CPU shard owner");
+    // A completion may publish the entire logical destination, including
+    // cells outside the written view. Keep these effects ordered as well as
+    // any accesses to a private partial buffer.
+    for (auto [slot, value] : llvm::enumerate(t.actualBuffer))
+      if (value != t.writes[slot])
+        add(value, true);
   }
   for (size_t begin = 0; begin < tasks.size();) {
     size_t end = begin;
@@ -526,11 +556,15 @@ DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
       ++end;
     EmissionGroupPlan plan;
     size_t offset = levels.size();
+    // Contract only contiguous groups. All external edges point forward,
+    // so the maximum predecessor level over every member is final before
+    // any successor is visited. Keep per-pair alias evidence for both arms.
     for (size_t j = begin; j < end; ++j) {
-      for (size_t i = 0; i < j; ++i) {
-        if (tasks[i].repId == tasks[j].repId)
-          continue;
-        bool hard = false;
+      const auto &group = shardGroups.find(tasks[j].repId)->second;
+      size_t first = group.first;
+      for (size_t i = 0; i < first; ++i) {
+        bool hard =
+            tasks[i].touchesUnknownMemory || tasks[j].touchesUnknownMemory;
         SmallVector<std::pair<Value, Value>> pairs;
         for (auto [a, wa] : uses[i])
           for (auto [b, wb] : uses[j]) {
@@ -562,9 +596,9 @@ DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
           }
         if (i < begin || (!hard && pairs.empty()))
           continue;
-        strict[j] = std::max(strict[j], strict[i] + 1);
+        strict[first] = std::max(strict[first], strict[i] + 1);
         if (hard) {
-          fast[j] = std::max(fast[j], fast[i] + 1);
+          fast[first] = std::max(fast[first], fast[i] + 1);
           tasks[j].deps.push_back(i);
           DHIR_DEPGRAPH_LOG(llvm::errs()
                             << "Memory dependency detected between CPU tasks "
@@ -579,12 +613,18 @@ DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
                 !llvm::is_contained(plan.guardPairs, std::make_pair(b, a)))
               plan.guardPairs.emplace_back(a, b);
       }
-      if (offset + fast[j] >= levels.size())
+      if (j + 1 != first + group.placements.size())
+        continue;
+      if (offset + fast[first] >= levels.size())
         levels.emplace_back();
-      levels[offset + fast[j]].push_back(j);
-      if (strict[j] >= plan.conservativeLevels.size())
+      if (strict[first] >= plan.conservativeLevels.size())
         plan.conservativeLevels.emplace_back();
-      plan.conservativeLevels[strict[j]].push_back(j);
+      for (size_t member = first; member <= j; ++member) {
+        fast[member] = fast[first];
+        strict[member] = strict[first];
+        levels[offset + fast[first]].push_back(member);
+        plan.conservativeLevels[strict[first]].push_back(member);
+      }
     }
     if (!plan.guardPairs.empty() &&
         std::equal(fast.begin() + begin, fast.begin() + end,
@@ -772,8 +812,7 @@ void DependencyGraph::buildDependencies() {
       for (mlir::Value base : access.bases)
         usesByBase[base].push_back({t, it->second, value, write});
     };
-    for (mlir::Value value : llvm::concat<mlir::Value>(
-             task.reads, task.capturedReads, task.reduceTargets))
+    for (Value value : task.isMemoryOp ? task.reads : task.memoryReads)
       addUse(value, false);
     for (mlir::Value value : llvm::concat<mlir::Value>(
              task.writes, task.capturedWrites, task.reduceTargets))

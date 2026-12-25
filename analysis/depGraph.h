@@ -30,6 +30,9 @@ struct TaskOpInfo {
   // capturedWrites (linalg-to-dhir makes what a body writes an output).
   llvm::SmallVector<mlir::Value> capturedReads;
   llvm::SmallVector<mlir::Value> capturedWrites;
+  // Boundary reads include nested memory effects, even for values defined
+  // in the task. Unlike captures, these need no argument or device staging.
+  llvm::SmallVector<Value> memoryReads;
 
   // The tasks this one depends on, as indices into DependencyGraph::tasks.
   llvm::SmallVector<size_t> deps;
@@ -103,6 +106,10 @@ GuardPairs verifyScfVote(scf::IfOp branch, ScheduleOp schedule);
 // The dependences between the tasks of one stage of a schedule.
 struct DependencyGraph {
   std::vector<TaskOpInfo> tasks;
+  // Advanced CPU groups are contiguous in tasks. A group is scoped to this
+  // graph, one block and one emission region. Valid only after planShards.
+  ArrayRef<TaskOpInfo> shards(const TaskOpInfo &member) const;
+  const TaskOpInfo *owner(const TaskOpInfo &member, Attribute device) const;
   llvm::DenseMap<size_t, EmissionGroupPlan> guardedGroups;
   llvm::DenseMap<Operation *, GuardPairs> guards;
   bool provesDisjoint(Operation *origin, Value lhs, Value rhs) const;
@@ -145,6 +152,12 @@ struct DependencyGraph {
   void printDiGraph();
 
 private:
+  struct ShardGroup {
+    size_t first;
+    DenseMap<Attribute, size_t> placements;
+  };
+  DenseMap<int64_t, ShardGroup> shardGroups;
+  LogicalResult indexShards();
   void indexEntryGuard(Block &body);
 
   // The tasks in the body of a task loop. The other ops of the body are cloned

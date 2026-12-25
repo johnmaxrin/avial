@@ -8,17 +8,11 @@
 
 namespace mlir::dhir {
 namespace {
-inline bool sameGroup(const TaskOpInfo &a, const TaskOpInfo &b) {
-  return a.shardGroup && b.shardGroup && a.shardGroup == b.shardGroup &&
-         a.repId == b.repId && a.emissionGroup == b.emissionGroup &&
-         a.op->getBlock() == b.op->getBlock();
-}
-
 // Indexed on one verified schedule revision. The conservative ownership
 // decision and the backward demand analysis consume the same observations.
 class ShardOwnership {
   const ShardRegions &regions;
-  DenseMap<std::pair<int64_t, Attribute>, const TaskOpInfo *> owners;
+  const DependencyGraph &graph;
   DenseMap<Operation *, const TaskOpInfo *> tasks;
   DenseMap<Value, SmallVector<std::pair<const TaskOpInfo *, Value>>> readers;
 
@@ -38,12 +32,9 @@ public:
 ShardOwnership::ShardOwnership(const DependencyGraph &graph,
                                const ShardRegions &regions,
                                const ScheduleObservations &inventory)
-    : regions(regions) {
-  for (const auto &task : graph.tasks) {
-    owners.try_emplace(std::make_pair(task.repId, taskPlacement(task.op)),
-                       &task);
+    : regions(regions), graph(graph) {
+  for (const auto &task : graph.tasks)
     tasks[task.op] = &task;
-  }
   for (const auto &use : inventory.all())
     if (auto *task = taskFor(use.op))
       readers[use.base].push_back({task, use.view});
@@ -54,8 +45,8 @@ ShardOwnership::ShardOwnership(const DependencyGraph &graph,
 // prove a consumer's narrower region directly.
 bool ShardOwnership::covers(const TaskOpInfo &producer, unsigned index,
                             const TaskOpInfo &consumer, Value view) const {
-  auto *owner = owners.lookup({producer.repId, taskPlacement(consumer.op)});
-  if (!owner || !sameGroup(*owner, producer))
+  auto *owner = graph.owner(producer, cast<TaskOp>(consumer.op).getTarget());
+  if (!owner)
     return false;
   const auto &outputs = regions.find(owner->op)->second;
   if (index >= outputs.size() || outputs[index].axis < 0)
@@ -94,7 +85,7 @@ OutputOwnership ShardOwnership::decide(const TaskOpInfo &producer,
     if (uses == readers.end())
       continue;
     for (auto [consumer, view] : uses->second) {
-      if (sameGroup(producer, *consumer) ||
+      if (producer.repId == consumer->repId ||
           precedesVersion(producerOp, consumer->op))
         continue;
       if (!key || !covers(producer, writeIndex, *consumer, view)) {
@@ -235,63 +226,48 @@ class OwnershipTransferPlan::Builder {
     return true;
   }
 
-  Operation *groupEnd(const TaskOpInfo &producer) const {
-    Operation *first = producer.op, *last = producer.op;
-    llvm::SmallPtrSet<Attribute, 8> placements;
-    for (const auto &task : graph.tasks) {
-      if (!sameGroup(producer, task))
-        continue;
-      if (!ordinary(task) || !taskPlacement(task.op) ||
-          !placements.insert(taskPlacement(task.op)).second)
-        return nullptr;
-      if (task.op->isBeforeInBlock(first))
-        first = task.op;
-      if (last->isBeforeInBlock(task.op))
-        last = task.op;
-    }
-    // Reject groups interleaved with non-member tasks or effectful ops.
-    for (Operation *op = first; op != last; op = op->getNextNode()) {
-      if (isa<TaskOp>(op)) {
-        bool member = llvm::any_of(graph.tasks, [&](const TaskOpInfo &task) {
-          return task.op == op && sameGroup(producer, task);
-        });
-        if (!member)
-          return nullptr;
-      } else if (!isMemoryEffectFree(op) &&
-                 !isa<memref::AllocOp, memref::AllocaOp>(op))
-        return nullptr;
-    }
-    return last;
-  }
-
-  // Require matching placements and covering regions across the entire producer
-  // group.
+  // A later gather can discharge this obligation only if it covers every
+  // previous owner on that same device. The graph established corresponding
+  // logical outputs and partition axes for every member of each group.
   bool matchingWriter(const ShardOwnership &ownership,
                       const TaskOpInfo &producer, unsigned index,
                       const TaskOpInfo &later, unsigned write) const {
-    unsigned oldCount = 0, newCount = 0;
-    Value base = baseOf(producer.actualBuffer[index]);
-    for (const auto &owner : graph.tasks)
-      if (sameGroup(producer, owner))
-        ++oldCount;
-    for (const auto &owner : graph.tasks) {
-      if (!sameGroup(later, owner))
-        continue;
-      ++newCount;
-      if (write >= owner.actualBuffer.size() || write >= owner.writes.size() ||
-          baseOf(owner.actualBuffer[write]) != base ||
-          partitionDim(owner, write) != partitionDim(producer, index) ||
-          !plan.outputs.find(owner.op)->second[write].ownership.needsRootGather)
-        return false;
+    auto members = graph.shards(producer);
+    return members.size() == graph.shards(later).size() &&
+           baseOf(later.actualBuffer[write]) ==
+               baseOf(producer.actualBuffer[index]) &&
+           partitionDim(later, write) == partitionDim(producer, index) &&
+           plan.lookup(later, write).ownership.needsRootGather &&
+           llvm::all_of(members, [&](const TaskOpInfo &owner) {
+             return ownership.covers(later, write, owner, owner.writes[index]);
+           });
+  }
+
+  // Every strict level preceding another level can feed a remote reader.
+  // A loop backedge also observes the final level. Record this alternative
+  // in the plan so elision and emission see the same publication effects.
+  void planAliasFallbacks() {
+    for (const auto &item : graph.guardedGroups) {
+      const auto &guard = item.second;
+      DenseSet<Value> bases;
+      for (auto [a, b] : guard.guardPairs) {
+        bases.insert(a);
+        bases.insert(b);
+      }
+      for (auto [i, level] : llvm::enumerate(guard.conservativeLevels)) {
+        if (i + 1 == guard.conservativeLevels.size() &&
+            !nearestEnclosingSerialLoop(graph.tasks[level.front()].op))
+          break;
+        for (size_t member : level) {
+          const auto &task = graph.tasks[member];
+          if (&graph.shards(task).front() != &task)
+            continue;
+          for (auto [out, buffer] : llvm::enumerate(task.actualBuffer))
+            if (bases.contains(baseOf(buffer)))
+              plan.outputs[task.repId][out].broadcastOnAlias = true;
+        }
+      }
     }
-    if (oldCount != newCount)
-      return false;
-    for (const auto &owner : graph.tasks)
-      if (sameGroup(producer, owner) &&
-          (index >= owner.writes.size() ||
-           !ownership.covers(later, write, owner, owner.writes[index])))
-        return false;
-    return true;
   }
 
 public:
@@ -309,11 +285,14 @@ public:
     // while allowing independent fields in the same level to differ.
     struct FieldDemand {
       bool immediate = false, afterLoop = false;
-      SmallVector<std::pair<Operation *, unsigned>> outputs;
+      SmallVector<std::pair<int64_t, unsigned>> outputs;
     };
     DenseMap<std::pair<Operation *, Value>, FieldDemand> fields;
     for (const auto &task : graph.tasks) {
-      auto &list = plan.outputs[task.op];
+      auto members = graph.shards(task);
+      if (&members.front() != &task)
+        continue;
+      auto &list = plan.outputs[task.repId];
       for (unsigned i = 0; i < task.writes.size(); ++i) {
         auto &entry = list.emplace_back();
         for (auto *parent = task.op->getParentOp(); parent && parent != scope;
@@ -330,24 +309,28 @@ public:
         entry.ownership =
             ownership.decide(task, i, reduction ? 0 : partitionDim(task, i),
                              demand.serialReader || demand.laterStage);
-        Value base = baseOf(i < task.actualBuffer.size() ? task.actualBuffer[i]
-                                                         : task.writes[i]);
-        entry.refreshReason = task.refresh.lookup(base);
+        Value base = baseOf(task.actualBuffer[i]);
         if (demand.serialReader)
           entry.ownership.reason =
               demand.serialReader->getName().getStringRef().str();
+        bool explicitBroadcast = false;
+        for (const auto &member : members) {
+          if (auto reason = member.refresh.lookup(base); !reason.empty())
+            entry.refreshReason = reason;
+          entry.broadcast |= member.op->hasAttr("dhir.refreshHint");
+          auto request = member.op->getAttrOfType<BoolAttr>("needBroadcast");
+          auto outputs =
+              member.op->getAttrOfType<DenseI64ArrayAttr>("broadcastOutputs");
+          explicitBroadcast |=
+              (request && request.getValue()) ||
+              (outputs && llvm::is_contained(outputs.asArrayRef(), i));
+        }
         if (demand.laterStage)
           entry.refreshReason = "stage-boundary";
-        auto request = task.op->getAttrOfType<BoolAttr>("needBroadcast");
-        auto explicitOutputs =
-            task.op->getAttrOfType<DenseI64ArrayAttr>("broadcastOutputs");
-        if ((request && request.getValue()) ||
-            (explicitOutputs &&
-             llvm::is_contained(explicitOutputs.asArrayRef(), i)))
+        if (explicitBroadcast)
           entry.refreshReason = "explicit-broadcast";
-        entry.broadcast = task.op->hasAttr("dhir.refreshHint") ||
-                          entry.ownership.needsAllRanksBroadcast ||
-                          !entry.refreshReason.empty();
+        entry.broadcast |= entry.ownership.needsAllRanksBroadcast ||
+                           !entry.refreshReason.empty();
         auto *loop = nearestEnclosingSerialLoop(task.op);
         if (!loop)
           continue;
@@ -358,12 +341,13 @@ public:
         if (!plan.residency.contains(loop))
           continue;
         auto &field = fields[{loop, base}];
-        field.outputs.emplace_back(task.op, i);
+        field.outputs.emplace_back(task.repId, i);
         field.immediate |=
             demand.serialConflictInLoop || !entry.refreshReason.empty();
         field.afterLoop |= demand.afterLoop;
       }
     }
+    planAliasFallbacks();
     for (auto &[key, field] : fields) {
       if (field.immediate)
         continue;
@@ -386,6 +370,27 @@ public:
     DemandEvents events;
     for (auto [id, use] : llvm::enumerate(observations))
       events[use.op].push_back(id);
+    // A whole-field broadcast consumes the assembled root version and
+    // replaces even untouched cells on each peer. It is an observation in
+    // its own right, including in the conservative schedule. Index it at
+    // completion so the anchor's body is checked separately from its send.
+    struct Publication {
+      Operation *end;
+      Value base;
+      const OutputTransfer *transfer;
+    };
+    SmallVector<Publication> publications;
+    for (const auto &task : graph.tasks) {
+      if (&graph.shards(task).back() != &task)
+        continue;
+      for (auto [i, value] : llvm::enumerate(task.actualBuffer)) {
+        const auto &entry = plan.lookup(task, i);
+        if (entry.broadcast || entry.broadcastOnAlias) {
+          events[task.op].push_back(observations.size() + publications.size());
+          publications.push_back({task.op, baseOf(value), &entry});
+        }
+      }
+    }
     DataFlowSolver solver(DataFlowConfig().setInterprocedural(false));
     SymbolTableCollection symbols;
     solver.load<dataflow::DeadCodeAnalysis>();
@@ -397,34 +402,27 @@ public:
     AliasAnalysis aliases(scope);
     aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
     DominanceInfo dominance(scope);
-    for (const auto &task : graph.tasks) {
-      if (!ordinary(task))
+    // Visit complete groups backwards. Every prospective anchor has a final
+    // transfer decision before an earlier writer can depend on its gather.
+    for (const auto &task : llvm::reverse(graph.tasks)) {
+      auto members = graph.shards(task);
+      if (&members.front() != &task || !ordinary(task))
         continue;
       bool topLevel = outsideLoops(task.op, scope);
-      if (!topLevel) {
-        // Also allow loop-local private temporaries allocated in the same loop
-        // body.
-        bool anyLoopLocal = false;
-        for (unsigned index = 0;
-             index < task.writes.size() && index < task.actualBuffer.size();
-             ++index)
-          if (Value base = baseOf(task.actualBuffer[index]))
-            anyLoopLocal |= isLoopLocalPrivate(task.op, base, scope);
-        if (!anyLoopLocal)
-          continue;
-      }
-      Operation *end = groupEnd(task);
-      if (!end)
-        continue;
+      Operation *end = members.back().op;
       auto *state = solver.lookupState<BufferDemandState>(
           solver.getProgramPointAfter(end));
       if (!state || !state->ready)
         continue;
       for (unsigned index = 0; index < task.writes.size(); ++index) {
-        if (index >= task.actualBuffer.size() || partitionDim(task, index) < 0)
+        auto &entry = plan.outputs[task.repId][index];
+        if (!entry.refreshReason.empty() || entry.broadcastOnAlias ||
+            entry.exitLoop)
           continue;
         Value base = baseOf(task.actualBuffer[index]);
-        if (!base || baseOf(task.writes[index]) != base)
+        if (!base || llvm::any_of(members, [&](const auto &member) {
+              return baseOf(member.writes[index]) != base;
+            }))
           continue;
         bool loopLocal = !topLevel && isLoopLocalPrivate(task.op, base, scope);
         if (!topLevel && !loopLocal)
@@ -443,6 +441,14 @@ public:
 
         auto localUntil = [&](Operation *anchor) {
           for (unsigned id : state->uses) {
+            if (id >= observations.size()) {
+              const auto &pub = publications[id - observations.size()];
+              if (!pub.transfer->elide && pub.end != anchor &&
+                  !(anchor && dominance.properlyDominates(anchor, pub.end)) &&
+                  !disjointStorage(aliases, base, pub.base).isProven())
+                return false;
+              continue;
+            }
             const auto &use = observations[id];
             // Anchor's gather restores the contract; still check the anchor's
             // own body.
@@ -467,17 +473,17 @@ public:
         // writer.
         if (!privateBuffer && task.op->getParentOp() == scope) {
           for (const auto &later : graph.tasks) {
-            if (!ordinary(later) || later.op->getParentOp() != scope ||
+            if (&graph.shards(later).front() != &later || !ordinary(later) ||
+                later.op->getParentOp() != scope ||
                 !end->isBeforeInBlock(later.op))
               continue;
             for (unsigned j = 0;
                  j < later.actualBuffer.size() && j < later.writes.size();
                  ++j) {
-              if (baseOf(later.actualBuffer[j]) != base ||
-                  !matchingWriter(ownership, task, index, later, j))
+              if (!matchingWriter(ownership, task, index, later, j))
                 continue;
-              auto *candidate = groupEnd(later);
-              if (candidate && localUntil(candidate) &&
+              auto *candidate = graph.shards(later).back().op;
+              if (localUntil(candidate) &&
                   (!anchor || anchor->isBeforeInBlock(candidate)))
                 anchor = candidate;
             }
@@ -485,10 +491,8 @@ public:
         }
         if (privateBuffer ? !localUntil(nullptr) : !anchor)
           continue;
-        auto &entry = plan.outputs[task.op][index];
-        if (!entry.refreshReason.empty())
-          continue;
         entry.elide = true;
+        entry.broadcast = false;
         entry.materializeAt = anchor;
         entry.ownership.kind = OwnershipKind::RetainOwnedShard;
         entry.ownership.needsRootGather = false;
@@ -506,7 +510,7 @@ public:
     DenseMap<std::pair<Operation *, Value>, Operation *> placements;
     for (const auto &task : graph.tasks)
       for (unsigned i = 0; i < task.writes.size(); ++i) {
-        const auto &entry = plan.lookup(task.op, i);
+        const auto &entry = plan.lookup(task, i);
         auto *loop = task.op->getParentOp();
         if (plan.residency.contains(loop)) {
           auto key = std::make_pair(loop, task.actualBuffer[i]);
@@ -522,6 +526,9 @@ public:
           return task.op->emitError("unverified loop exit transfer");
         if (!entry.elide)
           continue;
+        if (entry.broadcast || entry.broadcastOnAlias ||
+            !entry.refreshReason.empty())
+          return task.op->emitError("cannot publish an unassembled output");
         if (!entry.materializeAt) {
           Value base = baseOf(task.actualBuffer[i]);
           if (isPrivate(base, isLoopLocalPrivate(task.op, base, scope)
@@ -531,7 +538,7 @@ public:
           return task.op->emitError(
               "retained output has no materialization obligation");
         }
-        // Chains must move forward in the same block and terminate in a gather.
+        // A materialization must move forward to an actual gather.
         bool found = false;
         for (const auto &later : graph.tasks) {
           if (later.op != entry.materializeAt ||
@@ -541,9 +548,8 @@ public:
           for (unsigned j = 0;
                j < later.actualBuffer.size() && j < later.writes.size(); ++j)
             if (baseOf(later.actualBuffer[j]) == baseOf(task.actualBuffer[i])) {
-              const auto &next = plan.lookup(later.op, j);
-              found |= next.elide ? next.materializeAt != nullptr
-                                  : next.ownership.needsRootGather;
+              const auto &next = plan.lookup(later, j);
+              found |= !next.elide && next.ownership.needsRootGather;
             }
         }
         if (!found)
