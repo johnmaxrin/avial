@@ -23,9 +23,9 @@ struct TaskOpInfo {
   // Buffers a task's body uses without taking them as operands (e.g. the
   // tensor.extract of an interpolation, a load of the whole buffer), and those
   // it writes that are not among its outputs, inputs included. They count for
-  // the dependences, and dhir-to-mpi stages them for a GPU task; but `writes`
-  // is all it communicates, so on several nodes it rejects a task with
-  // capturedWrites (linalg-to-dhir makes what a body writes an output).
+  // the dependences, and dhir-to-mpi gives a GPU task device copies of them;
+  // but `writes` is all it communicates, so on several nodes it rejects a task
+  // with capturedWrites (linalg-to-dhir makes what a body writes an output).
   llvm::SmallVector<mlir::Value> capturedReads;
   llvm::SmallVector<mlir::Value> capturedWrites;
 

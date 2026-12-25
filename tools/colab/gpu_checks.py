@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The GPU checks of the Colab kit; run_gpu_checks.sh sets up the environment and runs this.
 
-  gpu_checks.py --root DIR [--repo CHECKOUT] [--only REGEX] [--iters N] [--mock] [--gpu-arch sm_NN]
+  gpu_checks.py --root DIR [--repo CHECKOUT] [--only REGEX] [--iters N] [--rounds N] [--baseline CHECKOUT] [--mock]
+                [--gpu-arch sm_NN]
 
 DIR is setup.sh's directory (DIR/models: the exported models), or any directory for the kit's files. CHECKOUT (source
 and build) defaults to the checkout this script is in (setup.sh's DIR/avial). Each program is built
@@ -12,23 +13,31 @@ If mpirun cannot launch MPMD at all (Ubuntu 26.04's Open MPI 5.0.10 segfaults on
 works), the heterogeneous checks fail and say so.
 
 Checks:
-  a/<kernel>       small kernels on a 1-GPU-node config (1 rank), checked against the driver's C reference;
+  a/<kernel>       small kernels on a 1-GPU-node config (1 rank), checked against the driver's C reference. For a to
+                   c, every op that can be is split over the nodes, as in lit: by default, ops this small all run on
+                   the first node
                    a/matmul_odd.fatbin also embeds a fatbin (ptxas) instead of PTX
   b/<kernel>       the same on a 2-GPU-node config: on a host with two GPUs (Kaggle) a rank on each, else
                    both ranks sharing GPU 0
   c/<kernel>       heterogeneous: 1 GPU rank + 2 CPU ranks (MPMD)
   d/<model>.<cfg>  mlp, resnet18, transformer_block against the PyTorch goldens, on gpu1, gpu2, hetero, and on
-                   CPU-only configs of 1 and 3 ranks for comparison
+                   CPU-only configs of 1 and 3 ranks for comparison; dhir-opt decides here what to split
   e/sanitizer      compute-sanitizer memcheck on a/matmul_odd
+  g/<model>.<cfg>  the time per call with less or more kept on the GPU between tasks (DHIR_GPU_RESIDENCY=none, weights,
+                   all), and with the programs of an older commit (DIR/baseline, from make_bundle.sh --baseline);
+                   without the profiler, which waits for every copy, and in turns, so that a change of the host's
+                   speed meets all of them
   f                the d runs are built with the profiler and run in bench mode (first call checked, then
                    --iters timed calls): their profiler tables close the report
+Data stays on the GPU between tasks (DHIR_GPU_RESIDENCY=all) in all checks but g, as this tests the most of
+libdhir_gpu; programs keep nothing there by default. A DHIR_GPU_RESIDENCY in the environment is used instead.
 A failing GPU run is run again under compute-sanitizer for the report.
 
 Writes DIR/gpu_report.txt (short enough to paste), DIR/results/<check>.log, and DIR/gpu_logs.zip. DIR/results is
 emptied first, but only if this script made it (it leaves a marker file there) or DIR is setup.sh's.
 --mock (for testing the kit and the GPU path without a GPU, as CI does) links the mock GPU runtime instead: kernels
 do not run, so results are not checked and there is no sanitizer, but a run fails if the host touches device memory,
-a GPU call is wrong, or a device buffer is never freed.
+a GPU call is wrong, a device buffer is never freed, or, in checks a to c, a GPU rank launches no kernel.
 """
 import argparse
 import datetime
@@ -38,13 +47,14 @@ import pathlib
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
 import zipfile
 
-KERNELS = ["matmul_odd", "conv2d", "pool2d", "matmul_relu", "argmax_rows", "math_exp", "math_erf"]
+KERNELS = ["matmul_odd", "conv2d", "pool2d", "matmul_relu", "argmax_rows", "math_exp", "math_erf", "gpu_residency"]
 MODELS = ["mlp", "resnet18", "transformer_block"]
 # name: (config file, ranks, kind)
 CONFIGS = {
@@ -54,8 +64,15 @@ CONFIGS = {
     "cpu1": ("system_config_1_cpu.json", 1, "cpu"),
     "cpu3": ("system_config_3_cpu.json", 3, "cpu"),
 }
+# What check (g) compares: the name in the report, and DHIR_GPU_RESIDENCY (None: the baseline's programs, with the
+# setting of the other checks if they know it).
+VARIANTS = [("baseline", None), ("none", "none"), ("weights", "weights"), ("all", "all")]
 TAIL = 60
-REPORT_LIMIT = 300
+REPORT_LIMIT = 360
+# dhir-opt's flags for the small kernels, and the variables build_and_run_mpi.sh takes them from: give every loop nest
+# its threads and split every op over the nodes (tests/linalg/handwritten/lit.local.cfg).
+KERNEL_FLAGS = "--task-parallel-min-work=0 --distribute-min-work=0"
+KERNEL_ENV = {"DHIR_TASK_PARALLEL_MIN_WORK": "0", "DHIR_DISTRIBUTE_MIN_WORK": "0"}
 # Left in DIR/results, so that a later run knows it may delete the directory.
 RESULTS_MARKER = ".made-by-gpu-checks"
 
@@ -144,6 +161,13 @@ class Runner:
         self.gpus = self.count_gpus()
         self.sanitizer = shutil.which("compute-sanitizer")
         self.checks, self.profiles = [], []
+        self.baseline = args.baseline.resolve() if args.baseline else self.root / "baseline"
+        self.keep_on_gpu = os.environ.get("DHIR_GPU_RESIDENCY") or "all"
+        if not (self.baseline / "build" / "bin" / "dhir-opt").is_file():
+            if args.baseline:
+                sys.exit(f"gpu_checks.py: no build in {self.baseline}")
+            self.baseline = None
+        self.timings = []  # Check (g)'s rows
         # Kept work dirs of failed builds land here, so they go into the zip.
         os.environ["DHIR_TEST_OUTPUT"] = str(self.results)
         self.config_paths = {name: self.configs / file for name, (file, _, _) in CONFIGS.items()}
@@ -183,22 +207,30 @@ class Runner:
         env.update(extra)
         return env
 
+    def program_env(self, extra_env=None):
+        """The environment of a program's run."""
+        return self.env(**{"DHIR_GPU_RESIDENCY": self.keep_on_gpu, **(extra_env or {})})
+
     # --- building and launching ------------------------------------------------------------
 
-    def build(self, check, mlir, driver, cfg, profile=False, pipeline_extra=""):
-        """Builds a program for config cfg; returns its path, or None (check updated) on failure."""
+    def build(self, check, mlir, driver, cfg, profile=False, small=False, pipeline_extra="", checkout=None):
+        """Builds a program for config cfg, with the compiler and runtimes of `checkout` (default: this one's); returns
+        its path, or None (check updated) on failure. `small`: split its ops over threads and nodes however small."""
         _, ranks, kind = CONFIGS[cfg]
-        prog = self.progs / check.name.replace("/", "_")
-        cmd = ["bash", str(self.build_script), str(mlir), "--driver", str(driver), "--np", str(ranks),
+        prog = self.progs / (check.name.replace("/", "_") + (".baseline" if checkout else ""))
+        script = checkout / "tests" / "tools" / "build_and_run_mpi.sh" if checkout else self.build_script
+        cmd = ["bash", str(script), str(mlir), "--driver", str(driver), "--np", str(ranks),
                "--config", str(self.config_paths[cfg]), "--build-only", str(prog)]
         if kind != "cpu":
             cmd.append("--mock-gpu" if self.args.mock else "--gpu")
         if profile:
             cmd.append("--profile")
-        env = self.env()
+        env = self.env(**(KERNEL_ENV if small else {}))
+        if checkout:
+            env["DHIR_BUILD_DIR"] = str(checkout / "build")
         if pipeline_extra:
             env["DHIR_PIPELINE"] = (f"--mpi-impl={self.mpi_impl} --linalg-to-dhir --std-to-dhir --dhir-to-mpi "
-                                    f"--lower-to-llvm {pipeline_extra}")
+                                    f"--lower-to-llvm {KERNEL_FLAGS + ' ' if small else ''}{pipeline_extra}")
         rc, out = run(cmd, check.log, self.args.build_timeout, env)
         if rc != 0:
             check.status, check.step, check.cmd = "FAIL", "compile", " ".join(cmd)
@@ -247,8 +279,10 @@ class Runner:
         # A CPU-only config: hide the GPUs, so that ranks match its CPU nodes.
         return [self.mpirun, *self.mpi_flags, "-np", str(ranks), *self.set_env("CUDA_VISIBLE_DEVICES", ""), *exe]
 
-    def run_prog(self, check, prog, cfg, args=()):
-        env = self.env()
+    def run_prog(self, check, prog, cfg, args=(), extra_env=None, must_launch=False):
+        """Runs a program and updates the check; returns its output. `must_launch`: under the mock, which does not check
+        results, fail if a GPU rank launches no kernel."""
+        env = self.program_env(extra_env)
         mock_log = None
         if self.args.mock and CONFIGS[cfg][2] != "cpu":
             env["DHIR_FAKE_GPU_COUNT"] = "1"
@@ -262,7 +296,8 @@ class Runner:
             return ""
         rc, out = run(cmd, check.log, self.args.run_timeout, env)
         if mock_log and rc == 0:
-            problems = self.mock_problems(mock_log, CONFIGS[cfg][1])
+            _, ranks, kind = CONFIGS[cfg]
+            problems = self.mock_problems(mock_log, ranks, (1 if kind == "hetero" else ranks) if must_launch else 0)
             if problems:
                 check.status, check.step, check.cmd = "FAIL", "mock GPU log", " ".join(cmd)
                 check.tail = "\n".join(problems[:TAIL])
@@ -277,18 +312,20 @@ class Runner:
             check.status, check.step, check.cmd = ("TIMEOUT" if rc is None else "FAIL"), "run", " ".join(cmd)
             check.tail = tail(out)
             if CONFIGS[cfg][2] != "cpu":
-                check.sanitizer = self.sanitize(check, prog, cfg, args)
+                check.sanitizer = self.sanitize(check, prog, cfg, args, extra_env)
         return out
 
     @staticmethod
-    def mock_problems(log, ranks):
+    def mock_problems(log, ranks, launching=0):
         """What the mock GPU runtime's per-rank logs show wrong: errors, leaked device buffers, a GPU rank whose
-        log has no summary (it did not exit normally)."""
+        log has no summary (it did not exit normally), one of the first `launching` ranks that launched no kernel."""
         problems = []
         for r in range(ranks):
             path = log.parent / f"{log.name}.{r}"
-            if not path.exists():
-                continue  # a CPU rank never calls into the GPU runtime
+            if not path.exists():  # a CPU rank never calls into the GPU runtime
+                if r < launching:
+                    problems.append(f"rank {r}: launched no kernel")
+                continue
             lines = path.read_text(errors="replace").splitlines()
             problems += [f"rank {r}: {line}" for line in lines if line.startswith(("error", "leak"))]
             summary = [line for line in lines if line.startswith("summary")]
@@ -296,16 +333,19 @@ class Runner:
                 problems.append(f"rank {r}: no summary line: the program did not exit normally")
             elif not re.search(r"\blive=0\b", summary[-1]):
                 problems.append(f"rank {r}: {summary[-1]}")
+            elif r < launching and re.search(r"\blaunches=0\b", summary[-1]):
+                problems.append(f"rank {r}: launched no kernel")
         return problems
 
-    def sanitize(self, check, prog, cfg, args):
+    def sanitize(self, check, prog, cfg, args, extra_env=None):
         """compute-sanitizer's summary of the run, or why there is none."""
         if self.args.mock:
             return "(no sanitizer under the mock)"
         if not self.sanitizer:
             return "(no compute-sanitizer on PATH)"
         wrap = [self.sanitizer, "--tool", "memcheck", "--print-limit", "10", "--error-exitcode", "9"]
-        rc, out = run(self.launch(prog, cfg, list(args), wrap), check.log, self.args.sanitizer_timeout)
+        rc, out = run(self.launch(prog, cfg, list(args), wrap), check.log, self.args.sanitizer_timeout,
+                      self.program_env(extra_env))
         lines = [line for line in out.splitlines() if line.startswith("=========")]
         summary = [line for line in lines if "ERROR SUMMARY" in line]
         return "\n".join(lines[:16] + ([] if any(s in lines[:16] for s in summary) else summary)) or tail(out, 10)
@@ -324,9 +364,9 @@ class Runner:
         check = self.new_check(name)
         start = time.monotonic()
         prog = self.build(check, self.handwritten / f"{kernel}.mlir", self.handwritten / f"{kernel}_driver.c", cfg,
-                          pipeline_extra=pipeline_extra)
+                          small=True, pipeline_extra=pipeline_extra)
         if prog:
-            self.run_prog(check, prog, cfg)
+            self.run_prog(check, prog, cfg, must_launch=True)
         check.seconds = time.monotonic() - start
         print(f"{check.status} {name} {check.diff} ({check.seconds:.0f}s)", flush=True)
 
@@ -340,12 +380,12 @@ class Runner:
             print(f"SKIP {name} ({check.note})", flush=True)
             return
         prog = self.build(check, self.handwritten / "matmul_odd.mlir", self.handwritten / "matmul_odd_driver.c",
-                          "gpu1")
+                          "gpu1", small=True)
         if prog:
             wrap = [self.sanitizer, "--tool", "memcheck", "--leak-check", "full", "--print-limit", "10",
                     "--error-exitcode", "9"]
             cmd = self.launch(prog, "gpu1", [], wrap)
-            rc, out = run(cmd, check.log, self.args.sanitizer_timeout)
+            rc, out = run(cmd, check.log, self.args.sanitizer_timeout, self.program_env())
             summary = [line for line in out.splitlines() if "ERROR SUMMARY" in line or "LEAK SUMMARY" in line]
             check.diff = "; ".join(s.strip("= ") for s in summary) or "-"
             if rc == 0 and re.search(r"^PASS", out, re.M) and summary:
@@ -355,6 +395,25 @@ class Runner:
                 check.tail = tail(out)
         print(f"{check.status} {name} {check.diff}", flush=True)
 
+    def model_driver(self, check, model, iters):
+        """The bench driver of a model for `iters` timed calls, or None (check updated)."""
+        mdir = self.models / model
+        if not (mdir / f"{model}.mlir").is_file():
+            check.note = f"no {mdir}/{model}.mlir in the bundle"
+            print(f"SKIP {check.name} ({check.note})", flush=True)
+            return None
+        driver = self.results / f"{model}_bench{iters}.c"
+        if not driver.exists():
+            meta = (mdir / f"{model}.json").read_text()
+            function = re.search(r'"function"\s*:\s*"([^"]+)"', meta).group(1)
+            rc, out = run([sys.executable, str(self.repo / "frontends" / "common" / "emit_driver.py"),
+                           str(mdir / f"{model}.mlir"), "--function", function, "--bench", str(iters),
+                           "--warmup", "1", "-o", str(driver)], check.log, 300)
+            if rc != 0:
+                check.status, check.step, check.tail = "FAIL", "emit_driver", tail(out)
+                return None
+        return driver
+
     def model(self, model, cfg):
         name = f"d/{model}.{cfg}"
         if not self.selected(name):
@@ -362,25 +421,50 @@ class Runner:
         check = self.new_check(name)
         start = time.monotonic()
         mdir = self.models / model
-        if not (mdir / f"{model}.mlir").is_file():
-            check.note = f"no {mdir}/{model}.mlir in the bundle"
-            print(f"SKIP {name} ({check.note})", flush=True)
+        driver = self.model_driver(check, model, self.args.iters)
+        if not driver:
             return
-        driver = self.results / f"{model}_bench.c"
-        if not driver.exists():
-            meta = (mdir / f"{model}.json").read_text()
-            function = re.search(r'"function"\s*:\s*"([^"]+)"', meta).group(1)
-            rc, out = run([sys.executable, str(self.repo / "frontends" / "common" / "emit_driver.py"),
-                           str(mdir / f"{model}.mlir"), "--function", function, "--bench", str(self.args.iters),
-                           "--warmup", "1", "-o", str(driver)], check.log, 300)
-            if rc != 0:
-                check.status, check.step, check.tail = "FAIL", "emit_driver", tail(out)
-                return
         prog = self.build(check, mdir / f"{model}.mlir", driver, cfg, profile=True)
         if prog:
             out = self.run_prog(check, prog, cfg, [str(mdir / model)])
             if check.status == "PASS":
                 self.profiles.append((name, out))
+        check.seconds = time.monotonic() - start
+        print(f"{check.status} {name} {check.diff} ({check.seconds:.0f}s)", flush=True)
+
+    def residency(self, model, cfg):
+        name = f"g/{model}.{cfg}"
+        if not self.selected(name):
+            return
+        check = self.new_check(name)
+        start = time.monotonic()
+        mdir = self.models / model
+        driver = self.model_driver(check, model, 2 if self.args.mock else 4 * self.args.iters)
+        if not driver:
+            return
+        progs = {None: self.build(check, mdir / f"{model}.mlir", driver, cfg)}
+        if progs[None] and self.baseline:
+            progs["baseline"] = self.build(check, mdir / f"{model}.mlir", driver, cfg, checkout=self.baseline)
+        if not all(progs.values()):
+            return
+        times = {variant: [] for variant, _ in VARIANTS if variant != "baseline" or self.baseline}
+        for _ in range(1 if self.args.mock else self.args.rounds):
+            for variant, mode in VARIANTS:
+                if variant not in times:
+                    continue
+                out = self.run_prog(check, progs["baseline" if mode is None else None], cfg, [str(mdir / model)],
+                                    {"DHIR_GPU_RESIDENCY": mode} if mode else None)
+                bench = re.search(r"^DHIR_BENCH_MAX,.*first_ms=([0-9.]+),mean_ms=([0-9.]+),min_ms=([0-9.]+)", out, re.M)
+                if check.status != "PASS" or not bench:
+                    check.note = f"in {variant}"
+                    if check.status == "PASS":
+                        check.status, check.step, check.tail = "FAIL", "run", tail(out)
+                    break
+                times[variant].append([float(ms) for ms in bench.groups()])
+            if check.status != "PASS":
+                break
+        else:
+            self.timings.append((name, times))
         check.seconds = time.monotonic() - start
         print(f"{check.status} {name} {check.diff} ({check.seconds:.0f}s)", flush=True)
 
@@ -396,16 +480,23 @@ class Runner:
         for m in MODELS:
             for cfg in CONFIGS:
                 self.model(m, cfg)
+        for m in MODELS:
+            for cfg in ("gpu1", "gpu2", "hetero"):
+                self.residency(m, cfg)
 
     # --- the report ------------------------------------------------------------------------------
 
-    def header(self):
+    def bundle_info(self):
         info = {}
         bundle_info = self.repo / "BUNDLE_INFO"
         if bundle_info.exists():
             for line in bundle_info.read_text().splitlines():
                 k, _, v = line.partition("=")
                 info[k] = v
+        return info
+
+    def header(self):
+        info = self.bundle_info()
         gpu = "; ".join(command_output(["nvidia-smi", "--query-gpu=name,driver_version,compute_cap",
                                         "--format=csv,noheader"]).splitlines()) or "none"
         placement = "a GPU per rank" if self.own_gpus(CONFIGS["gpu2"][1]) else "ranks share GPU 0"
@@ -426,7 +517,15 @@ class Runner:
             f"bundle: {info.get('commit', '?')} on {info.get('branch', '?')} ({info.get('subject', '')})",
             f"GPU: {gpu}; CUDA toolkit {cuda.group(1) if cuda else '?'}; gpu2 config: {placement}",
             f"LLVM {llvm}; {mpi_line}; {os.cpu_count()} CPUs",
+            f"DHIR_GPU_RESIDENCY={self.keep_on_gpu}, but in (g) as its table says",
         ]
+
+    def baseline_name(self):
+        """The commit of the baseline's programs, which setup.sh left in DIR/baseline/built, or the --baseline path."""
+        built = self.root / "baseline" / "built"
+        if self.args.baseline or not built.is_file():
+            return str(self.baseline)
+        return built.read_text().strip()
 
     def report(self):
         lines = self.header()
@@ -448,6 +547,19 @@ class Runner:
                 lines.append(c.tail if i < 4 else tail(c.tail, 15))
             if c.sanitizer:
                 lines += ["sanitizer:", c.sanitizer]
+
+        if self.timings:
+            lines += ["", "=== time per call (g), in ms, without the profiler: the median of the runs' means (and their "
+                      "range); the best call; the first call"]
+            if self.baseline:
+                lines.append(f"baseline: the programs of {self.baseline_name()}")
+            lines += ["| Run | Variant | Runs | Per call | Best call | First call |", "|---|---|---|---|---|---|"]
+            for name, times in self.timings:
+                for variant, runs in times.items():
+                    first, mean, best = zip(*runs)
+                    lines.append(f"| {name[2:]} | {variant} | {len(runs)} | {statistics.median(mean):.3f} "
+                                 f"({min(mean):.3f}-{max(mean):.3f}) | {min(best):.3f} | "
+                                 f"{statistics.median(first):.1f} |")
 
         if self.profiles:
             lines += ["", "=== profiles (f): per rank, the timed calls after the first; times in ms"]
@@ -481,7 +593,11 @@ def main():
     ap.add_argument("--repo", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[2],
                     help="the DHIR checkout (source and build); default: the one this script is in")
     ap.add_argument("--only", help="run only the checks whose name matches this regex (e.g. '^a/' or 'mlp')")
-    ap.add_argument("--iters", type=int, default=5, help="timed calls per model run (default 5)")
+    ap.add_argument("--iters", type=int, default=5,
+                    help="timed calls per model run in check (d); check (g) makes four times as many (default 5)")
+    ap.add_argument("--rounds", type=int, default=3, help="runs of each variant in check (g) (default 3)")
+    ap.add_argument("--baseline", type=pathlib.Path,
+                    help="the checkout (source and build) of an older commit, for check (g); default: DIR/baseline")
     ap.add_argument("--mock", action="store_true", help="link the mock GPU runtime (testing the kit)")
     ap.add_argument("--gpu-arch", default=os.environ.get("DHIR_GPU_ARCH"),
                     help="compile for this architecture (e.g. sm_75 for a T4) instead of the GPU configs' own (sm_61, "

@@ -103,6 +103,11 @@ config.environment["DHIR_MPI_IMPL"] = mpi_impl or "openmpi"
 if not os.environ.get("DHIR_KERNEL_OPT", "").strip():
     config.environment.pop("DHIR_KERNEL_OPT", None)
 
+# Programs keep nothing on the GPU between tasks by default. The tests of GPU clusters let them keep all they can, as this
+# is where a forgotten copy shows: under the mock runtime, a task that reads old device memory stops the program.
+if not os.environ.get("DHIR_GPU_RESIDENCY", "").strip():
+    config.environment["DHIR_GPU_RESIDENCY"] = "all"
+
 # Optional CUDA toolkit: DHIR_CUDA_PATH (else the one ptxas on PATH belongs to). gpu-module-to-binary finds its tools
 # through CUDA_HOME. Features: `ptxas-sm_NN` for each architecture its ptxas assembles, `fatbinary` if it has
 # fatbinary, `libdevice` if it has nvvm/libdevice/libdevice.10.bc; `ptxas` (below) if its ptxas assembles %gpu_arch.

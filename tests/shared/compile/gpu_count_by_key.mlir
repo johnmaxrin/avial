@@ -1,8 +1,7 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: cli-dlti
 // convert-dhir-to-mpi finds a task's GPUs by the "gpu_count" key, whatever the
-// order of its target's entries: only the GPU node's task stages its output in
-// GPU memory. Neither spec has "gpu_count" fifth; the fifth entry is an
+// order of its target's entries: only the GPU node's task writes device memory. Neither spec has "gpu_count" fifth; the fifth entry is an
 // integer, positive in the CPU node's spec and zero in the GPU node's.
 // RUN: %dhir_opt %s --convert-std-to-dhir --convert-dhir-to-mpi | FileCheck %s
 
@@ -14,21 +13,22 @@
 // CHECK-DAG:     %[[S1:.*]] = memref.subview %arg0[2] [2] [1]
 // The CPU node's task writes its rows directly.
 // CHECK:         scf.if
-// CHECK-NOT:       gpu.alloc
+// CHECK-NOT:       @dhir_gpu_{{task|acquire}}
 // CHECK:           memref.store {{.*}}, %[[S0]]
-// CHECK-NOT:       gpu.
+// CHECK-NOT:       {{@dhir_gpu_|gpu\.}}
 // CHECK:         }
 // The GPU node's task writes them through a device buffer.
 // CHECK:         scf.if
 // CHECK-NEXT:      memref.extract_aligned_pointer_as_index %[[S1]]
-// CHECK:           %[[HOST:.*]] = builtin.unrealized_conversion_cast {{.*}} to memref<2xf32>
-// CHECK-NEXT:      %[[DEV:.*]] = gpu.alloc () : memref<2xf32>
-// CHECK-NEXT:      gpu.memcpy %[[DEV]], %[[HOST]]
+// 3: reads and writes, as nothing says that the task writes every element.
+// CHECK:           func.call @dhir_gpu_task_uses({{.*}}, %c3_i32{{[_0-9]*}})
+// CHECK:           func.call @dhir_gpu_acquire(
+// CHECK:           %[[DEV:.*]] = memref.reinterpret_cast {{.*}} to memref<2xf32>
 // CHECK:           memref.store {{.*}}, %[[DEV]]
-// CHECK:           gpu.memcpy %[[HOST]], %[[DEV]]
-// CHECK-NEXT:      gpu.dealloc %[[DEV]]
+// CHECK:           func.call @dhir_gpu_task_done()
 // CHECK-NEXT:    }
 // CHECK:         call @dhir_comm_gather(
+// CHECK-NEXT:    call @dhir_gpu_sync_host()
 // CHECK-NEXT:    mpi.barrier
 module attributes {dhir.target_devices = [#cpu_node, #gpu_node]} {
   func.func @two_nodes(%o: memref<4xf32>) {

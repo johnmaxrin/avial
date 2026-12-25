@@ -83,11 +83,13 @@ target_link_libraries(dhir_profile
     MPI::MPI_C
 )
 
-# Run-time support for programs with GPU tasks (libs/dhirGpu.c): loads GPU
-# modules on first use. Link it with the --wrap flags in DHIR_GPU_WRAP_FLAGS
+# Run-time support for programs with GPU tasks: loads GPU modules on first use
+# (libs/dhirGpu.c) and keeps data on the GPU between tasks
+# (libs/dhirGpuMemory.c). Link it with the --wrap flags in DHIR_GPU_WRAP_FLAGS
 # (tests/tools/env.sh) ahead of libmlir_cuda_runtime.
 add_library(dhir_gpu STATIC
   libs/dhirGpu.c
+  libs/dhirGpuMemory.c
 )
 
 # Mock of MLIR's CUDA runtime wrappers for host-side tests of GPU programs

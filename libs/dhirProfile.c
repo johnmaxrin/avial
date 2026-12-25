@@ -70,7 +70,7 @@ _Static_assert(sizeof(Counter) == 4 * sizeof(double), "Counter has padding");
 static Counter counters[P_COUNT];
 static double startTime; // PMPI_Wtime at MPI_Init or the last reset
 
-// GPU runtime calls, reported by libdhir_gpu (libs/dhirGpu.c).
+// GPU runtime calls, reported by libdhir_gpu (libs/dhirGpuMemory.c).
 typedef struct {
   double memcpyCalls, memcpyMs, syncCalls, syncMs;
 } GpuCounters;
@@ -439,9 +439,8 @@ void dhir_prof_report(void) {
          size);
   if (anyGpu)
     printf("GPU memcpy: each copy timed until its stream is synchronized (the "
-           "profiler synchronizes after every copy), so a task's copy back "
-           "includes its kernel; GPU sync: time in the program's own "
-           "mgpuStreamSynchronize calls\n");
+           "profiler synchronizes before and after every copy); GPU sync: time "
+           "the host waits for kernels, before copies too\n");
   else
     printf("GPU columns n/a: no GPU runtime linked\n");
   printf("| Rank | Node | Type | MPI Send (freq, ms) | MPI Recv (freq, ms) | "

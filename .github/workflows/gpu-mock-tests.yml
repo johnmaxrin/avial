@@ -16,7 +16,8 @@ name: all tests on GPU clusters (mock GPU runtime)
 # The toolkits' ptxas, fatbinary and libdevice come from NVIDIA's package repositories, pinned
 # (tests/tools/fetch_cuda_toolkit.sh); no GPU or driver is needed.
 #
-# Each job runs the whole lit suite (tiers 0-3), in which no test may be unsupported. The gpu jobs also run the
+# Each job runs the whole lit suite (tiers 0-3), in which no test may be unsupported; the sm61-cuda9.0 jobs also run
+# tier 1 with the programs built with AddressSanitizer. The gpu jobs also run the
 # Colab kit's checks under the mock (run_gpu_checks.sh --mock): the small kernels and mlp, resnet18 and
 # transformer_block on 1 GPU node, 2 GPU nodes and 1 GPU + 2 CPU nodes in one MPMD launch. A run fails if the host
 # touches device memory, a GPU call is wrong (sizes, launch limits, frees) or a device buffer is never freed.
@@ -135,6 +136,16 @@ jobs:
             exit 1
           fi
 
+      # The host must not use a buffer whose newer contents are on the device. One toolkit is enough: the compiler emits
+      # the same calls for all.
+      - name: lit tier 1 with AddressSanitizer (${{ matrix.kind }} clusters)
+        if: matrix.toolchain.name == 'sm61-cuda9.0'
+        env:
+          DHIR_MOCK_GPU_ASAN: "1"
+          DHIR_TEST_OUTPUT: ${{ runner.temp }}/lit-output-asan
+        run: |
+          lit -sv tests -Dtiers=1 --timeout=600 2>&1 | tee "$RUNNER_TEMP/lit-asan.log"
+
       - name: Export the models
         if: matrix.kind == 'gpu'
         run: |
@@ -170,6 +181,7 @@ jobs:
           name: gpu-mock-${{ matrix.toolchain.name }}-${{ matrix.kind }}
           path: |
             ${{ runner.temp }}/lit.log
+            ${{ runner.temp }}/lit-asan.log
             ${{ runner.temp }}/lit-output
             ${{ runner.temp }}/gpu-kit/gpu_report.txt
             ${{ runner.temp }}/gpu-kit/gpu_logs.zip

@@ -20,7 +20,8 @@
 #   gpu     the same with one GPU on every node
 # The GPUs' architecture is DHIR_GPU_ARCH (default: that of configs/system_config_1_gpu.json, the cluster's sm_61).
 # The GPU kinds link the GPU runtime DHIR_GPU_RUNTIME names: mock (the default, as --mock-gpu) or cuda (as --gpu).
-# Under the mock, a run also fails if a rank leaves device memory allocated.
+# Under the mock, a run also fails if a rank leaves device memory allocated. With DHIR_MOCK_GPU_ASAN=1, the program is
+# built with AddressSanitizer, and stops if the host uses a buffer whose newer contents are on the device.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/env.sh"
@@ -91,6 +92,12 @@ elif [[ $gpu == mock ]]; then
   ld_flags+=("$BUILD_DIR/libdhir_mock_gpu.a")
   export DHIR_FAKE_GPU_COUNT=${DHIR_FAKE_GPU_COUNT:-1}
   export DHIR_MOCK_GPU_LOG="$DHIR_WORK/mock_gpu.log"
+  if [[ ${DHIR_MOCK_GPU_ASAN:-0} == 1 ]]; then
+    ld_flags=(-fsanitize=address "${ld_flags[@]}")
+    # MPI libraries leave memory allocated, and Open MPI's patches of libc crash AddressSanitizer.
+    export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=0:allow_user_poisoning=1"
+    export OMPI_MCA_memory=^patcher
+  fi
 fi
 read -ra mpirun_flags <<< "$DHIR_MPIRUN_FLAGS"
 # What each rank runs: the program, or a wrapper that hides the GPUs from ranks >= --gpu-ranks.
@@ -102,6 +109,10 @@ if [[ -n $gpu_ranks ]]; then
 fi
 
 bash "$here/lower_linalg_to_llvmir.sh" "$mlir" "$DHIR_WORK/kernel.ll"
+if [[ $gpu == mock && ${DHIR_MOCK_GPU_ASAN:-0} == 1 ]]; then
+  # AddressSanitizer checks only functions with this attribute, which clang sets on those it compiles from C.
+  sed -i -E 's/^(define .*\))([^)]*) \{$/\1 sanitize_address\2 {/' "$DHIR_WORK/kernel.ll"
+fi
 "$MPICC" -g -I"$here" -c "$driver" -o "$DHIR_WORK/driver.o"
 read -ra kernel_opt <<< "$DHIR_KERNEL_OPT"
 "$MPICXX" -g "${kernel_opt[@]}" "$DHIR_WORK/driver.o" "$DHIR_WORK/kernel.ll" "${ld_flags[@]}" -o "$DHIR_WORK/prog"

@@ -64,8 +64,11 @@ struct TaskOutputRegion {
 /// Emits the communication after a level of tasks: gives node 0, or every
 /// node, the regions the level's tasks wrote. Adjacent regions of one buffer
 /// move together, in one collective call (libs/regionExchange.cc). Every rank
-/// runs the same calls in the same order.
-mlir::LogicalResult
-emitRegionExchange(mlir::OpBuilder &b, mlir::Location loc,
-                   const ClusterValues &cluster,
-                   llvm::ArrayRef<TaskOutputRegion> regions);
+/// runs the same calls in the same order. If there is more than one node,
+/// `beforeExchange` is called first, for each region, also for one that only
+/// node 0 wrote and needs, but not for one that a later task of the level wrote
+/// again.
+mlir::LogicalResult emitRegionExchange(
+    mlir::OpBuilder &b, mlir::Location loc, const ClusterValues &cluster,
+    llvm::ArrayRef<TaskOutputRegion> regions,
+    llvm::function_ref<void(const TaskOutputRegion &)> beforeExchange);

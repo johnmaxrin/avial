@@ -1,0 +1,109 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: GPU tasks under the mock GPU runtime
+# Data stays on the GPU between tasks (libdhir_gpu), and what the other side
+# changed is copied: the copies of gpu_residency.mlir's programs, whose buffers
+# have 256 bytes. The mock runtime stops the program if a copy to the device is
+# missing, so that a task reads old device memory; a missing copy back shows in
+# the lines expected here, and, with AddressSanitizer, once the host uses the
+# buffer.
+# RUN: env DHIR_GPU_RESIDENCY=all %run_mpi %S/gpu_residency.mlir --driver %S/gpu_residency_driver.c --np 1 --config %config_1_gpu --mock-gpu > %t.log 2>&1
+# RUN: grep -v "module_\|get_function" %t.log | FileCheck %s
+# RUN: env DHIR_GPU_RESIDENCY=none %run_mpi %S/gpu_residency.mlir --driver %S/gpu_residency_driver.c --np 1 --config %config_1_gpu --mock-gpu 2>&1 | FileCheck %s --check-prefix=NONE
+# RUN: env DHIR_GPU_RESIDENCY=weights %run_mpi %S/gpu_residency.mlir --driver %S/gpu_residency_driver.c --np 1 --config %config_1_gpu --mock-gpu 2>&1 | FileCheck %s --check-prefix=WEIGHTS
+# RUN: env DHIR_GPU_RESIDENCY=all %run_mpi %S/gpu_residency.mlir --driver %S/gpu_residency_driver.c --np 2 --config %config_2_gpu --mock-gpu > %t.two.log 2>&1
+# RUN: grep -v "module_\|get_function" %t.two.log | FileCheck %s --check-prefix=TWO
+# RUN: env DHIR_GPU_RESIDENCY=all DHIR_MOCK_GPU_ASAN=1 %run_mpi %S/gpu_residency.mlir --driver %S/gpu_residency_driver.c --np 2 --config %config_2_gpu --mock-gpu 2>&1 | FileCheck %s --check-prefix=ASAN
+# ASAN: MOCK-GPU-DONE
+# A GPU with room for three of the five buffers.
+# RUN: env DHIR_GPU_RESIDENCY=all DHIR_MOCK_GPU_MEMORY=768 %run_mpi %S/gpu_residency.mlir --driver %S/gpu_residency_driver.c --np 1 --config %config_1_gpu --mock-gpu 2>&1 | FileCheck %s --check-prefix=FULL
+
+# The first call of chain copies the input and the weights in, and the result
+# back once the caller needs it; nothing between the tasks.
+# CHECK:      MOCK-GPU-DONE
+# CHECK:      mock-gpu rank 0: alloc d1 bytes=256
+# CHECK-NEXT: mock-gpu rank 0: alloc d2 bytes=256
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d d2+0 bytes=256
+# CHECK-NEXT: mock-gpu rank 0: alloc d3 bytes=256
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d d3+0 bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch chain_kernel
+# CHECK-NEXT: mock-gpu rank 0: alloc d4 bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch chain_kernel
+# CHECK-NEXT: mock-gpu rank 0: alloc d5 bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch chain_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h d5+0 bytes=256
+# The next two copy the input, which the caller changed, but not the weights.
+# They allocate nothing.
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch chain_kernel
+# CHECK-NEXT: mock-gpu rank 0: launch chain_kernel
+# CHECK-NEXT: mock-gpu rank 0: launch chain_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=256
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch chain_kernel
+# CHECK-NEXT: mock-gpu rank 0: launch chain_kernel
+# CHECK-NEXT: mock-gpu rank 0: launch chain_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=256
+# host_between: the host changes an element of what the first task wrote, and
+# reads one of what the second did.
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch host_between_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h [[T:d[0-9]\+0]] bytes=256
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[T]] bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch host_between_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=256
+# views: of rows 2-5, the first task wrote 2 and 3; the host has 4 and 5.
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=128
+# CHECK-NEXT: mock-gpu rank 0: launch views_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+128}} bytes=64
+# CHECK-NEXT: mock-gpu rank 0: launch views_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=128
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=128
+# loop: the host changes the input before each task.
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[A:d[0-9]\+0]] bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch loop_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[A]] bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch loop_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[A]] bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch loop_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=256
+# padded: a kernel copies what the first task wrote (144 bytes) into the zeros,
+# so it does not leave the device.
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=144
+# CHECK-NEXT: mock-gpu rank 0: launch padded_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=256
+# CHECK-NEXT: mock-gpu rank 0: launch padded_kernel
+# CHECK-NEXT: mock-gpu rank 0: launch padded_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=256
+# part: the copy into rows 2-5 is made on the device too, without a kernel. The
+# other rows come from the host.
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=128
+# CHECK-NEXT: mock-gpu rank 0: launch part_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2d [[P:d[0-9]]]+64 <- {{d[0-9]\+0}} bytes=128
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[P]]+0 bytes=64
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[P]]+192 bytes=64
+# CHECK-NEXT: mock-gpu rank 0: launch part_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h {{d[0-9]\+0}} bytes=256
+# CHECK-COUNT-5: mock-gpu rank 0: free d
+# CHECK-NEXT: mock-gpu rank 0: summary allocs=5 frees=5 live=0 live_bytes=0 h2d=16 d2h=10 d2d=1 {{.*}} launches=21 {{.*}} streams=1/1
+
+# On two GPU nodes, each has half of the rows. In views, node 0 writes rows 0
+# and 1 and sends them, and node 1 rows 2 and 3, which node 0's second task
+# reads. Node 1's second task reads rows 4 and 5, which it copies in from the
+# caller's buffer. That is all they copy between the two tasks.
+# TWO: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=64
+# TWO-NEXT: mock-gpu rank 0: launch views_kernel
+# TWO-NEXT: mock-gpu rank 0: memcpy d2h [[D:d[0-9]]]+0 bytes=64
+# TWO-NEXT: mock-gpu rank 0: memcpy h2d [[D]]+64 bytes=64
+# TWO-NEXT: mock-gpu rank 0: launch views_kernel
+# TWO: mock-gpu rank 1: launch views_kernel
+# TWO-NEXT: mock-gpu rank 1: memcpy d2h [[E:d[0-9]]]+64 bytes=64
+# TWO-NEXT: mock-gpu rank 1: memcpy h2d [[E]]+128 bytes=64
+# TWO-NEXT: mock-gpu rank 1: launch views_kernel
+
+# Each of the 20 tasks copies its two inputs in (one, if both are the same view)
+# and its output back; the host copies into the zeros. The weights, an input of
+# six tasks, are copied six times or once.
+# NONE: mock-gpu rank 0: summary allocs=[[N:[0-9]+]] frees=[[N]] live=0 live_bytes=0 h2d=39 d2h=20 d2d=0 {{.*}} launches=20
+# WEIGHTS: mock-gpu rank 0: summary allocs=[[N:[0-9]+]] frees=[[N]] live=0 live_bytes=0 h2d=34 d2h=20 d2d=0 {{.*}} launches=20
+# FULL: dhir_gpu: cannot allocate 256 bytes of GPU memory: freeing data kept on the GPU, which will be copied again when it is needed
+# FULL: mock-gpu rank 0: summary allocs=[[N:[0-9]+]] frees=[[N]] live=0 live_bytes=0 {{.*}} launches={{2[01]}} {{.*}} peak_bytes=768

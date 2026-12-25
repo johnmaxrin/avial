@@ -427,9 +427,10 @@ static LogicalResult emitBroadcast(OpBuilder &b, Location loc,
                      {data, elementBytes, count, root});
 }
 
-LogicalResult emitRegionExchange(OpBuilder &b, Location loc,
-                                 const ClusterValues &cluster,
-                                 ArrayRef<TaskOutputRegion> regions) {
+LogicalResult emitRegionExchange(
+    OpBuilder &b, Location loc, const ClusterValues &cluster,
+    ArrayRef<TaskOutputRegion> regions,
+    function_ref<void(const TaskOutputRegion &)> beforeExchange) {
   if (cluster.numNodes == 1)
     return success();
 
@@ -445,6 +446,10 @@ LogicalResult emitRegionExchange(OpBuilder &b, Location loc,
     });
     single.push_back(std::move(transfer));
   }
+
+  for (const RegionTransfer &transfer : single)
+    beforeExchange(
+        {transfer.buffer, transfer.parts.front().first, transfer.toAllNodes});
 
   std::vector<RegionTransfer> transfers;
   for (RegionTransfer &next : single)

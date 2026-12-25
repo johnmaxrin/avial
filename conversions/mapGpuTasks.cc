@@ -61,6 +61,8 @@ static void setMapping(mlir::scf::ParallelOp op,
   (void)mlir::gpu::setMappingAttr(op, attrs);
 }
 
+} // namespace
+
 /// Prepares the outermost parallel loop nest `op` of a GPU task for
 /// convert-parallel-loops-to-gpu: collapses it to at most three dimensions
 /// (the outer ones fold together) with lower bounds 0 and steps 1, tiles it
@@ -72,7 +74,7 @@ static void setMapping(mlir::scf::ParallelOp op,
 /// z, innermost first. Parallel loops nested in the body (between reductions)
 /// stay sequential in each thread. A nest that is already mapped (by the
 /// input, or by an earlier run of this pass) is left as it is.
-static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
+mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
   if (op->hasAttr(mlir::gpu::getMappingAttrName()))
     return mlir::success();
   // scf::tileParallelLoop cannot tile a loop with reductions: it builds the
@@ -222,6 +224,8 @@ static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
   });
   return mlir::success();
 }
+
+namespace {
 
 struct SelectiveGPUConversionPass
     : public impl::SelectiveGPUConversionPassBase<SelectiveGPUConversionPass> {

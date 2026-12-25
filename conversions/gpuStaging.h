@@ -1,36 +1,98 @@
-// What dhir-to-mpi emits around the body of a GPU task: the copies of its
-// buffers to and from the device, and a check that there is work for a kernel.
+// What dhir-to-mpi emits for GPU tasks: calls to the runtime library that keeps
+// data on the GPU (libs/dhirGpuMemory.h), around each task and around whatever
+// the host does with a buffer, and a check that there is work for a kernel.
 #pragma once
 
 #include "analysis/depGraph.h"
 
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 
 namespace mlir {
 namespace dhir {
 
-// A buffer of a GPU task and its device copy.
-struct StagedBuffer {
-  Value original; // The schedule's buffer
-  Value buffer;   // The same in the generated function
-  // What is copied to and from the device: `buffer`, a view of it, or, if
-  // `isTemporary`, a host copy.
-  Value host;
-  Value device;
-  bool isTemporary = false;
+/// Marks the builtin.unrealized_conversion_cast that makes a memref of the
+/// device memory the runtime library returned.
+inline constexpr llvm::StringLiteral kDeviceMemoryAttrName =
+    "dhir.device_memory";
+
+/// Emits the calls that keep the buffers of a schedule on the device and in
+/// step with the host's. `mapping` maps the schedule's values to those of the
+/// generated function.
+///
+/// Every op that runs on the host must be announced, or it could read a buffer
+/// whose newer contents are on the device, or a later task a device copy that
+/// the op made stale. For a schedule without GPU tasks (`enabled` is false),
+/// nothing is emitted, and the program does not need the library.
+class GpuMemory {
+public:
+  GpuMemory(ModuleOp module, bool enabled) : module(module), enabled(enabled) {}
+  // It remembers whether an error was reported.
+  GpuMemory(const GpuMemory &) = delete;
+  GpuMemory &operator=(const GpuMemory &) = delete;
+
+  /// Emits `op`, which runs on the host outside any task, after telling the
+  /// library what it uses. A memref.copy may become a call of the library or a
+  /// GPU task instead.
+  void cloneHostOp(OpBuilder &b, Operation &op, IRMapping &mapping);
+
+  /// Announces that the CPU task `task` is about to run.
+  void beforeCpuTask(OpBuilder &b, Location loc, const TaskOpInfo &task,
+                     const IRMapping &mapping);
+
+  /// Emits the GPU task `task`: `emitBody` emits its body, with a mapping that
+  /// maps each buffer the task reads or writes to its device copy.
+  void emitGpuTask(OpBuilder &b, Location loc, const TaskOpInfo &task,
+                   const IRMapping &mapping,
+                   function_ref<void(IRMapping &taskMapping)> emitBody);
+
+  /// Announces that the nodes are about to exchange `region`, which `owner`
+  /// wrote. `node` is the node that runs this, an i32.
+  void beforeExchange(OpBuilder &b, Location loc, Value region, int owner,
+                      Value node, bool toAllNodes);
+
+  /// At the end of the schedule: gives the host everything that is newer on the
+  /// device. Failure if an error was reported since the start.
+  LogicalResult finish(OpBuilder &b, Location loc);
+
+private:
+  // A buffer whose elements do not lie one after another, or only perhaps: the
+  // task uses a temporary copy without gaps.
+  struct Temporary {
+    Value buffer;
+    Value copy;
+    bool isWritten;
+  };
+  // The memory from the first to behind the last element of a buffer.
+  struct Span {
+    Value ptr;   // !llvm.ptr
+    Value bytes; // i64
+  };
+
+  void call(OpBuilder &b, Location loc, StringRef name, ValueRange args,
+            Type result = {}, Value *resultValue = nullptr);
+  Span getSpan(OpBuilder &b, Location loc, Value buffer, int64_t elementBytes);
+  void syncHost(OpBuilder &b, Location loc);
+  void hostAccess(OpBuilder &b, Location loc, Value buffer, int32_t access);
+  bool emitBlockCopy(OpBuilder &b, memref::CopyOp copy,
+                     const IRMapping &mapping);
+  bool emitCopyTask(OpBuilder &b, memref::CopyOp copy,
+                    const IRMapping &mapping);
+  void beforeHostOp(OpBuilder &b, Operation &op, const IRMapping &mapping);
+  void taskUses(OpBuilder &b, Location loc, Value buffer, Value root,
+                int32_t access);
+  Value acquire(OpBuilder &b, Location loc, Value buffer, int index);
+
+  ModuleOp module;
+  bool enabled;
+  bool failed = false;
 };
 
-// Gives each buffer the GPU task `task` reads or writes a device copy, which
-// `rankMapping`, the mapping of the task's body, then maps it to.
-SmallVector<StagedBuffer> stageGpuBuffers(OpBuilder &b, Location loc,
-                                          const TaskOpInfo &task,
-                                          IRMapping &rankMapping);
-
-// After the kernel: copies the buffers the task wrote back to the host, and
-// frees what stageGpuBuffers allocated.
-void unstageGpuBuffers(OpBuilder &b, Location loc, const TaskOpInfo &task,
-                       ArrayRef<StagedBuffer> staged);
+/// Maps the loops of the copies that GpuMemory lets the device make to GPU
+/// threads, once dhir-to-mpi is done: that replaces the loops.
+LogicalResult mapDeviceCopies(ModuleOp module);
 
 // Whether the GPU task `task` has anything to do when the program runs, or null
 // if it surely has: one that writes only buffers without elements has not, and

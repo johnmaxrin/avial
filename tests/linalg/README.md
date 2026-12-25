@@ -38,7 +38,7 @@ configs and the test tools.
   runtime and the profiler (tier 1; those that need some program run `linalg/handwritten/matmul_odd.mlir`).
 - `harness/`: the tests of the test tools in `tests/tools`: `env.sh`, `driver_utils.h` and the mock GPU runtime, and of
   how lit reads `DHIR_KERNEL_OPT`, `DHIR_TASK_PARALLEL_MIN_WORK` and `DHIR_DISTRIBUTE_MIN_WORK`; and C tests of the runtime libraries (`runtime_hwloc.test`,
-  `gpu_module_load.test`).
+  `gpu_module_load.test`, `gpu_memory_random.test`).
 - `python/`: the tests of the Python tools (below).
 
 ## The Python tools' tests (`tests/python`)
@@ -149,6 +149,10 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
   (the handwritten kernels, the generated blocks, the models) then also runs on heterogeneous and GPU-only
   clusters. Tests whose expected output belongs to one cluster (exact MPI counts, node types, a CPU-side abort, the
   match against PyTorch in `tests/python/conformance.test`) name their config and run on it whatever the kind.
+- `DHIR_MOCK_GPU_ASAN=1`: build the programs for the mock GPU runtime with AddressSanitizer (below).
+- `DHIR_GPU_RESIDENCY`: what programs keep on the GPU between tasks (see the main README). Theirs is nothing by
+  default, but lit sets `all` unless the variable is set, as this tests the most: a forgotten copy shows only if data
+  stays on the GPU.
 - `DHIR_GPU_RUNTIME`: what the GPU kinds link: `mock` (default; see below) or `cuda`, MLIR's CUDA runtime wrappers
   (`DHIR_GPU_LDFLAGS`), on a machine with a GPU. With `cuda`, the drivers check every result:
   `DHIR_CONFIG_KIND=gpu DHIR_GPU_RUNTIME=cuda lit -sv tests -Dtiers=0,1,2,3` on a GPU node of the cluster runs
@@ -159,15 +163,21 @@ GPU programs are tested without a GPU under a mock of MLIR's CUDA runtime wrappe
 do not run (what they would have computed reads as zeros), so those tests check the log of GPU calls, never the results: a driver prints `MOCK-GPU-DONE` instead
 of comparing (checks that do not depend on what the kernels computed, which a driver passes to
 `dh_finish_host`, such as memory growth, still fail the run; a test whose program launches no GPU kernel names a CPU
-config, so its results are checked on every cluster kind), and a run fails if a rank touches device memory from the host or leaves it allocated. `--gpu` links the real runtime
-(`DHIR_GPU_LDFLAGS`) instead. The models have run on real GPUs (T4s on Colab and Kaggle, through `tools/colab`):
-`GPU_PERFORMANCE.md` has their results and timings. The CI workflow `.github/workflows/gpu-mock-tests.yml` runs
-the whole suite under the mock, with MPICH (Ubuntu 26.04's Open MPI crashes on MPMD launches), in six jobs: on `hetero` and on `gpu` clusters, each with three CUDA toolkits:
-the cluster's (sm_61, CUDA 9.0), sm_61 with CUDA 12.9, and Colab's (sm_75, CUDA 13.0). The toolkits' `ptxas`,
-`fatbinary` and libdevice come from NVIDIA's package repositories (`tests/tools/fetch_cuda_toolkit.sh VERSION DIR`,
-pinned by SHA-256, nothing installed), and no test may be unsupported. The `gpu` jobs also run the Colab kit's
-checks under the mock (`tools/colab/run_gpu_checks.sh --mock`; outside Colab its report and logs go to
-`build/colab-checks`).
+config, so its results are checked on every cluster kind), and a run fails if a rank touches device memory from the host or leaves it allocated.
+It also fails if a task reads data on the device that the host has changed since, or if the host wrote a buffer whose
+newer contents are on the device. Noticing that the host reads such a buffer needs AddressSanitizer: with
+`DHIR_MOCK_GPU_ASAN=1`, programs for the mock are built with it, and such an access is a use-after-poison error
+(clang's `compiler-rt` must be installed). `DHIR_MOCK_GPU_MEMORY=BYTES` limits the mock device's memory. The random
+test of libdhir_gpu's device memory (`tests/harness/gpu_memory_random.c`) has a device of its own that does compute.
+`--gpu` links the real runtime (`DHIR_GPU_LDFLAGS`) instead. The models have run on real GPUs (T4s on Colab and Kaggle,
+through `tools/colab`): `GPU_PERFORMANCE.md` has their results and timings. The CI workflow
+`.github/workflows/gpu-mock-tests.yml` runs the whole suite under the mock, with MPICH (Ubuntu 26.04's Open MPI crashes
+on MPMD launches), in six jobs: on `hetero` and on `gpu` clusters, each with three CUDA toolkits: the cluster's (sm_61,
+CUDA 9.0), sm_61 with CUDA 12.9, and Colab's (sm_75, CUDA 13.0). The toolkits' `ptxas`, `fatbinary` and libdevice come
+from NVIDIA's package repositories (`tests/tools/fetch_cuda_toolkit.sh VERSION DIR`, pinned by SHA-256, nothing
+installed), and no test may be unsupported. One toolkit's two jobs run tier 1 again with `DHIR_MOCK_GPU_ASAN=1`. The
+`gpu` jobs also run the Colab kit's checks under the mock (`tools/colab/run_gpu_checks.sh --mock`; outside Colab its
+report and logs go to `build/colab-checks`).
 
 For timings and per-rank MPI tables (not part of the suite), see "Benchmarking" in `frontends/README.md`
 (`frontends/common/bench.py`; `tests/python/bench_smoke.test` checks its output format).

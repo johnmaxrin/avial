@@ -296,6 +296,22 @@ class Emit(unittest.TestCase):
         self.assertIn("dh_bench_end(rank, &bench);", src)
         self.assertNotIn("for (int w", emit_driver.emit("m", [], [self.T("2xf32")], "root", 0, 0, bench=1))
 
+    def test_bench_checks_a_last_call(self):
+        src = emit_driver.emit("m", [], [self.T("2xf32"), self.T("3xi32")], "root", 0, 0, bench=1)
+        first, last = src.split("  dh_bench_end(rank, &bench);\n")
+        compares = [line for line in first.splitlines() if "bad += " in line]
+        self.assertEqual(len(compares), 2)
+        lines = last.splitlines()
+        # The first call's results must not pass for the last one's.
+        self.assertEqual(lines[:2], ["  memset(out0, 0xff, sizeof(float) * 2);",
+                                     "  memset(out1, 0xff, sizeof(int32_t) * 3);"])
+        self.assertTrue(lines[2].startswith("  m("))
+        self.assertEqual(lines[3:7], ["  if (rank == 0) {", "    int first_bad = bad;", *compares])
+        # A mismatch says which call it is from.
+        self.assertEqual(lines[7:10], ["    if (bad != first_bad)",
+                                       '      printf("the mismatches above are of the call after the timed ones\\n");',
+                                       "  }"])
+
 
 class CommandLine(unittest.TestCase):
     def setUp(self):
