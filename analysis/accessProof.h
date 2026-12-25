@@ -43,6 +43,24 @@ bool provesInteriorNeighbor(Value condition, Value iv, int64_t delta);
 // Checks storage disjointness; MayAlias remains Unknown.
 AccessProof disjointStorage(AliasAnalysis &analysis, Value lhs, Value rhs);
 
+// Element coordinates relative to one stable aligned pointer. Nonnegative
+// offsets, positive strides and representable half-open spans are required.
+struct StaticViewLayout {
+  Value base;
+  int64_t offset;
+  SmallVector<int64_t> shape, strides;
+
+  // A bounding interval for the whole view or a nonempty in-bounds slice.
+  std::pair<int64_t, int64_t> span(int64_t dim = -1, int64_t start = 0,
+                                   int64_t end = 0) const;
+};
+std::optional<StaticViewLayout> getStaticViewLayout(Value view);
+
+// Only use a common coordinate system. On a loop backedge its origin must
+// also be defined outside that loop.
+bool disjointStaticSubviews(Value lhs, Value rhs,
+                            Operation *backedge = nullptr);
+
 // Compares direct, rank-preserving, unit-stride subviews of the same SSA
 // source.
 AccessProof shardRegionContains(Value owned, Value needed,

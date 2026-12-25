@@ -38,8 +38,8 @@ std::optional<ReplicatedLoop> getReplicatedLoop(ReplicateOp op);
 // traced (a call result, a loop's iter_arg) may point into any buffer.
 bool mayAlias(Value v, ArrayRef<Value> bases);
 
-// Whether every node needs all of what `producer` writes to `outputMemref`.
-bool doesOutputNeedBroadcast(Operation *producer, Value outputMemref);
+// Pre-slicing evidence for direct row producers only.
+bool doesOutputNeedBroadcast(ReplicateOp producer, Value outputMemref);
 
 } // namespace dhir
 } // namespace mlir

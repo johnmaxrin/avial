@@ -286,7 +286,7 @@ public:
     // still-dirty slab. Decide once per field, across all writers and groups,
     // while allowing independent fields in the same level to differ.
     struct FieldDemand {
-      bool immediate = false, afterLoop = false;
+      bool immediate = false, afterLoop = false, rootReader = false;
       SmallVector<std::pair<int64_t, unsigned>> outputs;
     };
     DenseMap<std::pair<Operation *, Value>, FieldDemand> fields;
@@ -324,12 +324,8 @@ public:
           if (auto reason = member.refresh.lookup(base); !reason.empty())
             entry.refreshReason = reason;
           entry.broadcast |= member.op->hasAttr("dhir.refreshHint");
-          auto request = member.op->getAttrOfType<BoolAttr>("needBroadcast");
-          auto outputs =
-              member.op->getAttrOfType<DenseI64ArrayAttr>("broadcastOutputs");
-          explicitBroadcast |=
-              (request && request.getValue()) ||
-              (outputs && llvm::is_contained(outputs.asArrayRef(), i));
+          explicitBroadcast |= requestedDelivery(cast<TaskOp>(member.op), i) ==
+                               OutputDelivery::EveryNode;
         }
         if (demand.laterStage)
           entry.refreshReason = "stage-boundary";
@@ -351,6 +347,7 @@ public:
         field.immediate |=
             demand.serialConflictInLoop || !entry.refreshReason.empty();
         field.afterLoop |= demand.afterLoop;
+        field.rootReader |= demand.rootReader;
       }
     }
     planAliasFallbacks();
@@ -358,7 +355,7 @@ public:
       if (field.immediate)
         continue;
       auto [loop, base] = key;
-      bool elide = !field.afterLoop && isPrivate(base);
+      bool elide = !field.afterLoop && !field.rootReader && isPrivate(base);
       for (auto [task, index] : field.outputs) {
         auto &entry = plan.outputs.find(task)->second[index];
         entry.exitLoop = loop;

@@ -108,9 +108,7 @@ LogicalResult ScalarBindings::cloneSerial(OpBuilder &builder, Operation &op,
     builder.clone(op, mapping);
     return success();
   }
-  bool taskOnly = llvm::all_of(op.getResult(0).getUsers(), [](Operation *user) {
-    return isa<TaskOp>(user) || user->getParentOfType<TaskOp>();
-  });
+  bool taskOnly = plan.rootLoads.contains(&op);
   if (!taskOnly)
     builder.clone(op, mapping);
   return publishScalars(*this, builder, op.getLoc(), mapping, {op.getResult(0)},
@@ -330,7 +328,7 @@ static LogicalResult emitLevelCommunication(
     bool isPartitioned = !partAttr || partAttr.getValue();
     const auto &outputs = transfers.find(taskOp)->second;
     for (auto [index, write] : llvm::enumerate(task->writes)) {
-      if (outputs[index] == DirectDelivery::Local)
+      if (outputs[index] == OutputDelivery::Local)
         continue;
       Value buffer = mapping.lookupOrNull(write);
       if (!buffer)
@@ -342,7 +340,8 @@ static LogicalResult emitLevelCommunication(
           return failure();
         buffer = *region;
       }
-      regions.push_back({buffer, *node, outputs[index] == DirectDelivery::All});
+      regions.push_back(
+          {buffer, *node, outputs[index] == OutputDelivery::EveryNode});
     }
   }
   return emitRegionExchange(rewriter, loc, cluster, regions);
@@ -396,7 +395,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     if (failed(scalars))
       return failure();
     auto stages = getScheduleStages(op);
-    ScheduleObservations observations(op, stages);
+    ScheduleObservations observations(op, stages, *scalars);
     DirectTransfers transfers;
     std::vector<DependencyGraph> graphs(stages.size());
     for (auto [stage, graph] : llvm::zip_equal(stages, graphs)) {

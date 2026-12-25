@@ -52,4 +52,31 @@ module attributes {dhir.target_devices = [#n0, #n1]} {
     }) : (i64, memref<1xi64>) -> !dhir.taskref
     return
   }
+  // A peer reading both the snapshot and its source needs both deliveries.
+  // A saved local exception cannot override either obligation.
+  // CHECK-LABEL: func.func @snapshot_and_field
+  // CHECK: memref.store
+  // CHECK: call @dhir_comm_bcast
+  // CHECK: memref.load %arg0
+  // CHECK: call @dhir_comm_bcast
+  // CHECK: memref.load %arg0
+  // CHECK: arith.addi
+  func.func @snapshot_and_field(%a: memref<1xi32>) {
+    %c0 = arith.constant 0 : index
+    %seven = arith.constant 7 : i32
+    %y = memref.alloc() : memref<1xi32>
+    %writer = "dhir.task"(%a) <{target = #n0, operandSegmentSizes = array<i32: 0, 1, 0, 0>, partitioned = false, localOutputs = array<i64: 0>, outRanges = array<i64: 0, 1>}> ({
+      memref.store %seven, %a[%c0] : memref<1xi32>
+      "dhir.yield"() : () -> ()
+    }) : (memref<1xi32>) -> !dhir.taskref
+    %v = memref.load %a[%c0] : memref<1xi32>
+    %reader = "dhir.task"(%v, %y) <{target = #n1, operandSegmentSizes = array<i32: 1, 1, 0, 0>, partitioned = false, outRanges = array<i64: 0, 1>}> ({
+      %x = memref.load %a[%c0] : memref<1xi32>
+      %sum = arith.addi %v, %x : i32
+      memref.store %sum, %y[%c0] : memref<1xi32>
+      "dhir.yield"() : () -> ()
+    }) : (i32, memref<1xi32>) -> !dhir.taskref
+    memref.dealloc %y : memref<1xi32>
+    return
+  }
 }

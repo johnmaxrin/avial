@@ -60,7 +60,8 @@ module {
     }
     return
   }
-  func.func @regions(%a: memref<16x16xi32>, %n: index) {
+  func.func @regions(%a: memref<16x16xi32>, %n: index,
+                     %huge: memref<3xi32, strided<[4611686018427387904]>>) {
     %slab = memref.subview %a[0, 0] [8, 16] [1, 1] {test.name = "slab"}
         : memref<16x16xi32> to memref<8x16xi32, strided<[16, 1]>>
     %owned = memref.subview %a[0, 0] [8, 8] [1, 1] {test.name = "owned"}
@@ -218,6 +219,18 @@ module {
     return shardRegionContains(values.lookup(a), values.lookup(b), equal)
         .isProven();
   };
+  auto regions = module->lookupSymbol<func::FuncOp>("regions");
+  expect(!getStaticViewLayout(regions.getArgument(2)),
+         "reject an unrepresentable span before comparing intervals");
+  expect(disjointStaticSubviews(values.lookup("owned"),
+                                values.lookup("otheraxis")),
+         "distinct column boxes despite overlapping linear spans");
+  expect(
+      !disjointStaticSubviews(values.lookup("owned"), values.lookup("inside")),
+      "nested interval intersects the outer subview");
+  expect(
+      !disjointStaticSubviews(values.lookup("dynamic"), values.lookup("slab")),
+      "dynamic size does not prove static separation");
   expect(contains("owned", "same", true), "equal complete shard regions");
   expect(contains("owned", "inside"), "reader needs a contained rectangle");
   expect(!contains("owned", "inside", true),

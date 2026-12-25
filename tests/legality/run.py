@@ -440,7 +440,7 @@ def stage3(ctx):
         # It must be published exactly once, plus the mid-chain snapshot
         # when that scalar feeds a task. Count these separately from fields.
         snapshots = 1 + (name == "middle_reader")
-        broadcasts = snapshots + {"post_reader": 1, "middle_reader": 1,
+        broadcasts = snapshots + {"post_reader": 1,
                       "different_ranges": 2}.get(name, 0)
         assert after == {"retained": retained, "sends": exchanges, "receives": exchanges,
                          "broadcasts": broadcasts, "allgatherv": 0}, (name, after)

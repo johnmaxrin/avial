@@ -1,5 +1,6 @@
 #include "analysis/linalgPartition.h"
 
+#include "analysis/accessProof.h"
 #include "analysis/bodyWrites.h"
 #include "analysis/collectiveControl.h"
 #include "analysis/opCost.h"
@@ -307,57 +308,6 @@ static SmallVector<Value> collectOutputs(linalg::LinalgOp op) {
   return outputs;
 }
 
-namespace {
-
-// Where the elements of a memref lie in the buffer it is a view of, in
-// elements from the buffer's start.
-struct ViewLayout {
-  Value base;
-  int64_t offset;
-  SmallVector<int64_t> shape, strides;
-
-  // The first element of the view's slice [start, end) along `dim` (the whole
-  // view if `dim` is -1) and the one after its last.
-  std::pair<int64_t, int64_t> span(int64_t dim, int64_t start,
-                                   int64_t end) const {
-    int64_t first = offset, last = offset;
-    for (auto [d, stride] : llvm::enumerate(strides)) {
-      bool sliced = static_cast<int64_t>(d) == dim;
-      first += (sliced ? start : 0) * stride;
-      last += ((sliced ? end : shape[d]) - 1) * stride;
-    }
-    return {first, last + 1};
-  }
-};
-
-} // namespace
-
-// Nothing if the layout is not static, or the buffer is not known.
-static std::optional<ViewLayout> getViewLayout(Value view) {
-  auto type = dyn_cast<MemRefType>(view.getType());
-  SmallVector<Value> bases;
-  ViewLayout layout;
-  if (!type || !type.hasStaticShape() || type.getNumElements() == 0 ||
-      !collectUnderlyingMemRefs(view, bases) || bases.size() != 1 ||
-      failed(type.getStridesAndOffset(layout.strides, layout.offset)) ||
-      ShapedType::isDynamic(layout.offset) ||
-      llvm::any_of(layout.strides, [](int64_t s) { return s <= 0; }))
-    return std::nullopt;
-  // These keep the buffer's pointer, so that the offset of their type counts
-  // from its start. A memref.view, for one, moves it.
-  while (Operation *def = view.getDefiningOp()) {
-    if (!isa<memref::SubViewOp, memref::ExpandShapeOp, memref::CollapseShapeOp,
-             memref::CastOp>(def))
-      break;
-    view = cast<ViewLikeOpInterface>(def).getViewSource();
-  }
-  if (view != bases.front() && !view.getDefiningOp<memref::GetGlobalOp>())
-    return std::nullopt;
-  layout.base = bases.front();
-  llvm::append_range(layout.shape, type.getShape());
-  return layout;
-}
-
 // How the linalg ops of a function are distributed, and which nodes need what
 // they write.
 //
@@ -504,7 +454,7 @@ private:
   SmallVector<Reader> unnamedReads;
   std::vector<unsigned> subtreeEnd; // By position: last position in the op
   llvm::DenseMap<Value, Access> accessCache;
-  llvm::DenseMap<Value, std::optional<ViewLayout>> layoutCache;
+  llvm::DenseMap<Value, std::optional<StaticViewLayout>> layoutCache;
   llvm::DenseMap<Value, bool> unnamedCache, privateCache, computedCache;
   // Each node's share of a split loop dim, by its extent; empty for a node
   // without one.
@@ -525,10 +475,16 @@ private:
     return it->second;
   }
 
-  const std::optional<ViewLayout> &layout(Value v) {
+  const std::optional<StaticViewLayout> &layout(Value v) {
     auto it = layoutCache.find(v);
-    if (it == layoutCache.end())
-      it = layoutCache.try_emplace(v, getViewLayout(v)).first;
+    if (it == layoutCache.end()) {
+      const auto &storage = access(v);
+      auto view = getStaticViewLayout(v);
+      if (storage.unknown || storage.bases.size() != 1 || !view ||
+          view->base != storage.bases.front())
+        view.reset();
+      it = layoutCache.try_emplace(v, std::move(view)).first;
+    }
     return it->second;
   }
 
@@ -599,7 +555,7 @@ private:
 
   // The rows of `view` along `dim`, whose elements lie one row after another,
   // that have an element in `span`; std::nullopt if they do not lie that way.
-  static std::optional<Range> rowsIn(const ViewLayout &view, int64_t dim,
+  static std::optional<Range> rowsIn(const StaticViewLayout &view, int64_t dim,
                                      Range span) {
     for (int64_t d = 0; d < dim; ++d)
       if (view.shape[d] != 1)
@@ -625,8 +581,8 @@ private:
       return llvm::all_of(llvm::zip_equal(written.rows, slices), [](auto pair) {
         return contains(std::get<0>(pair), std::get<1>(pair));
       });
-    const std::optional<ViewLayout> outLayout = layout(written.out);
-    const std::optional<ViewLayout> viewLayout = layout(view);
+    const std::optional<StaticViewLayout> outLayout = layout(written.out);
+    const std::optional<StaticViewLayout> viewLayout = layout(view);
     if (!outLayout || !viewLayout || outLayout->base != viewLayout->base)
       return false;
     for (auto [rows, slice] : llvm::zip_equal(written.rows, slices)) {
@@ -663,8 +619,8 @@ private:
       return result;
     }
 
-    const std::optional<ViewLayout> outLayout = layout(written.out);
-    const std::optional<ViewLayout> sourceLayout = layout(source);
+    const std::optional<StaticViewLayout> outLayout = layout(written.out);
+    const std::optional<StaticViewLayout> sourceLayout = layout(source);
     if (written.dim < 0 || !outLayout || !sourceLayout ||
         outLayout->base != sourceLayout->base || sourceLayout->shape.empty())
       return std::nullopt;
@@ -792,7 +748,7 @@ private:
       return Need::EveryNode;
 
     std::optional<unsigned> next = nextWriter(producer, written.out);
-    Need need = Need::None;
+    Need need = Need::Local;
     if (!next &&
         !llvm::all_of(out.bases, [&](Value base) { return isPrivate(base); }))
       need = Need::NodeZero;
@@ -841,7 +797,7 @@ private:
           !hasRowsOf(written, opd.value, opd.sliceDim, shares.at(info.extent),
                      sameView))
         return Need::EveryNode;
-    return Need::None;
+    return Need::Local;
   }
 
   // Indexes reader `r` under the buffers `v` may point into.

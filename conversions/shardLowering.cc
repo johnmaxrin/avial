@@ -2,6 +2,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
+#include "conversions/lowerReplicateOp.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirTypes.h"
 #include "includes/clusterConfig.h"
@@ -235,12 +236,9 @@ static void parallelizeLocalHistogramScatters(
 
 namespace {
 struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
-  const llvm::DenseSet<Operation *> &broadcast;
   bool histogram, profitability, print;
-  LowerShard(MLIRContext *ctx, const llvm::DenseSet<Operation *> &broadcast,
-             bool h, bool p, bool d)
-      : OpConversionPattern(ctx, 2), broadcast(broadcast), histogram(h),
-        profitability(p), print(d) {}
+  LowerShard(MLIRContext *ctx, bool h, bool p, bool d)
+      : OpConversionPattern(ctx, 2), histogram(h), profitability(p), print(d) {}
 
   LogicalResult
   matchAndRewrite(mlir::dhir::ReplicateOp op, OpAdaptor adaptor,
@@ -594,7 +592,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         current = end;
       }
 
-      bool needBroadcast = false;
 
       // Tracks whether any operand was replaced by a subview along the
       // partitioned dimension. If so the task body indexes the slice from
@@ -659,7 +656,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         }
       }
 
-      needBroadcast = false;
       llvm::SmallVector<int64_t, 4> partialReduceIdx;
       llvm::SmallVector<int64_t, 4> outputPartitionDims;
       for (int i = 0; i < (int)outsVec.size(); ++i) {
@@ -701,10 +697,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           else
             outputPartitionDims.push_back(0);
         }
-
-        if (partitionInfo.partitionDimension > 0 ||
-            op->hasAttr("forceBroadcast") || broadcast.contains(op))
-          needBroadcast = true;
       }
 
       // Runtime shards carry their [start, end) range as operands so the
@@ -726,10 +718,9 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           deviceVec[i], ValueRange(subViewIns), ValueRange(subViewOuts),
           outRanges, ValueRange{outsVec}, ValueRange(shardRangeStorage));
       taskOp->setAttr("name", rewriter.getStringAttr(std::to_string(i)));
-      if (needBroadcast)
-        taskOp->setAttr("dhir.refreshHint", rewriter.getUnitAttr());
-      else
-        taskOp->setAttr("needBroadcast", rewriter.getBoolAttr(needBroadcast));
+      // Saved explicit forceBroadcast requests remain a visibility floor.
+      taskOp->setAttr("needBroadcast",
+                      rewriter.getBoolAttr(op->hasAttr("forceBroadcast")));
 
       mlir::IntegerAttr repIdAttr;
       if (auto attr = op->getAttrOfType<mlir::IntegerAttr>("replicateID"))
@@ -987,9 +978,8 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
 };
 
 } // namespace
-void addShardLowering(RewritePatternSet &patterns,
-                      const llvm::DenseSet<Operation *> &broadcast,
-                      bool histogram, bool profitability, bool print) {
-  patterns.add<LowerShard>(patterns.getContext(), broadcast, histogram,
-                           profitability, print);
+void mlir::dhir::addShardLowering(RewritePatternSet &patterns, bool histogram,
+                                  bool profitability, bool print) {
+  patterns.add<LowerShard>(patterns.getContext(), histogram, profitability,
+                           print);
 }

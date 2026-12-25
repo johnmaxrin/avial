@@ -380,6 +380,79 @@ AccessProof disjointStorage(AliasAnalysis &analysis, Value lhs, Value rhs) {
   return {ProofStatus::Unknown, "may-alias"};
 }
 
+std::pair<int64_t, int64_t> StaticViewLayout::span(int64_t dim, int64_t start,
+                                                   int64_t end) const {
+  assert(dim == -1 || (dim >= 0 && size_t(dim) < shape.size() && start >= 0 &&
+                       start < end && end <= shape[dim]));
+  int64_t first = offset, last = offset;
+  for (auto [d, stride] : llvm::enumerate(strides)) {
+    bool sliced = static_cast<int64_t>(d) == dim;
+    first += (sliced ? start : 0) * stride;
+    last += ((sliced ? end : shape[d]) - 1) * stride;
+  }
+  return {first, last + 1};
+}
+
+std::optional<StaticViewLayout> getStaticViewLayout(Value view) {
+  auto type = dyn_cast<MemRefType>(view.getType());
+  StaticViewLayout layout;
+  if (!type || !type.hasStaticShape() ||
+      failed(type.getStridesAndOffset(layout.strides, layout.offset)) ||
+      layout.offset < 0)
+    return std::nullopt;
+  // Check the largest possible exclusive endpoint once. All terms for
+  // subranges are nonnegative and bounded by the corresponding full term.
+  int64_t last = layout.offset;
+  for (auto [size, stride] : llvm::zip_equal(type.getShape(), layout.strides)) {
+    int64_t distance;
+    if (size <= 0 || stride <= 0 ||
+        llvm::MulOverflow(size - 1, stride, distance) ||
+        llvm::AddOverflow(last, distance, last))
+      return std::nullopt;
+  }
+  if (last == INT64_MAX)
+    return std::nullopt;
+  // These operations keep the aligned pointer and element units. Stop at
+  // any other descriptor, including byte views and reinterpretations.
+  while (auto *def = view.getDefiningOp()) {
+    if (!isa<memref::SubViewOp, memref::ExpandShapeOp, memref::CollapseShapeOp,
+             memref::CastOp>(def))
+      break;
+    view = cast<ViewLikeOpInterface>(def).getViewSource();
+  }
+  layout.base = view;
+  llvm::append_range(layout.shape, type.getShape());
+  return layout;
+}
+
+bool disjointStaticSubviews(Value lhs, Value rhs, Operation *backedge) {
+  if (!lhs || !rhs || lhs == rhs)
+    return false;
+  auto stable = [&](Value value) {
+    return !backedge || definedOutsideScope(value, backedge);
+  };
+  // Static N-D boxes can be disjoint even if their bounding spans overlap.
+  auto a = lhs.getDefiningOp<memref::SubViewOp>();
+  auto b = rhs.getDefiningOp<memref::SubViewOp>();
+  auto staticBox = [](memref::SubViewOp view) {
+    return !llvm::any_of(view.getStaticOffsets(), ShapedType::isDynamic) &&
+           !llvm::any_of(view.getStaticSizes(), ShapedType::isDynamic) &&
+           llvm::all_of(view.getStaticStrides(),
+                        [](int64_t n) { return n == 1; });
+  };
+  if (a && b && a.getSource() == b.getSource() && stable(a.getSource()) &&
+      staticBox(a) && staticBox(b)) {
+    auto overlap = ValueBoundsConstraintSet::areOverlappingSlices(
+        a.getContext(), HyperrectangularSlice(a), HyperrectangularSlice(b));
+    return succeeded(overlap) && !*overlap;
+  }
+  // For different reshape paths compare absolute spans in element units.
+  auto x = getStaticViewLayout(lhs), y = getStaticViewLayout(rhs);
+  if (!x || !y || x->base != y->base || !stable(x->base))
+    return false;
+  return x->span().second <= y->offset || y->span().second <= x->offset;
+}
+
 AccessProof shardRegionContains(Value owned, Value needed, bool requireEqual) {
   auto a = owned.getDefiningOp<memref::SubViewOp>();
   auto b = needed.getDefiningOp<memref::SubViewOp>();

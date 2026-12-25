@@ -1,6 +1,7 @@
 // Makes dhir.tasks and the slices of buffers they take.
 #pragma once
 
+#include "includes/outputDelivery.h"
 #include "includes/dhirOps.h"
 
 #include "mlir/Dialect/DLTI/DLTI.h"
@@ -28,7 +29,7 @@ struct TaskSpec {
   int64_t outStart = 0;
   int64_t outEnd = 0;
   mlir::IntegerAttr repId;
-  bool needBroadcast = false;
+  llvm::ArrayRef<mlir::dhir::OutputDelivery> delivery;
   std::string name;
   std::optional<bool> partitioned;
 };

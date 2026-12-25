@@ -59,31 +59,12 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
       return op->emitError("linalg-to-dhir: the body writes an unranked "
                            "memref, which cannot be sent to the other nodes");
 
-  // Which nodes dhir-to-mpi passes each output on to: none, node 0 or all.
-  using Need = LinalgDistribution::Need;
-  SmallVector<int64_t> localOutputs, broadcastOutputs;
-  for (auto [i, need] : llvm::enumerate(distribution.needs(op))) {
-    if (need == Need::None)
-      localOutputs.push_back(i);
-    else if (need == Need::EveryNode)
-      broadcastOutputs.push_back(i);
-  }
-  bool needBroadcast =
-      !broadcastOutputs.empty() &&
-      broadcastOutputs.size() + localOutputs.size() == bases.size();
-  if (needBroadcast)
-    broadcastOutputs.clear();
   int64_t dp = distribution.parallelDim(op);
   SmallVector<int64_t> overwrittenOutputs;
   for (auto [i, init] : llvm::enumerate(op.getDpsInitsMutable()))
     if (overwritesInit(op, init, dp))
       overwrittenOutputs.push_back(i);
   auto markOutputs = [&](TaskOp task) {
-    if (!localOutputs.empty())
-      task->setAttr("localOutputs", rw.getDenseI64ArrayAttr(localOutputs));
-    if (!broadcastOutputs.empty())
-      task->setAttr("broadcastOutputs",
-                    rw.getDenseI64ArrayAttr(broadcastOutputs));
     if (!overwrittenOutputs.empty())
       task->setAttr("overwrittenOutputs",
                     rw.getDenseI64ArrayAttr(overwrittenOutputs));
@@ -103,7 +84,7 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     spec.outStart = 0;
     spec.outEnd = 0;
     spec.repId = repIdAttr;
-    spec.needBroadcast = needBroadcast;
+    spec.delivery = distribution.needs(op);
     spec.name = "unpartitioned";
     spec.partitioned = false;
 
@@ -143,7 +124,7 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     spec.outStart = c.start;
     spec.outEnd = c.end;
     spec.repId = repIdAttr;
-    spec.needBroadcast = needBroadcast;
+    spec.delivery = distribution.needs(op);
     spec.name = std::to_string(c.deviceIndex);
     spec.partitioned = true;
 

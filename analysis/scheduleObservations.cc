@@ -1,4 +1,6 @@
 #include "analysis/scheduleObservations.h"
+#include "analysis/collectiveControl.h"
+#include "analysis/accessDependence.h"
 
 #include "analysis/scheduleAlias.h"
 #include "analysis/bodyWrites.h"
@@ -119,7 +121,8 @@ void ScheduleObservations::collectTask(TaskOp task, unsigned stage) {
 }
 
 ScheduleObservations::ScheduleObservations(ScheduleOp schedule,
-                                           ArrayRef<ScheduleStage> parts)
+                                           ArrayRef<ScheduleStage> parts,
+                                           const ScalarDeliveryPlan &scalars)
     : scope(schedule), aliases(schedule) {
   aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
   // Stage roots partition the selected arm. The ordered entry fallback is
@@ -132,6 +135,12 @@ ScheduleObservations::ScheduleObservations(ScheduleOp schedule,
       }
       if (isa<dhir::YieldOp, AllDisjointOp>(op))
         return WalkResult::advance();
+      if (scalars.rootLoads.contains(op)) {
+        // Still a real demand at the snapshot point, including for the
+        // backward elision analysis. Peers only receive the loaded scalar.
+        add(op, getAccessOperands(op)->buffer, BufferObservation::RootRead);
+        return WalkResult::skip();
+      }
       if (op->hasTrait<OpTrait::ReturnLike>())
         for (Value v : op->getOperands())
           if (isa<BaseMemRefType>(v.getType()))
@@ -193,9 +202,27 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     if (use.kind == BufferObservation::Release ||
         use.kind == BufferObservation::Write)
       return;
+    if (use.kind == BufferObservation::RootRead) {
+      result.rootReader = true;
+      return;
+    }
     if (hasPeers && use.kind != BufferObservation::Escape &&
         (!base || base != use.base))
       result.unresolvedAlias = true;
+    // A root-only scalar use says nothing about independent task reads of
+    // the buffer. Recheck placement on the actual direct task operands,
+    // including old cells observed by a partial writer on another node.
+    if (task && base && base == use.base && stages.lookup(use.op) == stage &&
+        !producer->hasAttr("outputPartitionDims") &&
+        cast<TaskOp>(producer).getTarget() !=
+            cast<TaskOp>(use.op).getTarget() &&
+        !disjointStaticSubviews(output, use.view, inside ? loop : nullptr)) {
+      auto target = cast<TaskOp>(use.op).getTarget();
+      auto delivery = devices && !devices.empty() && devices[0] == target
+                          ? OutputDelivery::NodeZero
+                          : OutputDelivery::EveryNode;
+      result.directReader = std::max(result.directReader, delivery);
+    }
     result.laterStage |= task && stages.lookup(use.op) > stage;
     if (!task && use.kind != BufferObservation::Escape && !result.serialReader)
       result.serialReader = use.op;
@@ -229,19 +256,14 @@ LogicalResult ScheduleObservations::planDirect(const DependencyGraph &graph,
     auto &outputs = plan[task];
     for (auto [i, output] : llvm::enumerate(info.writes)) {
       auto need = demand(task, output, graph);
-      auto has = [i](Attribute attr) {
-        auto list = dyn_cast_or_null<DenseI64ArrayAttr>(attr);
-        return list && llvm::is_contained(list.asArrayRef(), int64_t(i));
-      };
-      DirectDelivery delivery = DirectDelivery::Root;
-      if (has(task.getLocalOutputsAttr()))
-        delivery = DirectDelivery::Local;
-      else if ((task.getNeedBroadcastAttr() &&
-                cast<BoolAttr>(task.getNeedBroadcastAttr()).getValue()) ||
-               has(task.getBroadcastOutputsAttr()))
-        delivery = DirectDelivery::All;
-      if (delivery != DirectDelivery::All &&
-          (need.serialReader || need.laterStage)) {
+      auto delivery = requestedDelivery(task, i);
+      if (delivery == OutputDelivery::Local &&
+          (need.rootReader || need.directReader == OutputDelivery::NodeZero))
+        delivery = OutputDelivery::NodeZero;
+      if (delivery != OutputDelivery::EveryNode &&
+          (need.serialReader || need.laterStage ||
+           need.directReader == OutputDelivery::EveryNode ||
+           (need.rootReader && need.unresolvedAlias))) {
         // A new delivery to a peer can overwrite *another* live input there.
         // Alias topology can differ across ranks. A may-alias observation
         // alone cannot authorize adding a broadcast to an explicit schedule.
@@ -249,7 +271,7 @@ LogicalResult ScheduleObservations::planDirect(const DependencyGraph &graph,
           return task.emitOpError()
                  << "cannot establish safe delivery of output " << i
                  << " across possibly aliased descriptors";
-        delivery = DirectDelivery::All;
+        delivery = OutputDelivery::EveryNode;
       }
       outputs.push_back(delivery);
     }

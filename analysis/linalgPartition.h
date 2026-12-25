@@ -2,6 +2,7 @@
 // write.
 #pragma once
 
+#include "includes/outputDelivery.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 
@@ -35,7 +36,7 @@ class LinalgDistribution {
 public:
   // Which nodes need all of what an op wrote. Each includes the one before it:
   // the needs of several readers are combined with std::max.
-  enum class Need { None, NodeZero, EveryNode };
+  using Need = OutputDelivery;
 
   // `devices`: the cluster's, which decide each node's share of a split op.
   // `callWork`: the work that takes as long as a message without contents; 0

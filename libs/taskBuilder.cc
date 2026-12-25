@@ -64,7 +64,21 @@ dhir::TaskOp createTaskShell(RewriterBase &rw, Location loc,
                   rw.getDenseI64ArrayAttr(s.outputPartitionDims));
 
   task->setAttr("name", rw.getStringAttr(s.name));
-  task->setAttr("needBroadcast", rw.getBoolAttr(s.needBroadcast));
+  assert(s.delivery.size() == s.writes.size());
+  SmallVector<int64_t> local, broadcast;
+  for (auto [i, need] : llvm::enumerate(s.delivery)) {
+    if (need == dhir::OutputDelivery::Local)
+      local.push_back(i);
+    else if (need == dhir::OutputDelivery::EveryNode)
+      broadcast.push_back(i);
+  }
+  bool all =
+      !broadcast.empty() && local.size() + broadcast.size() == s.writes.size();
+  task->setAttr("needBroadcast", rw.getBoolAttr(all));
+  if (!local.empty())
+    task->setAttr("localOutputs", rw.getDenseI64ArrayAttr(local));
+  if (!all && !broadcast.empty())
+    task->setAttr("broadcastOutputs", rw.getDenseI64ArrayAttr(broadcast));
   task->setAttr("repId", s.repId ? s.repId : rw.getI64IntegerAttr(0));
   if (s.partitioned)
     task->setAttr("partitioned", rw.getBoolAttr(*s.partitioned));

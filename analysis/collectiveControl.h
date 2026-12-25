@@ -30,7 +30,9 @@ bool hasSupportedScalarSources(
 // belongs to the original load site, never to a later use of the buffer.
 struct ScalarDeliveryPlan {
   SmallVector<Value> arguments;
-  DenseSet<Operation *> snapshots;
+  // A mixed-use load also has local serial readers. A task-only load is
+  // executed just on logical node zero and requires only root assembly.
+  DenseSet<Operation *> snapshots, rootLoads;
 };
 FailureOr<ScalarDeliveryPlan> verifyCollectiveControl(ScheduleOp schedule);
 } // namespace dhir

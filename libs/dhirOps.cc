@@ -1,3 +1,4 @@
+#include "includes/outputDelivery.h"
 #include "includes/dhirOps.h"
 #include "includes/clusterConfig.h"
 #include "analysis/reduction.h"
@@ -13,6 +14,20 @@
 
 using namespace mlir;
 using namespace mlir::dhir;
+
+OutputDelivery mlir::dhir::requestedDelivery(TaskOp task, unsigned index) {
+  auto has = [index](Attribute attr) {
+    auto list = dyn_cast_or_null<DenseI64ArrayAttr>(attr);
+    return list && llvm::is_contained(list.asArrayRef(), int64_t(index));
+  };
+  if (has(task.getLocalOutputsAttr()))
+    return OutputDelivery::Local;
+  if (has(task.getBroadcastOutputsAttr()) ||
+      (task.getNeedBroadcastAttr() &&
+       cast<BoolAttr>(task.getNeedBroadcastAttr()).getValue()))
+    return OutputDelivery::EveryNode;
+  return OutputDelivery::NodeZero;
+}
 
 // Both builders give the body one block argument per input (and, for a task,
 // one per output after them) and call `bodyBuilder`, if given, with the

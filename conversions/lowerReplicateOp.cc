@@ -23,9 +23,6 @@
 #include <functional>
 #include <set>
 
-void addShardLowering(mlir::RewritePatternSet &,
-                      const llvm::DenseSet<mlir::Operation *> &, bool, bool,
-                      bool);
 namespace mlir {
 namespace dhir {
 
@@ -127,12 +124,12 @@ static std::pair<Value, Value> makeRowsAtRunTime(OpBuilder &b, Location loc,
           first};
 }
 
+using RowDelivery = DenseMap<Operation *, SmallVector<OutputDelivery>>;
+
 struct ConvertReplicateOp
     : public OpConversionPattern<mlir::dhir::ReplicateOp> {
-  // `broadcast` holds the replicates whose outputs every node needs.
-  ConvertReplicateOp(MLIRContext *context,
-                     const llvm::DenseSet<Operation *> &broadcast)
-      : OpConversionPattern(context), broadcast(broadcast) {}
+  ConvertReplicateOp(MLIRContext *context, const RowDelivery &delivery)
+      : OpConversionPattern(context), delivery(delivery) {}
 
   LogicalResult
   matchAndRewrite(mlir::dhir::ReplicateOp op, OpAdaptor adaptor,
@@ -233,8 +230,6 @@ struct ConvertReplicateOp
                             "buffer it writes than the ones its index picks");
     }
 
-    bool needBroadcast = broadcast.contains(op);
-
     // Becomes the tasks' repId, which dhir.task verifies the same way.
     // checkReplicateIds has given every replicate an ID.
     Attribute id = op->getAttr("replicateID");
@@ -272,7 +267,7 @@ struct ConvertReplicateOp
         spec.partitioned = false;
       }
       spec.repId = repIdAttr;
-      spec.needBroadcast = needBroadcast;
+      spec.delivery = delivery.find(op)->second;
       spec.name = std::to_string(share.deviceIndex);
 
       // The slices, as the body names them, and the row each starts at.
@@ -373,7 +368,7 @@ struct ConvertReplicateOp
   }
 
 private:
-  const llvm::DenseSet<Operation *> &broadcast;
+  const RowDelivery &delivery;
 };
 
 // Takes the memref.dims of the buffers outside `op` out of it: its tasks may
@@ -498,12 +493,18 @@ struct LowerReplicateOpPass
 
     // Decide this for all of them before lowering any: it depends on what the
     // other replicates access, including earlier ones in the same loop.
-    llvm::DenseSet<Operation *> broadcast;
+    RowDelivery delivery;
     module.walk([&](dhir::ReplicateOp op) {
-      if (llvm::any_of(op.getWrites(), [&](Value out) {
-            return dhir::doesOutputNeedBroadcast(op, out);
-          }))
-        broadcast.insert(op);
+      // Advanced groups derive per-output visibility from their verified
+      // tasks. Only the direct row route still uses pre-slicing evidence.
+      if (op->hasAttr("dhir.cpu_shard"))
+        return;
+      auto &outputs = delivery[op];
+      for (Value out : op.getWrites())
+        outputs.push_back(op->hasAttr("forceBroadcast") ||
+                                  doesOutputNeedBroadcast(op, out)
+                              ? OutputDelivery::EveryNode
+                              : OutputDelivery::NodeZero);
     });
 
     ConversionTarget target(getContext());
@@ -518,9 +519,9 @@ struct LowerReplicateOpPass
     target.addLegalDialect<mlir::math::MathDialect>();
 
     RewritePatternSet patterns(context);
-    addShardLowering(patterns, broadcast, localHistogram, profitability,
+    addShardLowering(patterns, localHistogram, profitability,
                      printDistribution);
-    patterns.add<ConvertReplicateOp>(context, broadcast);
+    patterns.add<ConvertReplicateOp>(context, delivery);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();

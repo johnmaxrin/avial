@@ -365,6 +365,10 @@ FailureOr<ScalarDeliveryPlan> verifyCollectiveControl(ScheduleOp schedule) {
     if (!v.getDefiningOp())
       return schedule.emitOpError("unmapped entry scalar");
     publish.snapshots.insert(v.getDefiningOp());
+    if (llvm::all_of(v.getUsers(), [](Operation *user) {
+          return isa<TaskOp>(user) || user->getParentOfType<TaskOp>();
+        }))
+      publish.rootLoads.insert(v.getDefiningOp());
   }
   return publish;
 }

@@ -55,11 +55,6 @@ struct CpuLoops {
     auto insouts = InsOutsAnalysis::getInsandOut(loop);
     bool isStencil = isStencilLoop(loop, loop.getInductionVar(), insouts);
 
-    // A shard nested in serial control flow may feed the next
-    // iteration; force a broadcast so its writes stay ordered.
-    bool forceBroadcast = loop->getParentOfType<mlir::scf::ForOp>() ||
-                          loop->getParentOfType<mlir::scf::WhileOp>();
-
     builder.setInsertionPoint(loop);
     auto replicateOp = builder.create<mlir::dhir::ReplicateOp>(
         loop.getLoc(), insouts[0], insouts[1]);
@@ -67,8 +62,6 @@ struct CpuLoops {
     replicateOp->setAttr("replicateID", builder.getI64IntegerAttr(repId));
     replicateOp->setAttr(
         "pattern", builder.getStringAttr(isStencil ? "stencil" : "default"));
-    if (forceBroadcast)
-      replicateOp->setAttr("forceBroadcast", builder.getUnitAttr());
 
     mlir::Block *newBlock = builder.createBlock(&replicateOp.getBodyRegion());
     loop->moveBefore(newBlock, newBlock->end());
@@ -480,7 +473,6 @@ struct CpuLoops {
       replicate->setAttr("dhir.cpu_shard", rewriter.getUnitAttr());
       replicate->setAttr("replicateID", rewriter.getI64IntegerAttr(repId++));
       replicate->setAttr("pattern", rewriter.getStringAttr("default"));
-      replicate->setAttr("forceBroadcast", rewriter.getUnitAttr());
       Block *repBlock = rewriter.createBlock(&replicate.getBodyRegion());
       mapLoop->moveBefore(repBlock, repBlock->end());
       rewriter.setInsertionPointToEnd(repBlock);

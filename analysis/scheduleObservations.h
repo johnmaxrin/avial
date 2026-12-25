@@ -1,29 +1,33 @@
 #pragma once
 
+#include "includes/outputDelivery.h"
 #include "analysis/depGraph.h"
 #include "mlir/Analysis/AliasAnalysis.h"
 
 namespace mlir::dhir {
 
+struct ScalarDeliveryPlan;
+
 // One immutable schedule revision. A task observes its operands at the task
 // boundary, including old cells that a conditional write can leave in a slab.
 // A null view denotes an unnamed effect, never an empty set of locations.
 struct BufferObservation {
-  enum Kind { Read, Write, Release, Escape, Opaque, Task } kind;
+  enum Kind { Read, RootRead, Write, Release, Escape, Opaque, Task } kind;
   Operation *op;
   Value view, base;
 };
 
 struct OutputDemand {
   Operation *serialReader = nullptr;
+  bool rootReader = false;
+  OutputDelivery directReader = OutputDelivery::Local;
   bool laterStage = false;
   bool unresolvedAlias = false;
   bool afterLoop = false;
   bool serialConflictInLoop = false;
 };
 
-enum class DirectDelivery { Local, Root, All };
-using DirectTransfers = DenseMap<Operation *, SmallVector<DirectDelivery>>;
+using DirectTransfers = DenseMap<Operation *, SmallVector<OutputDelivery>>;
 
 class ScheduleObservations {
   ScheduleOp scope;
@@ -38,7 +42,8 @@ class ScheduleObservations {
   void collectTask(TaskOp task, unsigned stage);
 
 public:
-  ScheduleObservations(ScheduleOp schedule, ArrayRef<ScheduleStage> stages);
+  ScheduleObservations(ScheduleOp schedule, ArrayRef<ScheduleStage> stages,
+                       const ScalarDeliveryPlan &scalars);
   const TaskOpInfo &taskInfo(TaskOp task) const {
     return tasks.find(task)->second;
   }

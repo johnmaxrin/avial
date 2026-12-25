@@ -2,7 +2,6 @@
 
 #include "analysis/accessDependence.h"
 #include "analysis/bodyWrites.h"
-#include "analysis/shardPartition.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -104,7 +103,7 @@ static bool usesOnlyOwnRows(ReplicateOp user,
               .wasInterrupted();
 }
 
-static bool replicateOutputNeedsBroadcast(ReplicateOp producer, Value out) {
+bool doesOutputNeedBroadcast(ReplicateOp producer, Value out) {
   Operation *scope = producer->getParentOfType<ScheduleOp>();
   if (!scope)
     scope = producer->getParentOfType<func::FuncOp>();
@@ -122,15 +121,7 @@ static bool replicateOutputNeedsBroadcast(ReplicateOp producer, Value out) {
   SmallVector<Value> bases;
   if (!collectUnderlyingMemRefs(out, bases))
     return true;
-  // A column writer or private reduction has no row ownership, even when
-  // its iteration cuts agree with those of a subsequent row reader. Direct
-  // lowering independently requires every writer to own the first axis.
   auto rowOwner = getReplicatedLoop(producer);
-  if (rowOwner && producer->hasAttr("dhir.cpu_shard")) {
-    ArrayPartitioningAnalysis partition(producer, rowOwner->iv);
-    if (partition.analyzeArray(out).writes.axis != 0)
-      rowOwner.reset();
-  }
   bool seen = false;
   auto needsAllRows = [&](Operation *op) -> WalkResult {
     bool runsLater = seen || (loop && loop->isAncestor(op));
@@ -172,12 +163,6 @@ static bool replicateOutputNeedsBroadcast(ReplicateOp producer, Value out) {
         .walk<WalkOrder::PreOrder>(needsAllRows)
         .wasInterrupted();
   return scope->walk<WalkOrder::PreOrder>(needsAllRows).wasInterrupted();
-}
-
-bool doesOutputNeedBroadcast(Operation *producer, Value outputMemref) {
-  if (auto replicate = dyn_cast<ReplicateOp>(producer))
-    return replicateOutputNeedsBroadcast(replicate, outputMemref);
-  return false;
 }
 
 } // namespace dhir

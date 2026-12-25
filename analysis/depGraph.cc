@@ -217,87 +217,6 @@ bool collectMemoryEffects(mlir::Operation *op,
   return !reads.empty() || !writes.empty() || touchesUnknown;
 }
 
-// Whether two boxes, given by offsets and sizes per dim, overlap. Boxes whose
-// ranks differ cannot be compared, so they may overlap.
-static bool rangesOverlap(llvm::ArrayRef<int64_t> offset1,
-                          llvm::ArrayRef<int64_t> size1,
-                          llvm::ArrayRef<int64_t> offset2,
-                          llvm::ArrayRef<int64_t> size2) {
-  if (offset1.size() != size1.size() || offset2.size() != size2.size() ||
-      offset1.size() != offset2.size())
-    return true;
-
-  for (size_t dim = 0; dim < offset1.size(); ++dim) {
-    int64_t start1 = offset1[dim];
-    __int128 end1 = __int128(start1) + size1[dim];
-    int64_t start2 = offset2[dim];
-    __int128 end2 = __int128(start2) + size2[dim];
-
-    // No overlap in this dimension means no overall overlap
-    if (end1 <= start2 || end2 <= start1)
-      return false;
-  }
-
-  return true;
-}
-
-namespace {
-
-// The buffers a memref access may touch and, for a static unit-stride subview
-// of a single buffer, the range it covers.
-struct MemRefAccess {
-  llvm::SmallVector<mlir::Value> bases;
-  bool unknownBase = false; // May alias any buffer
-  llvm::SmallVector<int64_t> offsets;
-  llvm::SmallVector<int64_t> sizes;
-  bool isSubview = false;
-};
-
-} // namespace
-
-static MemRefAccess getMemRefAccess(mlir::Value val) {
-  MemRefAccess access;
-  access.unknownBase = !collectUnderlyingMemRefs(val, access.bases);
-
-  auto subviewOp = val.getDefiningOp<mlir::memref::SubViewOp>();
-  if (!subviewOp || access.unknownBase || access.bases.size() != 1)
-    return access;
-
-  // Nested, dynamic or strided subviews: treat as whole-buffer accesses.
-  mlir::Value source = subviewOp.getSource();
-  bool sourceIsBase = source == access.bases.front();
-  bool hasDynamicOrStrided =
-      llvm::any_of(subviewOp.getStaticOffsets(), mlir::ShapedType::isDynamic) ||
-      llvm::any_of(subviewOp.getStaticSizes(), mlir::ShapedType::isDynamic) ||
-      !llvm::all_of(subviewOp.getStaticStrides(),
-                    [](int64_t s) { return s == 1; });
-  if (sourceIsBase && !hasDynamicOrStrided) {
-    access.isSubview = true;
-    llvm::append_range(access.offsets, subviewOp.getStaticOffsets());
-    llvm::append_range(access.sizes, subviewOp.getStaticSizes());
-  }
-  return access;
-}
-
-// Whether two memory accesses may touch the same memory.
-static bool accessesConflict(const MemRefAccess &access1,
-                             const MemRefAccess &access2) {
-  if (access1.unknownBase || access2.unknownBase)
-    return true;
-
-  bool sharesBase = llvm::any_of(access1.bases, [&](mlir::Value base) {
-    return llvm::is_contained(access2.bases, base);
-  });
-  if (!sharesBase)
-    return false;
-
-  // Only two subviews of the same single buffer can be told apart.
-  if (!access1.isSubview || !access2.isSubview)
-    return true;
-  return rangesOverlap(access1.offsets, access1.sizes, access2.offsets,
-                       access2.sizes);
-}
-
 bool &depGraphDebugEnabled() {
   static bool enabled = false;
   return enabled;
@@ -587,8 +506,7 @@ DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
                                      guards.provesDisjoint(tasks[j].op, a, b)))
               continue;
             if (x && x == y) {
-              if (i >= begin &&
-                  accessesConflict(getMemRefAccess(a), getMemRefAccess(b)))
+              if (i >= begin && !disjointStaticSubviews(a, b))
                 hard = true;
               continue;
             }
@@ -795,11 +713,8 @@ void DependencyGraph::buildDependencies() {
   DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Analyzing task dependencies\n");
   size_t n = tasks.size();
 
-  std::vector<MemRefAccess> accesses;
-  llvm::DenseMap<mlir::Value, size_t> accessOf;
   struct Use {
     size_t task;
-    size_t access;
     Value view;
     bool write;
   };
@@ -809,19 +724,17 @@ void DependencyGraph::buildDependencies() {
   for (size_t t = 0; t < n; ++t) {
     TaskOpInfo &task = tasks[t];
     auto addUse = [&](mlir::Value value, bool write) {
-      auto [it, inserted] = accessOf.try_emplace(value, accesses.size());
-      if (inserted)
-        accesses.push_back(getMemRefAccess(value));
-      const MemRefAccess &access = accesses[it->second];
+      SmallVector<Value> bases;
+      bool known = collectUnderlyingMemRefs(value, bases);
       touchesMemory[t] = true;
       if (write)
         writesMemory[t] = true;
-      if (access.unknownBase) {
+      if (!known) {
         (write ? writesUnknown : readsUnknown)[t] = true;
         return;
       }
-      for (mlir::Value base : access.bases)
-        usesByBase[base].push_back({t, it->second, value, write});
+      for (mlir::Value base : bases)
+        usesByBase[base].push_back({t, value, write});
     };
     for (Value value : task.isMemoryOp ? task.reads : task.memoryReads)
       addUse(value, false);
@@ -864,8 +777,7 @@ void DependencyGraph::buildDependencies() {
       if (!w.write)
         continue;
       for (const Use &other : uses)
-        if (other.task != w.task &&
-            accessesConflict(accesses[w.access], accesses[other.access]))
+        if (other.task != w.task && !disjointStaticSubviews(w.view, other.view))
           addConflict(w.task, other.task);
     }
   }
