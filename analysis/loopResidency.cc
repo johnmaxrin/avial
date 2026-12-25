@@ -1,6 +1,7 @@
 #include "analysis/loopResidency.h"
 
 #include "analysis/accessProof.h"
+#include "analysis/accessDependence.h"
 #include "analysis/depGraph.h"
 #include "analysis/bufferAvailability.h"
 #include "analysis/bodyWrites.h"
@@ -10,6 +11,7 @@
 #include "analysis/scheduleControl.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 
@@ -308,6 +310,101 @@ public:
     aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
   }
 
+  // A publication replaces the peer's former contents. Even a private
+  // allocation can have a serial user relying on those local bytes. Check
+  // the entire input set before committing to an eager or resident path.
+  LogicalResult verifyPublications(const ScheduleObservations &inventory,
+                                   const BufferAvailability &available,
+                                   ArrayRef<Value> initial) {
+    if (initial.empty())
+      return success();
+    DenseSet<Value> published(initial.begin(), initial.end());
+    DenseSet<Value> outputs;
+    llvm::SetVector<Value> required(initial.begin(), initial.end());
+    for (const auto &member : graph.tasks) {
+      if (!loop->isAncestor(member.op))
+        continue;
+      for (Value output : member.actualBuffer)
+        outputs.insert(uniqueBufferBase(output));
+      auto task = cast<TaskOp>(member.op);
+      if (task.getTarget() == devices[0])
+        continue;
+      SmallVector<std::pair<Value, Value>> reads;
+      bool consumes = false;
+      for (const auto &access : accesses.find(task)->second) {
+        if (access.isWrite)
+          continue;
+        Value view = resolveTaskOperand(task, access.memref);
+        Value base = uniqueBufferBase(view);
+        reads.emplace_back(view, base);
+        consumes |= published.contains(base);
+      }
+      if (!consumes)
+        continue;
+      // A peer computing an index from two divergent copies of the same
+      // source can go out of bounds if only one of the copies is replaced.
+      for (auto [view, base] : reads) {
+        if (!base || !isSameOrSafeViewOf(view, base) ||
+            (!published.contains(base) &&
+             available.before(loop, base) != Availability::Replicated))
+          return task.emitOpError(
+              "cannot mix published and unproved loop inputs on a peer");
+        if (isFreshAllocation(base))
+          required.insert(base);
+      }
+    }
+    // All fields start common after publication. The serial observation
+    // below forces every preceding group writer to deliver its result.
+    // Close the invariant over serial updates as well. A loaded value may
+    // flow only into checked updates, never into unrelated peer computation.
+    DenseMap<Operation *, bool> updates;
+    auto update = [&](Operation *op) {
+      auto [it, inserted] = updates.try_emplace(op, false);
+      if (inserted) {
+        if (Value target = getReplicatedUpdateTarget(op, loop, published)) {
+          it->second = true;
+          outputs.insert(target);
+        }
+      }
+      return it->second;
+    };
+    for (Value field : required) {
+      Operation *conflict = nullptr;
+      inventory.forPotentialUses(field, [&](const BufferObservation &use) {
+        if (conflict || use.kind == BufferObservation::Task ||
+            use.kind == BufferObservation::RootRead ||
+            precedesVersion(loop, use.op) ||
+            inMutuallyExclusiveRankAgreedBranch(loop, use.op, scope,
+                                                graph.guards))
+          return;
+        bool inside = loop->isAncestor(use.op);
+        if (use.kind == BufferObservation::Read) {
+          if (!published.contains(field) || isOpTriviallyDead(use.op))
+            return;
+          auto access = getAccessOperands(use.op);
+          if (inside && access && !access->writes &&
+              llvm::all_of(use.op->getUsers(), update))
+            return;
+          // A post-loop copy of a scheduled output is an explicit consumer
+          // of the assembled result. A read-only input has no such producer.
+          if (!inside && outputs.contains(field) && use.base == field &&
+              isa<memref::CopyOp>(use.op))
+            return;
+        } else if (inside && use.kind == BufferObservation::Write &&
+                   update(use.op))
+          return;
+        else if (!inside && (use.kind == BufferObservation::Release ||
+                             use.kind == BufferObservation::Write))
+          return;
+        conflict = use.op;
+      });
+      if (conflict)
+        return conflict->emitOpError(
+            "serial effect conflicts with private loop input publication");
+    }
+    return success();
+  }
+
   FailureOr<bool> analyze(DenseMap<Operation *, Exchanges> &inputs,
                           ScheduleObservations &inventory,
                           const BufferAvailability &available,
@@ -417,6 +514,9 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
     }
     LoopProof proof(scope, graph, regions, accesses,
                     cast<scf::ForOp>(candidate), devices);
+    if (failed(proof.verifyPublications(inventory, available,
+                                        initialPublications(candidate))))
+      return failure();
     auto resident = proof.analyze(inputs, inventory, available,
                                   initialPublications(candidate), print);
     if (failed(resident))

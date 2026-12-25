@@ -48,6 +48,11 @@ public:
     return tasks.find(task)->second;
   }
   ArrayRef<BufferObservation> all() const { return observations; }
+  // Visit the same alias buckets for both backward demand and forward
+  // publication checks. Unknown effects are candidates for every base.
+  void
+  forPotentialUses(Value base,
+                   function_ref<void(const BufferObservation &)> visit) const;
   // Compute demand for this producer's version, including loop backedges.
   // Peer tasks in the same stage need a route-specific footprint proof.
   OutputDemand demand(Operation *producer, Value output,

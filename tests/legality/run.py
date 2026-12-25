@@ -871,6 +871,29 @@ def stage5(ctx):
         print("PASS [stage5]: independent alias refresh beside resident stencil", flush=True)
 
         match = re.search(r"(    scf.for [^\n]+ {\n)(.*?)(\n    }\n    memref.copy)", task_ir, re.S)
+        # A complete reaching copy is insufficient if a later serial effect
+        # uses or clobbers the replaced peer version. A peer must also have
+        # a coherent version of each input read alongside a published field.
+        before_body = task_ir[:match.start(2)]
+        after_body = task_ir[match.start(2):]
+        serial = "serial effect conflicts with private loop input publication"
+        peer = task_ir.index(' = "dhir.task"', task_ir.index(' = "dhir.task"') + 1)
+        load = task_ir.index("memref.load %alloc[", peer)
+        mixed = task_ir[:load] + task_ir[load:].replace("memref.load %alloc[", "memref.load %arg0[", 1)
+        for name, invalid, reason in [
+            ("serial_clobber", before_body +
+             "      memref.copy %arg0, %alloc : memref<?x4xf32> to memref<?x4xf32>\n" + after_body, serial),
+            ("live_local_reader", before_body +
+             "      %seen = memref.load %alloc[%c0, %c0] : memref<?x4xf32>\n"
+             "      memref.store %seen, %arg0[%c0, %c0] : memref<?x4xf32>\n" + after_body, serial),
+            ("mixed_peer_inputs", mixed, "cannot mix published and unproved loop inputs"),
+        ]:
+            src = out / f"{name}.mlir"
+            src.write_text(invalid)
+            r = ctx.run(out, name, [ctx.dhir_opt, src, ctx.config(2), "--dhir-to-mpi"], failure=True)
+            assert reason in r.stderr, (name, r.stderr)
+            summary["structural"][name] = {"rejected": True}
+
         conditional = (task_ir[:match.start()] +
             "    %four_stage5 = arith.constant 4 : index\n"
             "    %condition_stage5 = arith.cmpi sgt, %arg2, %four_stage5 : index\n" +

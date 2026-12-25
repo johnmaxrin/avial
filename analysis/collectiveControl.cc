@@ -69,6 +69,8 @@ class RankAgreement {
   // Use a fresh instance for payloads. These facts must never enter a
   // control or transfer-domain proof.
   bool checkingPayload = false;
+  Operation *updateLoop = nullptr;
+  const DenseSet<Value> *currentFields = nullptr;
   DenseSet<Value> uniform;
   unsigned budget = 4096;
   unsigned depth = 0;
@@ -135,7 +137,10 @@ class RankAgreement {
         // A captured load snapshots memory at its definition. Do not
         // discharge it from later tasks or a whole-function writer list.
         Value base = uniqueBufferBase(access->buffer);
-        return isDefinedConstantGlobal(base) &&
+        bool supplied = currentFields && currentFields->contains(base) &&
+                        updateLoop->isAncestor(op) &&
+                        hasUniformDistributionDomain(op);
+        return (supplied || isDefinedConstantGlobal(base)) &&
                isSameOrSafeViewOf(access->buffer, base) &&
                all(op->getOperands());
       }
@@ -290,6 +295,20 @@ public:
     return true;
   }
 
+  Value update(Operation *op, Operation *loop, const DenseSet<Value> &current) {
+    auto access = getAccessOperands(op);
+    if (!access || !access->writes || !loop->isAncestor(op) || !candidate(op))
+      return {};
+    Value base = uniqueBufferBase(access->buffer);
+    if (!current.contains(base) || !isSameOrSafeViewOf(access->buffer, base))
+      return {};
+    // Establish participation independently, then admit supplied loads in
+    // payload expressions only. A preceding serial snapshot is never seeded.
+    currentFields = &current;
+    updateLoop = loop;
+    return payload(op, nullptr) ? base : Value{};
+  }
+
   bool candidate(Operation *op) {
     if (!path(isa<scf::ForOp, affine::AffineForOp>(op) ? op
                                                        : op->getParentOp()))
@@ -314,6 +333,11 @@ public:
 
 bool hasUniformDistributionDomain(Operation *op) {
   return RankAgreement().candidate(op);
+}
+
+Value getReplicatedUpdateTarget(Operation *op, Operation *loop,
+                                const DenseSet<Value> &current) {
+  return RankAgreement().update(op, loop, current);
 }
 
 bool hasSupportedScalarSources(Operation *op, PayloadPlacement placement) {

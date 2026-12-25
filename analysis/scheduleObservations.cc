@@ -167,6 +167,26 @@ ScheduleObservations::ScheduleObservations(ScheduleOp schedule,
   }
 }
 
+void ScheduleObservations::forPotentialUses(
+    Value base, function_ref<void(const BufferObservation &)> inspect) const {
+  if (!base) {
+    for (const auto &use : observations)
+      inspect(use);
+  } else {
+    auto visit = [&](ArrayRef<unsigned> ids) {
+      for (unsigned id : ids)
+        inspect(observations[id]);
+    };
+    visit(unknown);
+    if (isFreshAllocation(base)) {
+      auto found = byBase.find(base);
+      if (found != byBase.end())
+        visit(found->second);
+    } else
+      visit(external);
+  }
+}
+
 OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
                                           const DependencyGraph &graph) {
   OutputDemand result;
@@ -223,22 +243,7 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
       result.serialReader = use.op;
     result.afterLoop |= loop && !inside;
   };
-  if (!base) {
-    for (const auto &use : observations)
-      inspect(use);
-  } else {
-    auto visit = [&](ArrayRef<unsigned> ids) {
-      for (unsigned id : ids)
-        inspect(observations[id]);
-    };
-    visit(unknown);
-    if (isFreshAllocation(base)) {
-      auto found = byBase.find(base);
-      if (found != byBase.end())
-        visit(found->second);
-    } else
-      visit(external);
-  }
+  forPotentialUses(base, inspect);
   return result;
 }
 
