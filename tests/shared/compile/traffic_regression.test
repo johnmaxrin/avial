@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# RUN: %dhir_opt %S/../../bench/polybench/jacobi2d.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi -o %t.mid
+# RUN: %python %S/traffic_regression.py %t.mid

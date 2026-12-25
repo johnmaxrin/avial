@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Check the pinned CPU corpus through selection, placement, MPI and LLVM."""
+import argparse
+from pathlib import Path
+import re
+import subprocess
+
+from check_lowering import ROOT, STAGES
+from kernels import verified_corpus
+
+# In source order, each space-delimited group names the output arguments
+# (zero-based) of one selected region. L denotes a local allocation.
+OUTPUTS = {
+    "polybench": {
+        "2mm": "6 10", "3mm": "5 8 11", "add2d": "4", "atax": "5 4",
+        "bicg": "4 3 4", "doitgen": "5,3", "gemm": "5", "gemver": "3 9 9 8",
+        "gesummv": "5,7", "jacobi": "3 2", "jacobi2d": "3 2", "mvt": "1 2",
+        "stream6": "8", "symm": "4", "syr2k": "4 4", "syrk": "4",
+        "floyd_warshall": "", "seidel": "", "trisolv": "", "trmm": "",
+    },
+    "rodinia": {
+        "b_plus_tree": "9,8,10", "backprop": "4 5 7 8 11,12 9,10",
+        "cfd": "4 6 7 5", "dwt2d": "6", "gaussian": "1 2 3", "heartwall": "36,L,L",
+        "hotspot": "5 4 5 5", "hotspot3D": "6 5 6", "hybridsort": "4,5",
+        "kmeans": "8,7 6,L,L 5,L", "lavaMD": "7", "leukocyte": "10", "lud": "1 1",
+        "myocyte": "8,7,L", "nn": "7,6", "particlefilter": "8,9,10 12,11 11 14 15,16 9,10,11",
+        "pathfinder": "3 4 3 4,3", "srad": "10,11,12,13,9 8 8",
+        "streamcluster": "L 7,6 7,6 7,6 13 8 L,L,L,L 4 8",
+        "bfs": "", "huffman": "", "mummergpu": "", "nw": "",
+    },
+    "parboil": {
+        "bfs": "4,5", "histo": "6", "mri_q": "2 8,9", "sad": "L,L 6",
+        "sgemm": "7", "stencil": "5 4", "tpacf": "6,7,8 6 7,8",
+        "cutcp": "", "lbm": "", "mri_gridding": "", "spmv": "",
+    },
+}
+DIRECT = set("add2d atax bicg doitgen gemm gesummv stream6 syrk lavaMD bfs histo mri_q".split())
+WORKSHARE = set("2mm 3mm add2d doitgen gemm gemver jacobi2d syr2k backprop cfd dwt2d "
+                "hotspot hotspot3D leukocyte srad histo sgemm stencil".split())
+STENCILS = {"jacobi", "jacobi2d", "pathfinder", "hotspot", "hotspot3D", "stencil"}
+SCC = {"sad": 1, "heartwall": 1, "kmeans": 2, "myocyte": 1, "streamcluster": 2}
+
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def regions(text, op):
+    # The generic DHIR printer closes a region at its opening indentation.
+    pattern = rf'^([ ]*)([^\n]*"dhir\.{op}"\([^\n]*)\n(.*?)^\1\}}\) ([^\n]*)$'
+    for _, header, body, attrs in re.findall(pattern, text, re.M | re.S):
+        require('memref.store' in body and 'scf.' in body, f'empty {op} body')
+        yield header, body, attrs
+
+
+def fast_arm(mid):
+    vote = re.search(r'mpi\.allreduce\(%\w+, (%\w+), MPI_MIN, .*\n'
+                     r' +(%\w+) = memref.load \1\[.*\n(?: +memref.dealloc .*\n)*'
+                     r' +%\w+ = arith.constant 0 : i32\n +(%\w+) = arith.cmpi ne, \2, .*\n'
+                     r'( +)(?:%[\w:]+ = )?scf.if \3 [^\n]*\{\n', mid)
+    require(vote, 'missing dominating rank vote')
+    indent = vote[4]
+    arm, sep, rest = mid[vote.end():].partition('\n' + indent + '} else {')
+    fallback = rest.partition('\n' + indent + '}')[0]
+    require(sep and 'memref.store' in fallback and 'omp.parallel' not in fallback
+            and 'mpi.send(' not in fallback, 'missing or parallelized ordered fallback')
+    return arm
+
+
+def check_time_loop(arm, ranks, static):
+    loop = re.search(r'^( +)scf.for [^\n]*\{\n(.*?)^\1\}', arm, re.M | re.S)
+    require(loop and 'omp.parallel' in loop[2], 'missing distributed timestep loop')
+    body = loop[2]
+    # Dynamic cuts have a whole-buffer fallback only in the else arm of a
+    # chunk-depth check. Inspect the sufficiently wide path independently.
+    if not static:
+        pattern = r'^( +)scf.if %\w+ \{\n(.*?)^\1\} else \{\n(.*?)^\1\}'
+        def wide(match):
+            if 'mpi.send(' in match[2] and 'call @dhir_comm_bcast(' in match[3]:
+                return match[2]
+            return match[0]
+        body = re.sub(pattern, wide, body, flags=re.M | re.S)
+    require(not re.search(r'call @dhir_comm_(?:allgather|gather|bcast)|dhir\.(?:allgatherv|bcast)\(', body),
+            'whole-grid collective on wide timestep path')
+    faces = 2 * (ranks - 1) * (1 if static else 2)
+    require(body.count('mpi.send(') == faces and body.count('mpi.recv(') == faces,
+            'unexpected per-step face transfers')
+    if ranks > 1:
+        require(body.index('mpi.send(') < body.index('omp.parallel') and
+                arm[loop.end():].count('mpi.send(') >= 2 * (ranks - 1), 'halo or exit placement')
+
+
+def check(suite, name, ranks, sel, tasks, mid, log, ll):
+    expected = OUTPUTS[suite][name].split()
+    selected = list(regions(sel, 'replicate'))
+    placed = list(regions(tasks, 'task'))
+    require(len(selected) == len(expected) == sel.count('"dhir.replicate"'), 'selected regions')
+    require(len(placed) == len(expected) * ranks == tasks.count('"dhir.task"'), 'task coverage')
+    if not expected:
+        require('omp.parallel' not in mid and 'mpi.barrier(' not in mid and
+                '@__kmpc_fork_call(' not in ll, 'unexpected distributed work')
+        return
+    ids = set()
+    for (header, _, attrs), outputs in zip(selected, expected):
+        start, count = map(int, re.search(r'array<i32: (\d+), (\d+)>', header).groups())
+        args = header.split('"dhir.replicate"(')[1].split(')')[0].split(', ')
+        actual = ['L' if v.startswith('%alloc') else v.removeprefix('%arg') for v in args[start:]]
+        require(len(actual) == count and ','.join(actual) == outputs, f'expected {outputs}, saw {actual}')
+        require(('dhir.cpu_shard' in attrs) == (name not in DIRECT), 'wrong CPU route')
+        ids.add(int(re.search(r'replicateID = (\d+)', attrs)[1]))
+    require(len(ids) == len(expected), 'duplicate replicate ID')
+    owners = set()
+    for header, body, attrs in placed:
+        rid = int(re.search(r'repId = (\d+)', attrs)[1])
+        node = int(re.search(r'"node_id" = "node(\d+)"', header)[1])
+        owners.add((rid, node))
+        require(('shardGroup =' in header) == (name not in DIRECT), 'wrong task route')
+        require(('scf.parallel' in body) == (name != 'bicg' or rid != 1), 'local task threshold')
+    require(owners == {(rid, node) for rid in ids for node in range(ranks)}, 'missing owner')
+    require('mpi.barrier(' in mid and mid.count('dhir.local_cpu_region') >= len(placed)
+            and 'omp.parallel' in mid and re.search(r'call .*@__kmpc_fork_call\(', ll), 'worker lowering')
+    if ranks > 1:
+        require(re.search(r'call .*@(MPI_Send|dhir_comm_)', ll), 'missing LLVM exchange')
+    if name != 'lud':
+        arm = fast_arm(mid)
+        require('dhir.local_cpu_region' in arm and 'omp.parallel' in arm, 'inactive fast arm')
+    if '"dhir.if_disjoint"' in sel:
+        for text, op in [(sel, 'replicate'), (tasks, 'task')]:
+            _, sep, fallback = text.partition('\n    }, {')
+            require(sep and f'"dhir.{op}"' not in fallback and 'memref.store' in fallback,
+                    'entry fallback changed')
+    require(('[local-workshare] accepted' in log) == (name in WORKSHARE), 'local worksharing')
+    require(log.count('[scc-distribute] separated') == SCC.get(name, 0), 'SCC split')
+    require(log.count('Distributed an output-owned loop nest') ==
+            {'gaussian': 1, 'atax': 1, 'bicg': 2}.get(name, 0), 'output fission')
+    if name in ('atax', 'bicg', 'mri_q'):
+        require('Interchanged affine band' in log, 'interchange')
+    if name in ('tpacf', 'hybridsort'):
+        require(tasks.count('dhir.local_histogram_private') == ranks * (3 if name == 'tpacf' else 1)
+                and 'partialReduceKinds = ["addi"' in tasks and 'arith.addi' in arm,
+                'private histogram or exact combine')
+    if name in ('cfd', 'particlefilter'):
+        require('-> RetainOwnedShard' in log and
+                re.search(r'proposed=RetainOwnedShard .*action=(defer|retain)', log),
+                'ownership retention')
+    if name in STENCILS:
+        require('stencilPartitionDim' in tasks and '[residency] checked' in log and
+                log.count('placement=exit') >= 2 * ranks, 'resident plan')
+        check_time_loop(arm, ranks, name.startswith('jacobi'))
+    if name == '2mm':
+        require('same-owner shard read' in log and 'call @dhir_comm_bcast(' not in arm
+                and arm.count('mpi.send(') == 2 * (ranks - 1), 'product-chain visibility')
+    if name == 'hotspot':
+        require(re.search(r'version=4 .*placement=inline action=gather', log), 'terminal copy')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('translation', type=Path, help='output of check_lowering.py')
+    args = parser.parse_args()
+    compiler = subprocess.check_output(['bash', '-ec', 'source tests/tools/env.sh; echo "$DHIR_OPT"'],
+                                       text=True, cwd=ROOT).strip()
+    checked = 0
+    for suite, src in verified_corpus():
+        for ranks in (1, 2, 4):
+            dest = args.translation / f'{suite}_{src.stem}_{ranks}'
+            cmd = [compiler, src, ROOT / f'tests/configs/system_config_{ranks}_cpu.json']
+            for label, flags in [('task', STAGES[:3]), ('mid', STAGES[:5] + [
+                    '--print-ownership', '--print-affine-band-decisions', '--print-local-workshare-decisions'])]:
+                with (dest / (label + '.log')).open('w') as log:
+                    subprocess.run([*cmd, *flags, '-o', dest / (label + '.mlir')], check=True,
+                                   timeout=120, stderr=log, cwd=ROOT)
+            try:
+                check(suite, src.stem, ranks, *((dest / f).read_text() for f in
+                      ('selected.mlir', 'task.mlir', 'mid.mlir', 'mid.log', 'kernel.ll')))
+            except Exception as error:
+                raise ValueError(f'{dest.name}: {error}') from error
+            checked += 1
+    require(checked == 162, 'incomplete corpus')
+    print(f'Checked {checked} CPU plans')
+
+
+if __name__ == '__main__':
+    main()

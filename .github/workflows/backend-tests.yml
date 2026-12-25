@@ -52,15 +52,17 @@ jobs:
       - name: Small native legality cases and compile-only experimental corpus
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 tests/legality/run.py --stages 1-8 --small-mvt --corpus
-      - name: Compare stencil traffic with eager exchange
+      - name: Check bounded PMPI deliveries and eager exchange
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 tests/legality/run.py --stages 5 --measure-only
       - name: TPACF reference
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 tests/legality/run.py --stages 4 --tpacf-only
-      - name: Compile-only default policy translation
+      - name: Check per-kernel CPU plans and default translations
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 tests/bench/check_lowering.py --output "$DHIR_TEST_OUTPUT/translation"
+        run: |
+          python3 tests/bench/check_lowering.py --output "$DHIR_TEST_OUTPUT/translation"
+          python3 tests/bench/check_cpu_plans.py "$DHIR_TEST_OUTPUT/translation"
       - name: Bounded native reference comparisons
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
