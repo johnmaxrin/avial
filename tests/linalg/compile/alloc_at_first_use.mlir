@@ -8,6 +8,8 @@
 
 // CHECK-LABEL: func.func @chain(
 // CHECK:         call @buildRankNodeMaps
+// CHECK:         mpi.allreduce
+// CHECK:         scf.if
 // CHECK-NOT:     scf.if
 // CHECK:         %[[T1:.*]] = memref.alloc() : memref<64x64xf32>
 // CHECK-NOT:     memref.alloc()
@@ -62,12 +64,14 @@ func.func @copy_and_view(%a: memref<6x4xf32>, %out: memref<6x4xf32>) {
   return
 }
 
-// Stack buffers stay in the function's entry block.
+// Both stack buffers precede the rank guards in the distributed arm.
 // CHECK-LABEL: func.func @stack(
 // CHECK:         memref.alloca() : memref<8xf32>
 // CHECK:         memref.alloca() : memref<8xf32>
 // CHECK:         scf.if
 // CHECK-NOT:     memref.alloca()
+// CHECK:         } else {
+// CHECK-COUNT-2: memref.alloca() : memref<8xf32>
 // CHECK:         return
 func.func @stack(%a: memref<8xf32>, %out: memref<8xf32>) {
   %t1 = memref.alloca() : memref<8xf32>
@@ -100,6 +104,10 @@ func.func @loop(%a: memref<8xf32>, %out: memref<8xf32>) {
 // Also without a deallocation after it: in the loop, the buffer would be a new
 // one in each iteration, and lose what the iteration before left in it.
 // CHECK-LABEL: func.func @loop_without_dealloc(
+// CHECK:         memref.alloc() : memref<8xf32>
+// CHECK:         scf.for
+// CHECK-NOT:     memref.alloc()
+// CHECK:         } else {
 // CHECK:         memref.alloc() : memref<8xf32>
 // CHECK:         scf.for
 // CHECK-NOT:     memref.alloc()

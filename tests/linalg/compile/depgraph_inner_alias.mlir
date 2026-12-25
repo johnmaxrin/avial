@@ -54,12 +54,14 @@ func.func @through_if(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>
 }
 
 // A global the loop takes itself is not the loop's own buffer.
+// With no separation proof between the global and an entry descriptor,
+// the three remote owners send their slices in separate levels.
 // CHECK-LABEL: func.func @through_global(
-// CHECK:         call @dhir_comm_gather(
+// CHECK-COUNT-3: mpi.send
 // CHECK:         scf.for
 // CHECK-NEXT:      memref.get_global @g
 // CHECK-NEXT:      memref.store %cst
-// CHECK:         call @dhir_comm_gather(
+// CHECK-COUNT-3: mpi.send
 func.func @through_global(%x: memref<16xf32>, %y: memref<16xf32>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index

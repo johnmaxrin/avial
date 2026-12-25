@@ -23,6 +23,7 @@
 // RUN: FileCheck %s --check-prefix=OFF --input-file=%t.off.mlir
 
 // PASS-LABEL: func.func @mm
+// PASS: "dhir.if_disjoint"
 // The fill initializes C on every rank, outside the tasks.
 // PASS: linalg.fill
 // PASS: "dhir.task"
@@ -33,6 +34,10 @@
 // PASS: arith.addf
 // PASS: "dhir.yield"
 // PASS-NOT: linalg.matmul
+// PASS: }, {
+// PASS: linalg.fill
+// PASS-NEXT: linalg.matmul
+// PASS-NOT: "dhir.task"
 
 // A reduction between two parallel iterators: only the outermost loop is
 // parallel; the inner parallel iterator becomes an scf.for, so there are no
@@ -71,7 +76,8 @@
 // MPI: mpi.barrier
 
 // MPI-LABEL: func.func @reduce_middle
-// MPI: scf.if
+// MPI: %[[RANK:.*]] = arith.cmpi eq, %{{.*}}, %{{.*}} : i32
+// MPI-NEXT: scf.if %[[RANK]]
 // MPI-NOT: }
 // MPI: omp.parallel
 // MPI-NEXT: omp.wsloop
@@ -80,7 +86,8 @@
 // MPI: omp.terminator
 
 // MPI-LABEL: func.func @reduce_outer
-// MPI: scf.if
+// MPI: %[[RANK:.*]] = arith.cmpi eq, %{{.*}}, %{{.*}} : i32
+// MPI-NEXT: scf.if %[[RANK]]
 // MPI-NOT: }
 // MPI: scf.for
 // MPI-NOT: }
@@ -89,7 +96,8 @@
 
 // OFF-NOT: omp.
 // OFF-LABEL: func.func @mm
-// OFF: scf.if
+// OFF: %[[RANK:.*]] = arith.cmpi eq, %{{.*}}, %{{.*}} : i32
+// OFF-NEXT: scf.if %[[RANK]]
 // OFF-NEXT: scf.for
 // OFF-NOT: omp.
 

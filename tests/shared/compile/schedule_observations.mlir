@@ -62,4 +62,27 @@ module attributes {dhir.target_devices = [#n0, #n1]} {
     memref.dealloc %b : memref<1xi32>
     return
   }
+
+  // A repeated replication ID cannot move the consumer ahead of delivery.
+  // CHECK-LABEL: func.func @reused_id
+  // CHECK: memref.store
+  // CHECK: call @dhir_comm_bcast(
+  // CHECK: memref.load
+  // CHECK: memref.store
+  func.func @reused_id(%out: memref<1xi32>) {
+    %a = memref.alloc() : memref<1xi32>
+    %c0 = arith.constant 0 : index
+    %one = arith.constant 1 : i32
+    %t = "dhir.task"(%a) <{target = #n0, localOutputs = array<i64: 0>, operandSegmentSizes = array<i32: 0, 1, 0, 0>, partitioned = false, outRanges = array<i64: 0, 1>}> ({
+      memref.store %one, %a[%c0] : memref<1xi32>
+      "dhir.yield"() : () -> ()
+    }) {repId = 7 : i64} : (memref<1xi32>) -> !dhir.taskref
+    %u = "dhir.task"(%out) <{target = #n1, operandSegmentSizes = array<i32: 0, 1, 0, 0>, partitioned = false, outRanges = array<i64: 0, 1>}> ({
+      %v = memref.load %a[%c0] : memref<1xi32>
+      memref.store %v, %out[%c0] : memref<1xi32>
+      "dhir.yield"() : () -> ()
+    }) {repId = 7 : i64} : (memref<1xi32>) -> !dhir.taskref
+    memref.dealloc %a : memref<1xi32>
+    return
+  }
 }

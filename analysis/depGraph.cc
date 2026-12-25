@@ -840,14 +840,9 @@ void DependencyGraph::buildDependencies() {
   for (size_t j = 0; j < n; ++j) {
     llvm::SmallVector<size_t> &deps = tasks[j].deps;
     deps = ssaDeps[j];
-    for (size_t i : candidates[j]) {
-      // Same repId means the same replicate: those tasks run in parallel.
-      bool sameReplicate = !tasks[i].isMemoryOp && !tasks[j].isMemoryOp &&
-                           tasks[i].repId >= 0 &&
-                           tasks[i].repId == tasks[j].repId;
-      if (!sameReplicate)
-        deps.push_back(i);
-    }
+    // A replicate number survives checkpoint reload and can be reused.
+    // Only the storage and view proofs above can discharge memory edges.
+    llvm::append_range(deps, candidates[j]);
     llvm::sort(deps);
     deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
 

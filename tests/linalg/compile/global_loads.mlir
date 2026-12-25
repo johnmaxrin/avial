@@ -20,8 +20,12 @@ memref.global "private" @other : memref<8xf32> = dense<0.0>
 // CHECK-LABEL: func.func @same(
 // CHECK:         arith.addf
 // CHECK-NOT:     memref.load {{.*}} : memref<8xf32>
-// CHECK:         memref.extract_aligned_pointer_as_index %{{.*}} : memref<8xf32
-// CHECK:         call @dhir_comm_allgather(
+// The entry descriptor may alias the global. Complete both contributions
+// in order before any task consumes the reverse-indexed global.
+// CHECK:         call @dhir_comm_bcast(
+// CHECK:         arith.addf
+// CHECK-NOT:     memref.load {{.*}} : memref<8xf32>
+// CHECK:         call @dhir_comm_bcast(
 // CHECK:         memref.load {{.*}} : memref<8xf32>
 // CHECK:         mpi.barrier
 // CHECK:         return

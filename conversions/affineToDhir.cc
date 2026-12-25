@@ -1,6 +1,7 @@
 #include "mlir/Dialect/MPI/IR/MPI.h"
 #include "conversions/affineToDhir.h"
 #include "conversions/cpuLoops.h"
+#include "conversions/entryGuard.h"
 
 #include "analysis/arrayPartitionAnalysis.h"
 #include "analysis/affineBandAnalysis.h"
@@ -89,110 +90,6 @@ static bool isIntegerScatter(affine::AffineForOp loop) {
     return WalkResult::advance();
   });
   return seen && !check.wasInterrupted();
-}
-
-enum class AliasDecision { Independent, Guarded, Unsupported };
-
-// Snapshot the ordered computation before introducing any parallelism.
-static AliasDecision guardArgumentAliases(func::FuncOp func,
-                                          bool requireLayoutGuard,
-                                          func::FuncOp original) {
-  using D = AliasDecision;
-  if (!func.getBody().hasOneBlock() || func.getNumResults() != 0)
-    return D::Unsupported;
-  // Never copy a supplied task or communication into an ordered arm. A
-  // top-level user replicate with a plain captured loop can instead be
-  // expanded to its original loop in that arm.
-  if (func.walk([&](Operation *op) {
-            if (auto rep = dyn_cast<ReplicateOp>(op)) {
-              if (rep->getBlock() != &func.front() ||
-                  rep.getRegion().front().getNumArguments())
-                return WalkResult::interrupt();
-              return WalkResult::advance();
-            }
-            if (isa<YieldOp>(op) && isa<ReplicateOp>(op->getParentOp()))
-              return WalkResult::advance();
-            return isa_and_nonnull<DhirDialect>(op->getDialect()) ||
-                           op->getName().getDialectNamespace() == "mpi"
-                       ? WalkResult::interrupt()
-                       : WalkResult::advance();
-          })
-          .wasInterrupted())
-    return D::Unsupported;
-
-  SmallVector<Value> args;
-  for (auto arg : func.getArguments())
-    if (isa<BaseMemRefType>(arg.getType()) && !arg.use_empty())
-      args.push_back(arg);
-  if (args.size() < 2)
-    return requireLayoutGuard ? D::Unsupported : D::Independent;
-
-  DenseSet<Value> written;
-  bool unknown = false;
-  Block &entry = func.front();
-  for (Operation &op : entry.without_terminator()) {
-    SmallVector<Value> reads, writes;
-    // Serial copies and scalar stores already execute on every rank. Only
-    // distributed writers can make an alias stale or carry a recurrence.
-    if (!isa<affine::AffineForOp, scf::ForOp, linalg::LinalgOp, ReplicateOp>(
-            op))
-      continue;
-    collectMemoryEffects(&op, reads, writes, unknown);
-    for (Value value : writes) {
-      SmallVector<Value> bases;
-      if (!collectUnderlyingMemRefs(value, bases))
-        unknown = true;
-      written.insert(bases.begin(), bases.end());
-    }
-  }
-
-  SmallVector<Value> pairs;
-  for (auto [i, a] : llvm::enumerate(args))
-    for (Value b : ArrayRef<Value>(args).drop_front(i + 1)) {
-      if (!unknown && !written.contains(a) && !written.contains(b))
-        continue;
-      if (!supportsRuntimeDisjointLayout(a) ||
-          !supportsRuntimeDisjointLayout(b))
-        return D::Unsupported;
-      pairs.push_back(a);
-      pairs.push_back(b);
-    }
-  if (pairs.empty())
-    return requireLayoutGuard ? D::Unsupported : D::Independent;
-
-  // An arbitrary reinterpretation need not lie inside the descriptor used
-  // for the span check. Do not justify a split using that check.
-  if (func.walk(
-              [](memref::ReinterpretCastOp) { return WalkResult::interrupt(); })
-          .wasInterrupted())
-    return D::Unsupported;
-
-  OpBuilder builder(&entry.front());
-  auto branch = DisjointOp::create(builder, func.getLoc(), pairs);
-  for (Region &region : branch->getRegions()) {
-    builder.createBlock(&region);
-    YieldOp::create(builder, func.getLoc());
-  }
-  IRMapping fallback;
-  builder.setInsertionPoint(branch.getOrdered().front().getTerminator());
-  if (original) {
-    fallback.map(original.getArguments(), func.getArguments());
-    for (Operation &op : original.front().without_terminator())
-      builder.clone(op, fallback);
-  }
-  for (Operation &op : llvm::make_early_inc_range(
-           llvm::make_range(std::next(branch->getIterator()),
-                            entry.getTerminator()->getIterator()))) {
-    if (!original) {
-      if (auto rep = dyn_cast<ReplicateOp>(op)) {
-        for (auto &child : rep.getRegion().front().without_terminator())
-          builder.clone(child, fallback);
-      } else
-        builder.clone(op, fallback);
-    }
-    op.moveBefore(branch.getDistributed().front().getTerminator());
-  }
-  return D::Guarded;
 }
 
 struct ConvertAffineToDhirPass

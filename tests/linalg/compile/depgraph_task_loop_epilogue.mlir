@@ -10,7 +10,7 @@
 
 // The fill runs in the loop, after the last node's task (whose output it
 // overwrites, so there is nothing to send): its two loops close, then the task
-// loop, then the function ends.
+// loop, then the distributed arm ends.
 // FILL-LABEL: func.func @fill_after_task(
 // FILL:         scf.for
 // FILL-COUNT-4:   scf.if
@@ -19,11 +19,14 @@
 // FILL-NEXT:    }
 // FILL-NEXT:    }
 // FILL-NEXT:    }
-// FILL-NEXT:    mpi.barrier
+// FILL-NEXT:    } else {
+// FILL-NOT:     call @dhir_comm
+// FILL:         memref.store %cst, %arg2
+// FILL:         mpi.barrier
 // FILL-NEXT:    return
 
 // The dealloc is the last op of the loop body, or comes after the loop, right
-// before the final barrier.
+// before leaving the distributed arm. Each ordered path has its own free.
 // CHECK-LABEL: func.func @alloc_in_loop(
 // CHECK:         scf.for
 // CHECK-NEXT:      %[[T:.*]] = memref.alloc()
@@ -31,7 +34,10 @@
 // CHECK:           call @dhir_comm_gather(
 // CHECK:           memref.dealloc %[[T]]
 // CHECK-NEXT:    }
-// CHECK-NEXT:    mpi.barrier
+// CHECK-NEXT:    } else {
+// CHECK-NOT:     call @dhir_comm
+// CHECK:         memref.dealloc
+// CHECK:         mpi.barrier
 // CHECK-NEXT:    return
 
 // CHECK-LABEL: func.func @alloc_before_loop(
@@ -39,7 +45,10 @@
 // CHECK-NEXT:    scf.for
 // CHECK-NOT:     memref.dealloc
 // CHECK:         memref.dealloc %[[T2]]
-// CHECK-NEXT:    mpi.barrier
+// CHECK-NEXT:    } else {
+// CHECK-NOT:     call @dhir_comm
+// CHECK:         memref.dealloc
+// CHECK:         mpi.barrier
 // CHECK-NEXT:    return
 
 func.func @fill_after_task(%a: memref<8x8xf32>, %b: memref<8x8xf32>, %c: memref<8x8xf32>) {

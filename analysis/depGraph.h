@@ -174,8 +174,7 @@ private:
                                    const ScheduleObservations &inventory);
 
   // Makes task j depend on an earlier task i if j uses a result of i, or if
-  // they may touch the same memory and one of them writes it, unless they
-  // come from the same replicate (whose tasks run in parallel).
+  // they may touch the same memory and one of them writes it.
   void buildDependencies();
 };
 

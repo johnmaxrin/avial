@@ -1,6 +1,7 @@
 #include "conversions/linalgToDhir.h"
 
 #include "analysis/linalgPartition.h"
+#include "conversions/entryGuard.h"
 #include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
@@ -11,6 +12,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/PatternMatch.h"
+#include "llvm/ADT/MapVector.h"
 
 namespace mlir {
 namespace dhir {
@@ -191,6 +193,25 @@ struct ConvertLinalgToDhirPass
       if (failed(distributionOr))
         return signalPassFailure();
       distribution = std::move(*distributionOr);
+    }
+
+    // The fallback needs the unsliced operations. Keep the original SSA
+    // definitions and the chosen placements in the distributed arm. The
+    // scheduler can use the guard only for views contained in its operands.
+    // Without an applicable entry guard the scheduler retains unresolved
+    // dependencies, including between tasks from the same linalg operation.
+    if (devicesOr->size() > 1) {
+      llvm::MapVector<Operation *, SmallVector<Value>> outputs;
+      for (linalg::LinalgOp op : ops) {
+        Operation *scope = linalgDistributionScope(op);
+        auto &distribution = *distributions[scope];
+        if (isa<func::FuncOp>(scope) && distribution.becomesTasks(op) &&
+            distribution.parallelDim(op) >= 0)
+          llvm::append_range(outputs[scope], distribution.outputs(op));
+      }
+      for (auto &[scope, writes] : outputs)
+        guardArgumentAliases(cast<func::FuncOp>(scope),
+                             /*requireLayoutGuard=*/false, {}, writes);
     }
 
     IRRewriter rewriter(&getContext());

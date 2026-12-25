@@ -8,10 +8,14 @@
 // RUN: FileCheck %s --check-prefix=ONCE --input-file=%t.llvm.mlir
 // RUN: FileCheck %s --check-prefix=KEPT --input-file=%t.llvm.mlir
 
+// Count rank checks after the entry alias vote. The vote has its own comparisons.
 // Three ops, two nodes.
+// MPI:         mpi.allreduce
+// MPI:         scf.if
 // MPI-COUNT-6: arith.cmpi eq
 // MPI-NOT:     arith.cmpi eq
 
+// ONCE:         llvm.call @MPI_Allreduce(
 // ONCE-COUNT-2: llvm.icmp "eq"
 // ONCE-NOT:     llvm.icmp "eq"
 
@@ -23,6 +27,10 @@
 // KEPT:         llvm.call @dhir_comm_{{[a-z]+}}(
 // KEPT-COUNT-2: llvm.fmul
 // KEPT:         llvm.call @dhir_comm_{{[a-z]+}}(
+// The ordered path retains the three original operations without exchanges.
+// KEPT:         llvm.fadd
+// KEPT-COUNT-2: llvm.fmul
+// KEPT-NOT:     llvm.call @dhir_comm_
 // KEPT:         llvm.call @MPI_Barrier(
 func.func @chain(%a: memref<4x4xf32>, %b: memref<4x4xf32>, %c: memref<4x4xf32>, %d: memref<4x4xf32>) {
   linalg.add ins(%a, %a : memref<4x4xf32>, memref<4x4xf32>) outs(%b : memref<4x4xf32>)

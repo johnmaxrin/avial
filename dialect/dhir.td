@@ -128,7 +128,9 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
       and reads none first, each once, as indices into `outputs`. On a GPU,
       their contents are not copied to the device before the task.
     The discardable attribute `repId`, a signless integer, numbers the
-    replication the task came from: tasks that share it run in parallel.
+    replication the task came from. Direct tasks require independent memory
+    accesses to run in parallel, regardless of their IDs. Advanced tasks use
+    the ID to propose a group whose intervals and owners are checked.
   }];
   let arguments = (
                    ins AnyAttr : $target,
@@ -229,8 +231,8 @@ def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, Single
     limited to those the buffer has, so the loop may run past its ends if a
     condition keeps the body off the buffer there.
 
-    `replicateID` tells the replicates of a schedule apart: tasks with the same
-    ID run in parallel. One without it is given a new one.
+    `replicateID` identifies the source replication in a schedule. One
+    without it is given a new ID.
   }];
   let arguments = (ins
                    Variadic<AnyType>: $reads,
