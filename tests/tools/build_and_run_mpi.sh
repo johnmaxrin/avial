@@ -92,12 +92,7 @@ elif [[ $gpu == mock ]]; then
   ld_flags+=("$BUILD_DIR/libdhir_mock_gpu.a")
   export DHIR_FAKE_GPU_COUNT=${DHIR_FAKE_GPU_COUNT:-1}
   export DHIR_MOCK_GPU_LOG="$DHIR_WORK/mock_gpu.log"
-  if [[ ${DHIR_MOCK_GPU_ASAN:-0} == 1 ]]; then
-    ld_flags=(-fsanitize=address "${ld_flags[@]}")
-    # MPI libraries leave memory allocated, and Open MPI's patches of libc crash AddressSanitizer.
-    export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=0:allow_user_poisoning=1"
-    export OMPI_MCA_memory=^patcher
-  fi
+  [[ ${DHIR_MOCK_GPU_ASAN:-0} == 1 ]] && ld_flags=(-fsanitize=address "${ld_flags[@]}")
 fi
 read -ra mpirun_flags <<< "$DHIR_MPIRUN_FLAGS"
 # What each rank runs: the program, or a wrapper that hides the GPUs from ranks >= --gpu-ranks.
@@ -119,6 +114,14 @@ read -ra kernel_opt <<< "$DHIR_KERNEL_OPT"
 if [[ -n $build_only ]]; then
   cp "$DHIR_WORK/prog" "$build_only"
   exit 0
+fi
+
+if [[ $gpu == mock && ${DHIR_MOCK_GPU_ASAN:-0} == 1 ]]; then
+  # For the program alone: a dhir-opt built with AddressSanitizer needs allow_user_poisoning=0 (see
+  # .github/workflows/sanitizer-tests.yml). MPI libraries leave memory allocated, and Open MPI's patches of libc crash
+  # AddressSanitizer.
+  export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=0:allow_user_poisoning=1"
+  export OMPI_MCA_memory=^patcher
 fi
 
 # The mock GPU runtime's per-rank logs, in rank order.
