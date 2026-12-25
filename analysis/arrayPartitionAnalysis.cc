@@ -1,6 +1,8 @@
 #include "analysis/arrayPartitionAnalysis.h"
 
+#include "analysis/accessDependence.h"
 #include "analysis/bodyWrites.h"
+#include "analysis/shardRegion.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -11,11 +13,11 @@
 namespace mlir {
 namespace dhir {
 
-Operation *getLoopOf(Value iv) { return iv.getParentRegion()->getParentOp(); }
-
-bool isFromOutside(Value v, Operation *root) {
-  return !root->isAncestor(v.getParentRegion()->getParentOp());
+bool BufferAccess::usesRow(Value iv) const {
+  return accessIVOffset(op, memref, 0, iv) == 0;
 }
+
+Operation *getLoopOf(Value iv) { return iv.getParentRegion()->getParentOp(); }
 
 // Whether `memref` can only be a buffer allocated inside `root`, which each
 // iteration of `root` has for itself.
@@ -58,10 +60,13 @@ Operation *collectBufferAccesses(Operation *root,
       bool isWrite = isa<MemoryEffects::Write>(effect.getEffect());
       // A written buffer becomes an output of the tasks, so it must have a
       // name outside `root`.
-      if (!isRead && !(isWrite && isFromOutside(memref, root) &&
+      Value external = memref;
+      if (auto task = dyn_cast<TaskOp>(root))
+        external = resolveTaskOperand(task, memref);
+      if (!isRead && !(isWrite && definedOutsideScope(external, root) &&
                        isa<MemRefType>(memref.getType())))
         return fail();
-      accesses.push_back({op, memref, isWrite, getRowIndex(op, memref)});
+      accesses.push_back({op, memref, isWrite});
     }
     return WalkResult::advance();
   });
@@ -69,8 +74,8 @@ Operation *collectBufferAccesses(Operation *root,
 }
 
 bool isSizeFromOutside(memref::DimOp dim, Operation *root) {
-  return isFromOutside(dim.getSource(), root) &&
-         (dim.getConstantIndex() || isFromOutside(dim.getIndex(), root));
+  return definedOutsideScope(dim.getSource(), root) &&
+         (dim.getConstantIndex() || definedOutsideScope(dim.getIndex(), root));
 }
 
 bool usesOnlyRow(Operation *root, Value memref, Value iv) {
@@ -82,158 +87,34 @@ bool usesOnlyRow(Operation *root, Value memref, Value iv) {
       return isSizeFromOutside(dim, root) ? WalkResult::advance()
                                           : WalkResult::interrupt();
     used = true;
-    return getRowIndex(user, memref) == iv ? WalkResult::advance()
-                                           : WalkResult::interrupt();
+    return accessIVOffset(user, memref, 0, iv) == 0 ? WalkResult::advance()
+                                                    : WalkResult::interrupt();
   });
   return used && !result.wasInterrupted();
 }
 
-static std::optional<int64_t> evaluateBoundAt(AffineMap map,
-                                              ValueRange operands, bool max,
-                                              Value iv, int64_t ivValue);
-
-// `value` in the iteration of a loop whose index `iv` is `ivValue`, and in the
-// first iteration of the loops nested in it, if it is computed from their
-// indices and constants.
-static std::optional<int64_t> evaluateAt(Value value, Value iv,
-                                         int64_t ivValue) {
-  if (value == iv)
-    return ivValue;
-  if (std::optional<int64_t> constant = getConstantIntValue(value))
-    return constant;
-  if (isa<BlockArgument>(value)) {
-    Operation *nested = value.getParentRegion()->getParentOp();
-    if (!getLoopOf(iv)->isProperAncestor(nested))
-      return std::nullopt;
-    if (auto f = dyn_cast<affine::AffineForOp>(nested))
-      if (value == f.getInductionVar())
-        return evaluateBoundAt(f.getLowerBoundMap(), f.getLowerBoundOperands(),
-                               /*max=*/true, iv, ivValue);
-    if (auto f = dyn_cast<scf::ForOp>(nested))
-      if (value == f.getInductionVar())
-        return evaluateAt(f.getLowerBound(), iv, ivValue);
-    return std::nullopt;
-  }
-  Operation *def = value.getDefiningOp();
-  if (!isa_and_nonnull<arith::AddIOp, arith::SubIOp, arith::MulIOp>(def))
-    return std::nullopt;
-  std::optional<int64_t> lhs = evaluateAt(def->getOperand(0), iv, ivValue);
-  std::optional<int64_t> rhs = evaluateAt(def->getOperand(1), iv, ivValue);
-  if (!lhs || !rhs)
-    return std::nullopt;
-  if (isa<arith::AddIOp>(def))
-    return *lhs + *rhs;
-  return isa<arith::SubIOp>(def) ? *lhs - *rhs : *lhs * *rhs;
-}
-
-// The results of `map`, whose operands are evaluated as in evaluateAt.
-static std::optional<SmallVector<int64_t>>
-evaluateMapAt(AffineMap map, ValueRange operands, Value iv, int64_t ivValue) {
-  Builder b(map.getContext());
-  SmallVector<Attribute> constants, results;
-  for (Value operand : operands) {
-    std::optional<int64_t> constant = evaluateAt(operand, iv, ivValue);
-    if (!constant)
-      return std::nullopt;
-    constants.push_back(b.getIndexAttr(*constant));
-  }
-  if (failed(map.constantFold(constants, results)))
-    return std::nullopt;
-  return llvm::map_to_vector(
-      results, [](Attribute a) { return cast<IntegerAttr>(a).getInt(); });
-}
-
-// The largest (`max`) or smallest result of a loop bound's map, where `iv` is
-// `ivValue`.
-static std::optional<int64_t> evaluateBoundAt(AffineMap map,
-                                              ValueRange operands, bool max,
-                                              Value iv, int64_t ivValue) {
-  auto results = evaluateMapAt(map, operands, iv, ivValue);
-  if (!results || results->empty())
-    return std::nullopt;
-  return max ? *std::max_element(results->begin(), results->end())
-             : *std::min_element(results->begin(), results->end());
-}
-
-// Whether `op` surely runs in the iteration of the loop of `iv` where `iv` is
-// `ivValue`: it is in that loop, and only loops that then have an iteration are
-// around it. It then runs in the first iteration of each of them.
-static bool runsInIteration(Operation *op, Value iv, int64_t ivValue) {
-  Operation *loop = getLoopOf(iv);
-  if (!loop->isProperAncestor(op))
+bool independentOfRowWrites(const ReplicatedLoop &loop,
+                            const BufferAccess &read) {
+  if (read.usesRow(loop.iv))
+    return true;
+  if (!loop.hasConstantBounds() || loop.step <= 0)
     return false;
-  for (Operation *p = op->getParentOp(); p != loop; p = p->getParentOp()) {
-    std::optional<int64_t> lb, ub;
-    if (auto f = dyn_cast<affine::AffineForOp>(p)) {
-      lb = evaluateBoundAt(f.getLowerBoundMap(), f.getLowerBoundOperands(),
-                           /*max=*/true, iv, ivValue);
-      ub = evaluateBoundAt(f.getUpperBoundMap(), f.getUpperBoundOperands(),
-                           /*max=*/false, iv, ivValue);
-    } else if (auto f = dyn_cast<scf::ForOp>(p)) {
-      lb = evaluateAt(f.getLowerBound(), iv, ivValue);
-      ub = evaluateAt(f.getUpperBound(), iv, ivValue);
-    }
-    if (!lb || !ub || *lb >= *ub)
-      return false;
-  }
-  return true;
-}
-
-bool hasRow(Value iv, int64_t lastRow, Value memref,
-            ArrayRef<BufferAccess> accesses) {
-  auto type = cast<MemRefType>(memref.getType());
-  if (!type.isDynamicDim(0))
-    return lastRow < type.getDimSize(0);
-  return llvm::any_of(accesses, [&](const BufferAccess &access) {
-    return access.memref == memref && access.row == iv &&
-           runsInIteration(access.op, iv, lastRow);
-  });
-}
-
-// The subscripts of a load or store, evaluated as in evaluateAt.
-static std::optional<SmallVector<int64_t>>
-evaluateElementAt(const BufferAccess &access, Value iv, int64_t ivValue) {
-  AffineMap map;
-  ValueRange operands;
-  if (auto load = dyn_cast<affine::AffineLoadOp>(access.op)) {
-    map = load.getAffineMap();
-    operands = load.getMapOperands();
-  } else if (auto store = dyn_cast<affine::AffineStoreOp>(access.op)) {
-    map = store.getAffineMap();
-    operands = store.getMapOperands();
-  } else if (auto load = dyn_cast<memref::LoadOp>(access.op)) {
-    operands = load.getIndices();
-  } else if (auto store = dyn_cast<memref::StoreOp>(access.op)) {
-    operands = store.getIndices();
-  } else {
-    return std::nullopt;
-  }
-  if (!map) // A memref.load or memref.store
-    map = AffineMap::getMultiDimIdentityMap(operands.size(),
-                                            access.op->getContext());
-  return evaluateMapAt(map, operands, iv, ivValue);
-}
-
-bool surelyDepends(const ReplicatedLoop &loop, int64_t first, int64_t last,
-                   const BufferAccess &write, const BufferAccess &other) {
-  if (write.memref != other.memref || other.row == loop.iv)
+  auto lower = *getConstantIntValue(loop.lb),
+       upper = *getConstantIntValue(loop.ub);
+  if (lower < 0 || upper <= lower)
     return false;
-  // If the distance to the other iteration is constant, it exists for the
-  // first or the last one, or for none.
-  for (int64_t i : {first, std::min(first + loop.step, last), last}) {
-    if (!runsInIteration(other.op, loop.iv, i))
-      continue;
-    auto element = evaluateElementAt(other, loop.iv, i);
-    if (!element || element->empty())
-      continue;
-    int64_t writer = element->front();
-    if (writer != i && writer >= first && writer <= last &&
-        (writer - first) % loop.step == 0 &&
-        runsInIteration(write.op, loop.iv, writer) &&
-        evaluateElementAt(write, loop.iv, writer) == element)
-      return true;
+  auto access = getAccessOperands(read.op);
+  if (!access || access->buffer != read.memref)
+    return false;
+  std::optional<int64_t> row;
+  if (!access->map && !access->indices.empty())
+    row = getConstantIntValue(access->indices.front());
+  else if (access->map && access->map.getNumResults()) {
+    if (auto c = dyn_cast<AffineConstantExpr>(access->map.getResult(0)))
+      row = c.getValue();
   }
-  return false;
+  return row &&
+         (*row < lower || *row >= upper || (*row - lower) % loop.step != 0);
 }
 
 } // namespace dhir

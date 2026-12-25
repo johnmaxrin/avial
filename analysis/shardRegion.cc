@@ -1,0 +1,199 @@
+#include "analysis/shardRegion.h"
+#include "analysis/accessProof.h"
+#include "analysis/arrayPartitionAnalysis.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+
+namespace mlir::dhir {
+
+Value resolveTaskOperand(TaskOp task, Value mem) {
+  if (auto arg = dyn_cast<BlockArgument>(mem))
+    if (arg.getOwner() == &task.getBody().front() &&
+        arg.getArgNumber() < task.getInputs().size() + task.getOutputs().size())
+      return task->getOperand(arg.getArgNumber());
+  return mem;
+}
+
+bool matchesShardSlice(const ShardRegion &region, Value view) {
+  auto slab = getSlabRegion(view, region.axis);
+  return slab && slab->base == region.logical &&
+         equalIndexExpressions(slab->offset, region.start).isProven() &&
+         matchesIntervalSize(slab->extent, region.start, region.end);
+}
+
+namespace {
+// A positive-step subloop may start inside its owner interval. Require a
+// signed no-wrap proof before treating a translated origin as ordered.
+bool atOrAbove(Value lower, OpFoldResult start) {
+  if (equalIndexExpressions(lower, start).isProven())
+    return true;
+  auto add = lower.getDefiningOp<arith::AddIOp>();
+  if (!add || !add.hasNoSignedWrap())
+    return false;
+  auto nonnegative = [](Value value) {
+    if (auto c = getConstantIntValue(value))
+      return *c >= 0;
+    auto arg = dyn_cast<BlockArgument>(value);
+    if (!arg)
+      return false;
+    auto band = dyn_cast<scf::ParallelOp>(arg.getOwner()->getParentOp());
+    return band && arg.getArgNumber() < band.getNumLoops() &&
+           getConstantIntValue(band.getLowerBound()[arg.getArgNumber()])
+                   .value_or(-1) >= 0;
+  };
+  return (equalIndexExpressions(add.getLhs(), start).isProven() &&
+          nonnegative(add.getRhs())) ||
+         (equalIndexExpressions(add.getRhs(), start).isProven() &&
+          nonnegative(add.getLhs()));
+}
+
+FailureOr<int64_t> displacementInLoop(Operation *access, Operation *loop,
+                                      const ShardRegion &region, Value view,
+                                      OpFoldResult checkedDomainEnd,
+                                      bool writer) {
+  Value iv, lower, upper, stride;
+  if (auto band = dyn_cast<scf::ParallelOp>(loop)) {
+    if (band.getNumLoops() == 0)
+      return failure();
+    iv = band.getInductionVars()[0];
+    lower = band.getLowerBound()[0];
+    upper = band.getUpperBound()[0];
+    stride = band.getStep()[0];
+  } else if (auto f = dyn_cast<scf::ForOp>(loop)) {
+    if (f.getUnsignedCmp())
+      return failure();
+    iv = f.getInductionVar();
+    lower = f.getLowerBound();
+    upper = f.getUpperBound();
+    stride = f.getStep();
+  } else {
+    return failure();
+  }
+  auto step = getConstantIntValue(stride).value_or(0);
+  if (!iv.getType().isIndex() || step <= 0 || (!writer && step != 1))
+    return failure();
+  auto zero = Builder(access->getContext()).getIndexAttr(0);
+  auto startsAt = [&](OpFoldResult start) {
+    return writer ? atOrAbove(lower, start)
+                  : equalIndexExpressions(lower, start).isProven();
+  };
+  if (view == region.logical && startsAt(region.start) &&
+      equalIndexExpressions(upper, region.end).isProven())
+    return accessDisplacement(access, region.axis, iv, zero, checkedDomainEnd);
+  if (startsAt(zero) && matchesIntervalSize(upper, region.start, region.end)) {
+    OpFoldResult origin =
+        view == region.logical ? region.start : OpFoldResult(zero);
+    return accessDisplacement(access, region.axis, iv, origin,
+                              checkedDomainEnd);
+  }
+  return failure();
+}
+} // namespace
+
+FailureOr<int64_t> getShardDisplacement(Operation *access,
+                                        const ShardRegion &region, Value view,
+                                        OpFoldResult checkedDomainEnd) {
+  auto task = access->getParentOfType<TaskOp>();
+  if (!task || region.axis < 0)
+    return failure();
+  Operation *outer = task.getBody().front().findAncestorOpInBlock(*access);
+  return displacementInLoop(access, outer, region, view, checkedDomainEnd,
+                            false);
+}
+
+// Writers only require containment. Search enclosing iteration domains so
+// guarded, nested and cyclic subloops use the same rule as ordinary bands.
+static bool writesOwnedCoordinate(Operation *access, TaskOp task,
+                                  const ShardRegion &region, Value view) {
+  for (Operation *loop = access->getParentOp(); loop && loop != task;
+       loop = loop->getParentOp()) {
+    auto delta = displacementInLoop(access, loop, region, view, {}, true);
+    if (succeeded(delta) && *delta == 0)
+      return true;
+  }
+  return false;
+}
+
+LogicalResult verifyShardWriters(TaskOp task, ArrayRef<ShardRegion> regions,
+                                 SmallVectorImpl<BufferAccess> *inventory) {
+  DenseMap<Value, unsigned> destinations;
+  for (auto [i, region] : llvm::enumerate(regions))
+    if (!destinations.try_emplace(region.written, i).second)
+      return task.emitOpError("duplicate shard output operand");
+  SmallVector<BufferAccess> local;
+  auto &accesses = inventory ? *inventory : local;
+  accesses.clear();
+  if (Operation *unknown = collectBufferAccesses(task, accesses))
+    return unknown->emitOpError("cannot establish shard write footprint");
+  for (const auto &access : accesses) {
+    if (!access.isWrite)
+      continue;
+    Value mem = resolveTaskOperand(task, access.memref);
+    auto found = destinations.find(mem);
+    if (found == destinations.end())
+      return access.op->emitOpError("write outside declared shard outputs");
+    const auto &region = regions[found->second];
+    if (region.axis < 0)
+      continue; // Private reduction buffers have no owner interval.
+    // A standalone scalar store can be contained by the checked view
+    // itself. A whole-buffer operand has no such local coordinate system.
+    if (region.sliced() && access.op->getParentOp() == task) {
+      auto store = dyn_cast<memref::StoreOp>(access.op);
+      auto extent = cast<MemRefType>(mem.getType()).getDimSize(region.axis);
+      if (store && !ShapedType::isDynamic(extent)) {
+        auto index = getConstantIntValue(store.getIndices()[region.axis]);
+        if (index && *index >= 0 && *index < extent)
+          continue;
+      }
+    }
+    if (!writesOwnedCoordinate(access.op, task, region, mem))
+      return task.emitOpError()
+             << "region mismatch for output " << found->second
+             << ": cannot prove the store at " << access.op->getLoc()
+             << " writes its owned coordinate";
+  }
+  return success();
+}
+
+FailureOr<ShardRegion> getShardRegion(TaskOp task, unsigned i) {
+  Builder b(task.getContext());
+  auto range = task.getRangeOperands();
+  auto endpoint = [&](int n) -> OpFoldResult {
+    if (range.empty())
+      return b.getIndexAttr(task.getOutRanges()[n]);
+    return range[n];
+  };
+  ShardRegion r{
+      task.getActualBuffer()[i], task.getOutputs()[i],
+      task->getAttrOfType<DenseI64ArrayAttr>("outputPartitionDims")[i],
+      endpoint(0), endpoint(1)};
+  auto mismatch = [&](StringRef why) -> FailureOr<ShardRegion> {
+    return task.emitOpError()
+           << "region mismatch for output " << i << ": " << why;
+  };
+  auto type = cast<MemRefType>(r.logical.getType());
+  if (r.axis < 0) {
+    auto alloc = r.written.getDefiningOp<memref::AllocOp>();
+    if (!alloc || !type.getLayout().isIdentity())
+      return mismatch("expected private reduction allocation");
+    unsigned n = 0;
+    for (int64_t d = 0; d < type.getRank(); ++d)
+      if (type.isDynamicDim(d) &&
+          !matchesDimension(alloc.getDynamicSizes()[n++], r.logical, d))
+        return mismatch("private reduction extent differs from destination");
+    return r;
+  }
+  auto lo = getConstantIntValue(r.start), hi = getConstantIntValue(r.end);
+  if ((lo && *lo < 0) || (hi && (*hi < 0 || (lo && *lo > *hi))))
+    return mismatch("invalid endpoints");
+  if (hi && !type.isDynamicDim(r.axis) && *hi > type.getDimSize(r.axis))
+    return mismatch("transfer exceeds the logical extent");
+  if (!r.sliced())
+    return r;
+  if (!matchesShardSlice(r, r.written))
+    return mismatch(
+        "expected a complete unit-stride slab matching the transfer");
+  return r;
+}
+
+} // namespace mlir::dhir

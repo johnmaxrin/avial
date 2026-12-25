@@ -1,0 +1,22 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: mpi-lowering
+# Check saved tasks, with the same rules for absolute and slab-local indexing.
+# Larger declared halos cannot cause wider sends. Insufficient claims must be
+# diagnosed before communication is emitted, even when all owners agree.
+# RUN: %dhir_opt %S/../../polybench/jacobi.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge -o %t.single
+# RUN: sed 's/haloRight = 1 : i64/haloRight = 8 : i64/g' %t.single > %t.large
+# RUN: %dhir_opt %t.large %configs/system_config_2_cpu.json --dhir-to-mpi --print-ownership -o %t.mpi 2>&1 | FileCheck %s --check-prefix=SINGLE
+# RUN: sed 's/haloRight = 1 : i64/haloRight = 0 : i64/g' %t.single > %t.short
+# RUN: not %dhir_opt %t.short %configs/system_config_2_cpu.json --dhir-to-mpi 2>&1 | FileCheck %s --check-prefix=SHORT-RIGHT
+# RUN: %dhir_opt %S/../../legality/multifield_stencil.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge -o %t.multi
+# RUN: %dhir_opt %t.multi %configs/system_config_2_cpu.json --dhir-to-mpi --print-ownership -o %t.mpi 2>&1 | FileCheck %s --check-prefix=MULTI
+# RUN: sed 's/haloLeft = 1 : i64/haloLeft = 0 : i64/g' %t.multi > %t.short
+# RUN: not %dhir_opt %t.short %configs/system_config_2_cpu.json --dhir-to-mpi 2>&1 | FileCheck %s --check-prefix=SHORT-LEFT
+
+# SINGLE-COUNT-2: [halo-demand] {{.*}} left=1 right=1
+# MULTI-DAG: [halo-demand] {{.*}} node=0 {{.*}} left=1 right=1
+# MULTI-DAG: [halo-demand] {{.*}} node=1 {{.*}} left=1 right=1
+# MULTI-DAG: [halo-demand] {{.*}} node=0 {{.*}} left=1 right=0
+# MULTI-DAG: [halo-demand] {{.*}} node=1 {{.*}} left=1 right=0
+# SHORT-RIGHT: haloRight = 0 does not cover input
+# SHORT-LEFT: haloLeft = 0 does not cover input

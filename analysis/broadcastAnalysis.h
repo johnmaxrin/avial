@@ -1,6 +1,7 @@
 #pragma once
 
 #include "includes/dhirOps.h"
+#include "includes/workSplit.h"
 
 #include "mlir/IR/OpDefinition.h"
 
@@ -13,30 +14,25 @@ namespace dhir {
 // has all of them. Every node must get all of them (a broadcast) unless
 // whatever uses the output later needs only the rows its own node computed.
 
-// The loop a dhir.replicate splits over the nodes. Which rows each node gets
-// may depend only on its bounds and step and on the schedule's devices, both in
-// computeCostBasedChunks and in computeSharesAtRunTime: two loops that agree in
-// these are taken to give each node the same rows, and a broadcast between them
-// is left out.
+// A replicated loop's cuts depend only on bounds, step, the schedule's
+// devices and (for runtime bounds) the partition rounding policy. The row
+// visibility proof compares all of these before omitting a broadcast.
 struct ReplicatedLoop {
   Value iv;
   // Index attributes if they are constant.
   OpFoldResult lb, ub;
   int64_t step;
+  PartitionRounding rounding;
 
   bool hasConstantBounds() const {
     return isa<Attribute>(lb) && isa<Attribute>(ub);
   }
 };
 
-// Returns nothing if the step is not constant, or if a bound is neither
-// constant nor an index value (as in an affine.for, where it is a map);
-// lower-replicate rejects that.
+// Requires signed index iteration. Returns nothing if the step is not
+// constant, or if a bound is neither constant nor an index value (as in
+// an affine.for, where it is a map).
 std::optional<ReplicatedLoop> getReplicatedLoop(ReplicateOp op);
-
-// The value that is the first index of a load or store of `memref`, or null if
-// `op` is anything else or the index is an expression such as i + 1.
-Value getRowIndex(Operation *op, Value memref);
 
 // Whether `v` may point into one of `bases`. A value whose source cannot be
 // traced (a call result, a loop's iter_arg) may point into any buffer.

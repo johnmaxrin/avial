@@ -1,6 +1,8 @@
 #include "analysis/broadcastAnalysis.h"
 
+#include "analysis/accessDependence.h"
 #include "analysis/bodyWrites.h"
+#include "analysis/shardPartition.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -20,55 +22,28 @@ std::optional<ReplicatedLoop> getReplicatedLoop(ReplicateOp op) {
       if (!loop.hasConstantBounds())
         return std::nullopt;
       Builder b(loop.getContext());
-      return ReplicatedLoop{
-          loop.getInductionVar(), b.getIndexAttr(loop.getConstantLowerBound()),
-          b.getIndexAttr(loop.getConstantUpperBound()), loop.getStepAsInt()};
+      return ReplicatedLoop{loop.getInductionVar(),
+                            b.getIndexAttr(loop.getConstantLowerBound()),
+                            b.getIndexAttr(loop.getConstantUpperBound()),
+                            loop.getStepAsInt(), getPartitionRounding(op)};
     }
     if (auto loop = dyn_cast<scf::ForOp>(inner)) {
+      if (!loop.getInductionVar().getType().isIndex() || loop.getUnsignedCmp())
+        return std::nullopt;
       auto step = getConstantIntValue(loop.getStep());
       if (!step)
         return std::nullopt;
       auto getBound = [&](Value bound) -> OpFoldResult {
         if (auto constant = getConstantIntValue(bound))
           return Builder(loop.getContext()).getIndexAttr(*constant);
-        return bound.getType().isIndex() ? bound : Value();
+        return bound;
       };
-      OpFoldResult lb = getBound(loop.getLowerBound());
-      OpFoldResult ub = getBound(loop.getUpperBound());
-      if (!lb || !ub)
-        return std::nullopt;
-      return ReplicatedLoop{loop.getInductionVar(), lb, ub, *step};
+      return ReplicatedLoop{
+          loop.getInductionVar(), getBound(loop.getLowerBound()),
+          getBound(loop.getUpperBound()), *step, getPartitionRounding(op)};
     }
   }
   return std::nullopt;
-}
-
-Value getRowIndex(Operation *op, Value memref) {
-  auto fromMap = [](AffineMap map, OperandRange operands) -> Value {
-    if (map.getNumResults() == 0)
-      return nullptr;
-    if (auto d = dyn_cast<AffineDimExpr>(map.getResult(0)))
-      return operands[d.getPosition()];
-    if (auto s = dyn_cast<AffineSymbolExpr>(map.getResult(0)))
-      return operands[map.getNumDims() + s.getPosition()];
-    return nullptr;
-  };
-  auto first = [](OperandRange indices) -> Value {
-    return indices.empty() ? Value() : indices.front();
-  };
-  if (auto load = dyn_cast<affine::AffineLoadOp>(op))
-    if (load.getMemRef() == memref)
-      return fromMap(load.getAffineMap(), load.getMapOperands());
-  if (auto store = dyn_cast<affine::AffineStoreOp>(op))
-    if (store.getMemRef() == memref)
-      return fromMap(store.getAffineMap(), store.getMapOperands());
-  if (auto load = dyn_cast<memref::LoadOp>(op))
-    if (load.getMemRef() == memref)
-      return first(load.getIndices());
-  if (auto store = dyn_cast<memref::StoreOp>(op))
-    if (store.getMemRef() == memref)
-      return first(store.getIndices());
-  return nullptr;
 }
 
 bool mayAlias(Value v, ArrayRef<Value> bases) {
@@ -100,27 +75,29 @@ static bool isSameBound(OpFoldResult a, OpFoldResult b) {
   return true;
 }
 
-// Whether each node surely gets the same iterations of both loops, so that it
-// needs no rows of the other nodes to use in one what it wrote in the other.
-// Relies on what ReplicatedLoop says about the shares.
+// The schedule's devices are common. Static loops use the same apportionment
+// everywhere. With dynamic bounds even equal-cost devices may receive different
+// rows depending on whether the cumulative iteration count rounds up or down.
 static bool haveSameShares(const ReplicatedLoop &a, const ReplicatedLoop &b) {
-  return isSameBound(a.lb, b.lb) && isSameBound(a.ub, b.ub) && a.step == b.step;
+  if (a.step != b.step || !isSameBound(a.lb, b.lb) || !isSameBound(a.ub, b.ub))
+    return false;
+  return a.hasConstantBounds() || a.rounding == b.rounding;
 }
 
 // Whether each node, running its share of `user`, touches only rows of `out`
 // that it computed itself in `producer`. Stores count as well as loads: the
 // node sends whole rows to node 0 afterwards, including the elements the loop
 // did not write.
-static bool usesOnlyOwnRows(ReplicateOp user, ReplicateOp producer, Value out,
-                            ArrayRef<Value> bases) {
+static bool usesOnlyOwnRows(ReplicateOp user,
+                            const std::optional<ReplicatedLoop> &rowOwner,
+                            Value out, ArrayRef<Value> bases) {
   auto loop = getReplicatedLoop(user);
-  auto producerLoop = getReplicatedLoop(producer);
-  bool sameShares =
-      loop && producerLoop && haveSameShares(*loop, *producerLoop);
+  bool sameShares = loop && rowOwner && haveSameShares(*loop, *rowOwner);
   return !user.getRegion()
               .walk([&](Operation *op) {
                 if (!usesBuffer(op, bases) ||
-                    (sameShares && getRowIndex(op, out) == loop->iv))
+                    (sameShares &&
+                     accessIVOffset(op, out, 0, loop->iv) == 0))
                   return WalkResult::advance();
                 return WalkResult::interrupt();
               })
@@ -145,13 +122,22 @@ static bool replicateOutputNeedsBroadcast(ReplicateOp producer, Value out) {
   SmallVector<Value> bases;
   if (!collectUnderlyingMemRefs(out, bases))
     return true;
+  // A column writer or private reduction has no row ownership, even when
+  // its iteration cuts agree with those of a subsequent row reader. Direct
+  // lowering independently requires every writer to own the first axis.
+  auto rowOwner = getReplicatedLoop(producer);
+  if (rowOwner && producer->hasAttr("dhir.cpu_shard")) {
+    ArrayPartitioningAnalysis partition(producer, rowOwner->iv);
+    if (partition.analyzeArray(out).writes.axis != 0)
+      rowOwner.reset();
+  }
   bool seen = false;
   auto needsAllRows = [&](Operation *op) -> WalkResult {
     bool runsLater = seen || (loop && loop->isAncestor(op));
     if (op == producer)
       seen = true;
     if (auto replicate = dyn_cast<ReplicateOp>(op)) {
-      if (runsLater && !usesOnlyOwnRows(replicate, producer, out, bases))
+      if (runsLater && !usesOnlyOwnRows(replicate, rowOwner, out, bases))
         return WalkResult::interrupt();
       return WalkResult::skip();
     }

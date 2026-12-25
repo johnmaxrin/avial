@@ -17,15 +17,6 @@ struct AffineBandPlan {
   unsigned parallelLoops = 0;
 };
 
-inline bool supportsRuntimeDisjointMemRef(Value value, Operation *scope) {
-  Operation *owner = value.getDefiningOp();
-  if (auto arg = dyn_cast<BlockArgument>(value))
-    owner = arg.getOwner()->getParentOp();
-  if (!owner || owner == scope || scope->isAncestor(owner))
-    return false;
-  return supportsRuntimeDisjointLayout(value);
-}
-
 // Analyze a top-level rectangular band without modifying it. Distinct memrefs
 // must be non-aliasing (or recorded in runtimeDisjoint when allowed);
 // self-dependences included.

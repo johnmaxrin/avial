@@ -1,3 +1,4 @@
+#include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
@@ -27,7 +28,7 @@
 #include "runtimeMemoryGuards.h"
 #include "reductionLowering.h"
 
-#include <cmath>
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include <functional>
 #include <limits>
 #include <map>
@@ -150,8 +151,9 @@ static void tileHistogramScatterLoop(
     OpBuilder::InsertionGuard guard(rewriter);
     rewriter.setInsertionPointToStart(parallel.getBody());
     Value tile = parallel.getInductionVars()[0];
-    Value start =
-        rewriter.create<arith::AddIOp>(loc, loop.getLowerBound(), tile);
+    // The enclosing guard reserves an entire tile count at both bounds.
+    Value start = arith::AddIOp::create(rewriter, loc, loop.getLowerBound(),
+                                        tile, arith::IntegerOverflowFlags::nsw);
     auto inner =
         rewriter.create<scf::ForOp>(loc, start, loop.getUpperBound(), count);
     rewriter.setInsertionPointToStart(inner.getBody());
@@ -198,7 +200,8 @@ static void parallelizeLocalHistogramScatters(
       guarded.insert(a);
       guarded.insert(b);
     }
-    if (!llvm::all_of(guarded, mlir::dhir::RuntimeMemoryGuards::supports)) {
+    if (DataLayout::closest(loop).getTypeSizeInBits(loop.getInductionVar().getType()) != 64 ||
+        !llvm::all_of(guarded, mlir::dhir::RuntimeMemoryGuards::supports)) {
       parallelizeLocalHistogramScatters(rewriter, loop.getBody(), histBufs);
       continue;
     }
@@ -260,119 +263,20 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
     if (failed(devices))
       return failure();
     auto &deviceVec = *devices;
-    int64_t constupperBound = 0;
-    int64_t constlowerBound = 0;
-    // Set when the partitioning loop's trip count is only known at run
-    // time (e.g. the bound is an index_cast of a kernel argument).  The
-    // shard ranges are then materialised as SSA index values and flow
-    // through the task op, so distribution still happens across devices -
-    // it is simply decided at run time instead of at compile time.
-    bool dynamicBounds = false;
-    mlir::Value dynLowerVal;
-    mlir::Value dynUpperVal;
-    mlir::scf::ForOp outerScfFor = nullptr;
-    mlir::affine::AffineForOp outerAffineFor = nullptr;
-    bool foundOuterLoop = false;
-
-    for (auto &innerOp : op.getBody().front().getOperations()) {
-      if (mlir::isa<mlir::scf::ForOp>(innerOp)) {
-        if (foundOuterLoop) {
-          llvm::errs() << "Error: Replicate body has multiple top-level loops; "
-                          "cannot choose a single partitioning loop\n";
-          return failure();
-        }
-        outerScfFor = mlir::dyn_cast<mlir::scf::ForOp>(innerOp);
-        foundOuterLoop = true;
-
-        auto constUB = mlir::getConstantIntValue(outerScfFor.getUpperBound());
-        auto constLB = mlir::getConstantIntValue(outerScfFor.getLowerBound());
-
-        if (constUB && constLB) {
-          constupperBound = *constUB;
-          constlowerBound = *constLB;
-        } else {
-          // Runtime trip count.  Keep both bounds as SSA values and
-          // let the partitioning below be computed at run time; a
-          // constant side is still a legal SSA operand.
-          dynamicBounds = true;
-          dynLowerVal = outerScfFor.getLowerBound();
-          dynUpperVal = outerScfFor.getUpperBound();
-        }
-
-        if (mlir::getConstantIntValue(outerScfFor.getStep()) !=
-            std::optional<int64_t>(1)) {
-          llvm::errs()
-              << "Error: Only unit-step scf.for loops can be partitioned\n";
-          return failure();
-        }
-
-        if (!outerScfFor.getInitArgs().empty()) {
-          llvm::errs()
-              << "Error: scf.for loops with iter_args cannot be partitioned\n";
-          return failure();
-        }
-      } else if (mlir::isa<mlir::affine::AffineForOp>(innerOp)) {
-        if (foundOuterLoop) {
-          llvm::errs() << "Error: Replicate body has multiple top-level loops; "
-                          "cannot choose a single partitioning loop\n";
-          return failure();
-        }
-        outerAffineFor = mlir::dyn_cast<mlir::affine::AffineForOp>(innerOp);
-        foundOuterLoop = true;
-
-        AffineMap ubMap = outerAffineFor.getUpperBoundMap();
-        AffineMap lbMap = outerAffineFor.getLowerBoundMap();
-
-        if (ubMap.getNumResults() == 1 && ubMap.getNumSymbols() == 0 &&
-            ubMap.getNumDims() == 0) {
-          if (auto constExpr =
-                  mlir::dyn_cast<AffineConstantExpr>(ubMap.getResult(0)))
-            constupperBound = constExpr.getValue();
-          else {
-            llvm::errs() << "Error: affine.for upper bound must be constant\n";
-            return failure();
-          }
-        } else {
-          llvm::errs() << "Error: affine.for upper bound must be constant\n";
-          return failure();
-        }
-
-        if (lbMap.getNumResults() == 1 && lbMap.getNumSymbols() == 0 &&
-            lbMap.getNumDims() == 0) {
-          if (auto constExpr =
-                  mlir::dyn_cast<AffineConstantExpr>(lbMap.getResult(0)))
-            constlowerBound = constExpr.getValue();
-          else {
-            llvm::errs() << "Error: affine.for lower bound must be constant\n";
-            return failure();
-          }
-        } else {
-          llvm::errs() << "Error: affine.for lower bound must be constant\n";
-          return failure();
-        }
-
-        if (outerAffineFor.getStepAsInt() != 1) {
-          llvm::errs()
-              << "Error: Only unit-step affine.for loops can be partitioned\n";
-          return failure();
-        }
-
-        if (outerAffineFor.getNumRegionIterArgs() != 0) {
-          llvm::errs() << "Error: affine.for loops with iter_args cannot be "
-                          "partitioned\n";
-          return failure();
-        }
-      }
-    }
-
-    if (!foundOuterLoop) {
-      llvm::errs() << "Error: Replicate body does not contain a supported "
-                      "top-level loop\n";
-      return failure();
-    }
-
-    int64_t ub = constupperBound;
-    int64_t lb = constlowerBound;
+    auto loop = mlir::dhir::getReplicatedLoop(op);
+    if (!loop || loop->step != 1)
+      return op.emitError("CPU sharding requires a signed unit-step index loop");
+    Value partitionedIV = loop->iv;
+    Operation *outerForOp = partitionedIV.getParentRegion()->getParentOp();
+    auto outerScfFor = dyn_cast<scf::ForOp>(outerForOp);
+    if (outerForOp->getNumResults())
+      return op.emitError("cannot partition a loop with iter_args");
+    for (Operation &inner : op.getBody().front().without_terminator())
+      if (&inner != outerForOp && (inner.getNumRegions() || !isPure(&inner)))
+        return inner.emitOpError("expected one loop and pure scalar setup in CPU replicate");
+    bool dynamicBounds = !loop->hasConstantBounds();
+    int64_t lb = getConstantIntValue(loop->lb).value_or(0);
+    int64_t ub = getConstantIntValue(loop->ub).value_or(0);
     int64_t num_devices = deviceVec.size();
     if (num_devices == 0) {
       llvm::errs() << "Error: No target devices are configured\n";
@@ -389,62 +293,8 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
     llvm::SmallVector<mlir::dhir::ArrayPartitioningInfo>
         arrayPartitionInfoOutVec;
 
-    // weight = 1/cost for each node, cost cannot be 0
-    std::vector<double> weights;
-    double weight_sum = 0.0;
-
-    for (int i = 0; i < num_devices; i++) {
-      double cost = 1.0;
-      if (auto costAttr = mlir::dyn_cast<mlir::FloatAttr>(
-              getDeviceAttribute(deviceVec[i], "cost"))) {
-        cost = costAttr.getValue().convertToDouble();
-      }
-
-      if (!std::isfinite(cost) || cost <= 0.0) {
-        llvm::errs() << "Error: device cost must be finite and > 0\n";
-        return failure();
-      }
-
-      double weight = 1.0 / cost;
-      weights.push_back(weight);
-      weight_sum += weight;
-    }
-
-    if (!std::isfinite(weight_sum) || weight_sum <= 0.0) {
-      llvm::errs()
-          << "Error: device costs produce an invalid shard weighting\n";
-      return failure();
-    }
-
-    std::vector<int64_t> chunk_sizes;
-    // Fixed-point cumulative shard boundaries for the runtime-trip-count
-    // path.  They are compile-time constants derived from the device costs,
-    // so every rank derives the identical partition while the trip count
-    // itself remains a runtime value.  Shard i covers
-    //   [ lb + (total * num[i]) / S, lb + (total * num[i+1]) / S )
-    // with S = kPartitionScale, which is contiguous, monotone and covers
-    // the whole iteration space exactly (num[num_devices] == S).
-    std::vector<int64_t> fractionNumerators;
-    constexpr int64_t kPartitionShift = 20;
-    constexpr int64_t kPartitionScale = int64_t(1) << kPartitionShift;
-
-    if (dynamicBounds) {
-      fractionNumerators.reserve(num_devices + 1);
-      fractionNumerators.push_back(0);
-      double cumulative = 0.0;
-      for (int i = 0; i < num_devices; i++) {
-        cumulative += weights[i] / weight_sum;
-        int64_t numerator = static_cast<int64_t>(
-            std::llround(cumulative * static_cast<double>(kPartitionScale)));
-        numerator = std::max<int64_t>(numerator, fractionNumerators.back());
-        numerator = std::min<int64_t>(numerator, kPartitionScale);
-        fractionNumerators.push_back(numerator);
-      }
-      // Land the final boundary exactly on the total so the union of all
-      // shards is the entire iteration space.
-      fractionNumerators[num_devices] = kPartitionScale;
-    } else {
-
+    SmallVector<int64_t> chunk_sizes;
+    if (!dynamicBounds) {
       auto shares = computeCostBasedChunks(op, deviceVec, lb, ub);
       if (failed(shares))
         return failure();
@@ -465,29 +315,18 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         isStencil = true;
     }
 
-    // Use whichever loop op we found as the root for array partition analysis
-    mlir::Operation *outerForOp = outerScfFor ? outerScfFor.getOperation()
-                                  : outerAffineFor
-                                      ? outerAffineFor.getOperation()
-                                      : nullptr;
-
-    if (outerForOp) {
-      for (Value memref : insVec) {
-        mlir::dhir::ArrayPartitioningAnalysis analysis(
-            outerForOp, (outerScfFor ? outerScfFor.getInductionVar()
-                                     : outerAffineFor.getInductionVar()));
-        arrayPartitionInfoInVec.push_back(analysis.analyzeArray(memref));
-      }
-
-      for (Value memref : outsVec) {
-        mlir::dhir::ArrayPartitioningAnalysis analysis(
-            outerForOp, (outerScfFor ? outerScfFor.getInductionVar()
-                                     : outerAffineFor.getInductionVar()));
-        arrayPartitionInfoOutVec.push_back(analysis.analyzeArray(memref));
-      }
-    } else {
-      llvm::errs() << "Warning: No for loop found in schedule body\n";
+    mlir::dhir::ArrayPartitioningAnalysis partition(outerForOp, partitionedIV);
+    for (Value memref : insVec) {
+      auto info = partition.analyzeArray(memref);
+      // Inputs without proven full coverage keep their original descriptor.
+      // In particular, a conditional read need not make every row valid.
+      if (info.strategy != info.NO_PARTITION && !info.haloLeft && !info.haloRight &&
+          !mlir::dhir::coversPartitionInterval(partitionedIV, memref, info.partitionDimension))
+        info.strategy = info.NO_PARTITION;
+      arrayPartitionInfoInVec.push_back(info);
     }
+    for (Value memref : outsVec)
+      arrayPartitionInfoOutVec.push_back(partition.analyzeArray(memref));
 
     int64_t stencilPartitionDim = -1;
     int64_t stencilHaloLeft = 0;
@@ -495,7 +334,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
     auto collectHalo = [&](const auto &info) {
       if (info.haloLeft == 0 && info.haloRight == 0)
         return;
-      if (stencilPartitionDim < 0)
+      if (stencilPartitionDim == -1)
         stencilPartitionDim = info.partitionDimension;
       else if (stencilPartitionDim != info.partitionDimension)
         stencilPartitionDim = -2;
@@ -511,24 +350,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
       return failure();
     }
 
-    Value partitionedIV = outerScfFor ? outerScfFor.getInductionVar()
-                                      : outerAffineFor.getInductionVar();
-
-    // MPIToLLVM can transfer both contiguous slabs and strided views through
-    // a derived datatype. Keep the structural checks here: the partitioner
-    // supports ranked memrefs up to rank three and cannot form a useful
-    // subview through a statically empty dimension.
-    auto supportsPartitionTransfer = [](MemRefType type) {
-      if (type.getRank() < 1 || type.getRank() > 3)
-        return false;
-      for (int64_t dim = 0; dim < type.getRank(); ++dim)
-        if (type.isDynamicDim(dim))
-          continue;
-        else if (type.getDimSize(dim) == 0)
-          return false;
-      return true;
-    };
-
     // Only a unit ramp on one common axis denotes the transferred
     // slab. Non-ramp stores must pass the exact reduction proof.
     llvm::SmallVector<bool> partialReduceOut(outsVec.size(), false);
@@ -539,51 +360,24 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
     for (size_t outIdx = 0; outIdx < outsVec.size(); ++outIdx) {
       Value out = outsVec[outIdx];
       auto type = dyn_cast<MemRefType>(out.getType());
-      if (!type || !supportsPartitionTransfer(type)) {
+      if (!mlir::dhir::supportsPartitionTransfer(type)) {
         op.emitError(
             "output cannot be represented as a supported partition view");
         return failure();
       }
 
-      bool sawStore = false;
-      bool unsupportedStore = false;
-      std::optional<int> writeAxis;
-
-      auto walkRes = outerForOp->walk([&](Operation *nestedOp) -> WalkResult {
-        Value storedMemref;
-        if (auto store = dyn_cast<mlir::affine::AffineStoreOp>(nestedOp))
-          storedMemref = store.getMemRef();
-        else if (auto store = dyn_cast<mlir::memref::StoreOp>(nestedOp))
-          storedMemref = store.getMemRef();
-        else
-          return WalkResult::advance();
-
-        if (storedMemref != out)
-          return WalkResult::advance();
-        sawStore = true;
-
-        mlir::dhir::ArrayPartitioningAnalysis access(outerForOp, partitionedIV);
-        auto addr =
-            access.getUnitStrideDimensionAndOffset(nestedOp, partitionedIV);
-        if (!addr || addr->second != 0 ||
-            (writeAxis && *writeAxis != addr->first))
-          unsupportedStore = true;
-        else
-          writeAxis = addr->first;
-        return WalkResult::advance();
-      });
-      if (walkRes.wasInterrupted())
-        return failure();
-
-      if (!sawStore) {
-        op.emitError("replicate output is never stored to");
-        return failure();
-      }
-      if (!unsupportedStore && writeAxis)
-        arrayPartitionInfoOutVec[outIdx].partitionDimension = *writeAxis;
-      // A store that does not advance with the partitioned IV makes the
-      // whole output a reduction target.
-      if (unsupportedStore) {
+      auto &info = arrayPartitionInfoOutVec[outIdx];
+      if (!info.writes.seen)
+        return op.emitError("replicate output is never stored to");
+      if (info.writes.axis) {
+        info.partitionDimension = *info.writes.axis;
+        if (!mlir::dhir::coversPartitionInterval(partitionedIV, out, *info.writes.axis))
+          return op.emitError() << "cannot prove complete transfer interval for output " << outIdx;
+        // A read at a displacement must retain global coordinates even if
+        // all stores use this axis. Slicing would truncate that read.
+        if (info.haloLeft || info.haloRight)
+          info.strategy = info.NO_PARTITION;
+      } else {
         partialReduceOut[outIdx] = true;
         hasPartialReduceOutput = true;
         // Keep legacy SUM for existing outputs; require uniform descriptors for
@@ -706,258 +500,52 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
       }
     }
 
-    // Decide which whole operands need an explicit shard-start rebase when
-    // another operand is represented by a row subview. The old implementation
-    // demoted every operand if one access was whole; that was correct only for
-    // the narrowest case and unnecessarily removed legal slices.
-    llvm::SmallVector<Value> unslicedIVMemrefs;
-    bool forceAbsoluteBounds = false;
-    // A partial-reduce output is written with global indices into a private
-    // buffer, so its shard must iterate the absolute range: slicing any
-    // other operand would put the body in shard-local coordinates.
-    if (hasPartialReduceOutput)
-      forceAbsoluteBounds = true;
-    mlir::dhir::ArrayPartitioningAnalysis *partitionAnalysis = nullptr;
-    std::optional<mlir::dhir::ArrayPartitioningAnalysis> analysisStorage;
-
-    auto isReplicateOperand = [&](Value memref) {
-      return llvm::is_contained(insVec, memref) ||
-             llvm::is_contained(outsVec, memref);
-    };
-    auto isSlicedOperand = [&](Value memref) {
-      for (size_t i = 0; i < insVec.size(); ++i)
-        if (insVec[i] == memref &&
-            arrayPartitionInfoInVec[i].strategy !=
-                mlir::dhir::ArrayPartitioningInfo::NO_PARTITION &&
-            arrayPartitionInfoInVec[i].haloLeft == 0 &&
-            arrayPartitionInfoInVec[i].haloRight == 0)
-          return true;
-      for (size_t i = 0; i < outsVec.size(); ++i)
-        if (outsVec[i] == memref &&
-            arrayPartitionInfoOutVec[i].strategy !=
-                mlir::dhir::ArrayPartitioningInfo::NO_PARTITION)
-          return true;
-      return false;
-    };
-
-    if (partitionedIV) {
-      analysisStorage.emplace(outerForOp, partitionedIV);
-      partitionAnalysis = &*analysisStorage;
-
-      std::function<bool(Value, llvm::SmallVectorImpl<Value> &)> supportedIVUse;
-      supportedIVUse = [&](Value value,
-                           llvm::SmallVectorImpl<Value> &seen) -> bool {
-        if (llvm::is_contained(seen, value))
-          return true;
-        seen.push_back(value);
-        for (Operation *user : value.getUsers()) {
-          if (user == outerForOp)
-            continue;
-
-          if (auto load = dyn_cast<mlir::affine::AffineLoadOp>(user)) {
-            if (llvm::is_contained(load.getMapOperands(), value) &&
-                partitionAnalysis->getUnitStrideDimensionAndOffset(user, value))
-              continue;
-            return false;
-          }
-          if (auto store = dyn_cast<mlir::affine::AffineStoreOp>(user)) {
-            if (llvm::is_contained(store.getMapOperands(), value) &&
-                partitionAnalysis->getUnitStrideDimensionAndOffset(user, value))
-              continue;
-            return false;
-          }
-          if (auto load = dyn_cast<mlir::memref::LoadOp>(user)) {
-            if (llvm::is_contained(load.getIndices(), value) &&
-                partitionAnalysis->getUnitStrideDimensionAndOffset(user, value))
-              continue;
-            return false;
-          }
-          if (auto store = dyn_cast<mlir::memref::StoreOp>(user)) {
-            if (llvm::is_contained(store.getIndices(), value) &&
-                partitionAnalysis->getUnitStrideDimensionAndOffset(user, value))
-              continue;
-            return false;
-          }
-
-          if (auto add = dyn_cast<mlir::arith::AddIOp>(user)) {
-            int64_t offset = 0;
-            if (partitionAnalysis->getConstantOffsetFromIV(
-                    add.getResult(), partitionedIV, offset)) {
-              if (supportedIVUse(add.getResult(), seen))
-                continue;
-            }
-            return false;
-          }
-          if (auto sub = dyn_cast<mlir::arith::SubIOp>(user)) {
-            int64_t offset = 0;
-            if (partitionAnalysis->getConstantOffsetFromIV(
-                    sub.getResult(), partitionedIV, offset)) {
-              if (supportedIVUse(sub.getResult(), seen))
-                continue;
-            }
-            return false;
-          }
-          return false;
-        }
-        return true;
-      };
-
-      llvm::SmallVector<Value> seen;
-      if (!supportedIVUse(partitionedIV, seen)) {
-        forceAbsoluteBounds = true;
-      }
-
-      auto collectUnsliced = [&](Value memref, bool sliced) {
-        if (!isReplicateOperand(memref) || sliced ||
-            llvm::is_contained(unslicedIVMemrefs, memref))
-          return;
-        bool usesIV = false;
-        op.getBody().front().walk([&](Operation *nestedOp) {
-          if (auto load = dyn_cast<mlir::affine::AffineLoadOp>(nestedOp))
-            usesIV |= load.getMemRef() == memref &&
-                      partitionAnalysis->getDimensionForIV(nestedOp,
-                                                           partitionedIV) >= 0;
-          else if (auto store = dyn_cast<mlir::affine::AffineStoreOp>(nestedOp))
-            usesIV |= store.getMemRef() == memref &&
-                      partitionAnalysis->getDimensionForIV(nestedOp,
-                                                           partitionedIV) >= 0;
-          else if (auto load = dyn_cast<mlir::memref::LoadOp>(nestedOp))
-            usesIV |= load.getMemRef() == memref &&
-                      partitionAnalysis->getDimensionForIV(nestedOp,
-                                                           partitionedIV) >= 0;
-          else if (auto store = dyn_cast<mlir::memref::StoreOp>(nestedOp))
-            usesIV |= store.getMemRef() == memref &&
-                      partitionAnalysis->getDimensionForIV(nestedOp,
-                                                           partitionedIV) >= 0;
-        });
-        if (usesIV)
-          unslicedIVMemrefs.push_back(memref);
-      };
-
-      for (size_t i = 0; i < insVec.size(); ++i)
-        collectUnsliced(insVec[i], isSlicedOperand(insVec[i]));
-      for (size_t i = 0; i < outsVec.size(); ++i)
-        collectUnsliced(outsVec[i], isSlicedOperand(outsVec[i]));
-    }
-
-    if (forceAbsoluteBounds) {
-      for (auto &info : arrayPartitionInfoInVec) {
+    // Only change the IV's origin if every use has a checked translation.
+    // Private reductions use global coordinates throughout the body.
+    auto indexUses = hasPartialReduceOutput
+                         ? std::nullopt
+                         : mlir::dhir::collectShardIndexUses(partitionedIV);
+    if (!indexUses) {
+      for (auto &info : llvm::concat<mlir::dhir::ArrayPartitioningInfo>(
+               arrayPartitionInfoInVec, arrayPartitionInfoOutVec)) {
         info.strategy = mlir::dhir::ArrayPartitioningInfo::NO_PARTITION;
-        info.partitionReason =
-            "partitioned IV escapes supported memory-index forms";
+        info.partitionReason = "loop requires global indices";
       }
-      for (auto &info : arrayPartitionInfoOutVec) {
-        info.strategy = mlir::dhir::ArrayPartitioningInfo::NO_PARTITION;
-        info.partitionReason =
-            "partitioned IV escapes supported memory-index forms";
-      }
-      unslicedIVMemrefs.clear();
     }
 
     llvm::SmallVector<mlir::Value> subViewIns;
     llvm::SmallVector<mlir::Value> subViewOuts;
 
-    // Runtime-trip-count plumbing: total = ub - lb, and a boundary helper
-    // that returns lb + (total * numerator) / S as an index value.  All of
-    // this is emitted once per replicate and dominates every shard task, so
-    // each device still receives its own distinct slice - the partition is
-    // simply materialised at run time.
-    // Loop bounds are frequently defined *inside* the replicate region
-    // (the constant 0, or an affine combination of kernel arguments).  Any
-    // value created in the parent scope must not reference region-local
-    // values, otherwise the shard would use a value that dies with the
-    // region.  Re-materialise such bound expressions in the parent scope.
-    std::function<Value(Value)> materializeOutsideRegion =
-        [&](Value value) -> Value {
-      if (!value)
-        return Value();
-      Operation *def = value.getDefiningOp();
-      if (!def)
-        return value; // block argument, already outer
-      if (!op->isAncestor(def))
-        return value; // already defined outside the region
-      if (!mlir::isMemoryEffectFree(def))
-        return Value(); // side-effecting/region-local: cannot hoist
-
-      llvm::SmallVector<Value, 4> newOperands;
-      for (Value operand : def->getOperands()) {
-        Value mapped = materializeOutsideRegion(operand);
-        if (!mapped)
-          return Value();
-        newOperands.push_back(mapped);
-      }
-
-      OpBuilder::InsertionGuard hoistGuard(rewriter);
+    // Clone setup once, preserving SSA result numbers and the original
+    // descriptor for queries such as memref.dim. No references to operations
+    // in the old replicate may escape when the region is erased.
+    IRMapping setup;
+    SmallVector<Value> cuts;
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPoint(op);
-      IRMapping hoistMapping;
-      for (auto [original, replacement] :
-           llvm::zip(def->getOperands(), newOperands))
-        hoistMapping.map(original, replacement);
-      Operation *cloned = rewriter.clone(*def, hoistMapping);
-      return cloned->getResult(0);
-    };
-
-    Value dynTotalVal;
-    if (dynamicBounds) {
-      OpBuilder::InsertionGuard dynGuard(rewriter);
-      rewriter.setInsertionPoint(op);
-      Value lowerOutside = materializeOutsideRegion(dynLowerVal);
-      Value upperOutside = materializeOutsideRegion(dynUpperVal);
-      if (!lowerOutside || !upperOutside) {
-        op.emitError("partitioning loop bounds cannot be materialised "
-                     "outside the replicate region");
-        return failure();
+      for (Operation &inner : op.getBody().front().without_terminator())
+        if (&inner != outerForOp)
+          rewriter.clone(inner, setup);
+      if (dynamicBounds) {
+        auto materialize = [&](OpFoldResult value) {
+          return setup.lookupOrDefault(getValueOrCreateConstantIndexOp(rewriter, op.getLoc(), value));
+        };
+        Value lower = materialize(loop->lb), upper = materialize(loop->ub);
+        // Empty loops provide no evidence about the lower bound. Even an
+        // empty subview must start inside its descriptor or at the end.
+        if (getConstantIntValue(loop->lb) != 0) {
+          Value runs = arith::CmpIOp::create(rewriter, op.getLoc(), arith::CmpIPredicate::slt, lower, upper);
+          Value zero = arith::ConstantIndexOp::create(rewriter, op.getLoc(), 0);
+          lower = arith::SelectOp::create(rewriter, op.getLoc(), runs, lower, zero);
+          upper = arith::SelectOp::create(rewriter, op.getLoc(), runs, upper, zero);
+        }
+        auto result = emitPartitionCuts(rewriter, op, deviceVec, lower, upper, loop->step, loop->rounding);
+        if (failed(result))
+          return failure();
+        cuts = std::move(*result);
       }
-      dynLowerVal = lowerOutside;
-      dynUpperVal = upperOutside;
-      Value rawTotal =
-          rewriter.create<arith::SubIOp>(op.getLoc(), dynUpperVal, dynLowerVal);
-      // A runtime upper bound may legitimately be below the lower bound
-      // (empty iteration space).  The boundary helper scales by a fixed
-      // point fraction and logical-shifts right, so a negative total
-      // would wrap into an enormous offset.  Clamp to zero instead: an
-      // empty space then yields empty shards rather than wild subviews.
-      Value zeroTotal = rewriter.create<arith::ConstantIndexOp>(op.getLoc(), 0);
-      dynTotalVal =
-          rewriter.create<arith::MaxSIOp>(op.getLoc(), rawTotal, zeroTotal);
     }
-
-    auto emitDynamicBoundary = [&](int64_t numerator) -> Value {
-      // The two extreme fractions need no scaling: numerator 0 lands on
-      // the lower bound and numerator S lands on the upper bound, so the
-      // common case of the first shard and the last shard costs nothing.
-      if (numerator == 0)
-        return dynLowerVal;
-      if (numerator == kPartitionScale)
-        // Use lb + clampedTotal rather than raw upper bound. For ub >= lb
-        // both values match, but for a valid zero-trip loop (ub < lb),
-        // total clamps to 0 across intermediate boundaries while raw ub remains
-        // below lb. Returning raw ub would assign a negative extent to the last
-        // shard, triggering MPI_ERR_COUNT at runtime even if the body never
-        // runs.
-        return rewriter.create<arith::AddIOp>(op.getLoc(), dynLowerVal,
-                                              dynTotalVal);
-
-      Value numVal =
-          rewriter.create<arith::ConstantIndexOp>(op.getLoc(), numerator);
-      Value scale = rewriter.create<arith::ConstantIndexOp>(
-          op.getLoc(), kPartitionScale - 1);
-      Value hi = rewriter.create<arith::ShRUIOp>(
-          op.getLoc(), dynTotalVal,
-          rewriter.create<arith::ConstantIndexOp>(op.getLoc(),
-                                                  kPartitionShift));
-      Value lo =
-          rewriter.create<arith::AndIOp>(op.getLoc(), dynTotalVal, scale);
-      Value scaled = rewriter.create<arith::MulIOp>(op.getLoc(), lo, numVal);
-      Value shift =
-          rewriter.create<arith::ConstantIndexOp>(op.getLoc(), kPartitionShift);
-      Value shifted =
-          rewriter.create<arith::ShRUIOp>(op.getLoc(), scaled, shift);
-      Value offset = rewriter.create<arith::AddIOp>(
-          op.getLoc(), shifted,
-          rewriter.create<arith::MulIOp>(op.getLoc(), hi, numVal));
-      return rewriter.create<arith::AddIOp>(op.getLoc(), dynLowerVal, offset);
-    };
 
     // Private accumulation buffers for outputs that are not row slabs: one
     // buffer per such output, shared by every shard task.  Each rank runs at
@@ -1006,7 +594,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
     const bool shardIsSlabLocal =
         mlir::dhir::canDeferSyncOutOfLoop(op, deferSyncLoop);
 
-    int64_t current = constlowerBound;
+    int64_t current = lb;
     for (int i = 0; i < num_devices; ++i) {
       int64_t chunk = 0;
       int64_t start = 0;
@@ -1016,13 +604,13 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
       Value endVal;
       Value shardZeroVal;
 
-      IRMapping mapping;
+      IRMapping mapping = setup;
       PatternRewriter::InsertionGuard guard(rewriter);
       rewriter.setInsertionPoint(op);
 
       if (dynamicBounds) {
-        startVal = emitDynamicBoundary(fractionNumerators[i]);
-        endVal = emitDynamicBoundary(fractionNumerators[i + 1]);
+        startVal = cuts[i];
+        endVal = cuts[i + 1];
         chunkVal =
             rewriter.create<arith::SubIOp>(op.getLoc(), endVal, startVal);
         // Materialise the shard-local lower bound here, while the
@@ -1044,7 +632,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
       // 0, so the loop must run over [0, chunk). If nothing was
       // subviewed the task still indexes the full array, so the loop must
       // run over the absolute range [start, end).
-      bool indicesRebased = false;
+      llvm::DenseSet<Value> sliced;
 
       auto createPartitionSubview = [&](Value buffer,
                                         const auto &partitionInfo) -> Value {
@@ -1094,7 +682,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           if (subview) {
             subViewIns.push_back(subview);
             mapping.map(in, subview);
-            indicesRebased = true;
+            sliced.insert(in);
           }
         } else {
           mapping.map(in, in);
@@ -1126,7 +714,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
 
           subViewOuts.push_back(subview);
           mapping.map(out, subview);
-          indicesRebased = true;
+          sliced.insert(out);
           outputPartitionDims.push_back(partitionInfo.partitionDimension);
         }
 
@@ -1134,7 +722,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           subViewOuts.push_back(out);
           mapping.map(out, out);
           // No local subview for this output: either replicated, or
-          // slicing was disabled (forceAbsoluteBounds) while the
+          // slicing was disabled while the
           // iteration is still sharded on the analyzed axis.  Using
           // dim 0 there reassembles the wrong axis — heap corruption
           // when it's larger (leukocyte np=4 crash).  Use the analyzed
@@ -1250,6 +838,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
       // The runtime path keeps the identical two cases, with the bounds
       // expressed as SSA values so the shard still iterates exactly its
       // own slice of the (runtime sized) iteration space.
+      bool indicesRebased = !sliced.empty();
       const int64_t loopLb = indicesRebased ? 0 : start;
       const int64_t loopUb = indicesRebased ? chunk : end;
       Value dynamicLoopLb;
@@ -1266,159 +855,52 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         }
       }
 
-      auto isUnslicedMemref = [&](Value value) {
-        for (Value original : unslicedIVMemrefs) {
-          if (mapping.lookupOrDefault(original) == value)
-            return true;
-        }
-        return false;
-      };
-
-      // Once a legal operand is represented by a subview, its accesses are
-      // expressed in the local [0, chunk) coordinate system. Whole operands
-      // must be rebased at the individual access that still uses the outer
-      // IV; accesses through another (e.g. inner-loop) IV remain untouched.
-      auto rebaseUnslicedAccesses = [&](Operation *container, Value localIV) {
-        if (!indicesRebased || unslicedIVMemrefs.empty())
+      // Apply the checked uses to the first clone, before moving the body
+      // into scf.parallel. Whole buffers keep their global coordinates.
+      auto rebaseWholeBuffers = [&] {
+        if (!indicesRebased)
           return;
-
-        container->walk([&](Operation *nestedOp) {
-          if (auto load = dyn_cast<mlir::affine::AffineLoadOp>(nestedOp)) {
-            if (!isUnslicedMemref(load.getMemRef()))
-              return;
-            auto access =
-                partitionAnalysis
-                    ? partitionAnalysis->getUnitStrideDimensionAndOffset(
-                          load.getOperation(), localIV)
-                    : std::nullopt;
-            if (!access)
-              return;
-
-            AffineMap map = load.getAffineMap();
-            SmallVector<AffineExpr> results(map.getResults().begin(),
-                                            map.getResults().end());
-            bool changed = false;
-            auto operands = load.getMapOperands();
-            for (unsigned operandPos = 0; operandPos < operands.size();
-                 ++operandPos) {
-              int64_t operandOffset = 0;
-              if (!partitionAnalysis->getConstantOffsetFromIV(
-                      operands[operandPos], localIV, operandOffset))
-                continue;
-              int64_t mapOffset = 0;
-              unsigned dim = static_cast<unsigned>(access->first);
-              if (partitionAnalysis->getSimpleAffineIVOffset(
-                      results[dim], operandPos, map.getNumDims(), mapOffset)) {
-                if (dynamicBounds) {
-                  rewriter.setInsertionPoint(load);
-                  Value globalOperand = rewriter.create<arith::AddIOp>(
-                      load.getLoc(), operands[operandPos], startVal);
-                  load->setOperand(1 + operandPos, globalOperand);
-                } else {
-                  results[dim] = results[dim] + start;
-                }
-                changed = true;
-                break;
-              }
+        OpBuilder::InsertionGuard guard(rewriter);
+        for (const auto &use : *indexUses) {
+          if (sliced.contains(use.buffer))
+            continue;
+          Operation *access = mapping.lookup(use.op);
+          auto shiftMap = [&](auto op) {
+            AffineMap map = op.getAffineMap();
+            SmallVector<AffineExpr> results(map.getResults());
+            results[use.axis] = results[use.axis] + start;
+            rewriter.modifyOpInPlace(op, [&] {
+              op.setMap(AffineMap::get(map.getNumDims(), map.getNumSymbols(),
+                                       results, op.getContext()));
+            });
+          };
+          if (!dynamicBounds) {
+            if (auto load = dyn_cast<affine::AffineLoadOp>(access)) {
+              shiftMap(load);
+              continue;
             }
-            if (changed && !dynamicBounds)
-              load.setMap(AffineMap::get(map.getNumDims(), map.getNumSymbols(),
-                                         results, load.getContext()));
-            return;
-          }
-          if (auto store = dyn_cast<mlir::affine::AffineStoreOp>(nestedOp)) {
-            if (!isUnslicedMemref(store.getMemRef()))
-              return;
-            auto access =
-                partitionAnalysis
-                    ? partitionAnalysis->getUnitStrideDimensionAndOffset(
-                          store.getOperation(), localIV)
-                    : std::nullopt;
-            if (!access)
-              return;
-
-            AffineMap map = store.getAffineMap();
-            SmallVector<AffineExpr> results(map.getResults().begin(),
-                                            map.getResults().end());
-            bool changed = false;
-            auto operands = store.getMapOperands();
-            for (unsigned operandPos = 0; operandPos < operands.size();
-                 ++operandPos) {
-              int64_t operandOffset = 0;
-              if (!partitionAnalysis->getConstantOffsetFromIV(
-                      operands[operandPos], localIV, operandOffset))
-                continue;
-              int64_t mapOffset = 0;
-              unsigned dim = static_cast<unsigned>(access->first);
-              if (partitionAnalysis->getSimpleAffineIVOffset(
-                      results[dim], operandPos, map.getNumDims(), mapOffset)) {
-                if (dynamicBounds) {
-                  rewriter.setInsertionPoint(store);
-                  Value globalOperand = rewriter.create<arith::AddIOp>(
-                      store.getLoc(), operands[operandPos], startVal);
-                  store->setOperand(2 + operandPos, globalOperand);
-                } else {
-                  results[dim] = results[dim] + start;
-                }
-                changed = true;
-                break;
-              }
+            if (auto store = dyn_cast<affine::AffineStoreOp>(access)) {
+              shiftMap(store);
+              continue;
             }
-            if (changed && !dynamicBounds)
-              store.setMap(AffineMap::get(map.getNumDims(), map.getNumSymbols(),
-                                          results, store.getContext()));
-            return;
           }
-          if (auto load = dyn_cast<mlir::memref::LoadOp>(nestedOp)) {
-            if (!isUnslicedMemref(load.getMemRef()))
-              return;
-            auto access =
-                partitionAnalysis
-                    ? partitionAnalysis->getUnitStrideDimensionAndOffset(
-                          load.getOperation(), localIV)
-                    : std::nullopt;
-            if (!access)
-              return;
-            unsigned dim = static_cast<unsigned>(access->first);
-            Value index = load.getIndices()[dim];
-            rewriter.setInsertionPoint(load);
-            Value offset = dynamicBounds
-                               ? startVal
-                               : Value(rewriter.create<arith::ConstantIndexOp>(
-                                     load.getLoc(), start));
-            Value rebased =
-                rewriter.create<arith::AddIOp>(load.getLoc(), index, offset);
-            load->setOperand(1 + dim, rebased);
-            return;
-          }
-          if (auto store = dyn_cast<mlir::memref::StoreOp>(nestedOp)) {
-            if (!isUnslicedMemref(store.getMemRef()))
-              return;
-            auto access =
-                partitionAnalysis
-                    ? partitionAnalysis->getUnitStrideDimensionAndOffset(
-                          store.getOperation(), localIV)
-                    : std::nullopt;
-            if (!access)
-              return;
-            unsigned dim = static_cast<unsigned>(access->first);
-            Value index = store.getIndices()[dim];
-            rewriter.setInsertionPoint(store);
-            Value offset = dynamicBounds
-                               ? startVal
-                               : Value(rewriter.create<arith::ConstantIndexOp>(
-                                     store.getLoc(), start));
-            Value rebased =
-                rewriter.create<arith::AddIOp>(store.getLoc(), index, offset);
-            // memref.store operands are value, memref, then indices;
-            // the index list therefore starts at operand two.
-            store->setOperand(2 + dim, rebased);
-          }
-        });
+          rewriter.setInsertionPoint(access);
+          Value offset = dynamicBounds
+                             ? startVal
+                             : Value(rewriter.create<arith::ConstantIndexOp>(
+                                   access->getLoc(), start));
+          Value global = rewriter.create<arith::AddIOp>(
+              access->getLoc(), access->getOperand(use.operand), offset);
+          rewriter.modifyOpInPlace(
+              access, [&] { access->setOperand(use.operand, global); });
+        }
       };
 
       for (auto &innerOp : op.getRegion().front().without_terminator()) {
+        if (&innerOp != outerForOp)
+          continue;
         auto cloned = rewriter.clone(innerOp, mapping);
+        rebaseWholeBuffers();
 
         // -- scf.for --
         if (auto clonedScfFor = mlir::dyn_cast<mlir::scf::ForOp>(cloned)) {
@@ -1464,8 +946,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           if (hasPartialReduceOutput) {
             clonedScfFor.getLowerBoundMutable().assign(lbVal);
             clonedScfFor.getUpperBoundMutable().assign(ubVal);
-            rebaseUnslicedAccesses(clonedScfFor,
-                                   clonedScfFor.getInductionVar());
             continue;
           }
 
@@ -1479,8 +959,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
 
           for (auto &bodyOp : clonedScfFor.getBody()->without_terminator())
             rewriter.clone(bodyOp, mapping);
-
-          rebaseUnslicedAccesses(parallelOp, parallelOp.getInductionVars()[0]);
 
           rewriter.eraseOp(clonedScfFor);
         }
@@ -1507,8 +985,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           // shard's loop serial when an output is updated through a
           // data-dependent index.
           if (hasPartialReduceOutput) {
-            rebaseUnslicedAccesses(clonedAffineFor,
-                                   clonedAffineFor.getInductionVar());
             continue;
           }
 
@@ -1522,8 +998,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
 
           for (auto &bodyOp : clonedAffineFor.getBody()->without_terminator())
             rewriter.clone(bodyOp, mapping);
-
-          rebaseUnslicedAccesses(parallelOp, parallelOp.getInductionVars()[0]);
 
           rewriter.eraseOp(clonedAffineFor);
         }

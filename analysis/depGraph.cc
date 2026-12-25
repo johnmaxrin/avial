@@ -68,6 +68,10 @@ bool collectMemoryEffects(mlir::Operation *op,
                           llvm::SmallVectorImpl<mlir::Value> &reads,
                           llvm::SmallVectorImpl<mlir::Value> &writes,
                           bool &touchesUnknown) {
+  // A vote is an ordering effect but reads only descriptor metadata. It
+  // does not consume or invalidate a version of the buffer's contents.
+  if (isa<AllDisjointOp>(op))
+    return true;
   auto effectsOpt = mlir::getEffectsRecursively(op);
   if (!effectsOpt) {
     touchesUnknown = true;
@@ -390,6 +394,22 @@ bool DependencyGraph::provesDisjoint(Operation *origin, Value lhs,
         return true;
   }
   return false;
+}
+
+// The predicate itself is the proof. Only the true arm inherits the pairs
+// (provesDisjoint checks region dominance). Never infer pairs from attributes,
+// unrelated votes, or a reconstruction of lowered guard arithmetic.
+GuardPairs verifyScfVote(scf::IfOp branch, ScheduleOp schedule) {
+  GuardPairs pairs;
+  for (Value term : positiveConjuncts(branch.getCondition())) {
+    auto vote = term.getDefiningOp<AllDisjointOp>();
+    if (!vote || vote->getParentOfType<ScheduleOp>() != schedule)
+      continue;
+    auto buffers = vote.getBuffers();
+    for (size_t i = 0; i < buffers.size(); i += 2)
+      pairs.emplace_back(buffers[i], buffers[i + 1]);
+  }
+  return pairs;
 }
 
 LogicalResult DependencyGraph::planShards(ScheduleOp schedule,
@@ -790,11 +810,14 @@ void DependencyGraph::buildDependencies() {
     if (a != b)
       candidates[std::max(a, b)].push_back(std::min(a, b));
   };
+  auto ordered = [&](size_t t) {
+    return tasks[t].touchesUnknownMemory || isa<AllDisjointOp>(tasks[t].op);
+  };
   for (size_t t = 0; t < n; ++t) {
-    if (!tasks[t].touchesUnknownMemory && !writesUnknown[t] && !readsUnknown[t])
+    if (!ordered(t) && !writesUnknown[t] && !readsUnknown[t])
       continue;
     for (size_t u = 0; u < n; ++u)
-      if (tasks[t].touchesUnknownMemory || tasks[u].touchesUnknownMemory ||
+      if (ordered(t) || ordered(u) ||
           (writesUnknown[t] && touchesMemory[u]) ||
           (readsUnknown[t] && writesMemory[u]))
         addConflict(t, u);

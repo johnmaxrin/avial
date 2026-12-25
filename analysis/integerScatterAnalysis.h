@@ -5,6 +5,7 @@
 #include "reduction.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -17,13 +18,6 @@ struct IntegerScatterPlan {
   SmallVector<Value> ordinaryWrites;
   SmallVector<std::pair<Value, Value>> runtimeDisjoint;
 };
-
-inline bool scatterValueDefinedOutside(Value value, Operation *scope) {
-  Operation *owner = value.getDefiningOp();
-  if (auto arg = dyn_cast<BlockArgument>(value))
-    owner = arg.getOwner()->getParentOp();
-  return owner && !scope->isAncestor(owner);
-}
 
 // Permits only exact integer reductions as shared state; ordinary writes must
 // be iteration-disjoint, with possible aliases returned as runtime check
@@ -42,9 +36,7 @@ analyzeIntegerScatter(scf::ForOp loop,
       !matchPattern(loop.getStep(), m_Constant(&step)) || step.getInt() != 1)
     return refuse("unsupported-scatter-step-or-carry");
 
-  auto summary = summarizeScalarAccesses(loop, [](Operation *op) {
-    return isa<scf::ForOp, scf::IfOp, scf::WhileOp>(op);
-  });
+  auto summary = summarizeScfAccesses(loop);
   const auto &accesses = summary.accesses;
   const auto &writes = summary.writes;
   llvm::SmallPtrSet<Operation *, 8> reductionLoads;
@@ -78,7 +70,7 @@ analyzeIntegerScatter(scf::ForOp loop,
       return refuse("observed-accumulator-state");
 
   for (Value written : writes) {
-    if (!scatterValueDefinedOutside(written, loop))
+    if (!definedOutsideScope(written, loop))
       return refuse("iteration-local-buffer");
     if (!histograms.contains(written))
       plan.ordinaryWrites.push_back(written);
@@ -93,7 +85,7 @@ analyzeIntegerScatter(scf::ForOp loop,
                    .isProven())
             return refuse("ordinary-output-has-cross-iteration-access");
       } else if (!disjointStorage(aliases, written, a.memref).isProven()) {
-        if (!scatterValueDefinedOutside(a.memref, loop))
+        if (!definedOutsideScope(a.memref, loop))
           return refuse("iteration-local-alias");
         auto pair = std::make_pair(written, a.memref);
         auto reverse = std::make_pair(a.memref, written);

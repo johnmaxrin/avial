@@ -432,11 +432,14 @@ def stage3(ctx):
         source.write_text(source_text)
         result = ctx.run(out, name, [ctx.dhir_opt, source, ctx.config(2), *MID_FLAGS, "--print-ownership"])
         after = counts(result)
-        # Three writers, two owners each. Every non-retained pair owes one
-        # send, one receive and one broadcast of the assembled version.
+        # Three writers, two owners each. Terminal results are observed on
+        # root. A serial reader needs the assembled version on every rank,
+        # as does each transition between incompatible owner intervals.
         exchanges = 3 - retained // 2
+        broadcasts = {"post_reader": 1, "middle_reader": 1,
+                      "different_ranges": 2}.get(name, 0)
         assert after == {"retained": retained, "sends": exchanges, "receives": exchanges,
-                         "broadcasts": exchanges, "allgatherv": 0}, (name, after)
+                         "broadcasts": broadcasts, "allgatherv": 0}, (name, after)
         row = {"after": after, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
         if ctx.baseline:
             row["before"] = counts(ctx.run(out, f"{name}_before",
@@ -460,19 +463,32 @@ def stage3(ctx):
 
     lowered = ctx.run(out, "chain_tasks",
                       [ctx.dhir_opt, LEGALITY_DIR / "ownership_chain.mlir", ctx.config(2), *FULL_FLAGS[:4]]).stdout
-    marker = re.search(r'    %\w+ = "dhir.task".*?\(\{\n    \^bb[^\n]+\n', lowered)[0]
+    # Insert the observation into the second group, after the first version
+    # exists. A read in the first task cannot observe a later version.
+    tasks = [m.start() for m in re.finditer(' = "dhir.task"', lowered)]
+    assert len(tasks) == 6
+    insert = lowered.index('      scf.parallel', tasks[2], tasks[3])
     for name, operation, declaration in [
         ("undeclared_read", "      %hidden = memref.load %arg0[%c0] : memref<?xf32>\n", ""),
         ("opaque_task", "      func.call @opaque() : () -> ()\n", "  func.func private @opaque()\n"),
     ]:
-        text = lowered.replace(marker, marker + operation, 1)
+        text = lowered[:insert] + operation + lowered[insert:]
         if declaration:
             position = text.index("{\n") + 2
             text = text[:position] + declaration + text[position:]
         source = out / f"{name}.mlir"
         source.write_text(text)
-        result = counts(ctx.run(out, name, [ctx.dhir_opt, source, ctx.config(2), "--dhir-to-mpi", "--print-ownership"]))
-        assert result["retained"] == 0, (name, result)
+        res = ctx.run(out, name, [ctx.dhir_opt, source, ctx.config(2), "--dhir-to-mpi", "--print-ownership"],
+                      check=False)
+        if name == "opaque_task":
+            assert res.returncode > 0 and "cannot establish shard write footprint" in res.stderr
+            summary["structural"][name] = {"rejected": True}
+            continue
+        assert res.returncode == 0, res.stderr
+        result = counts(res)
+        # The hidden whole-buffer read forces a refresh of the first version.
+        # The last pair may still coalesce the remaining owner-local updates.
+        assert result["broadcasts"] == 1 and result["retained"] == 2, (name, result)
         summary["structural"][name] = {"after": result}
         print(f"PASS [stage3]: {name} refuses new elision", flush=True)
 
@@ -556,9 +572,9 @@ def stage4(ctx):
         path.write_text(text)
         r = ctx.run(out, name, [ctx.dhir_opt, path, ctx.config(2), "--affine-to-dhir"])
         if name == "may_alias":
-            # MayAlias pairs are guarded by a rank-agreed MPI_Allreduce(MPI_MIN).
-            assert "mpi.allreduce(" in r.stdout, name
-            assert "dhir.rankAgreedGuard" in r.stdout, name
+            # The source predicate remains explicit until schedule lowering.
+            assert '"dhir.all_disjoint"' in r.stdout, name
+            assert "mpi.allreduce(" not in r.stdout, name
             assert "dhir.serialReplicated" in r.stdout, name
         else:
             assert "dhir.replicate" not in r.stdout, name

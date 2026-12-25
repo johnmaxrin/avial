@@ -119,7 +119,28 @@ target_include_directories(MPIToLLVMConversion
     ${LLVM_BUILD_DIR}/tools/mlir/include             # generated MLIR headers
 )
 
-
+# The compiler and proof tests share one implementation of access queries.
+add_library(dhir_access STATIC
+  analysis/accessProof.cc
+  analysis/accessDependence.cc
+  analysis/shardPartition.cc
+  analysis/sccDistribution.cc
+)
+llvm_update_compile_flags(dhir_access)
+target_link_libraries(dhir_access
+  PUBLIC
+    MLIRAnalysis
+    MLIRIR
+  PRIVATE
+    MLIRAffineAnalysis
+    MLIRAffineDialect
+    MLIRArithDialect
+    MLIRArithValueBoundsOpInterfaceImpl
+    MLIRDialectUtils
+    MLIRMemRefDialect
+    MLIRSCFDialect
+    MLIRValueBoundsOpInterface
+)
 
 # Add executable and link it with the parser library
 add_llvm_executable(dhir-opt
@@ -132,6 +153,10 @@ add_llvm_executable(dhir-opt
   analysis/insoutAnalysis.cc
   analysis/linalgPartition.cc
   analysis/polyhedralAnalysis.cc
+  analysis/shardRegion.cc
+  analysis/collectiveControl.cc
+  analysis/ownership.cc
+  analysis/residentStencilPlan.cc
   conversions/affineToDhir.cc
   conversions/cpuLoops.cc
   conversions/checkDeviceAccess.cc
@@ -177,9 +202,8 @@ add_llvm_executable(dhir-opt
 target_link_libraries(dhir-opt
   PRIVATE
     MPIToLLVMConversion
-    MLIRAnalysis
+    dhir_access
     MLIRValueBoundsOpInterface
-    MLIRArithValueBoundsOpInterfaceImpl
     MLIRAffineTransforms
     MLIRAffineAnalysis
     MLIRAffineUtils
@@ -212,15 +236,13 @@ include(CTest)
 if(BUILD_TESTING)
   add_llvm_executable(dhir-analysis-tests tests/legality/access_proofs.cc)
   target_link_libraries(dhir-analysis-tests PRIVATE
-    MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect
-    MLIRAffineAnalysis MLIRAffineUtils MLIRAnalysis
-    MLIRArithValueBoundsOpInterfaceImpl MLIRValueBoundsOpInterface)
+    dhir_access MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect
+    MLIRAffineAnalysis MLIRAffineUtils)
   add_test(NAME dhir-access-proofs COMMAND dhir-analysis-tests)
   add_llvm_executable(dhir-scatter-tests tests/legality/scatter_proofs.cc)
   target_link_libraries(dhir-scatter-tests PRIVATE
-    MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect
-    MLIRAffineAnalysis MLIRAnalysis
-    MLIRArithValueBoundsOpInterfaceImpl MLIRValueBoundsOpInterface)
+    dhir_access MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect
+    MLIRAffineAnalysis)
   add_test(NAME dhir-scatter-proofs COMMAND dhir-scatter-tests)
   add_llvm_executable(dhir-demand-tests tests/legality/buffer_demand.cc)
   target_link_libraries(dhir-demand-tests PRIVATE
@@ -228,8 +250,7 @@ if(BUILD_TESTING)
   add_test(NAME dhir-buffer-demand COMMAND dhir-demand-tests)
   add_llvm_executable(dhir-workshare-tests tests/legality/workshare_proofs.cc)
   target_link_libraries(dhir-workshare-tests PRIVATE
-    MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect MLIRAnalysis
-    MLIRArithValueBoundsOpInterfaceImpl MLIRValueBoundsOpInterface)
+    dhir_access MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect)
   add_test(NAME dhir-workshare-proofs COMMAND dhir-workshare-tests)
 endif()
 

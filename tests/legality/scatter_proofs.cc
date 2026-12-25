@@ -1,5 +1,7 @@
 #include "analysis/integerScatterAnalysis.h"
 #include "analysis/sccDistribution.h"
+#include "analysis/shardPartition.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Parser/Parser.h"
 #include <string>
@@ -250,8 +252,68 @@ int main() {
               .isProven(),
          "i and n-i are not disjoint across iterations");
 
+  // The guard keeps every load in bounds, including the wrapped read of
+  // element zero by iteration 256. Only the shorter loop is independent.
+  auto casts = parseSourceString<ModuleOp>(R"mlir(module {
+    func.func @positions(%a: memref<16xindex>) {
+      %zero = arith.constant 0 : index
+      %one = arith.constant 1 : index
+      %end = arith.constant 16 : index
+      scf.for %i = %zero to %end step %one {
+        memref.store %zero, %a[%i] : memref<16xindex>
+      }
+      return
+    }
+    func.func @casts(%a: memref<257xi32>) {
+      %zero = arith.constant 0 : index
+      %one = arith.constant 1 : index
+      %end = arith.constant 128 : index
+      %inc = arith.constant 1 : i8
+      %val = arith.constant 1 : i32
+      scf.for %i = %zero to %end step %one {
+        %small = arith.index_cast %i : index to i8
+        %j = arith.index_cast %small : i8 to index
+        %next = arith.addi %small, %inc : i8
+        %wide = arith.index_cast %next : i8 to index
+        %ok = arith.cmpi sge, %j, %zero : index
+        scf.if %ok {
+          %old = memref.load %a[%j] : memref<257xi32>
+          %sum = arith.addi %old, %val : i32
+          memref.store %sum, %a[%i] : memref<257xi32>
+        }
+      }
+      return
+    }
+  })mlir",
+                                           &context);
+  if (!casts)
+    return 1;
+  auto positions = casts->lookupSymbol<func::FuncOp>("positions");
+  auto positionLoop = *positions.getOps<scf::ForOp>().begin();
+  Value position = positionLoop.getInductionVar();
+  auto uses = collectShardIndexUses(position);
+  expect(uses && uses->size() == 1, "a single address can be rebased");
+  auto store = *positionLoop.getBody()->getOps<memref::StoreOp>().begin();
+  store.getValueMutable().set(position);
+  expect(
+      !collectShardIndexUses(position) && analyzeScfShard(positionLoop),
+      "storing the index as data requires a global IV even in a legal shard");
+
+  auto castFn = casts->lookupSymbol<func::FuncOp>("casts");
+  auto castLoop = *castFn.getOps<scf::ForOp>().begin();
+  expect(analyzeScfShard(castLoop).has_value(), "signed i8 covers [0, 128)");
+  auto add = *castLoop.getBody()->getOps<arith::AddIOp>().begin();
+  Value widened = (*add->getUsers().begin())->getResult(0);
+  expect(!constantIVOffset(widened, castLoop.getInductionVar()),
+         "a lossless cast does not make i8 addition lossless");
+  OpBuilder builder(castLoop);
+  castLoop.getUpperBoundMutable().set(
+      arith::ConstantIndexOp::create(builder, castLoop.getLoc(), 257));
+  expect(!analyzeScfShard(castLoop), "wrapped load overlaps an earlier write");
+
   // SCC cyclic-vs-acyclic separation tests.
   auto sccMod = parseSourceString<ModuleOp>(R"mlir(module {
+    func.func private @opaque(memref<?x?xf32>)
     func.func @mixed(%a: memref<?x?xf32>, %n: index, %m: index) {
       %c0 = arith.constant 0 : index
       %c1 = arith.constant 1 : index
@@ -281,12 +343,17 @@ int main() {
                                             &context);
   if (!sccMod)
     return 1;
-  auto mixedLoop =
-      *sccMod->lookupSymbol<func::FuncOp>("mixed").getOps<scf::ForOp>().begin();
+  auto mixedFn = sccMod->lookupSymbol<func::FuncOp>("mixed");
+  auto mixedLoop = *mixedFn.getOps<scf::ForOp>().begin();
   auto mixedPlan =
       analyzeSCCDistribution(mixedLoop, /*allowRuntimeDisjoint=*/true);
   expect(mixedPlan.proof.isProven() && mixedPlan.materializedValues.size() == 1,
          "SCC separates nested read-only map from carried fold");
+  builder.setInsertionPoint(mixedLoop.getBody()->getTerminator());
+  func::CallOp::create(builder, mixedLoop.getLoc(), "opaque", TypeRange{},
+                       ValueRange{mixedFn.getArgument(0)});
+  expect(!analyzeSCCDistribution(mixedLoop, true).proof.isProven(),
+         "SCC cannot hoist later iterations' loads across an opaque call");
   auto parLoop = *sccMod->lookupSymbol<func::FuncOp>("pure_parallel")
                       .getOps<scf::ForOp>()
                       .begin();

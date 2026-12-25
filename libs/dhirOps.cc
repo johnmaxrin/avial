@@ -81,118 +81,6 @@ void mlir::dhir::ScheduleOp::build(
   }
 }
 
-FailureOr<ShardRegion> mlir::dhir::getShardRegion(TaskOp task, unsigned i) {
-  Builder b(task.getContext());
-  auto range = task.getRangeOperands();
-  auto endpoint = [&](int n) -> OpFoldResult {
-    if (range.empty())
-      return b.getIndexAttr(task.getOutRanges()[n]);
-    return range[n];
-  };
-  ShardRegion r{
-      task.getActualBuffer()[i], task.getOutputs()[i],
-      task->getAttrOfType<DenseI64ArrayAttr>("outputPartitionDims")[i],
-      endpoint(0), endpoint(1)};
-  auto mismatch = [&](StringRef why) -> FailureOr<ShardRegion> {
-    return task.emitOpError()
-           << "region mismatch for output " << i << ": " << why;
-  };
-  auto type = cast<MemRefType>(r.logical.getType());
-  auto fullExtent = [&](OpFoldResult size, int64_t d) {
-    if (!type.isDynamicDim(d))
-      return getConstantIntValue(size) == type.getDimSize(d);
-    auto v = dyn_cast<Value>(size);
-    auto dim = v ? v.getDefiningOp<memref::DimOp>() : nullptr;
-    return dim && dim.getSource() == r.logical && dim.getConstantIndex() == d;
-  };
-  if (r.axis < 0) {
-    auto alloc = r.written.getDefiningOp<memref::AllocOp>();
-    if (!alloc || !type.getLayout().isIdentity())
-      return mismatch("expected private reduction allocation");
-    unsigned n = 0;
-    for (int64_t d = 0; d < type.getRank(); ++d)
-      if (type.isDynamicDim(d) && !fullExtent(alloc.getDynamicSizes()[n++], d))
-        return mismatch("private reduction extent differs from destination");
-    return r;
-  }
-  auto lo = getConstantIntValue(r.start), hi = getConstantIntValue(r.end);
-  if ((lo && *lo < 0) || (hi && (*hi < 0 || (lo && *lo > *hi))))
-    return mismatch("invalid endpoints");
-  if (!r.sliced()) {
-    // Absolute-IV shards use the whole logical operand, even when it is
-    // itself a subview. A changed interval must still match the body.
-    if (task->hasAttr("shardGroup")) {
-      for (Operation &op : task.getBody().front()) {
-        Value start, end;
-        if (auto loop = dyn_cast<scf::ForOp>(op)) {
-          start = loop.getLowerBound();
-          end = loop.getUpperBound();
-        } else if (auto loop = dyn_cast<scf::ParallelOp>(op)) {
-          start = loop.getLowerBound().front();
-          end = loop.getUpperBound().front();
-        } else
-          continue;
-        if (!op.walk([&](memref::StoreOp store) {
-                 return store.getMemRef() == r.written ? WalkResult::interrupt()
-                                                       : WalkResult::advance();
-               }).wasInterrupted())
-          continue; // e.g. private reduction initialization
-        if (equalIndexExpressions(start, r.start).isProven() &&
-            equalIndexExpressions(end, r.end).isProven())
-          continue;
-        // An input slice can make the loop local while the output is
-        // addressed by adding the shard origin to the induction variable.
-        auto span = end.getDefiningOp<arith::SubIOp>();
-        if (getConstantIntValue(start) != 0 ||
-            (!(lo && hi && getConstantIntValue(end) == *hi - *lo) &&
-             !(span && equalIndexExpressions(span.getLhs(), r.end).isProven() &&
-               equalIndexExpressions(span.getRhs(), r.start).isProven())))
-          return mismatch("absolute loop bounds differ from transfer");
-        Value iv = op.getRegion(0).front().getArgument(0);
-        if (op.walk([&](memref::StoreOp store) {
-                if (store.getMemRef() != r.written)
-                  return WalkResult::advance();
-                auto add =
-                    store.getIndices()[r.axis].getDefiningOp<arith::AddIOp>();
-                return add && add.getLhs() == iv &&
-                               equalIndexExpressions(add.getRhs(), r.start)
-                                   .isProven()
-                           ? WalkResult::advance()
-                           : WalkResult::interrupt();
-              }).wasInterrupted())
-          return mismatch("missing global index on whole output");
-        break;
-      }
-    }
-    return r;
-  }
-  auto view = r.written.getDefiningOp<memref::SubViewOp>();
-  if (!view || view.getSource() != r.logical)
-    return mismatch("slice does not use actualBuffer");
-  auto offsets = view.getMixedOffsets(), sizes = view.getMixedSizes();
-  auto strides = view.getMixedStrides();
-  for (int64_t d = 0; d < type.getRank(); ++d) {
-    if (getConstantIntValue(strides[d]) != 1)
-      return mismatch("non-unit shard stride");
-    if (d != r.axis) {
-      if (getConstantIntValue(offsets[d]) != 0 || !fullExtent(sizes[d], d))
-        return mismatch("incomplete cross-section");
-      continue;
-    }
-    if (lo ? getConstantIntValue(offsets[d]) != lo
-           : !equalIndexExpressions(offsets[d], r.start).isProven())
-      return mismatch("slice origin differs from transfer");
-    if (lo && hi && getConstantIntValue(sizes[d]) == *hi - *lo)
-      continue;
-    auto size = dyn_cast<Value>(sizes[d]);
-    auto sub = size ? size.getDefiningOp<arith::SubIOp>() : nullptr;
-    if (!sub || !equalIndexExpressions(sub.getLhs(), r.end).isProven() ||
-        !equalIndexExpressions(sub.getRhs(), r.start).isProven())
-      return mismatch("slice extent differs from transfer");
-  }
-  return r;
-}
-
 // The final operand segment is metadata. Body arguments remain inputs
 // followed by outputs, including for shards with runtime endpoints.
 static LogicalResult verifyShard(TaskOp task) {
@@ -280,10 +168,14 @@ static LogicalResult verifyShard(TaskOp task) {
         task.getOutRanges()[1] > base.getDimSize(axis))
       return task.emitOpError("outRanges exceed the shard base");
   }
-  for (unsigned i = 0; i < outputs.size(); ++i)
-    if (failed(getShardRegion(task, i)))
+  SmallVector<ShardRegion> regions;
+  for (unsigned i = 0; i < outputs.size(); ++i) {
+    auto region = getShardRegion(task, i);
+    if (failed(region))
       return failure();
-  return success();
+    regions.push_back(*region);
+  }
+  return verifyShardWriters(task, regions);
 }
 
 LogicalResult mlir::dhir::TaskOp::verify() {
@@ -310,9 +202,6 @@ LogicalResult mlir::dhir::TaskOp::verify() {
       return emitOpError() << "has an 'actualBuffer' of type "
                            << buffer.getType() << ", which is not a memref";
 
-  if (failed(verifyShard(*this)))
-    return failure();
-
   Block &body = getBody().front();
   if (body.getNumArguments() != 0) {
     auto operands =
@@ -330,6 +219,9 @@ LogicalResult mlir::dhir::TaskOp::verify() {
                << " but the input or output it stands for has type "
                << operand.getType();
   }
+
+  if (failed(verifyShard(*this)))
+    return failure();
 
   // Lists of outputs, each once, by index.
   for (auto [name, attr] :
@@ -404,6 +296,16 @@ LogicalResult mlir::dhir::ScheduleOp::verify() {
                           << " but the body's argument " << index
                           << " has type " << arg.getType();
   }
+  return success();
+}
+
+LogicalResult AllDisjointOp::verify() {
+  if (getBuffers().empty() || getBuffers().size() % 2)
+    return emitOpError("requires one or more pairs of memrefs");
+  for (Value buffer : getBuffers())
+    if (!supportsRuntimeDisjointLayout(buffer))
+      return emitOpError("requires ranked, strided host buffers with "
+                         "byte-sized elements");
   return success();
 }
 

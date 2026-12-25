@@ -22,3 +22,18 @@ mlir::FailureOr<llvm::SmallVector<DeviceChunk>>
 computeCostBasedChunks(mlir::Operation *anchor,
                        llvm::ArrayRef<mlir::TargetDeviceSpecAttr> devices,
                        int64_t lb, int64_t ub, int64_t step = 1);
+
+/// Direct rows round each cumulative iteration count to nearest. CPU shards
+/// use floor. The policy matters even for identical dynamic bounds and costs.
+enum class PartitionRounding { Nearest, Floor };
+PartitionRounding getPartitionRounding(mlir::Operation *replicate);
+
+/// Emit one more signed index endpoint than devices. Adjacent endpoints
+/// delimit a device's share, including zero-work devices. Cuts before the
+/// final endpoint are step-aligned. That endpoint is one past the last
+/// iteration, or lb throughout for an empty loop.
+mlir::FailureOr<llvm::SmallVector<mlir::Value>>
+emitPartitionCuts(mlir::OpBuilder &builder, mlir::Operation *anchor,
+                  llvm::ArrayRef<mlir::TargetDeviceSpecAttr> devices,
+                  mlir::Value lb, mlir::Value ub, int64_t step,
+                  PartitionRounding rounding);

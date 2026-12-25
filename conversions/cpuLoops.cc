@@ -1,12 +1,14 @@
+#include "conversions/cpuLoops.h"
+
+#include "analysis/accessDependence.h"
+#include "analysis/collectiveControl.h"
 #include "analysis/shardPartition.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "analysis/depGraph.h"
 #include "analysis/insoutAnalysis.h"
 #include "analysis/polyhedralAnalysis.h"
-#include "analysis/integerScatterAnalysis.h"
 #include "analysis/sccDistribution.h"
-#include "conversions/runtimeMemoryGuards.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/MPI/IR/MPI.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/MapVector.h"
@@ -15,233 +17,20 @@
 namespace mlir::dhir {
 namespace {
 struct CpuLoops {
-  bool isUnitStep(mlir::scf::ForOp loop) {
-    return mlir::getConstantIntValue(loop.getStep()) ==
-           std::optional<int64_t>(1);
-  }
-  // A loop whose IV is unused repeats one computation every
-  // iteration (e.g. an `iters` convergence loop).  Its iterations
-  // address no disjoint data, so partitioning it would make every
-  // shard recompute the whole output and the combine would sum the
-  // duplicates.  Never select it; let an inner loop carry the
-  // parallelism.
-  bool isIVInvariantBody(mlir::scf::ForOp loop) {
-    return loop.getInductionVar().use_empty();
-  }
-
-  // Proves SCF loop independence using shared access/alias/slice proofs.
-  // Unresolved MayAlias pairs are recorded in runtimeDisjoint when allowed.
-  bool isScfLoopIndependent(
-      mlir::scf::ForOp loop,
-      SmallVectorImpl<std::pair<Value, Value>> *runtimeDisjoint = nullptr,
-      bool allowRuntimeDisjoint = false) {
-    if (!loop.getInitArgs().empty() || !isUnitStep(loop))
-      return false;
-
-    if (isIVInvariantBody(loop)) {
-      llvm::errs() << "SCF loop body is invariant in its IV "
-                      "(repeat loop); not partitioning it\n";
-      return false;
-    }
-
-    Value iv = loop.getInductionVar();
-    mlir::dhir::ArrayPartitioningAnalysis analysis(loop, iv);
-    auto summary = mlir::dhir::summarizeScalarAccesses(loop, [](Operation *op) {
-      return isa<mlir::scf::ForOp, mlir::scf::IfOp, mlir::scf::WhileOp>(op);
-    });
-    if (!summary.proof.isProven())
-      return false;
-    llvm::SmallVector<mlir::dhir::ScalarAccess> loads;
-    llvm::SmallVector<mlir::memref::StoreOp> stores;
-    for (const auto &access : summary.accesses) {
-      if (isa<mlir::memref::CopyOp>(access.op) ||
-          isa<mlir::affine::AffineStoreOp>(access.op))
-        return false;
-      if (auto store = dyn_cast<mlir::memref::StoreOp>(access.op))
-        stores.push_back(store);
-      else if (isa<mlir::memref::LoadOp, mlir::affine::AffineLoadOp>(access.op))
-        loads.push_back(access);
-      else
-        return false;
-    }
-
-    if (stores.empty())
-      return false;
-
-    auto isSupportedMpiIntWidth = [](Type t) {
-      auto it = dyn_cast<IntegerType>(t);
-      if (!it)
-        return false;
-      unsigned w = it.getWidth();
-      return w == 8 || w == 16 || w == 32 || w == 64;
-    };
-
-    llvm::SmallPtrSet<Value, 4> integerTargets;
-    for (auto store : stores) {
-      if (analysis.getUnitStrideDimensionAndOffset(store, iv))
-        continue;
-      if (isa<IntegerType>(store.getValue().getType())) {
-        if (!isSupportedMpiIntWidth(store.getValue().getType()))
-          return false;
-        integerTargets.insert(store.getMemRef());
-        auto matched = matchIntegerCombiner(store.getValue().getDefiningOp());
-        if (!matched)
-          return false;
-      }
-    }
-    if (!integerTargets.empty()) {
-      auto plan = analyzeIntegerScatter(loop, integerTargets);
-      if (!plan.proof.isProven()) {
-        llvm::errs() << "Integer reduction distribution refused: "
-                     << plan.proof.reason << "\n";
-        return false;
-      }
-      if (!plan.runtimeDisjoint.empty()) {
-        if (!allowRuntimeDisjoint || !runtimeDisjoint) {
-          llvm::errs() << "Integer reduction distribution refused: "
-                          "unproven storage separation\n";
-          return false;
-        }
-        for (auto [a, b] : plan.runtimeDisjoint) {
-          if (!mlir::dhir::supportsRuntimeDisjointMemRef(a, loop) ||
-              !mlir::dhir::supportsRuntimeDisjointMemRef(b, loop) ||
-              !RuntimeMemoryGuards::supports(a) ||
-              !RuntimeMemoryGuards::supports(b))
-            return false;
-        }
-        for (auto pair : plan.runtimeDisjoint) {
-          auto rev = std::make_pair(pair.second, pair.first);
-          if (!llvm::is_contained(*runtimeDisjoint, pair) &&
-              !llvm::is_contained(*runtimeDisjoint, rev))
-            runtimeDisjoint->push_back(pair);
-        }
-      }
-      for (const auto &target : plan.reductions)
-        if (!cast<MemRefType>(target.buffer.getType()).getLayout().isIdentity())
-          return false;
-      for (Value written : plan.ordinaryWrites)
-        if (!cast<MemRefType>(written.getType()).getLayout().isIdentity())
-          return false;
+  std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards) {
+    if (!hasUniformDistributionDomain(loop))
+      return std::nullopt;
+    auto plan = analyzeScfShard(loop);
+    if (!plan || (!allowGuards && (!plan->runtimeDisjoint.empty() ||
+                                   !plan->extents.empty())))
+      return std::nullopt;
+    for (auto [a, b] : plan->runtimeDisjoint)
+      if (!supportsRuntimeDisjointMemRef(a, loop) ||
+          !supportsRuntimeDisjointMemRef(b, loop))
+        return std::nullopt;
+    if (plan->hasReduction)
       llvm::errs() << "Exact integer reduction loop is independent\n";
-      return true;
-    }
-
-    mlir::AliasAnalysis aliases(loop->getParentOp());
-    SmallVector<std::pair<Value, Value>> neededGuards;
-    auto recordAlias = [&](Value a, Value b) -> bool {
-      if (a == b)
-        return true;
-      auto sep = mlir::dhir::disjointStorage(aliases, a, b);
-      if (sep.isProven())
-        return true;
-      if (sep.status == mlir::dhir::ProofStatus::Disproven ||
-          !allowRuntimeDisjoint || !runtimeDisjoint ||
-          !mlir::dhir::supportsRuntimeDisjointMemRef(a, loop) ||
-          !mlir::dhir::supportsRuntimeDisjointMemRef(b, loop) ||
-          !RuntimeMemoryGuards::supports(a) ||
-          !RuntimeMemoryGuards::supports(b))
-        return false;
-      auto pair = std::make_pair(a, b);
-      auto rev = std::make_pair(b, a);
-      if (!llvm::is_contained(neededGuards, pair) &&
-          !llvm::is_contained(neededGuards, rev))
-        neededGuards.push_back(pair);
-      return true;
-    };
-
-    SmallVector<std::optional<std::pair<int64_t, int64_t>>> storeAccesses;
-    for (mlir::memref::StoreOp store : stores)
-      storeAccesses.push_back(
-          analysis.getUnitStrideDimensionAndOffset(store, iv));
-
-    for (size_t i = 0; i < stores.size(); ++i) {
-      if (!storeAccesses[i] || storeAccesses[i]->second != 0)
-        return false;
-      for (size_t j = i; j < stores.size(); ++j) {
-        if (stores[i].getMemRef() != stores[j].getMemRef()) {
-          if (!recordAlias(stores[i].getMemRef(), stores[j].getMemRef()))
-            return false;
-          continue;
-        }
-        if (bool(storeAccesses[i]) != bool(storeAccesses[j]))
-          return false;
-        if (storeAccesses[i]) {
-          auto mt = dyn_cast<MemRefType>(stores[i].getMemRef().getType());
-          if (!mt || !mt.getLayout().isIdentity())
-            return false;
-          if (!mlir::dhir::disjointIterationSlices(stores[i].getIndices(),
-                                                   stores[j].getIndices(), iv)
-                   .isProven())
-            return false;
-        }
-      }
-    }
-
-    for (size_t i = 0; i < stores.size(); ++i) {
-      mlir::memref::StoreOp store = stores[i];
-      for (const auto &load : loads) {
-        if (load.memref == store.getMemRef()) {
-          auto mt = dyn_cast<MemRefType>(load.memref.getType());
-          if (!mt || !mt.getLayout().isIdentity())
-            return false;
-          if (isa<mlir::affine::AffineLoadOp>(load.op) &&
-              !cast<mlir::affine::AffineLoadOp>(load.op)
-                   .getAffineMap()
-                   .isIdentity())
-            return false;
-          auto loadAccess =
-              analysis.getUnitStrideDimensionAndOffset(load.op, iv);
-          if (!loadAccess || loadAccess->first != storeAccesses[i]->first ||
-              loadAccess->second != storeAccesses[i]->second)
-            return false;
-          continue;
-        }
-        if (!recordAlias(load.memref, store.getMemRef()))
-          return false;
-      }
-    }
-
-    if (runtimeDisjoint) {
-      for (auto pair : neededGuards) {
-        auto rev = std::make_pair(pair.second, pair.first);
-        if (!llvm::is_contained(*runtimeDisjoint, pair) &&
-            !llvm::is_contained(*runtimeDisjoint, rev))
-          runtimeDisjoint->push_back(pair);
-      }
-    }
-
-    llvm::errs() << "SCF loop is conservatively independent"
-                 << (neededGuards.empty()
-                         ? "\n"
-                         : " (requires rank-agreed alias guard)\n");
-    return true;
-  }
-
-  // A rank-1 (flat) output stored as `IV*coeff + base`, coeff != 1,
-  // is a scaled slab: shard [s,e) writes [s*coeff+base, e*coeff+base),
-  // but the gather slices the raw [s,e) — wrong bytes.  Not fixable
-  // with SUM partialReduce (disjoint overwrites, not adds), so leave
-  // such loops unpartitioned (serially correct, like spmv/histo).
-  // Rejects affine stores whose IV coefficient is not 1 or whose offset is
-  // nonzero.
-  bool hasScaledFlatSlabStore(mlir::affine::AffineForOp loop) {
-    Value iv = loop.getInductionVar();
-    mlir::dhir::ArrayPartitioningAnalysis part(loop, iv);
-    bool unsupported = false;
-    loop.walk([&](mlir::affine::AffineStoreOp store) {
-      if (unsupported)
-        return;
-      auto memrefTy = dyn_cast<MemRefType>(store.getMemRef().getType());
-      if (!memrefTy)
-        return;
-      if (!llvm::is_contained(store.getMapOperands(), iv) &&
-          part.getDimensionForIV(store, iv) < 0)
-        return;
-      auto exact = part.getUnitStrideDimensionAndOffset(store, iv);
-      if (!exact || exact->second != 0)
-        unsupported = true;
-    });
-    return unsupported;
+    return plan;
   }
 
   bool
@@ -288,52 +77,6 @@ struct CpuLoops {
     llvm::errs() << "Wrapped SCF loop with ReplicateOp (replicateID=" << repId
                  << ")\n";
     ++repId;
-  }
-
-  // Returns true if `loop` contains no nested affine.for operations.
-  bool isInnermostAffineFor(mlir::affine::AffineForOp loop) {
-    bool hasNested = false;
-    loop.getBody()->walk([&](mlir::affine::AffineForOp nested) {
-      if (nested != loop)
-        hasNested = true;
-    });
-    return !hasNested;
-  }
-
-  // Fissions loops with multiple output accumulations (e.g., atax, bicg)
-  // into distinct single-output nests to expose parallelism without
-  // reassociating reductions.
-
-  // Returns true if the leading dimension of memOp is indexed by iv.
-  bool firstAffineIndexIsIV(mlir::Operation *memOp, mlir::Value iv) {
-    AffineMap map;
-    mlir::Operation::operand_range operands(memOp->getOperands());
-    if (auto ld = mlir::dyn_cast<mlir::affine::AffineLoadOp>(memOp)) {
-      map = ld.getAffineMap();
-      operands = ld.getMapOperands();
-    } else if (auto st = mlir::dyn_cast<mlir::affine::AffineStoreOp>(memOp)) {
-      map = st.getAffineMap();
-      operands = st.getMapOperands();
-    } else
-      return false;
-
-    if (map.getNumResults() == 0)
-      return false;
-    auto dim = mlir::dyn_cast<mlir::AffineDimExpr>(map.getResult(0));
-    if (!dim)
-      return false;
-    unsigned pos = dim.getPosition();
-    if (pos >= map.getNumDims() || pos >= operands.size())
-      return false;
-    return operands[pos] == iv;
-  }
-
-  static mlir::Value affineMemRef(mlir::Operation *op) {
-    if (auto ld = mlir::dyn_cast<mlir::affine::AffineLoadOp>(op))
-      return ld.getMemRef();
-    if (auto st = mlir::dyn_cast<mlir::affine::AffineStoreOp>(op))
-      return st.getMemRef();
-    return nullptr;
   }
 
   // Group stores by backward slice. Shared pure ops may be cloned; DAGs or
@@ -397,11 +140,13 @@ struct CpuLoops {
       return false;
     if (loop.getInductionVar().use_empty())
       return false;
-    if (hasScaledFlatSlabStore(loop))
-      return false;
     SmallVector<BufferAccess> accesses;
-    return !collectBufferAccesses(loop, accesses) &&
-           !findCarriedDependence(loop, accesses);
+    if (collectBufferAccesses(loop, accesses) ||
+        findCarriedDependence(loop, accesses))
+      return false;
+    return llvm::all_of(accesses, [&](const BufferAccess &access) {
+      return !access.isWrite || access.usesRow(loop.getInductionVar());
+    });
   }
 
   // Returns the outermost enclosing affine.for considered by the classifier.
@@ -429,8 +174,7 @@ struct CpuLoops {
     if (outer.getStepAsInt() != 1 || outer.getNumRegionIterArgs() != 0)
       return false;
     for (Operation *p = outer; p; p = p->getParentOp())
-      if (p->hasAttr("dhir.serialReplicated") ||
-          p->hasAttr("dhir.rankAgreedGuard"))
+      if (p->hasAttr("dhir.serialReplicated"))
         return false;
 
     // Group body operations into nested loops and runs of non-loop ops.
@@ -495,24 +239,26 @@ struct CpuLoops {
     // Track memref accesses and accessing groups.
     mlir::Value iv = outer.getInductionVar();
     llvm::MapVector<mlir::Value, llvm::SmallVector<mlir::Operation *>> accesses;
-    llvm::DenseMap<mlir::Value, llvm::SmallPtrSet<void *, 4>> touchedBy;
+    llvm::DenseMap<mlir::Value, llvm::SmallDenseSet<unsigned, 4>> touchedBy;
     llvm::DenseSet<mlir::Value> written;
+    SmallVector<SmallVector<Operation *>> memory(groups.size());
     bool unsupported = false;
     for (unsigned g = 0; g < groups.size(); ++g)
       for (mlir::Operation *op : groups[g])
         op->walk([&](mlir::Operation *nested) {
-          if (mlir::isa<mlir::memref::StoreOp, mlir::memref::LoadOp>(nested)) {
-            // Raw memref operations cannot be verified.
-            unsupported = true;
+          auto access = getAccessOperands(nested);
+          if (!access || !access->map) {
+            // An unmodeled nested effect could connect any two groups.
+            if (!isa<affine::AffineForOp>(nested) &&
+                (nested->getNumRegions() || !isPure(nested)))
+              unsupported = true;
             return;
           }
-          mlir::Value m = affineMemRef(nested);
-          if (!m)
-            return;
+          Value m = access->buffer;
+          memory[g].push_back(nested);
           accesses[m].push_back(nested);
-          touchedBy[m].insert(
-              reinterpret_cast<void *>(static_cast<uintptr_t>(g) + 1));
-          if (mlir::isa<mlir::affine::AffineStoreOp>(nested))
+          touchedBy[m].insert(g);
+          if (access->writes)
             written.insert(m);
         });
     if (unsupported)
@@ -566,28 +312,14 @@ struct CpuLoops {
       if (!written.count(m))
         continue;
       for (mlir::Operation *acc : entry.second)
-        if (!firstAffineIndexIsIV(acc, iv)) {
+        if (!cast<MemRefType>(m.getType()).getLayout().isIdentity() ||
+            accessIVOffset(acc, m, 0, iv) != 0) {
           needsFullProof = true;
         }
     }
 
     if (needsFullProof) {
       // Fission only reverses later-group(i) vs earlier-group(i+k) pairs.
-      llvm::SmallVector<llvm::SmallVector<mlir::Operation *>> memory(
-          groups.size());
-      bool closed = true;
-      for (unsigned g = 0; g < groups.size(); ++g)
-        for (auto *op : groups[g])
-          op->walk([&](mlir::Operation *nested) {
-            if (affineMemRef(nested))
-              memory[g].push_back(nested);
-            else if (!mlir::isa<mlir::affine::AffineForOp>(nested) &&
-                     (nested->getNumRegions() || !mlir::isPure(nested)))
-              closed = false;
-          });
-      if (!closed)
-        return false;
-      mlir::AliasAnalysis aliases(outer->getParentOp());
       for (unsigned later = 1; later < memory.size(); ++later)
         for (unsigned earlier = 0; earlier < later; ++earlier)
           for (auto *src : memory[later])
@@ -653,30 +385,14 @@ struct CpuLoops {
     }
     return guarded;
   }
-  // Emits a rank-agreed byte-interval disjointness guard via
-  // MPI_Allreduce(MPI_MIN).
+  // Preserve the predicate and its exact SSA subjects across checkpointing.
+  // Lower the collective only after the schedule owns MPI setup.
   Value emitRankAgreedAliasGuard(IRRewriter &rewriter, Location loc,
                                  ArrayRef<std::pair<Value, Value>> pairs) {
-    Value valid = RuntimeMemoryGuards::buildDisjointOrEmptyCondition(
-        rewriter, loc, pairs);
-    auto slotType = MemRefType::get({1}, rewriter.getI32Type());
-    Value local = rewriter.create<memref::AllocOp>(loc, slotType);
-    Value agreed = rewriter.create<memref::AllocOp>(loc, slotType);
-    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-    Value vote =
-        rewriter.create<arith::ExtUIOp>(loc, rewriter.getI32Type(), valid);
-    rewriter.create<memref::StoreOp>(loc, vote, local, ValueRange{zero});
-    Value world = rewriter.create<mpi::CommWorldOp>(
-        loc, mpi::CommType::get(rewriter.getContext()));
-    rewriter.create<mpi::AllReduceOp>(loc, Type(), local, agreed,
-                                      mpi::MPI_ReductionOpEnum::MPI_MIN, world);
-    Value decision =
-        rewriter.create<memref::LoadOp>(loc, agreed, ValueRange{zero});
-    rewriter.create<memref::DeallocOp>(loc, local);
-    rewriter.create<memref::DeallocOp>(loc, agreed);
-    return rewriter.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::ne, decision,
-        rewriter.create<arith::ConstantIntOp>(loc, 0, 32));
+    SmallVector<Value> buffers;
+    for (auto [a, b] : pairs)
+      buffers.append({a, b});
+    return AllDisjointOp::create(rewriter, loc, rewriter.getI1Type(), buffers);
   }
 
   bool trySCCSplitLoop(mlir::scf::ForOp loop, int64_t &repId,
@@ -691,80 +407,16 @@ struct CpuLoops {
     if (loop.walk([](ReplicateOp) { return WalkResult::interrupt(); })
             .wasInterrupted())
       return false;
+    if (!hasUniformDistributionDomain(loop))
+      return false;
     auto plan = mlir::dhir::analyzeSCCDistribution(loop, canEmitMpiGuard);
     if (!plan.proof.isProven())
       return false;
 
     for (auto [a, b] : plan.runtimeDisjoint)
-      if (!RuntimeMemoryGuards::supports(a) ||
-          !RuntimeMemoryGuards::supports(b))
+      if (!supportsRuntimeDisjointLayout(a) ||
+          !supportsRuntimeDisjointLayout(b))
         return false;
-
-    // Ensure every output memref fits downstream replicate partition views.
-    {
-      llvm::SmallPtrSet<Value, 8> indepWrites;
-      for (Operation *op : plan.independentOps) {
-        op->walk([&](Operation *nested) {
-          if (auto st = dyn_cast<memref::StoreOp>(nested))
-            indepWrites.insert(st.getMemRef());
-          else if (auto cp = dyn_cast<memref::CopyOp>(nested))
-            indepWrites.insert(cp.getTarget());
-        });
-      }
-      for (Value w : indepWrites) {
-        auto mt = dyn_cast<MemRefType>(w.getType());
-        if (!mt || !mt.getLayout().isIdentity() || mt.getRank() < 1 ||
-            mt.getRank() > 3)
-          return false;
-      }
-      if (!indepWrites.empty() && getConstantIntValue(loop.getLowerBound()) !=
-                                      std::optional<int64_t>(0))
-        return false;
-      if (!indepWrites.empty()) {
-        mlir::dhir::ArrayPartitioningAnalysis partAnalysis(
-            loop, loop.getInductionVar());
-        llvm::DenseMap<Value, int64_t> writeAxes;
-        for (Operation *op : plan.independentOps) {
-          bool ok = true;
-          op->walk([&](Operation *nested) {
-            if (isa<memref::CopyOp>(nested)) {
-              ok = false;
-              return;
-            }
-            if (auto st = dyn_cast<memref::StoreOp>(nested)) {
-              Value w = st.getMemRef();
-              auto acc = partAnalysis.getUnitStrideDimensionAndOffset(
-                  st.getOperation(), loop.getInductionVar());
-              if (!acc || acc->second != 0) {
-                ok = false;
-                return;
-              }
-              auto it = writeAxes.find(w);
-              if (it == writeAxes.end())
-                writeAxes[w] = acc->first;
-              else if (it->second != acc->first)
-                ok = false;
-            }
-          });
-          if (!ok)
-            return false;
-        }
-        for (Operation *op : plan.independentOps) {
-          bool ok = true;
-          op->walk([&](memref::LoadOp ld) {
-            auto it = writeAxes.find(ld.getMemRef());
-            if (it == writeAxes.end())
-              return;
-            auto acc = partAnalysis.getUnitStrideDimensionAndOffset(
-                ld.getOperation(), loop.getInductionVar());
-            if (!acc || acc->first != it->second || acc->second != 0)
-              ok = false;
-          });
-          if (!ok)
-            return false;
-        }
-      }
-    }
 
     auto storageTypeOf = [&](Type t) -> Type {
       if (t.isF32() || t.isF64() || t.isInteger(8) || t.isInteger(16) ||
@@ -879,7 +531,6 @@ struct CpuLoops {
           emitRankAgreedAliasGuard(rewriter, loc, plan.runtimeDisjoint);
       auto branch = rewriter.create<scf::IfOp>(loc, loop.getResultTypes(), safe,
                                                /*withElseRegion=*/true);
-      branch->setAttr("dhir.rankAgreedGuard", rewriter.getUnitAttr());
       if (!branch.thenBlock()->empty() &&
           branch.thenBlock()->back().hasTrait<OpTrait::IsTerminator>())
         branch.thenBlock()->back().erase();
@@ -948,7 +599,7 @@ struct CpuLoops {
     bool canGuardScf = devicesAttr && !devicesAttr.empty();
     struct ScfCandidate {
       mlir::scf::ForOp loop;
-      SmallVector<std::pair<Value, Value>> guards;
+      ScfShardPlan plan;
     };
     llvm::SmallVector<ScfCandidate> scfCandidates;
     module->walk<mlir::WalkOrder::PreOrder>([&](mlir::scf::ForOp loop) {
@@ -970,17 +621,19 @@ struct CpuLoops {
         if (selected.loop->isProperAncestor(loop))
           return;
 
-      SmallVector<std::pair<Value, Value>> guards;
-      if (isScfLoopIndependent(loop, &guards, canGuardScf))
-        scfCandidates.push_back({loop, std::move(guards)});
+      if (auto plan = planScfLoop(loop, canGuardScf))
+        scfCandidates.push_back({loop, std::move(*plan)});
     });
 
-    // Hoist rank-agreed alias guards above enclosing serial loops when safe.
-    llvm::MapVector<Operation *, SmallVector<std::pair<Value, Value>>>
-        hoistedGuards;
+    // Both storage and extent checks must dominate the entire selected arm.
+    struct GuardSet {
+      GuardPairs pairs;
+      SmallVector<PartitionExtent> extents;
+    };
+    llvm::MapVector<Operation *, GuardSet> hoistedGuards;
     llvm::DenseMap<Operation *, Operation *> savedFallbacks;
     for (auto &cand : scfCandidates) {
-      if (cand.guards.empty())
+      if (cand.plan.runtimeDisjoint.empty() && cand.plan.extents.empty())
         continue;
       Operation *hoistRoot = nullptr;
       for (Operation *parent = cand.loop->getParentOp(); parent;
@@ -992,8 +645,7 @@ struct CpuLoops {
           break;
         bool hasPriorTransform = false;
         parent->walk([&](Operation *nested) {
-          if (isa<mlir::dhir::ReplicateOp, mlir::dhir::ConvergeOp>(nested) ||
-              nested->hasAttr("dhir.rankAgreedGuard")) {
+          if (isa<ReplicateOp, ConvergeOp, AllDisjointOp>(nested)) {
             hasPriorTransform = true;
             return WalkResult::interrupt();
           }
@@ -1001,21 +653,25 @@ struct CpuLoops {
         });
         if (hasPriorTransform)
           break;
-        bool allOutside = llvm::all_of(cand.guards, [&](auto pair) {
+        bool allOutside = llvm::all_of(cand.plan.runtimeDisjoint, [&](auto pair) {
           return mlir::dhir::supportsRuntimeDisjointMemRef(pair.first,
                                                            parent) &&
                  mlir::dhir::supportsRuntimeDisjointMemRef(pair.second,
-                                                           parent) &&
-                 RuntimeMemoryGuards::supports(pair.first) &&
-                 RuntimeMemoryGuards::supports(pair.second);
+                                                           parent);
         });
-        if (!allOutside)
+        if (!allOutside || !llvm::all_of(cand.plan.extents, [&](auto check) {
+              return definedOutsideScope(check.upper, parent) &&
+                     definedOutsideScope(check.buffer, parent);
+            }))
           break;
         hoistRoot = parent;
       }
       Operation *guardTarget = hoistRoot ? hoistRoot : cand.loop.getOperation();
-      auto &list = hoistedGuards[guardTarget];
-      for (auto pair : cand.guards) {
+      auto &[list, extents] = hoistedGuards[guardTarget];
+      for (auto check : cand.plan.extents)
+        if (!llvm::is_contained(extents, check))
+          extents.push_back(check);
+      for (auto pair : cand.plan.runtimeDisjoint) {
         auto rev = std::make_pair(pair.second, pair.first);
         if (!llvm::is_contained(list, pair) && !llvm::is_contained(list, rev))
           list.push_back(pair);
@@ -1025,7 +681,8 @@ struct CpuLoops {
     // across sweeps. For example, two writers with a common read-only
     // input may still overlap one another. Check entry descriptors in the
     // same vote, before any split. Unsupported pairs stay in the graph.
-    for (auto &[root, pairs] : hoistedGuards) {
+    for (auto &[root, guards] : hoistedGuards) {
+      auto &pairs = guards.pairs;
       llvm::SetVector<Value> buffers, writes;
       unsigned sweeps = 0;
       for (auto &candidate : scfCandidates) {
@@ -1042,7 +699,7 @@ struct CpuLoops {
       auto available = [&](Value v) {
         auto arg = dyn_cast<BlockArgument>(v);
         return arg && arg.getOwner()->getParentOp() == module &&
-               isa<MemRefType>(v.getType()) && RuntimeMemoryGuards::supports(v);
+               isa<MemRefType>(v.getType()) && supportsRuntimeDisjointLayout(v);
       };
       for (Value a : writes)
         for (Value b : buffers)
@@ -1066,22 +723,20 @@ struct CpuLoops {
         thenOp = rep;
       IRRewriter guardRewriter(thenOp->getContext());
       guardRewriter.setInsertionPoint(thenOp);
-      Value safe =
-          emitRankAgreedAliasGuard(guardRewriter, thenOp->getLoc(), kv.second);
+      auto loc = thenOp->getLoc();
+      Value safe;
+      if (!kv.second.pairs.empty())
+        safe = emitRankAgreedAliasGuard(guardRewriter, loc, kv.second.pairs);
+      for (auto [upper, buffer, axis] : kv.second.extents) {
+        Value dim = memref::DimOp::create(guardRewriter, loc, buffer, axis);
+        Value fits = arith::CmpIOp::create(guardRewriter, loc,
+                                           arith::CmpIPredicate::sle, upper, dim);
+        safe = safe ? arith::AndIOp::create(guardRewriter, loc, safe, fits).getResult()
+                    : fits;
+      }
       auto branch = guardRewriter.create<scf::IfOp>(
           thenOp->getLoc(), thenOp->getResultTypes(), safe,
           /*withElseRegion=*/true);
-      branch->setAttr("dhir.rankAgreedGuard", guardRewriter.getUnitAttr());
-      SmallVector<int64_t> indices;
-      for (auto [lhs, rhs] : kv.second)
-        for (Value buffer : {lhs, rhs}) {
-          auto arg = dyn_cast<BlockArgument>(buffer);
-          if (arg && arg.getOwner()->getParentOp() == module)
-            indices.push_back(arg.getArgNumber());
-        }
-      if (indices.size() == 2 * kv.second.size())
-        branch->setAttr("dhir.guardArgs",
-                        guardRewriter.getDenseI64ArrayAttr(indices));
       if (!branch.thenBlock()->empty() &&
           branch.thenBlock()->back().hasTrait<OpTrait::IsTerminator>())
         branch.thenBlock()->back().erase();
@@ -1123,59 +778,6 @@ struct CpuLoops {
   }
 };
 } // namespace
-GuardPairs verifyScfVote(scf::IfOp branch, ScheduleOp schedule) {
-  auto indices = branch->getAttrOfType<DenseI64ArrayAttr>("dhir.guardArgs");
-  if (!indices || !indices.size() || indices.size() % 2 ||
-      branch.getElseRegion().empty())
-    return {};
-  Block &entry = schedule.getBody().front();
-  GuardPairs pairs;
-  for (int64_t index : indices.asArrayRef()) {
-    if (index < 0 || index >= entry.getNumArguments() ||
-        !RuntimeMemoryGuards::supports(entry.getArgument(index)))
-      return {};
-    if (pairs.empty() || pairs.back().second)
-      pairs.emplace_back(entry.getArgument(index), Value());
-    else
-      pairs.back().second = entry.getArgument(index);
-  }
-  Block expected;
-  IRRewriter builder(branch.getContext());
-  builder.setInsertionPointToStart(&expected);
-  Value result =
-      CpuLoops{}.emitRankAgreedAliasGuard(builder, branch.getLoc(), pairs);
-  Operation *actual = branch;
-  for (auto &operation : expected) {
-    actual = actual->getPrevNode();
-    if (!actual)
-      return {};
-  }
-  IRMapping mapping;
-  for (auto &operation : expected) {
-    if (operation.getName() != actual->getName() ||
-        (!isa<memref::StoreOp, memref::LoadOp>(operation) &&
-         operation.getAttrDictionary() != actual->getAttrDictionary()) ||
-        operation.getResultTypes() != actual->getResultTypes() ||
-        operation.getNumOperands() != actual->getNumOperands()) {
-      DHIR_DEPGRAPH_LOG(llvm::errs()
-                        << "[guard] expected " << operation.getName()
-                        << operation.getAttrDictionary() << " got "
-                        << actual->getName() << actual->getAttrDictionary()
-                        << "\n");
-      return {};
-    }
-    for (auto [source, target] :
-         llvm::zip_equal(operation.getOperands(), actual->getOperands()))
-      if (mapping.lookupOrDefault(source) != target) {
-        DHIR_DEPGRAPH_LOG(llvm::errs() << "[guard] unexpected operand in "
-                                       << *actual << "\n");
-        return {};
-      }
-    mapping.map(operation.getResults(), actual->getResults());
-    actual = actual->getNextNode();
-  }
-  return mapping.lookup(result) == branch.getCondition() ? pairs : GuardPairs{};
-}
 
 void selectCpuLoops(func::FuncOp func, int64_t &repId) {
   CpuLoops{}.select(func, repId);
@@ -1188,15 +790,16 @@ SmallVector<scf::ForOp> collectScfSiblings(func::FuncOp func) {
   CpuLoops analysis;
   SmallVector<scf::ForOp> result;
   for (auto loop : func.front().getOps<scf::ForOp>()) {
-    SmallVector<std::pair<Value, Value>> guards;
-    if (loop->hasAttr("dhir.serialReplicated") ||
-        !analysis.isScfLoopIndependent(loop, &guards, true))
+    if (loop->hasAttr("dhir.serialReplicated"))
+      continue;
+    auto plan = analysis.planScfLoop(loop, true);
+    if (!plan || !plan->extents.empty())
       continue;
     auto entry = [&](Value v) {
       auto arg = dyn_cast<BlockArgument>(v);
       return arg && arg.getOwner() == &func.front();
     };
-    if (llvm::all_of(guards, [&](auto pair) {
+    if (llvm::all_of(plan->runtimeDisjoint, [&](auto pair) {
           return entry(pair.first) && entry(pair.second);
         }))
       result.push_back(loop);

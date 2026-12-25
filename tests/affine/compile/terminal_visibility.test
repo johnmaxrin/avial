@@ -11,12 +11,14 @@
 # RUN: %dhir_opt %S/../../rodinia/cfd.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --profitability-fallback --print-distribution-decisions -o %t.cfd 2>&1 | FileCheck %s --check-prefix=CFD --implicit-check-not=DECLINE
 # CFD-COUNT-4: -> DISTRIBUTE
 
-# A saved SCF vote must check the pairs that its attribute claims. Replace
-# the first pair by a duplicate without touching the actual predicate.
+# The saved vote's SSA operands are the only source of guard facts. An
+# unrelated instruction between the vote and branch preserves residency.
+# Replacing an actual pair by a self-pair loses that disjointness proof.
 # RUN: %dhir_opt %S/../../rodinia/pathfinder.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate -o %t.tasks
-# RUN: %dhir_opt %t.tasks %configs/system_config_2_cpu.json --lower-converge --dhir-to-mpi --print-ownership -o %t.good 2>&1 | FileCheck %s --check-prefix=VALID
-# RUN: sed 's/dhir.guardArgs = array<i64: 4, 3, 2, 3, 2, 4>/dhir.guardArgs = array<i64: 2, 3, 2, 3, 2, 4>/' %t.tasks > %t.forged
+# RUN: sed '0,/"dhir.all_disjoint"/s/.*"dhir.all_disjoint".*/&\n    %unused = arith.constant 9 : i32/' %t.tasks > %t.padded
+# RUN: %dhir_opt %t.padded %configs/system_config_2_cpu.json --lower-converge --dhir-to-mpi --print-ownership -o %t.good 2>&1 | FileCheck %s --check-prefix=VALID
+# RUN: sed '0,/"dhir.all_disjoint"/s/(%arg4, %arg3,/(%arg3, %arg3,/' %t.tasks > %t.forged
 # RUN: %dhir_opt %t.forged %configs/system_config_2_cpu.json --lower-converge --dhir-to-mpi --print-ownership -o %t.strict 2>&1 | FileCheck %s --check-prefix=STRICT --implicit-check-not='[residency] checked'
 # VALID: [residency] checked single-field loop
 # VALID-COUNT-2: version=1 out=0 guards=1 {{.*}}placement=exit action=refresh
-# STRICT-COUNT-2: version=1 out=0 guards=0 {{.*}}reason=task-alias placement=inline action=allgather
+# STRICT-COUNT-2: version=1 out=0 guards=1 {{.*}}reason=task-alias placement=inline action=allgather

@@ -41,30 +41,20 @@ struct RuntimeMemoryGuards {
                                     b.create<arith::ConstantIntOp>(loc, 1, 1)));
     return x.getSum();
   }
+  // Local worksharing requires a nonempty layout. Distributed alias checks
+  // admit empty spans, but share the very same checked address arithmetic.
   std::pair<Value, Value> span(Value v) {
-    auto t = cast<MemRefType>(v.getType());
-    auto md = b.create<memref::ExtractStridedMetadataOp>(loc, v);
-    Value offset = i64(md.getOffset());
-    require(cmp(arith::CmpIPredicate::sge, offset, zero));
-    Value extent = one;
-    for (int64_t d = t.getRank() - 1; d >= 0; --d) {
-      Value size = i64(md.getSizes()[d]), stride = i64(md.getStrides()[d]);
-      require(cmp(arith::CmpIPredicate::sgt, size, zero));
-      require(cmp(arith::CmpIPredicate::sge, stride, zero));
-      require(cmp(arith::CmpIPredicate::uge, stride, extent));
-      Value last = b.create<arith::SubIOp>(loc, size, one);
-      extent = add(mul(last, stride), extent);
-    }
-    Value bytes = b.create<arith::ConstantIntOp>(
-        loc, t.getElementType().getIntOrFloatBitWidth() / 8, 64);
-    Value ptr = i64(b.create<memref::ExtractAlignedPointerAsIndexOp>(loc, v));
-    Value lo = add(ptr, mul(offset, bytes));
-    return {lo, add(lo, mul(extent, bytes))};
+    auto bounds = guardedSpan(v);
+    require(bounds.nonEmpty);
+    return {bounds.lo, bounds.hi};
+  }
+  Value separated(std::pair<Value, Value> a, std::pair<Value, Value> c) {
+    return b.create<arith::OrIOp>(
+        loc, cmp(arith::CmpIPredicate::ule, a.second, c.first),
+        cmp(arith::CmpIPredicate::ule, c.second, a.first));
   }
   void disjoint(std::pair<Value, Value> a, std::pair<Value, Value> c) {
-    require(b.create<arith::OrIOp>(
-        loc, cmp(arith::CmpIPredicate::ule, a.second, c.first),
-        cmp(arith::CmpIPredicate::ule, c.second, a.first)));
+    require(separated(a, c));
   }
 
   // Empty-safe span: zero-sized regions are vacuously disjoint without stride
@@ -109,9 +99,7 @@ struct RuntimeMemoryGuards {
     Value oneBit = b.create<arith::ConstantIntOp>(loc, 1, 1);
     Value emptyA = b.create<arith::XOrIOp>(loc, a.nonEmpty, oneBit);
     Value emptyC = b.create<arith::XOrIOp>(loc, c.nonEmpty, oneBit);
-    Value sep =
-        b.create<arith::OrIOp>(loc, cmp(arith::CmpIPredicate::ule, a.hi, c.lo),
-                               cmp(arith::CmpIPredicate::ule, c.hi, a.lo));
+    Value sep = separated({a.lo, a.hi}, {c.lo, c.hi});
     require(b.create<arith::OrIOp>(
         loc, b.create<arith::OrIOp>(loc, emptyA, emptyC), sep));
   }

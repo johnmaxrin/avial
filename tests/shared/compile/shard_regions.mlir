@@ -81,3 +81,53 @@ func.func @bad_absolute_range(%a: memref<8xi32>) {
   }) {repId = 1 : i64} : (memref<8xi32>, memref<8xi32>) -> !dhir.taskref
   return
 }
+// -----
+#n = #dlti.target_device_spec<"node_id" = "node0">
+func.func @shifted_capture(%a: memref<8xi32>) {
+  // Matching loop bounds cannot authorize a shifted write.
+  // expected-error @+1 {{region mismatch}}
+  %t = "dhir.task"(%a, %a) <{target = #n, shardGroup = 1 : i64, operandSegmentSizes = array<i32: 0, 1, 1, 0>, outputPartitionDims = array<i64: 0>, outRanges = array<i64: 0, 4>}> ({
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %v = arith.constant 5 : i32
+    scf.for %i = %c0 to %c4 step %c1 {
+      %next = arith.addi %i, %c1 : index
+      memref.store %v, %a[%next] : memref<8xi32>
+    }
+    "dhir.yield"() : () -> ()
+  }) {repId = 1 : i64} : (memref<8xi32>, memref<8xi32>) -> !dhir.taskref
+  return
+}
+// -----
+#n = #dlti.target_device_spec<"node_id" = "node0">
+func.func @shifted_argument(%a: memref<8xi32>) {
+  // expected-error @+1 {{region mismatch}}
+  %t = "dhir.task"(%a, %a) <{target = #n, shardGroup = 1 : i64, operandSegmentSizes = array<i32: 0, 1, 1, 0>, outputPartitionDims = array<i64: 0>, outRanges = array<i64: 4, 8>}> ({
+  ^bb0(%out: memref<8xi32>):
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %c8 = arith.constant 8 : index
+    %v = arith.constant 5 : i32
+    scf.parallel (%i) = (%c4) to (%c8) step (%c1) {
+      %prev = arith.subi %i, %c1 : index
+      memref.store %v, %out[%prev] : memref<8xi32>
+      scf.reduce
+    }
+    "dhir.yield"() : () -> ()
+  }) {repId = 1 : i64} : (memref<8xi32>, memref<8xi32>) -> !dhir.taskref
+  return
+}
+// -----
+#n = #dlti.target_device_spec<"node_id" = "node0">
+func.func @one_row(%a: memref<8xi32>) {
+  %piece = memref.subview %a[5] [1] [1] : memref<8xi32> to memref<1xi32, strided<[1], offset: 5>>
+  %t = "dhir.task"(%piece, %a) <{target = #n, shardGroup = 1 : i64, operandSegmentSizes = array<i32: 0, 1, 1, 0>, outputPartitionDims = array<i64: 0>, outRanges = array<i64: 5, 6>}> ({
+  ^bb0(%out: memref<1xi32, strided<[1], offset: 5>>):
+    %c0 = arith.constant 0 : index
+    %v = arith.constant 5 : i32
+    memref.store %v, %out[%c0] : memref<1xi32, strided<[1], offset: 5>>
+    "dhir.yield"() : () -> ()
+  }) {repId = 1 : i64} : (memref<1xi32, strided<[1], offset: 5>>, memref<8xi32>) -> !dhir.taskref
+  return
+}

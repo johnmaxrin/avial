@@ -5,7 +5,9 @@
 // then are outputs of the op's task (so that dhir-to-mpi communicates them), and the op is not distributed.
 // cf.assert's and vector.print's effects only keep them in place (body_writes.mlir @none).
 // RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir | FileCheck %s
-// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init \
+// RUN: not %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init 2>&1 | FileCheck %s --check-prefix=UNSAFE
+// RUN: sed '/^func.func @valueless_write/,/^}/d' %s > %t.safe.mlir
+// RUN: %dhir_opt %t.safe.mlir %configs/system_config_4_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi --skip-mpi-init \
 // RUN:   | FileCheck %s --check-prefix=MPI
 // tests/linalg/handwritten/body_pointer_write.mlir runs a write through a pointer end to end.
 
@@ -19,7 +21,8 @@
 // CHECK-SAME:      partitioned = false
 // CHECK:           mpi.barrier
 // CHECK-NOT:     partitioned = true
-// MPI-LABEL:   func.func @valueless_write(
+// A world barrier inside a root-only task would leave other ranks waiting.
+// UNSAFE: error: 'mpi.barrier' op cannot prove uniform control flow across MPI ranks
 func.func @valueless_write(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>) {
   linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
       ins(%a : memref<8xf32>) outs(%o : memref<8xf32>) {

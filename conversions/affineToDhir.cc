@@ -1,11 +1,13 @@
 #include "mlir/Dialect/MPI/IR/MPI.h"
 #include "conversions/affineToDhir.h"
+#include "conversions/cpuLoops.h"
 
 #include "analysis/arrayPartitionAnalysis.h"
 #include "analysis/affineBandAnalysis.h"
 #include "analysis/bodyWrites.h"
 #include "includes/clusterConfig.h"
 #include "analysis/depGraph.h"
+#include "analysis/collectiveControl.h"
 #include "analysis/shardPartition.h"
 #include "analysis/reduction.h"
 #include "analysis/insoutAnalysis.h"
@@ -33,11 +35,6 @@ namespace dhir {
 
 #define GEN_PASS_DEF_CONVERTAFFINETODHIRPASS
 #include "dialect/Passes.h.inc"
-
-void selectCpuLoops(func::FuncOp, int64_t &);
-SmallVector<scf::ForOp> collectScfSiblings(func::FuncOp);
-void wrapScfSibling(scf::ForOp, int64_t &);
-bool splitCpuOutputs(func::FuncOp);
 
 namespace {
 static bool cpuTarget(func::FuncOp func) {
@@ -82,7 +79,8 @@ static bool isIntegerScatter(affine::AffineForOp loop) {
   auto check = loop.walk([&](Operation *op) {
     if (auto store = dyn_cast<memref::StoreOp>(op)) {
       seen = true;
-      if (!matchIntegerReduction(store, &aliases))
+      if (!supportsPartitionTransfer(store.getMemRefType()) ||
+          !matchIntegerReduction(store, &aliases))
         return WalkResult::interrupt();
     } else if (!isa<affine::AffineForOp, affine::AffineLoadOp, memref::LoadOp,
                     scf::IfOp, scf::WhileOp>(op) &&
@@ -239,17 +237,11 @@ struct ConvertAffineToDhirPass
                     access->op->getName().getStringRef() + "' writes");
     }
 
-    // The first and the last row, if they are known.
+    if (loop.getStepAsInt() <= 0)
+      return cannot("its step is not positive");
     bool constantBounds = loop.hasConstantBounds();
-    int64_t firstRow = 0, lastRow = 0;
-    if (constantBounds) {
-      firstRow = loop.getConstantLowerBound();
-      int64_t ub = loop.getConstantUpperBound();
-      int64_t step = loop.getStepAsInt();
-      if (ub <= firstRow)
-        return cannot("it has no iterations");
-      lastRow = firstRow + (ub - firstRow - 1) / step * step;
-    }
+    if (constantBounds && loop.getConstantUpperBound() <= loop.getConstantLowerBound())
+      return cannot("it has no iterations");
 
     Value iv = loop.getInductionVar();
     bool writes = false;
@@ -257,11 +249,10 @@ struct ConvertAffineToDhirPass
       if (!access.isWrite)
         continue;
       writes = true;
-      if (access.row != iv)
+      if (!access.usesRow(iv))
         return cannot("it writes a buffer whose first subscript is not the "
                       "loop's index alone");
-      if (constantBounds &&
-          (firstRow < 0 || !hasRow(iv, lastRow, access.memref, accesses)))
+      if (constantBounds && !coversPartitionInterval(iv, access.memref, 0))
         return cannot("its index may leave the bounds of a buffer it writes");
       Contiguity contiguity =
           getContiguity(cast<MemRefType>(access.memref.getType()));
@@ -310,16 +301,16 @@ struct ConvertAffineToDhirPass
         findCarriedDependence(loop, accesses))
       return false;
     Value iv = loop.getInductionVar();
-    ArrayPartitioningAnalysis part(loop, iv);
     DenseMap<Value, int> axes;
     bool column = false;
     for (auto &access : accesses) {
       if (!access.isWrite)
         continue;
       auto type = cast<MemRefType>(access.memref.getType());
-      auto addr = part.getUnitStrideDimensionAndOffset(access.op, iv);
-      if (!addr || addr->second != 0 || addr->first > 1 || type.getRank() > 3 ||
-          !type.getLayout().isIdentity() ||
+      auto addr = ArrayPartitioningAnalysis::getUnitStrideDimensionAndOffset(
+          access.op, iv);
+      if (!addr || addr->second != 0 || addr->first > 1 ||
+          !supportsPartitionTransfer(type) || !type.getLayout().isIdentity() ||
           access.memref.getDefiningOp<memref::SubViewOp>())
         return false;
       for (Operation *p = access.op->getParentOp(); p != loop;
@@ -331,7 +322,9 @@ struct ConvertAffineToDhirPass
         return false;
       column |= addr->first == 1;
     }
-    if (axes.empty())
+    if (axes.empty() || llvm::any_of(axes, [&](const auto &it) {
+          return !coversPartitionInterval(iv, it.first, it.second);
+        }))
       return false;
     // For a nested update, retain the existing row candidate for
     // write-only inner loops. A whole-buffer read needs the global IV.
@@ -364,14 +357,18 @@ struct ConvertAffineToDhirPass
     std::optional<size_t> firstLinalg, lastLinalg;
     for (Operation &op : loop.getBody()->without_terminator()) {
       if (auto inner = dyn_cast<affine::AffineForOp>(op)) {
-        SplitCheck check = checkSplit(inner);
-        if (check.canSplit)
-          splittable.insert(inner);
-        else if (cpu && !check.carriesDependence && canShardAxis(inner)) {
-          splittable.insert(inner);
-          advanced.insert(inner);
-        } else
-          unsplit.push_back({inner, std::move(check.reason)});
+        if (!hasUniformDistributionDomain(inner)) {
+          unsplit.push_back({inner, "its domain may differ between ranks"});
+        } else {
+          SplitCheck check = checkSplit(inner);
+          if (check.canSplit)
+            splittable.insert(inner);
+          else if (cpu && !check.carriesDependence && canShardAxis(inner)) {
+            splittable.insert(inner);
+            advanced.insert(inner);
+          } else
+            unsplit.push_back({inner, std::move(check.reason)});
+        }
       } else {
         collectNestedLoops(&op, unsplit);
       }
@@ -548,7 +545,21 @@ struct ConvertAffineToDhirPass
     SmallVector<scf::ForOp> siblings;
     if (cpu && !func.front().getOps<affine::AffineForOp>().empty())
       siblings = collectScfSiblings(func);
+    // Promoting direct rows to an advanced group removes runtime clamping.
+    // Recheck that each ordinary output admits the entire unclamped slab.
+    auto canPromoteRows = [&](affine::AffineForOp loop) {
+      auto io = InsOutsAnalysis::getInsandOut(loop);
+      return loop.getStepAsInt() == 1 && llvm::all_of(io[1], [&](Value out) {
+        auto type = dyn_cast<MemRefType>(out.getType());
+        return supportsPartitionTransfer(type) && type.getLayout().isIdentity() &&
+          (advanced.contains(loop) || coversPartitionInterval(loop.getInductionVar(), out, 0));
+      });
+    };
     for (auto loop : func.getBody().front().getOps<affine::AffineForOp>()) {
+      if (!hasUniformDistributionDomain(loop)) {
+        reportUnsplit(loop, "its domain may differ between ranks");
+        continue;
+      }
       hoistGlobals(loop);
       lookThroughCasts(loop);
       SplitCheck check = checkSplit(loop, singleCPU);
@@ -580,7 +591,8 @@ struct ConvertAffineToDhirPass
           });
           if (entryPairs && original.size() == plan.loops.size()) {
             unsigned root = affine::permuteLoops(plan.loops, plan.permutation);
-            if (checkSplit(plan.loops[root]).canSplit) {
+            if (hasUniformDistributionDomain(plan.loops[root]) &&
+                checkSplit(plan.loops[root]).canSplit) {
               bool guarded = !plan.runtimeDisjoint.empty();
               needsLayoutGuard |= guarded;
               bands.push_back(
@@ -616,7 +628,7 @@ struct ConvertAffineToDhirPass
       if (cpu && llvm::any_of(inner, [&](auto l) {
             return advanced.contains(l) || hasHalo(l);
           })) {
-        if (llvm::all_of(inner, [](auto l) { return l.getStepAsInt() == 1; }))
+        if (llvm::all_of(inner, canPromoteRows))
           for (auto l : inner)
             advanced.insert(l);
         else
@@ -649,11 +661,7 @@ struct ConvertAffineToDhirPass
           continue;
         }
         auto io = InsOutsAnalysis::getInsandOut(l);
-        bool compatible = llvm::all_of(io[1], [](Value v) {
-          auto type = cast<MemRefType>(v.getType());
-          return type.getLayout().isIdentity() && type.getRank() <= 3;
-        });
-        if (!compatible) {
+        if (!canPromoteRows(l)) {
           finish();
           continue;
         }

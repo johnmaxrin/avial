@@ -7,15 +7,22 @@
 
 // Half of the iterations, rounded, go to node 0; a loop that ends before it starts has none.
 // CHECK: ^bb0(%[[A:.*]]: memref<?x4xf32>, %[[B:.*]]: memref<?x4xf32>, %[[M:.*]]: index, %[[N:.*]]: index):
-// CHECK: %[[RANGE:.*]] = arith.subi %[[N]], %[[M]]
-// CHECK: %[[LENGTH:.*]] = arith.maxsi %[[RANGE]], %c0
-// CHECK: %[[COUNT:.*]] = arith.ceildivui %[[LENGTH]], %c2
-// CHECK: %[[PLUS:.*]] = arith.addi %[[COUNT]], %c1
-// CHECK: %[[HALF:.*]] = arith.divui %[[PLUS]], %c2
-// CHECK: %[[ROWS:.*]] = arith.muli %[[HALF]], %c2
-// CHECK: %[[MIDDLE:.*]] = arith.addi %[[M]], %[[ROWS]]
-// CHECK: %[[ALL:.*]] = arith.muli %[[COUNT]], %c2
-// CHECK: %[[END:.*]] = arith.addi %[[M]], %[[ALL]]
+// Clamp before subtracting. The trip count is zero for an empty span and
+// otherwise one more than the last ordinal. A rounded cut may reach the end
+// before the final node. Every trailing empty share then uses that same end.
+// CHECK: %[[LIMIT:.*]] = arith.maxsi %[[N]], %[[M]]
+// CHECK: %[[RANGE:.*]] = arith.subi %[[LIMIT]], %[[M]]
+// CHECK: %[[LENGTH:.*]] = arith.index_castui %[[RANGE]] : index to i64
+// CHECK: %[[EMPTY:.*]] = arith.cmpi eq, %[[LENGTH]], %c0_i64
+// CHECK: %[[COUNT:.*]] = arith.select %[[EMPTY]], %c0_i64,
+// CHECK: %[[END:.*]] = arith.select %[[EMPTY]], %[[M]],
+// CHECK: %[[WHOLE:.*]] = arith.divui %[[COUNT]], %c2_i64
+// CHECK: %[[REST:.*]] = arith.remui %[[COUNT]], %c2_i64
+// CHECK: %[[PLUS:.*]] = arith.addi %[[REST]], %c1_i64
+// CHECK: %[[EXTRA:.*]] = arith.divui %[[PLUS]], %c2_i64
+// CHECK: %[[HALF:.*]] = arith.addi %[[WHOLE]], %[[EXTRA]]
+// CHECK: %[[DONE:.*]] = arith.cmpi eq, %[[HALF]], %[[COUNT]]
+// CHECK: %[[MIDDLE:.*]] = arith.select %[[DONE]], %[[END]],
 // CHECK: %[[DIM:.*]] = memref.dim %[[A]], %c0
 // CHECK: %[[LOW:.*]] = arith.maxsi %[[M]], %c0
 // CHECK: %[[FIRST:.*]] = arith.minsi %[[LOW]], %[[DIM]]

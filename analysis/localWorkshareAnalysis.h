@@ -2,19 +2,14 @@
 #define DHIR_LOCAL_WORKSHARE_ANALYSIS_H
 
 #include "accessDependence.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 
 namespace mlir::dhir {
 
-inline bool definedOutsideBand(Value value, Operation *scope) {
-  Operation *owner = value.getDefiningOp();
-  if (auto arg = dyn_cast<BlockArgument>(value))
-    owner = arg.getOwner()->getParentOp();
-  return owner && owner != scope && !scope->isAncestor(owner);
-}
-
 inline bool canHoistBandBound(Value value, Operation *scope) {
-  if (definedOutsideBand(value, scope))
+  if (definedOutsideScope(value, scope))
     return true;
   auto *op = value.getDefiningOp();
   return op && !op->getNumRegions() && isPure(op) &&
@@ -81,7 +76,7 @@ inline LocalWorksharePlan analyzeLocalWorkshare(scf::ParallelOp outer) {
   });
   plan.tileSize = (plan.inner.size() == 1 && !hasNestedLoopBelowFront) ? 64 : 1;
   plan.memory = summarizeScalarAccesses(outer, [&](Operation *op) {
-    if (isa<scf::IfOp>(op))
+    if (op == outer || isa<scf::IfOp>(op))
       return true;
     if (op == plan.inner.front())
       return true;
@@ -97,7 +92,7 @@ inline LocalWorksharePlan analyzeLocalWorkshare(scf::ParallelOp outer) {
   for (const auto &access : plan.memory.accesses) {
     if (!plan.inner.front()->isAncestor(access.op))
       return refuse("proof:effectful-header");
-    if (!definedOutsideBand(access.memref, outer))
+    if (!definedOutsideScope(access.memref, outer))
       return refuse("proof:iteration-local-storage");
   }
 
@@ -121,7 +116,7 @@ inline LocalWorksharePlan analyzeLocalWorkshare(scf::ParallelOp outer) {
                   auto [lhs, rhs] = indices;
                   auto sub = lhs.template getDefiningOp<arith::SubIOp>();
                   return lhs == rhs && sub && sub.getLhs() == iv &&
-                         definedOutsideBand(sub.getRhs(), outer);
+                         definedOutsideScope(sub.getRhs(), outer);
                 });
             if (!sameRow)
               return refuse("proof:cross-iteration-access");

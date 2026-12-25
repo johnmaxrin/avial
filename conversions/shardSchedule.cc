@@ -1,7 +1,6 @@
 #include "conversions/shardSchedule.h"
 #include "analysis/ownershipPlan.h"
 #include "analysis/shardRegion.h"
-#include "conversions/runtimeMemoryGuards.h"
 #include "conversions/reductionLowering.h"
 #include "mlir/Dialect/MPI/IR/MPI.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -25,6 +24,158 @@ materializeOpFoldResult(OpFoldResult ofr, ConversionPatternRewriter &rewriter) {
 
   llvm_unreachable("Unsupported OpFoldResult kind");
 }
+// A slab always covers the full cross-section on the other axes. Output
+// assembly, halo exchange and the narrow-owner fallback share this projection.
+static Value axisSlab(OpBuilder &b, Location loc, Value buffer, int64_t axis,
+                      OpFoldResult start, OpFoldResult size) {
+  auto type = cast<MemRefType>(buffer.getType());
+  SmallVector<OpFoldResult> offsets, sizes, strides;
+  for (int64_t d = 0; d < type.getRank(); ++d) {
+    offsets.push_back(d == axis ? start : OpFoldResult(b.getIndexAttr(0)));
+    if (d == axis)
+      sizes.push_back(size);
+    else if (type.isDynamicDim(d))
+      sizes.push_back(b.create<memref::DimOp>(loc, buffer, d).getResult());
+    else
+      sizes.push_back(b.getIndexAttr(type.getDimSize(d)));
+    strides.push_back(b.getIndexAttr(1));
+  }
+  return b.create<memref::SubViewOp>(loc, buffer, offsets, sizes, strides);
+}
+
+// The subview uses the same global coordinates on both ranks. Every rank
+// visits these blocking handshakes in the same order.
+static void transferSlab(OpBuilder &b, Location loc,
+                         const ClusterValues &cluster, Value tag,
+                         unsigned source, unsigned destination, Value slab) {
+  auto retVal = mpi::RetvalType::get(b.getContext());
+  auto rank = [&](unsigned node) {
+    Value index = b.create<arith::ConstantIndexOp>(loc, node);
+    return b.create<memref::LoadOp>(loc, cluster.nodeToRank, ValueRange{index})
+        .getResult();
+  };
+  Value sender = rank(source), receiver = rank(destination);
+  auto isSender = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                          cluster.rank, sender);
+  auto ifOp = b.create<scf::IfOp>(loc, TypeRange{}, isSender, true);
+  ifOp.getThenBodyBuilder(b.getListener())
+      .create<mpi::SendOp>(loc, retVal, slab, tag, receiver, cluster.comm)
+      ->setAttr("dhir.strided", b.getUnitAttr());
+  OpBuilder eb = ifOp.getElseBodyBuilder(b.getListener());
+  auto isReceiver = eb.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                             cluster.rank, receiver);
+  auto recv = eb.create<scf::IfOp>(loc, TypeRange{}, isReceiver, false);
+  recv.getThenBodyBuilder(eb.getListener())
+      .create<mpi::RecvOp>(loc, retVal, slab, tag, sender, cluster.comm)
+      ->setAttr("dhir.strided", b.getUnitAttr());
+}
+
+// Check before accessing the slab. The first use of a carried field may be
+// its input exchange, before the first execution of the writer in this loop.
+static void checkEndpoints(OpBuilder &b, Location loc, Value buffer,
+                           int64_t axis, Value first, Value last) {
+  auto type = cast<MemRefType>(buffer.getType());
+  if (!type.isDynamicDim(axis) && getConstantIntValue(first) &&
+      getConstantIntValue(last))
+    return; // Already checked by getShardRegion for the owner of this field.
+  Value extent = b.create<memref::DimOp>(loc, buffer, axis);
+  Value ordered =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, first, last);
+  Value fits =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, last, extent);
+  Value empty =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, first, last);
+  Value nonnegative =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, first,
+                              b.create<arith::ConstantIndexOp>(loc, 0));
+  Value valid = b.create<arith::AndIOp>(
+      loc, b.create<arith::AndIOp>(loc, nonnegative, ordered),
+      b.create<arith::OrIOp>(loc, empty, fits));
+  b.create<cf::AssertOp>(loc, valid, "invalid CPU shard endpoints");
+}
+
+static Value mappedIndex(ConversionPatternRewriter &b, IRMapping &mapping,
+                         OpFoldResult endpoint) {
+  if (auto v = dyn_cast<Value>(endpoint))
+    return mapping.lookupOrNull(v);
+  return materializeOpFoldResult(endpoint, b);
+}
+
+// Use one depth guard per field. If any sender is too narrow to cover its
+// neighbor's demand, assemble and refresh the entire field once. A clamped
+// transfer would miss rows beyond the immediate neighbor (including when it
+// owns no rows at all).
+static LogicalResult emitInputExchange(ConversionPatternRewriter &b,
+                                       Location loc,
+                                       const ClusterValues &cluster,
+                                       IRMapping &mapping,
+                                       const InputHaloExchange &exchange) {
+  Value field = mapping.lookupOrNull(exchange.base);
+  if (!field)
+    return emitError(loc, "unmapped stencil field");
+  SmallVector<Value> starts, ends, sizes;
+  Value wide;
+  for (auto [node, owner] : llvm::enumerate(exchange.owners)) {
+    Value start = mappedIndex(b, mapping, owner.start);
+    Value end = mappedIndex(b, mapping, owner.end);
+    if (!start || !end)
+      return emitError(loc, "unmapped stencil endpoints");
+    checkEndpoints(b, loc, field, exchange.axis, start, end);
+    Value size = b.create<arith::SubIOp>(loc, end, start);
+    starts.push_back(start);
+    ends.push_back(end);
+    sizes.push_back(size);
+    int64_t need = node ? exchange.owners[node - 1].right : 0;
+    if (node + 1 < exchange.owners.size())
+      need = std::max(need, exchange.owners[node + 1].left);
+    auto lo = getConstantIntValue(owner.start),
+         hi = getConstantIntValue(owner.end);
+    if (!need || (lo && hi && __int128(*hi) - *lo >= need))
+      continue;
+    Value enough =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::uge, size,
+                                b.create<arith::ConstantIndexOp>(loc, need));
+    wide =
+        wide ? b.create<arith::AndIOp>(loc, wide, enough).getResult() : enough;
+  }
+  Value tag = b.create<arith::ConstantIntOp>(loc, 0, 32);
+  auto send = [&](unsigned from, unsigned to, Value start, Value width) {
+    transferSlab(b, loc, cluster, tag, from, to,
+                 axisSlab(b, loc, field, exchange.axis, start, width));
+  };
+  auto exchangeFaces = [&] {
+    for (unsigned node = 1; node < exchange.owners.size(); ++node) {
+      if (int64_t left = exchange.owners[node].left) {
+        Value width = b.create<arith::ConstantIndexOp>(loc, left);
+        Value start = b.create<arith::SubIOp>(loc, ends[node - 1], width);
+        send(node - 1, node, start, width);
+      }
+      if (int64_t right = exchange.owners[node - 1].right)
+        send(node, node - 1, starts[node],
+             b.create<arith::ConstantIndexOp>(loc, right));
+    }
+  };
+  if (!wide) {
+    exchangeFaces();
+    return success();
+  }
+  auto guard = b.create<scf::IfOp>(loc, TypeRange{}, wide, true);
+  OpBuilder::InsertionGuard insertion(b);
+  b.setInsertionPointToStart(guard.thenBlock());
+  exchangeFaces();
+  b.setInsertionPointToStart(guard.elseBlock());
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  for (unsigned node = 1; node < exchange.owners.size(); ++node) {
+    // Preserve the matching zero-count handshake at a valid offset.
+    Value empty = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                          sizes[node], zero);
+    Value start = b.create<arith::SelectOp>(loc, empty, zero, starts[node]);
+    send(node, 0, start, sizes[node]);
+  }
+  return emitRegionExchange(b, loc, cluster,
+                            {TaskOutputRegion{field, 0, true}});
+}
+
 // Allocate a buffer with the same type and runtime extents as `like`.  Used as
 // the receive side of a reduction combine, so it must match element for element
 // or the transfer count would disagree with the sender's.
@@ -135,7 +286,8 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
   // Re-derive the logical regions on checkpoint reload before cloning any
   // task. Neither allocation identity nor the written operand alone tells
   // us where a relative interval starts.
-  DenseMap<Operation *, SmallVector<ShardRegion>> regions;
+  ShardRegions regions;
+  ShardAccesses accesses;
   const TaskOpInfo *previous = nullptr;
   for (const auto &task : dependencyGraph.tasks) {
     for (unsigned i = 0; i < task.writes.size(); ++i) {
@@ -144,6 +296,9 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
         return failure();
       regions[task.op].push_back(*region);
     }
+    if (failed(verifyShardWriters(cast<TaskOp>(task.op), regions[task.op],
+                                 &accesses[task.op])))
+      return failure();
     ReductionKinds kinds(task.writes.size());
     auto indices = task.op->getAttrOfType<DenseI64ArrayAttr>("partialReduce");
     auto attr = task.op->getAttr("partialReduceKinds");
@@ -180,9 +335,9 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
     previous = &task;
     reductionPlan[task.op] = std::move(kinds);
   }
-  mlir::dhir::OwnershipTransferPlan transferPlan(dependencyGraph, op,
-                                                 printOwnership);
-  if (failed(transferPlan.build()))
+  auto transferPlan = OwnershipTransferPlan::build(dependencyGraph, op, regions,
+                                                   accesses, printOwnership);
+  if (failed(transferPlan))
     return failure();
 
   // Which scheduling level each task belongs to. A level becomes ready
@@ -228,10 +383,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
     Operation *originalLoop = nullptr; // the loop in the schedule IR
     Block *newBody = nullptr;          // the block being filled
     llvm::SmallVector<size_t> levels;  // levels owing a sync
-    // True if this loop is a resident-stencil loop where input ghost
-    // rows are exchanged inline each iteration and level gathers are
-    // deferred until after loop exit. Determined purely from IR properties.
-    bool resident = false;
     // Tracks (task, outputIndex) pairs whose intermediate in-loop transfers
     // were elided under RetainOwnedShard, but whose final value must be
     // gathered once after loop exit.
@@ -292,32 +443,8 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
         return false;
 
       for (unsigned index = 0; index < task->writes.size(); ++index)
-        if (!transferPlan.lookup(task->op, index).refreshReason.empty())
+        if (!transferPlan->lookup(task->op, index).canDefer)
           return false;
-
-      if (frame.resident) {
-        // In resident-stencil loops, input ghost rows are exchanged
-        // inline each iteration; only the final full-array gather is
-        // deferred. Partial reductions reinitialize private buffers
-        // every iteration and cannot be deferred past the loop.
-        if (taskOp->hasAttr("partialReduce"))
-          return false;
-
-        // Stencil tasks rely on halo exchanges and deferred gathers rather than
-        // per-iteration full synchronization. Verify that no undistributed code
-        // inside the loop reads the buffer, which would observe stale
-        // un-synchronized data.
-        for (Value writeOp : task->writes) {
-          Value base = uniqueBufferBase(writeOp);
-          if (!base ||
-              mlir::dhir::hasUndistributedReaderIn(frame.originalLoop, base))
-            return false;
-        }
-      } else {
-        for (unsigned index = 0; index < task->writes.size(); ++index)
-          if (!transferPlan.lookup(task->op, index).canDefer)
-            return false;
-      }
 
       // The sync must land after the very loop the legality walk
       // inspected. Levels are released in topological order, which
@@ -413,50 +540,30 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
   // The task bodies of one level, each guarded by a rank check. Emitted at
   // whatever the current insertion point is.
   auto emitLevelBodies =
-      [&](const std::vector<TaskOpInfo *> &level) -> LogicalResult
-
-  {
+      [&](const std::vector<TaskOpInfo *> &level) -> LogicalResult {
+    // The final endpoint can bound an earlier shard's IV only after every
+    // ordered cut in this group is checked. Validate the entire level first.
     for (auto task : level) {
       auto taskOp = cast<TaskOp>(task->op);
       if (!deviceToIndex.count(taskOp.getTarget()))
         return taskOp.emitError(
             "task target device not found in dhir.target_devices");
-      // Validate runtime endpoints against each logical buffer before any
-      // owner starts work. Reduction indices refer to bins, not iteration cuts.
-      auto bounds = taskOp.getRangeOperands();
-      auto axes =
-          taskOp->getAttrOfType<DenseI64ArrayAttr>("outputPartitionDims");
-      for (auto [index, base] : llvm::enumerate(task->actualBuffer)) {
-        int64_t axis = axes[index];
-        if (axis < 0)
+      for (const auto &region : regions[task->op]) {
+        if (region.axis < 0)
           continue;
-        auto type = cast<MemRefType>(base.getType());
-        if (bounds.empty() && !type.isDynamicDim(axis))
+        auto type = cast<MemRefType>(region.logical.getType());
+        if (taskOp.getRangeOperands().empty() && !type.isDynamicDim(region.axis))
           continue;
-        auto endpoint = [&](int k) -> Value {
-          if (!bounds.empty())
-            return mapping.lookupOrDefault(bounds[k]);
-          return rewriter.create<arith::ConstantIndexOp>(
-              loc, taskOp.getOutRanges()[k]);
-        };
-        Value first = endpoint(0), last = endpoint(1);
-        Value extent = rewriter.create<memref::DimOp>(
-            loc, mapping.lookupOrDefault(base), axis);
-        Value ordered = rewriter.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::ule, first, last);
-        Value fits = rewriter.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::ule, last, extent);
-        Value empty = rewriter.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::eq, first, last);
-        Value nonnegative = rewriter.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::sge, first,
-            rewriter.create<arith::ConstantIndexOp>(loc, 0));
-        Value valid = rewriter.create<arith::AndIOp>(
-            loc, rewriter.create<arith::AndIOp>(loc, nonnegative, ordered),
-            rewriter.create<arith::OrIOp>(loc, empty, fits));
-        rewriter.create<cf::AssertOp>(loc, valid,
-                                      "invalid CPU shard endpoints");
+        Value first = mappedIndex(rewriter, mapping, region.start);
+        Value last = mappedIndex(rewriter, mapping, region.end);
+        Value base = mapping.lookupOrNull(region.logical);
+        if (!first || !last || !base)
+          return taskOp.emitError("unmapped CPU shard interval");
+        checkEndpoints(rewriter, loc, base, region.axis, first, last);
       }
+    }
+    for (auto task : level) {
+      auto taskOp = cast<TaskOp>(task->op);
       auto node = rewriter.create<arith::ConstantIntOp>(
           loc, deviceToIndex[taskOp.getTarget()], 32);
       Value selected = rewriter.create<arith::CmpIOp>(
@@ -483,7 +590,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
       regions.push_back({v, 0, true});
     return emitRegionExchange(rewriter, loc, cluster, regions);
   };
-  // The barrier, halo exchange, gather and broadcast of one level.
+  // The barrier, gather and broadcast of one level.
   // `hoistedOutOf` is null at the level's own position. When the sync was
   // deferred it is the body block of the loop it was lifted out of: the
   // shared mapping still holds that loop's in-flight clones, so every
@@ -500,27 +607,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
   // broadcast decision was never computed for.  It lets the broadcast site
   // ask the position-specific question (hasReaderAfterLoop) instead of
   // trusting a fact derived at the producer's in-loop position.
-  auto createAxisSubview = [&](Value buffer, int64_t partitionDim, Value start,
-                               Value size) -> Value {
-    auto type = cast<MemRefType>(buffer.getType());
-    SmallVector<OpFoldResult> offsets, sizes, strides;
-    for (int64_t d = 0; d < type.getRank(); ++d) {
-      if (d == partitionDim) {
-        offsets.push_back(start);
-        sizes.push_back(size);
-      } else {
-        offsets.push_back(rewriter.getIndexAttr(0));
-        sizes.push_back(
-            type.isDynamicDim(d)
-                ? OpFoldResult(rewriter.create<memref::DimOp>(loc, buffer, d))
-                : OpFoldResult(rewriter.getIndexAttr(type.getDimSize(d))));
-      }
-      strides.push_back(rewriter.getIndexAttr(1));
-    }
-    return rewriter.create<memref::SubViewOp>(loc, buffer, offsets, sizes,
-                                              strides);
-  };
-
   using EndpointList = llvm::SmallVectorImpl<std::pair<TaskOpInfo *, size_t>>;
   auto emitLevelSync =
       [&](const std::vector<TaskOpInfo *> &level, Block *hoistedOutOf,
@@ -576,155 +662,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
       return it->second;
     };
 
-    auto getTaskRange = [&](dhir::TaskOp taskOp) {
-      std::pair<Value, Value> range;
-      auto rangeOperands = taskOp.getRangeOperands();
-      if (rangeOperands.size() == 2) {
-        range.first = syncValue(rangeOperands[0]);
-        range.second = syncValue(rangeOperands[1]);
-      } else {
-        ArrayRef<int64_t> staticRange = taskOp.getOutRanges();
-        range.first =
-            rewriter.create<arith::ConstantIndexOp>(loc, staticRange[0]);
-        range.second =
-            rewriter.create<arith::ConstantIndexOp>(loc, staticRange[1]);
-      }
-      return range;
-    };
-
-    auto emitNeighborTransfer = [&](int senderNode, int receiverNode,
-                                    Value sendView, Value recvView) {
-      Value senderIndex =
-          rewriter.create<arith::ConstantIndexOp>(loc, senderNode);
-      Value receiverIndex =
-          rewriter.create<arith::ConstantIndexOp>(loc, receiverNode);
-      Value senderRank = rewriter.create<memref::LoadOp>(
-          loc, nodeToRankMap, ValueRange{senderIndex});
-      Value receiverRank = rewriter.create<memref::LoadOp>(
-          loc, nodeToRankMap, ValueRange{receiverIndex});
-      Value isSender = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
-                                                      arith::CmpIPredicate::eq,
-                                                      cluster.rank, senderRank);
-      Value isReceiver = rewriter.create<arith::CmpIOp>(
-          loc, rewriter.getI1Type(), arith::CmpIPredicate::eq, cluster.rank,
-          receiverRank);
-
-      auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{}, isSender, true);
-      ifOp.getThenBodyBuilder(rewriter.getListener())
-          .create<mpi::SendOp>(loc, retVal, sendView, tag.getResult(),
-                               receiverRank, cluster.comm)
-          ->setAttr("dhir.strided", rewriter.getUnitAttr());
-      OpBuilder elseBuilder = ifOp.getElseBodyBuilder(rewriter.getListener());
-      auto recvIf =
-          elseBuilder.create<scf::IfOp>(loc, TypeRange{}, isReceiver, true);
-      recvIf.getThenBodyBuilder(elseBuilder.getListener())
-          .create<mpi::RecvOp>(loc, retVal, recvView, tag.getResult(),
-                               senderRank, cluster.comm)
-          ->setAttr("dhir.strided", rewriter.getUnitAttr());
-      (void)recvIf.getElseBodyBuilder(elseBuilder.getListener());
-    };
-
-    // A stencil task keeps its input buffer in global coordinates and
-    // writes only its owned output slab. Exchange the newly written
-    // boundary slabs with adjacent owners before the gather so the next
-    // stencil step can read its +/- halo directly from the local base
-    // buffer. Blocking transfers are emitted as two ordered handshakes
-    // per boundary, avoiding a send/send deadlock.
-    bool emittedHaloExchange = false;
-    for (TaskOpInfo *rightInfo : level) {
-      // The stencil boundary (output) exchange belongs to the inline,
-      // per-level sync only.  When this sync has been hoisted to run
-      // *after* a serial loop (resident-stencil loop), the correct
-      // per-iteration exchange -- of the stencil INPUT ghosts, which is
-      // what the next step actually reads -- was already emitted inside
-      // the loop by emitStencilInputHalo.  Repeating an output exchange
-      // here would be dead work on a value nothing reads after the loop.
-      if (hoistedOutOf)
-        break;
-      auto rightTask = dyn_cast<dhir::TaskOp>(rightInfo->op);
-      if (!rightTask || !rightTask->hasAttr("stencil"))
-        continue;
-      std::optional<int> rightNode = getTaskNodeIndex(rightTask);
-      if (!rightNode || *rightNode == 0)
-        continue;
-
-      auto rightRepId = rightTask->getAttrOfType<IntegerAttr>("repId");
-      TaskOpInfo *leftInfo = nullptr;
-      dhir::TaskOp leftTask;
-      for (TaskOpInfo *candidateInfo : level) {
-        auto candidate = dyn_cast<dhir::TaskOp>(candidateInfo->op);
-        if (!candidate || !candidate->hasAttr("stencil") ||
-            candidate->getAttrOfType<IntegerAttr>("repId") != rightRepId)
-          continue;
-        std::optional<int> candidateNode = getTaskNodeIndex(candidate);
-        if (candidateNode && *candidateNode == *rightNode - 1) {
-          leftInfo = candidateInfo;
-          leftTask = candidate;
-          break;
-        }
-      }
-      if (!leftInfo)
-        continue;
-
-      int64_t partitionDim =
-          rightTask->getAttrOfType<IntegerAttr>("stencilPartitionDim").getInt();
-      int64_t leftHaloRight =
-          leftTask->getAttrOfType<IntegerAttr>("haloRight").getInt();
-      int64_t rightHaloLeft =
-          rightTask->getAttrOfType<IntegerAttr>("haloLeft").getInt();
-      auto leftRange = getTaskRange(leftTask);
-      auto rightRange = getTaskRange(rightTask);
-      Value leftChunk = rewriter.create<arith::SubIOp>(loc, leftRange.second,
-                                                       leftRange.first);
-      Value rightChunk = rewriter.create<arith::SubIOp>(loc, rightRange.second,
-                                                        rightRange.first);
-
-      size_t outputCount = std::min(leftTask.getActualBuffer().size(),
-                                    rightTask.getActualBuffer().size());
-      auto leftDims =
-          leftTask->getAttrOfType<DenseI64ArrayAttr>("outputPartitionDims");
-      auto rightDims =
-          rightTask->getAttrOfType<DenseI64ArrayAttr>("outputPartitionDims");
-      for (size_t output = 0; output < outputCount; ++output) {
-        if (!leftDims || !rightDims || leftDims[output] != partitionDim ||
-            rightDims[output] != partitionDim ||
-            leftTask.getActualBuffer()[output] !=
-                rightTask.getActualBuffer()[output])
-          continue;
-
-        Value baseBuffer = syncValue(regions[leftInfo->op][output].logical);
-        if (rightHaloLeft > 0) {
-          Value requested =
-              rewriter.create<arith::ConstantIndexOp>(loc, rightHaloLeft);
-          Value width =
-              rewriter.create<arith::MinUIOp>(loc, requested, leftChunk);
-          Value start =
-              rewriter.create<arith::SubIOp>(loc, leftRange.second, width);
-          Value sendView =
-              createAxisSubview(baseBuffer, partitionDim, start, width);
-          Value recvView =
-              createAxisSubview(baseBuffer, partitionDim, start, width);
-          emitNeighborTransfer(*rightNode - 1, *rightNode, sendView, recvView);
-          emittedHaloExchange = true;
-        }
-        if (leftHaloRight > 0) {
-          Value requested =
-              rewriter.create<arith::ConstantIndexOp>(loc, leftHaloRight);
-          Value width =
-              rewriter.create<arith::MinUIOp>(loc, requested, rightChunk);
-          Value start = rightRange.first;
-          Value sendView =
-              createAxisSubview(baseBuffer, partitionDim, start, width);
-          Value recvView =
-              createAxisSubview(baseBuffer, partitionDim, start, width);
-          emitNeighborTransfer(*rightNode, *rightNode - 1, sendView, recvView);
-          emittedHaloExchange = true;
-        }
-      }
-    }
-    if (emittedHaloExchange)
-      rewriter.create<mpi::Barrier>(loc, retVal, cluster.comm);
-
     // -------- Allgatherv eligibility pre-pass (read-only) -----------
     // A buffer gathered from every node and then broadcast back to
     // every node is exactly MPI_Allgatherv, and fusing the two legs
@@ -774,7 +711,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
             disq();
             continue;
           }
-          const auto &planned = transferPlan.lookup(task->op, wi);
+          const auto &planned = transferPlan->lookup(task->op, wi);
           auto own = planned.ownership;
           bool wantBcast = planned.broadcast;
           if (own.kind == mlir::dhir::OwnershipKind::RetainOwnedShard ||
@@ -875,7 +812,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
             writeIndex < taskOp.getActualBuffer().size()
                 ? uniqueBufferBase(taskOp.getActualBuffer()[writeIndex])
                 : uniqueBufferBase(writeOp);
-        const auto &planned = transferPlan.lookup(task->op, writeIndex);
+        const auto &planned = transferPlan->lookup(task->op, writeIndex);
         bool forceAliasSync = !planned.refreshReason.empty() ||
                               (forceBroadcastBases &&
                                forceBroadcastBases->contains(origWriteBase));
@@ -1003,12 +940,7 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
 
           if (!forceAliasSync &&
               ownership.kind == mlir::dhir::OwnershipKind::RetainOwnedShard) {
-            Value ownedLogical = writeIndex < taskOp.getActualBuffer().size()
-                                     ? taskOp.getActualBuffer()[writeIndex]
-                                     : writeOp;
-            bool observable = mlir::dhir::isObservableOutput(
-                task->op, uniqueBufferBase(ownedLogical));
-            if (!observable) {
+            if (planned.privateStorage) {
               trace("retain");
               // A private intermediate: every rank already
               // holds exactly the slab its same-owner
@@ -1045,10 +977,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
           taskOp.emitError("invalid output partition dimension for gather");
           return failure();
         }
-
-        SmallVector<OpFoldResult> offsets;
-        SmallVector<OpFoldResult> sizes;
-        SmallVector<OpFoldResult> strides;
 
         // A shard whose partition was decided at run time carries
         // its (start, end) range as operands; otherwise the range
@@ -1100,69 +1028,14 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
           llvm::errs() << "[Error] Unsupported Memref rank\n";
           return failure();
         }
-        for (int64_t d = 0; d < sourceRank; ++d) {
-          if (d == partitionDim) {
-            offsets.push_back(rangeStart);
-            sizes.push_back(rangeSize);
-          } else {
-            offsets.push_back(rewriter.getIndexAttr(0));
-            sizes.push_back(sourceType.isDynamicDim(d)
-                                ? OpFoldResult(rewriter.create<memref::DimOp>(
-                                      loc, sourceBuffer, d))
-                                : OpFoldResult(rewriter.getIndexAttr(
-                                      sourceType.getDimSize(d))));
-          }
-          strides.push_back(rewriter.getIndexAttr(1));
-        }
-
-        // Only rebuild for absolute-IV bodies and deferred assembly. The
-        // immediate slice already contains its origin and physical strides.
-        Value subBuffer = buffer;
-        if (!region.sliced() || hoistedOutOf)
-          subBuffer = rewriter.create<memref::SubViewOp>(
-              loc, sourceBuffer, offsets, sizes, strides);
-
-        // gather non-root results onto node 0
+        // Immediate slices already apply the origin. Deferred gathers and
+        // absolute-index bodies need a fresh projection in this block.
         if (targetNodeIdx != 0) {
-          Value rootNodeIndex = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-          Value rootRank = rewriter.create<memref::LoadOp>(
-              loc, nodeToRankMap, ValueRange{rootNodeIndex});
-
-          Value ownerNodeIndex =
-              rewriter.create<arith::ConstantIndexOp>(loc, targetNodeIdx);
-          Value ownerRank = rewriter.create<memref::LoadOp>(
-              loc, nodeToRankMap, ValueRange{ownerNodeIndex});
-
-          auto isRoot = rewriter.create<arith::CmpIOp>(
-              loc, rewriter.getI1Type(), arith::CmpIPredicate::eq, cluster.rank,
-              rootRank);
-          auto isOwner = rewriter.create<arith::CmpIOp>(
-              loc, rewriter.getI1Type(), arith::CmpIPredicate::eq, cluster.rank,
-              ownerRank);
-
-          auto ifOp = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{},
-                                                       isRoot, true);
-          OpBuilder thenBuilder =
-              ifOp.getThenBodyBuilder(rewriter.getListener());
-          OpBuilder elseBuilder =
-              ifOp.getElseBodyBuilder(rewriter.getListener());
-
-          thenBuilder
-              .create<mlir::mpi::RecvOp>(loc, retVal, subBuffer,
-                                         tag.getResult(), ownerRank,
-                                         cluster.comm)
-              ->setAttr("dhir.strided", rewriter.getUnitAttr());
-
-          auto sendIf = elseBuilder.create<mlir::scf::IfOp>(
-              loc, mlir::TypeRange{}, isOwner, true);
-          auto sendBuilder =
-              sendIf.getThenBodyBuilder(elseBuilder.getListener());
-          sendBuilder
-              .create<mlir::mpi::SendOp>(loc, retVal, subBuffer,
-                                         tag.getResult(), rootRank,
-                                         cluster.comm)
-              ->setAttr("dhir.strided", rewriter.getUnitAttr());
-          (void)sendIf.getElseBodyBuilder(elseBuilder.getListener());
+          Value slab = region.sliced() && !hoistedOutOf
+                           ? buffer
+                           : axisSlab(rewriter, loc, sourceBuffer, partitionDim,
+                                      rangeStart, rangeSize);
+          transferSlab(rewriter, loc, cluster, tag, targetNodeIdx, 0, slab);
         }
 
         // Deferred versions have a distinct post-loop reader set. Only
@@ -1191,301 +1064,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
     return success();
   };
 
-  // ------------------------------------------------------------------
-  // Resident-stencil per-iteration input halo exchange.
-  //
-  // Stencil tasks read loop-carried state arrays with halos. While local
-  // owned slabs are updated in place, ghost rows residing on adjacent
-  // ranks become stale. This helper emits inline point-to-point transfers
-  // for boundary ghost rows at the beginning of each loop iteration,
-  // preceding task body execution, avoiding full-array transfers.
-  //
-  // Views are constructed on the input base buffer in global coordinates
-  // along the partitioned dimension, with exchange widths clamped to
-  // neighbor slab boundaries to prevent out-of-bounds reads.
-  // ------------------------------------------------------------------
-  auto emitStencilInputHalo = [&](const std::vector<TaskOpInfo *> &level,
-                                  Operation *originalLoop) -> LogicalResult {
-    bool anyStencil = false;
-    for (TaskOpInfo *info : level)
-      if (auto t = dyn_cast<dhir::TaskOp>(info->op))
-        if (t->hasAttr("stencil")) {
-          anyStencil = true;
-          break;
-        }
-    if (!anyStencil)
-      return success();
-
-    auto tag = rewriter.create<arith::ConstantOp>(
-        loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
-
-    auto nodeIndexOf = [&](dhir::TaskOp t) -> std::optional<int> {
-      auto it = deviceToIndex.find(t.getTarget());
-      if (it == deviceToIndex.end())
-        return std::nullopt;
-      return it->second;
-    };
-    auto taskRange = [&](dhir::TaskOp t) -> std::pair<Value, Value> {
-      auto ro = t.getRangeOperands();
-      if (ro.size() == 2)
-        return {mapping.lookupOrDefault(ro[0]), mapping.lookupOrDefault(ro[1])};
-      ArrayRef<int64_t> sr = t.getOutRanges();
-      return {rewriter.create<arith::ConstantIndexOp>(loc, sr[0]),
-              rewriter.create<arith::ConstantIndexOp>(loc, sr[1])};
-    };
-    auto neighborTransfer = [&](int senderNode, int receiverNode,
-                                Value sendView, Value recvView) {
-      Value sIdx = rewriter.create<arith::ConstantIndexOp>(loc, senderNode);
-      Value rIdx = rewriter.create<arith::ConstantIndexOp>(loc, receiverNode);
-      Value sRank =
-          rewriter.create<memref::LoadOp>(loc, nodeToRankMap, ValueRange{sIdx});
-      Value rRank =
-          rewriter.create<memref::LoadOp>(loc, nodeToRankMap, ValueRange{rIdx});
-      Value isS = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
-                                                 arith::CmpIPredicate::eq,
-                                                 cluster.rank, sRank);
-      auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{}, isS, true);
-      ifOp.getThenBodyBuilder(rewriter.getListener())
-          .create<mpi::SendOp>(loc, retVal, sendView, tag.getResult(), rRank,
-                               cluster.comm)
-          ->setAttr("dhir.strided", rewriter.getUnitAttr());
-      OpBuilder eb = ifOp.getElseBodyBuilder(rewriter.getListener());
-      Value isR = eb.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
-                                           arith::CmpIPredicate::eq,
-                                           cluster.rank, rRank);
-      auto rIf = eb.create<scf::IfOp>(loc, TypeRange{}, isR, true);
-      rIf.getThenBodyBuilder(eb.getListener())
-          .create<mpi::RecvOp>(loc, retVal, recvView, tag.getResult(), sRank,
-                               cluster.comm)
-          ->setAttr("dhir.strided", rewriter.getUnitAttr());
-      (void)rIf.getElseBodyBuilder(eb.getListener());
-    };
-
-    // Pre-determine which neighbor pairs require ghost exchanges to avoid
-    // emitting unnecessary barriers when no exchanges occur (e.g., at P=1).
-    struct HaloPair {
-      dhir::TaskOp rightTask, leftTask;
-      int rightNode = 0;
-      Value carried;
-      int64_t partitionDim = 0, leftHaloRight = 0, rightHaloLeft = 0;
-    };
-    llvm::SmallVector<HaloPair> pairs;
-    for (TaskOpInfo *rightInfo : level) {
-      auto rightTask = dyn_cast<dhir::TaskOp>(rightInfo->op);
-      if (!rightTask || !rightTask->hasAttr("stencil"))
-        continue;
-      std::optional<int> rightNode = nodeIndexOf(rightTask);
-      if (!rightNode || *rightNode == 0)
-        continue;
-      auto rightRepId = rightTask->getAttrOfType<IntegerAttr>("repId");
-
-      dhir::TaskOp leftTask;
-      for (TaskOpInfo *ci : level) {
-        auto c = dyn_cast<dhir::TaskOp>(ci->op);
-        if (!c || !c->hasAttr("stencil") ||
-            c->getAttrOfType<IntegerAttr>("repId") != rightRepId)
-          continue;
-        auto cn = nodeIndexOf(c);
-        if (cn && *cn == *rightNode - 1) {
-          leftTask = c;
-          break;
-        }
-      }
-      if (!leftTask)
-        continue;
-
-      if (transferPlan.isResidentLoop(originalLoop)) {
-        for (const auto &right : transferPlan.inputHalos(rightTask)) {
-          auto leftInputs = transferPlan.inputHalos(leftTask);
-          auto left = llvm::find_if(leftInputs, [&](const auto &demand) {
-            return demand.owned.base == right.owned.base;
-          });
-          if (left == leftInputs.end() || left->owned.axis != right.owned.axis)
-            return rightTask.emitError(
-                "inconsistent planned input halo across owners");
-          if (left->right > 0 || right.left > 0)
-            pairs.push_back({rightTask, leftTask, *rightNode, right.owned.base,
-                             right.owned.axis, left->right, right.left});
-        }
-      } else {
-        Value carried =
-            mlir::dhir::stencilCarriedInput(rightTask, originalLoop);
-        if (!carried)
-          continue;
-        HaloPair pair;
-        pair.rightTask = rightTask;
-        pair.leftTask = leftTask;
-        pair.rightNode = *rightNode;
-        pair.carried = carried;
-        pair.partitionDim =
-            rightTask->getAttrOfType<IntegerAttr>("stencilPartitionDim")
-                .getInt();
-        pair.leftHaloRight =
-            leftTask->getAttrOfType<IntegerAttr>("haloRight").getInt();
-        pair.rightHaloLeft =
-            rightTask->getAttrOfType<IntegerAttr>("haloLeft").getInt();
-        if (pair.leftHaloRight > 0 || pair.rightHaloLeft > 0)
-          pairs.push_back(pair);
-      }
-    }
-    if (pairs.empty())
-      return success();
-
-    rewriter.create<mpi::Barrier>(loc, retVal, cluster.comm);
-
-    // Fallback materialization: gathers each rank's slab to the root and
-    // broadcasts the full buffer when local chunk sizes are insufficient to
-    // cover halo widths.
-    auto materializeWholeBuffer = [&](Value baseBuffer, const HaloPair &pair) {
-      Value rootIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-      Value rootRank = rewriter.create<memref::LoadOp>(loc, nodeToRankMap,
-                                                       ValueRange{rootIdx});
-      auto repId = pair.rightTask->getAttrOfType<IntegerAttr>("repId");
-      for (TaskOpInfo *info : level) {
-        auto owner = dyn_cast<dhir::TaskOp>(info->op);
-        if (!owner || !owner->hasAttr("stencil") ||
-            owner->getAttrOfType<IntegerAttr>("repId") != repId)
-          continue;
-        std::optional<int> ownerNode = nodeIndexOf(owner);
-        if (!ownerNode || *ownerNode == 0)
-          continue; // the root already holds its own slab
-        auto range = taskRange(owner);
-        Value chunk =
-            rewriter.create<arith::SubIOp>(loc, range.second, range.first);
-        Value slab = createAxisSubview(baseBuffer, pair.partitionDim,
-                                       range.first, chunk);
-        Value ownerIdx =
-            rewriter.create<arith::ConstantIndexOp>(loc, *ownerNode);
-        Value ownerRank = rewriter.create<memref::LoadOp>(loc, nodeToRankMap,
-                                                          ValueRange{ownerIdx});
-        Value isRoot = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
-                                                      arith::CmpIPredicate::eq,
-                                                      cluster.rank, rootRank);
-        auto ifOp = rewriter.create<scf::IfOp>(loc, TypeRange{}, isRoot, true);
-        ifOp.getThenBodyBuilder(rewriter.getListener())
-            .create<mpi::RecvOp>(loc, retVal, slab, tag.getResult(), ownerRank,
-                                 cluster.comm)
-            ->setAttr("dhir.strided", rewriter.getUnitAttr());
-        OpBuilder eb = ifOp.getElseBodyBuilder(rewriter.getListener());
-        Value isOwner = eb.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
-                                                 arith::CmpIPredicate::eq,
-                                                 cluster.rank, ownerRank);
-        auto sendIf = eb.create<scf::IfOp>(loc, TypeRange{}, isOwner, true);
-        sendIf.getThenBodyBuilder(eb.getListener())
-            .create<mpi::SendOp>(loc, retVal, slab, tag.getResult(), rootRank,
-                                 cluster.comm)
-            ->setAttr("dhir.strided", rewriter.getUnitAttr());
-        (void)sendIf.getElseBodyBuilder(eb.getListener());
-      }
-      llvm::SmallVector<Value> whole{baseBuffer};
-
-      return broadcast(whole);
-    };
-
-    for (const HaloPair &pair : pairs) {
-      Value baseBuffer = mapping.lookupOrDefault(pair.carried);
-      auto lr = taskRange(pair.leftTask);
-      auto rr = taskRange(pair.rightTask);
-      Value leftChunk =
-          rewriter.create<arith::SubIOp>(loc, lr.second, lr.first);
-      Value rightChunk =
-          rewriter.create<arith::SubIOp>(loc, rr.second, rr.first);
-
-      // Verify that neighboring owner chunks are at least as large as the
-      // requested halo. Narrow or degenerate chunks cannot provide full ghost
-      // depth via nearest-neighbor exchanges alone; dynamically or statically
-      // check chunk depth and fall back to full materialization if requirements
-      // are not met.
-      auto staticChunk = [&](std::pair<Value, Value> range,
-                             dhir::TaskOp owner) -> std::optional<int64_t> {
-        if (owner.getRangeOperands().size() == 2) {
-          std::optional<int64_t> lo = getConstantIntValue(range.first);
-          std::optional<int64_t> hi = getConstantIntValue(range.second);
-          if (lo && hi)
-            return *hi - *lo;
-          return std::nullopt;
-        }
-        ArrayRef<int64_t> sr = owner.getOutRanges();
-        if (sr.size() == 2)
-          return sr[1] - sr[0];
-        return std::nullopt;
-      };
-      std::optional<int64_t> leftStatic = staticChunk(lr, pair.leftTask);
-      std::optional<int64_t> rightStatic = staticChunk(rr, pair.rightTask);
-
-      Value haloOk;
-      bool provenStatically = true;
-      auto requireAtLeast = [&](Value chunk, std::optional<int64_t> known,
-                                int64_t need) {
-        if (need <= 0)
-          return;
-        if (known && *known >= need)
-          return; // provable now; nothing to test at run time
-        provenStatically = false;
-        Value required = rewriter.create<arith::ConstantIndexOp>(loc, need);
-        Value ok = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
-                                                  arith::CmpIPredicate::uge,
-                                                  chunk, required);
-        haloOk =
-            haloOk ? rewriter.create<arith::AndIOp>(loc, haloOk, ok).getResult()
-                   : ok;
-      };
-      // Each owner must have sufficient local chunk depth to provide the
-      // neighbor's halo.
-      requireAtLeast(leftChunk, leftStatic, pair.rightHaloLeft);
-      requireAtLeast(rightChunk, rightStatic, pair.leftHaloRight);
-
-      // Emit point-to-point halo transfers once chunk sufficiency is verified.
-      auto emitHaloExchange = [&]() {
-        // Transfer left neighbor's upper boundary rows into right neighbor's
-        // lower ghost region.
-        if (pair.rightHaloLeft > 0) {
-          Value width =
-              rewriter.create<arith::ConstantIndexOp>(loc, pair.rightHaloLeft);
-          Value start = rewriter.create<arith::SubIOp>(loc, lr.second, width);
-          neighborTransfer(
-              pair.rightNode - 1, pair.rightNode,
-              createAxisSubview(baseBuffer, pair.partitionDim, start, width),
-              createAxisSubview(baseBuffer, pair.partitionDim, start, width));
-        }
-        // Transfer right neighbor's lower boundary rows into left neighbor's
-        // upper ghost region.
-        if (pair.leftHaloRight > 0) {
-          Value width =
-              rewriter.create<arith::ConstantIndexOp>(loc, pair.leftHaloRight);
-          Value start = rr.first;
-          neighborTransfer(
-              pair.rightNode, pair.rightNode - 1,
-              createAxisSubview(baseBuffer, pair.partitionDim, start, width),
-              createAxisSubview(baseBuffer, pair.partitionDim, start, width));
-        }
-      };
-
-      if (provenStatically) {
-        // Neighbor chunks statically satisfy halo depths; emit transfers
-        // without runtime guards.
-        emitHaloExchange();
-        continue;
-      }
-
-      auto guard = rewriter.create<scf::IfOp>(loc, TypeRange{}, haloOk,
-                                              /*withElseRegion=*/true);
-      {
-        OpBuilder::InsertionGuard ig(rewriter);
-        rewriter.setInsertionPointToStart(guard.thenBlock());
-        emitHaloExchange();
-      }
-      {
-        OpBuilder::InsertionGuard ig(rewriter);
-        rewriter.setInsertionPointToStart(guard.elseBlock());
-        if (failed(materializeWholeBuffer(baseBuffer, pair)))
-          return failure();
-      }
-    }
-    rewriter.create<mpi::Barrier>(loc, retVal, cluster.comm);
-    return success();
-  };
-
   // Emit level `levelIdx` here. Its sync follows immediately unless the
   // level is slab-local across the rebuilt loop we are inside, in which
   // case the enclosing frame collects it and emits it once after the loop.
@@ -1493,10 +1071,20 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                               bool allowDefer = true) -> LogicalResult {
     const std::vector<TaskOpInfo *> &level =
         dependencyGraph.tasksAt(dependencyGraph.levels[levelIdx]);
-    // Exchange input ghost rows inline for resident-stencil loops.
-    if (!deferFrames.empty() && deferFrames.back().resident)
-      if (failed(emitStencilInputHalo(level, deferFrames.back().originalLoop)))
-        return failure();
+    // Each planned exchange has exactly one trigger in this level.
+    {
+      bool emitted = false;
+      for (TaskOpInfo *task : level)
+        for (const auto &action : transferPlan->inputHalos(task->op)) {
+          if (!emitted)
+            rewriter.create<mpi::Barrier>(loc, retVal, cluster.comm);
+          emitted = true;
+          if (failed(emitInputExchange(rewriter, loc, cluster, mapping, action)))
+            return failure();
+        }
+      if (emitted)
+        rewriter.create<mpi::Barrier>(loc, retVal, cluster.comm);
+    }
     if (failed(emitLevelBodies(level)))
       return failure();
     if (allowDefer && !deferFrames.empty() &&
@@ -1546,25 +1134,11 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
       return success();
     }
 
-    Value valid = RuntimeMemoryGuards::buildDisjointOrEmptyCondition(
-        rewriter, loc, mappedPairs);
-    auto slotType = MemRefType::get({1}, rewriter.getI32Type());
-    Value local = rewriter.create<memref::AllocOp>(loc, slotType);
-    Value agreed = rewriter.create<memref::AllocOp>(loc, slotType);
-    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-    Value vote =
-        rewriter.create<arith::ExtUIOp>(loc, rewriter.getI32Type(), valid);
-    rewriter.create<memref::StoreOp>(loc, vote, local, ValueRange{zero});
-    rewriter.create<mpi::AllReduceOp>(loc, Type(), local, agreed,
-                                      mpi::MPI_ReductionOpEnum::MPI_MIN,
-                                      cluster.comm);
-    Value decision =
-        rewriter.create<memref::LoadOp>(loc, agreed, ValueRange{zero});
-    rewriter.create<memref::DeallocOp>(loc, local);
-    rewriter.create<memref::DeallocOp>(loc, agreed);
-    Value safe = rewriter.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::ne, decision,
-        rewriter.create<arith::ConstantIntOp>(loc, 0, 32));
+    SmallVector<Value> buffers;
+    for (auto [a, b] : mappedPairs)
+      buffers.append({a, b});
+    Value safe = AllDisjointOp::create(rewriter, loc, rewriter.getI1Type(),
+                                       buffers);
 
     if (printOwnership || depGraphDebugEnabled())
       llvm::errs() << "[depGraph] emitted rank-agreed alias guard around "
@@ -1595,12 +1169,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
                  ci + 1 < plan.conservativeLevels.size())
                     ? &guardBases
                     : nullptr;
-            if (!deferFrames.empty() && deferFrames.back().resident &&
-                failed(emitStencilInputHalo(consLvl,
-                                            deferFrames.back().originalLoop))) {
-              elseRes = failure();
-              break;
-            }
             if (failed(emitLevelBodies(consLvl)) ||
                 failed(emitLevelSync(consLvl, /*hoistedOutOf=*/nullptr,
                                      /*endpointOnly=*/nullptr,
@@ -1612,7 +1180,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
           }
           eb.create<scf::YieldOp>(eloc);
         });
-    branch->setAttr("dhir.rankAgreedGuard", rewriter.getUnitAttr());
     rewriter.setInsertionPointAfter(branch);
     return success(succeeded(thenRes) && succeeded(elseRes));
   };
@@ -1720,10 +1287,6 @@ mlir::dhir::emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
           // returns.
           deferFrames.emplace_back();
           deferFrames.back().originalLoop = forOp.getOperation();
-          // Check if the loop qualifies as a resident-stencil
-          // loop based on IR properties (stencil tasks operating
-          // on loop-carried state).
-          deferFrames.back().resident = transferPlan.usesInputHalos(forOp);
           // The region builder returns void, so a failure in the
           // recursion has to be carried out by hand; dropping it
           // left a half-built loop to fail obscurely later.

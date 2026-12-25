@@ -32,7 +32,7 @@ const BufferAccess *findCarriedDependence(affine::AffineForOp loop,
         continue;
       }
       // Different iterations access different rows.
-      if (write.row == iv && other.row == iv)
+      if (write.usesRow(iv) && other.usesRow(iv))
         continue;
       if (!isa<affine::AffineStoreOp>(write.op) ||
           !isa<affine::AffineLoadOp, affine::AffineStoreOp>(other.op) ||

@@ -1,6 +1,7 @@
 #include "analysis/linalgPartition.h"
 
 #include "analysis/bodyWrites.h"
+#include "analysis/collectiveControl.h"
 #include "analysis/opCost.h"
 #include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
@@ -882,8 +883,11 @@ private:
     info.position = position;
     info.outerLoop = outerLoop;
     bool isTasks = becomesLinalgTasks(op);
-    info.splitDim = isTasks ? chooseParallelDim(op) : -1;
-    info.placement = !isTasks             ? Placement::EveryNode
+    // An operation left ordered because control can diverge still needs all
+    // of its inputs on every rank. Retain it as a reader, unlike pure init.
+    bool distribute = isTasks && hasUniformDistributionDomain(op);
+    info.splitDim = distribute ? chooseParallelDim(op) : -1;
+    info.placement = !distribute          ? Placement::EveryNode
                      : info.splitDim >= 0 ? Placement::Split
                                           : Placement::NodeZero;
     if (info.splitDim >= 0)
@@ -922,7 +926,7 @@ private:
         unnamedReads.push_back(reader);
     }
     for (OpOperand &init : op.getDpsInitsMutable())
-      if (isTasks || overwritesInit(op, init, -1))
+      if (distribute || (!isTasks && overwritesInit(op, init, -1)))
         writersOf[init.get()].push_back(number);
     linalgOps.push_back(std::move(info));
   }
@@ -990,9 +994,11 @@ private:
         Operation *user = use.getOwner();
         if (auto op = dyn_cast<linalg::LinalgOp>(user)) {
           // Every node runs those that never become tasks.
-          if (op.isDpsInit(&use) && !becomesLinalgTasks(op) &&
-              !usesSameScalars(op, visited))
-            return no();
+          if (op.isDpsInit(&use)) {
+            if (!hasUniformDistributionDomain(op) ||
+                (!becomesLinalgTasks(op) && !usesSameScalars(op, visited)))
+              return no();
+          }
           continue;
         }
         if (addAliasMadeBy(use, aliases))

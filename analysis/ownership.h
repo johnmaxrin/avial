@@ -10,28 +10,14 @@
 // version:
 //
 //   * only same-owner shard readers            -> retain shard locally
-//   * neighbour / halo readers                 -> exchange ghosts (stencil)
 //   * externally observable terminal outputs   -> assemble on root node
 //   * whole-buffer / cross-owner / unpartitioned readers -> materialize across
 //   all ranks
 //
-// This file computes ownership decisions purely from IR structural properties
-// with full alias awareness: every buffer is traced to its base allocation via
-// getMemRefAccess (depGraph.h) to ensure consumers using subviews or casts are
-// properly tracked. Unproven access patterns conservatively default to
-// MaterializeOnAllRanks.
-//
-// RetainOwnedShard elides per-iteration transfers for intermediate values that
-// remain local to each rank. If an elided buffer is externally observable
-// outside the loop, the final iteration's value is gathered once after loop
-// termination (see isObservableOutput and DeferFrame::endpointGathers in
-// conversions/dhirtompi.h).
-//
-// OutputOwnership provides a unified representation reconciling same-owner
-// shard retention (e.g. CFD) and ghost cell exchange (e.g. Jacobi2d).
-// ===========================================================================
+// Residency changes when a version is synchronized. A separate verified
+// per-input plan owns any face exchanges required before loop exit.
 
-#include "analysis/depGraph.h" // TaskOpInfo, DependencyGraph, getMemRefAccess
+#include "analysis/depGraph.h"
 #include "analysis/accessProof.h"
 #include "analysis/syncHoisting.h" // nearestEnclosingSerialLoop
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -45,11 +31,10 @@
 
 namespace mlir {
 namespace dhir {
-// The four strategies for handling a produced output version at level
+// The strategies for handling a produced output version at level
 // synchronization, ordered from least to most communication overhead.
 enum class OwnershipKind {
   RetainOwnedShard,  // zero communication: each rank retains its written slab
-  RefreshGhosts,     // halo exchange between neighbours (stencil kernels)
   MaterializeOnRoot, // gather and assemble buffer onto root rank 0
   MaterializeOnAllRanks // assemble on root, then broadcast to all participating
                         // ranks
@@ -59,8 +44,6 @@ inline llvm::StringRef ownershipKindName(OwnershipKind k) {
   switch (k) {
   case OwnershipKind::RetainOwnedShard:
     return "RetainOwnedShard";
-  case OwnershipKind::RefreshGhosts:
-    return "RefreshGhosts";
   case OwnershipKind::MaterializeOnRoot:
     return "MaterializeOnRoot";
   case OwnershipKind::MaterializeOnAllRanks:
@@ -85,66 +68,10 @@ struct OutputOwnership {
 // Structural helpers (alias-aware, dynamic-shape safe).
 // ------------------------------------------------------------------
 
-// Identifies the single dimension sliced by `v`'s outermost subview, returning:
-//   -1  : `v` is not a subview, or the subview spans the full extent on all
-//   dimensions -2  : the subview slices multiple dimensions, or shapes cannot
-//   be resolved
-// A dimension is considered "full" if offset is constant 0 and size equals the
-// source extent. Dynamic offsets or sizes indicate a sliced dimension, allowing
-// detection of runtime-partitioned slabs without requiring compile-time static
-// bounds.
-inline int64_t slicedSubviewDim(mlir::Value v) {
-  auto sv = mlir::dyn_cast_or_null<mlir::memref::SubViewOp>(v.getDefiningOp());
-  if (!sv)
-    return -1;
-  auto srcType = mlir::dyn_cast<mlir::MemRefType>(sv.getSource().getType());
-  if (!srcType)
-    return -2;
-  llvm::SmallVector<mlir::OpFoldResult> offsets = sv.getMixedOffsets();
-  llvm::SmallVector<mlir::OpFoldResult> sizes = sv.getMixedSizes();
-  if ((int64_t)offsets.size() != srcType.getRank() ||
-      (int64_t)sizes.size() != srcType.getRank())
-    return -2;
-
-  auto staticZero = [](mlir::OpFoldResult ofr) -> bool {
-    if (auto attr = mlir::dyn_cast<mlir::Attribute>(ofr))
-      if (auto i = mlir::dyn_cast<mlir::IntegerAttr>(attr))
-        return i.getInt() == 0;
-    return false;
-  };
-  auto staticEq = [](mlir::OpFoldResult ofr, int64_t v) -> bool {
-    if (v == mlir::ShapedType::kDynamic)
-      return false;
-    if (auto attr = mlir::dyn_cast<mlir::Attribute>(ofr))
-      if (auto i = mlir::dyn_cast<mlir::IntegerAttr>(attr))
-        return i.getInt() == v;
-    return false;
-  };
-
-  int64_t sliced = -1;
-  for (int64_t d = 0; d < srcType.getRank(); ++d) {
-    bool fullDim =
-        staticZero(offsets[d]) && staticEq(sizes[d], srcType.getDimSize(d));
-    if (fullDim)
-      continue;
-    if (sliced != -1)
-      return -2; // more than one sliced dim
-    sliced = d;
-  }
-  return sliced;
-}
-
 inline mlir::Attribute taskPlacement(mlir::Operation *op) {
   if (auto taskOp = mlir::dyn_cast_or_null<mlir::dhir::TaskOp>(op))
     return taskOp.getTarget();
   return mlir::Attribute();
-}
-
-inline bool isInsideTask(mlir::Operation *op) {
-  for (mlir::Operation *p = op->getParentOp(); p; p = p->getParentOp())
-    if (mlir::isa<mlir::dhir::TaskOp>(p))
-      return true;
-  return false;
 }
 
 // Locates the enclosing operation scope that encapsulates all potential
@@ -159,298 +86,6 @@ inline mlir::Operation *ownershipScope(mlir::Operation *op) {
       best = p;
   }
   return best;
-}
-
-// Checks whether `base` (or any of its aliasing views) is accessed by code
-// executing OUTSIDE of any TaskOp. Such operations run redundantly on all ranks
-// and require full buffer contents. Unresolved operations conservatively return
-// true.
-inline bool hasUndistributedReaderIn(mlir::Operation *scope, mlir::Value base,
-                                     mlir::Operation *origin = nullptr,
-                                     const DependencyGraph *graph = nullptr) {
-  if (!scope)
-    return true;
-  bool found = false;
-  scope->walk([&](mlir::Operation *op) {
-    if (found)
-      return mlir::WalkResult::interrupt();
-    if (mlir::isa<mlir::dhir::TaskOp>(op) || isInsideTask(op))
-      return mlir::WalkResult::advance();
-    // Inspect every enclosing guard. A boundary check can nest the load
-    // several regions below a completed fallback. A shared loop backedge
-    // prevents precedesVersion from excluding a next-iteration reader.
-    bool earlierArm = false;
-    if (origin && graph && precedesVersion(origin, op))
-      for (auto *parent = op->getParentOp(); parent && parent != scope;
-           parent = parent->getParentOp())
-        if (graph->guards.contains(parent)) {
-          earlierArm = true;
-          break;
-        }
-    if (earlierArm ||
-        inMutuallyExclusiveRankAgreedBranch(origin, op, scope, graph))
-      return mlir::WalkResult::advance();
-    for (mlir::Value operand : op->getOperands()) {
-      if (!mlir::isa<mlir::MemRefType>(operand.getType()))
-        continue;
-      if (uniqueBufferBase(operand) != base)
-        continue;
-      if (opReadsMemref(op, operand)) {
-        found = true;
-        return mlir::WalkResult::interrupt();
-      }
-    }
-    return mlir::WalkResult::advance();
-  });
-  return found;
-}
-
-// Checks whether any undistributed reader exists within the entire ownership
-// scope.
-inline bool hasUndistributedReader(mlir::Operation *producerOp,
-                                   mlir::Value base,
-                                   const DependencyGraph &graph) {
-  return hasUndistributedReaderIn(ownershipScope(producerOp), base, producerOp,
-                                  &graph);
-}
-
-// Returns the enclosing ScheduleOp or FuncOp defining the compiled scope.
-// Values escaping this boundary belong to the caller.
-inline mlir::Operation *enclosingCompiledUnit(mlir::Operation *op) {
-  for (mlir::Operation *p = op; p; p = p->getParentOp())
-    if (mlir::isa<mlir::dhir::ScheduleOp, mlir::func::FuncOp>(p))
-      return p;
-  return nullptr;
-}
-
-// Determines if the final version of `base` produced in a loop is externally
-// observable. If observable, the final iteration's output must be gathered
-// after the loop even when per-iteration intermediate transfers are elided.
-// Conservatively returns true for unproven cases (e.g., block arguments,
-// escaping returns, or external calls).
-inline bool isObservableOutput(mlir::Operation *producerOp, mlir::Value base) {
-  if (!base || !producerOp)
-    return true;
-  // Function/schedule arguments or loop-carried values are assumed observable.
-  if (mlir::isa<mlir::BlockArgument>(base))
-    return true;
-  mlir::Operation *unit = enclosingCompiledUnit(producerOp);
-  mlir::Operation *def = base.getDefiningOp();
-  if (!unit || !def)
-    return true;
-  // Memory defined outside the compiled unit belongs to the caller.
-  if (!unit->isAncestor(def))
-    return true;
-  // Internal allocations escape if returned or passed to a function call.
-  for (mlir::Operation *user : base.getUsers())
-    if (user->hasTrait<mlir::OpTrait::ReturnLike>() ||
-        mlir::isa<mlir::CallOpInterface>(user))
-      return true;
-  return false;
-}
-
-// Checks whether `base` (or an alias) is referenced after `loop` finishes
-// execution. Post-loop deferred synchronizations can omit broadcasts if no
-// surviving readers exist following loop completion. Conservatively returns
-// true if the loop is nested in a recurring region or if any subsequent
-// operation references the base allocation.
-inline bool hasReaderAfterLoop(mlir::Operation *loop, mlir::Value base) {
-  if (!loop || !base)
-    return true;
-  mlir::Operation *unit = enclosingCompiledUnit(loop);
-  // Inspect successors both inside the selected arm and after its join.
-  // An enclosing loop or unknown control flow can revisit an earlier read.
-  for (Operation *anchor = loop; anchor && anchor != unit;
-       anchor = anchor->getParentOp()) {
-    Operation *parent = anchor->getParentOp();
-    if (!parent || (parent != unit && !isa<scf::IfOp, DisjointOp>(parent)))
-      return true;
-    for (Operation *next = anchor->getNextNode(); next;
-         next = next->getNextNode()) {
-      auto result = next->walk([&](Operation *op) {
-        for (Value operand : op->getOperands())
-          if (isa<MemRefType>(operand.getType()) &&
-              uniqueBufferBase(operand) == base &&
-              (opReadsMemref(op, operand) || isa<memref::DeallocOp>(op)))
-            return WalkResult::interrupt();
-        return WalkResult::advance();
-      });
-      if (result.wasInterrupted())
-        return true;
-    }
-  }
-  return !unit;
-}
-
-// Computes the synchronization requirement for output `writeIndex` of
-// `producer`. `graph` provides all other tasks for consumer classification;
-// `producer.actualBuffer[writeIndex]` represents the logical output buffer and
-// `partitionDim` denotes its partitioned dimension.
-//
-// RetainOwnedShard is selected only when all consumers access matching
-// same-owner shards along the identical partition dimension, no undistributed
-// host readers exist, and the producer is enclosed in a serial loop.
-// Intermediate versions remain local, while observable final outputs are
-// assembled once post-loop via endpoint gathers. All unproven access patterns
-// fall back to assemble/broadcast.
-inline OutputOwnership decideOutputOwnership(const DependencyGraph &graph,
-                                             const TaskOpInfo &producer,
-                                             size_t writeIndex,
-                                             int64_t partitionDim) {
-  OutputOwnership decision;
-  decision.partitionDim = partitionDim;
-
-  mlir::Operation *producerOp = producer.op;
-
-  // No usable partition axis -> cannot reason about slabs; be safe.
-  if (writeIndex >= producer.actualBuffer.size() || partitionDim < 0) {
-    decision.kind = OwnershipKind::MaterializeOnAllRanks;
-    decision.reason = "no proven partition axis; materialize on all";
-    return decision;
-  }
-
-  mlir::Value logical = producer.actualBuffer[writeIndex];
-  mlir::Value base = uniqueBufferBase(logical);
-  if (!base) {
-    decision.kind = OwnershipKind::MaterializeOnAllRanks;
-    decision.reason = "output base allocation unknown; materialize on all";
-    return decision;
-  }
-
-  // The producer's shard range along the partition axis for comparison against
-  // consumers.
-  mlir::Value producerView = writeIndex < producer.writes.size()
-                                 ? producer.writes[writeIndex]
-                                 : logical;
-  mlir::Attribute producerPlacement = taskPlacement(producerOp);
-
-  // Classify every reader of this buffer across all OTHER replicates.
-  bool anyReader = false;
-  bool anySameOwner = false;
-  bool anyCrossOwner = false;
-  for (const TaskOpInfo &consumer : graph.tasks) {
-    if (&consumer == &producer || precedesVersion(producerOp, consumer.op))
-      continue;
-    // Sibling shards belonging to the same replicate are concurrent peers,
-    // not consumer tasks.
-    if (producer.shardGroup && producer.shardGroup == consumer.shardGroup &&
-        consumer.emissionGroup == producer.emissionGroup)
-      continue;
-
-    // Inspect accesses via read operands or read-modify-write reduction
-    // targets.
-    auto classify = [&](mlir::Value r) {
-      if (!mlir::isa<mlir::MemRefType>(r.getType()))
-        return;
-      Value readerBase = uniqueBufferBase(r);
-      if (readerBase != base)
-        return;
-      anyReader = true;
-      // An un-sliced access touches the full buffer across shards
-      // (e.g., cross-owner halo/neighbor reads).
-      if (!r.getDefiningOp<memref::SubViewOp>()) {
-        anyCrossOwner = true;
-        return;
-      }
-      // Both task groups must partition the buffer identically: each consumer
-      // shard must match the producer shard assigned to the consumer's target
-      // device so that no data crosses rank boundaries.
-      if (slicedSubviewDim(r) != partitionDim) {
-        anyCrossOwner = true;
-        return;
-      }
-      mlir::Attribute consumerPlacement = taskPlacement(consumer.op);
-      if (!producerPlacement || !consumerPlacement) {
-        anyCrossOwner = true;
-        return;
-      }
-      // Identify the producer shard located on the consumer's target device.
-      mlir::Value ownerView;
-      if (consumerPlacement == producerPlacement)
-        ownerView = producerView;
-      else {
-        for (const TaskOpInfo &sibling : graph.tasks) {
-          if (sibling.repId != producer.repId ||
-              taskPlacement(sibling.op) != consumerPlacement ||
-              writeIndex >= sibling.writes.size())
-            continue;
-          mlir::Value candidate = sibling.writes[writeIndex];
-          if (uniqueBufferBase(candidate) != base)
-            continue;
-          ownerView = candidate;
-          break;
-        }
-      }
-      // If no corresponding producer shard exists on this device or ranges
-      // differ, communication across ranks is required.
-      if (!ownerView || !shardRegionContains(ownerView, r,
-                                             /*requireEqual=*/true)
-                             .isProven()) {
-        anyCrossOwner = true;
-        return;
-      }
-      anySameOwner = true;
-    };
-    for (mlir::Value r : consumer.reads)
-      classify(r);
-    for (mlir::Value r : consumer.capturedReads)
-      classify(r);
-    for (mlir::Value r : consumer.reduceTargets)
-      classify(r);
-  }
-
-  // A reader that runs outside every task sees the whole buffer.
-  bool undistributed = hasUndistributedReader(producerOp, base, graph);
-
-  const bool inSerialLoop = nearestEnclosingSerialLoop(producerOp) != nullptr;
-
-  // A halo describes the stencil input. It cannot by itself discharge a
-  // replicated or cross-owner read of this output. Only a checked resident
-  // loop may defer that exchange until the reader's deadline.
-  if (producerOp->hasAttr("stencil")) {
-    decision.kind = OwnershipKind::RefreshGhosts;
-    decision.needsAllRanksBroadcast = anyCrossOwner || undistributed;
-    decision.reason = undistributed   ? "stencil with replicated reader"
-                      : anyCrossOwner ? "stencil with cross-owner reader"
-                                      : "stencil with local or terminal output";
-    return decision;
-  }
-
-  if (anyCrossOwner || undistributed) {
-    decision.kind = OwnershipKind::MaterializeOnAllRanks;
-    decision.needsRootGather = true;
-    decision.needsAllRanksBroadcast = true;
-    decision.reason =
-        undistributed ? "read by undistributed code; materialize on all ranks"
-                      : "read whole / cross-owner by a later task; materialize "
-                        "on all ranks";
-    return decision;
-  }
-
-  if (anySameOwner && inSerialLoop) {
-    // Every consumer reads exclusively this rank's local slab along the same
-    // dimension, and the producer sits inside a serial loop that updates the
-    // buffer on subsequent timesteps. Shards can safely remain local.
-    decision.kind = OwnershipKind::RetainOwnedShard;
-    decision.needsRootGather = false;
-    decision.needsAllRanksBroadcast = false;
-    decision.reason = "loop-carried intermediate read only as a same-"
-                      "owner shard; retain owned slab";
-    return decision;
-  }
-
-  // Same-owner slab read outside an iterative loop, or terminal output without
-  // subsequent consumers: assemble on root to ensure external visibility.
-  // (Broadcast follows only if needBroadcast is set, matching existing
-  // behavior.)
-  decision.kind = OwnershipKind::MaterializeOnRoot;
-  decision.needsRootGather = true;
-  decision.needsAllRanksBroadcast = false;
-  decision.reason =
-      anyReader
-          ? "same-owner shard read outside a serial loop; assemble on root"
-          : "no later reader (terminal/observable output); assemble on root";
-  return decision;
 }
 
 // ===================================================================
@@ -476,7 +111,7 @@ inline OutputOwnership decideOutputOwnership(const DependencyGraph &graph,
 //     are consumed by replicated code. Distributing the region would
 //     therefore require a global assemble-and-broadcast across all ranks
 //     to materialize the full buffer. This mirrors the MaterializeOnAllRanks
-//     condition identified in decideOutputOwnership, evaluated here prior
+//     condition identified in ShardOwnership::decide, evaluated here prior
 //     to lowering.
 //
 //   RULE 1 ("Dead Payload"): The region writes to strictly fewer axes

@@ -15,7 +15,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/MapVector.h"
 #include <cstdint>
-#include <optional>
+#include "llvm/ADT/SmallPtrSet.h"
 
 namespace mlir::dhir {
 namespace local_workshare {
@@ -29,35 +29,8 @@ namespace local_workshare {
 // disambiguation guards are synthesized to verify storage disjointness at
 // runtime prior to executing the optimized schedule.
 
-inline std::optional<int64_t> constant(Value v) {
-  if (auto t = dyn_cast<IntegerType>(v.getType()); t && t.getWidth() > 64)
-    return std::nullopt;
-  return getConstantIntValue(v);
-}
-
-inline bool outside(Value v, Operation *root) {
-  Operation *owner = v.getDefiningOp();
-  if (auto arg = dyn_cast<BlockArgument>(v))
-    owner = arg.getOwner()->getParentOp();
-  return owner && !root->isAncestor(owner);
-}
-
-// Affine lowering often introduces side-effect-free definitions between loop
-// headers. Hoist only speculatable operations whose transitive operands are
-// invariant with respect to all induction variables within the enclosing loop
-// nest.
-inline bool canHoist(Value v, Operation *root) {
-  if (outside(v, root))
-    return true;
-  Operation *def = v.getDefiningOp();
-  if (!def || def->getNumRegions() || !isPure(def))
-    return false;
-  return llvm::all_of(def->getOperands(),
-                      [&](Value x) { return canHoist(x, root); });
-}
-
 inline Value hoist(Value v, Operation *root, IRRewriter &b, IRMapping &map) {
-  if (outside(v, root))
+  if (definedOutsideScope(v, root))
     return v;
   if (map.contains(v))
     return map.lookup(v);
@@ -73,105 +46,9 @@ inline Value hoist(Value v, Operation *root, IRRewriter &b, IRMapping &map) {
 
 using Guards = RuntimeMemoryGuards;
 
-// Matches an affine offset expression relative to an atomic base value.
-// Reassociation of addition operations across narrowing casts is prohibited,
-// as modular arithmetic composed with sign extension violates affine linear
-// equivalence. Specifically, an index_cast over an integer addition is treated
-// as an atomic base expression to preserve wrapping semantics.
-struct Expr {
-  Value base;
-  int64_t offset;
-};
-inline Expr expression(Value v) {
-  if (auto c = constant(v))
-    return {{}, *c};
-  if (auto c = v.getDefiningOp<arith::IndexCastOp>())
-    return {c.getIn(), 0};
-  auto base = [](Value v) {
-    if (auto c = v.getDefiningOp<arith::IndexCastOp>())
-      return c.getIn();
-    return v;
-  };
-  if (auto a = v.getDefiningOp<arith::AddIOp>()) {
-    if (auto c = constant(a.getRhs()))
-      return {base(a.getLhs()), *c};
-    if (auto c = constant(a.getLhs()))
-      return {base(a.getRhs()), *c};
-  }
-  return {v, 0};
-}
-
-inline bool narrowColumnRange(scf::ForOp col) {
-  if (constant(col.getLowerBound()) != 0 || constant(col.getStep()) != 1)
-    return false;
-  if (auto ub = constant(col.getUpperBound()))
-    return *ub >= 0 && *ub <= INT32_MAX;
-  Value bound = col.getUpperBound();
-  if (auto add = bound.getDefiningOp<arith::AddIOp>()) {
-    auto c = constant(add.getRhs());
-    if (!c || *c < -1 || *c > 0)
-      return false;
-    bound = add.getLhs();
-  }
-  auto cast = bound.getDefiningOp<arith::IndexCastOp>();
-  auto t = cast ? dyn_cast<IntegerType>(cast.getIn().getType()) : IntegerType();
-  return t && t.getWidth() <= 32;
-}
-
-inline bool columnCastsAreWideEnough(Value v) {
-  // The induction variable range proof is established for signed 32-bit
-  // indices. Reject narrower intermediate integer types (e.g., index -> i8 ->
-  // index) where modular truncation could alter boundary conditions.
-  if (auto t = dyn_cast<IntegerType>(v.getType()))
-    if (t.getWidth() < 32)
-      return false;
-  if (auto cast = v.getDefiningOp<arith::IndexCastOp>())
-    return columnCastsAreWideEnough(cast.getIn());
-  if (auto add = v.getDefiningOp<arith::AddIOp>())
-    return columnCastsAreWideEnough(add.getLhs()) &&
-           columnCastsAreWideEnough(add.getRhs());
-  return true;
-}
-
-inline std::optional<int64_t> columnOffset(Value v, Value iv) {
-  if (auto cast = v.getDefiningOp<arith::IndexCastOp>())
-    v = cast.getIn();
-  auto add = v.getDefiningOp<arith::AddIOp>();
-  if (!add)
-    return std::nullopt;
-  Value base = add.getLhs();
-  auto delta = constant(add.getRhs());
-  if (!delta) {
-    delta = constant(add.getLhs());
-    base = add.getRhs();
-  }
-  if (!delta || (*delta != -1 && *delta != 1))
-    return std::nullopt;
-  if (auto cast = base.getDefiningOp<arith::IndexCastOp>())
-    base = cast.getIn();
-  if (base != iv || !columnCastsAreWideEnough(v))
-    return std::nullopt;
-  return delta;
-}
-
-inline bool boundaryCondition(Value cond, scf::ForOp col, int64_t delta) {
-  auto cmp = cond.getDefiningOp<arith::CmpIOp>();
-  if (!cmp || !columnCastsAreWideEnough(cmp.getLhs()))
-    return false;
-  Expr lhs = expression(cmp.getLhs()), rhs = expression(cmp.getRhs());
-  if (lhs.base != col.getInductionVar() || lhs.offset != 0)
-    return false;
-  if (delta == -1)
-    return cmp.getPredicate() == arith::CmpIPredicate::sgt && !rhs.base &&
-           rhs.offset == 0;
-  Expr ub = expression(col.getUpperBound());
-  return delta == 1 && cmp.getPredicate() == arith::CmpIPredicate::slt &&
-         rhs.base == ub.base && rhs.offset == ub.offset - 1;
-}
-
 inline void normalizeColumns(scf::ForOp col, IRRewriter &b) {
   Location loc = col.getLoc();
-  bool narrowSafe = narrowColumnRange(col), split = false;
+  llvm::SmallPtrSet<Operation *, 4> interiorNeighbors;
   SmallVector<scf::IfOp> candidates;
   for (Operation &op : col.getBody()->without_terminator())
     if (auto branch = dyn_cast<scf::IfOp>(op))
@@ -183,7 +60,8 @@ inline void normalizeColumns(scf::ForOp col, IRRewriter &b) {
     auto ey = dyn_cast<scf::YieldOp>(branch.elseBlock()->getTerminator());
     auto ld = ty.getOperand(0).getDefiningOp<memref::LoadOp>();
     auto center = ey.getOperand(0).getDefiningOp<memref::LoadOp>();
-    if (!ld || !center || center->getBlock() != col.getBody() ||
+    if (!ld || !ld->hasOneUse() || !center ||
+        center->getBlock() != col.getBody() ||
         ld->getBlock() != branch.thenBlock() ||
         ld.getMemRef() != center.getMemRef() ||
         ld.getIndices().size() != center.getIndices().size() ||
@@ -214,20 +92,20 @@ inline void normalizeColumns(scf::ForOp col, IRRewriter &b) {
         b.clone(op, map);
     SmallVector<Value> indices(center.getIndices());
     Value neighbor = map.lookupOrDefault(ld.getIndices()[changed]);
-    auto delta = columnOffset(ld.getIndices()[changed], col.getInductionVar());
+    auto delta =
+        constantIVOffset(ld.getIndices()[changed], col.getInductionVar());
     bool columnNeighbor =
-        narrowSafe && center.getIndices()[changed] == col.getInductionVar() &&
-        delta && boundaryCondition(branch.getCondition(), col, *delta);
+        delta && center.getIndices()[changed] == col.getInductionVar() &&
+        provesInteriorNeighbor(branch.getCondition(), col.getInductionVar(),
+                               *delta);
     if (columnNeighbor) {
       Value offset = b.create<arith::ConstantIndexOp>(loc, *delta);
       neighbor = b.create<arith::AddIOp>(loc, col.getInductionVar(), offset);
     }
     auto select = b.create<arith::SelectOp>(loc, branch.getCondition(),
                                             neighbor, indices[changed]);
-    if (columnNeighbor) {
-      select->setAttr("dhir.column_neighbor", b.getUnitAttr());
-      split = true;
-    }
+    if (columnNeighbor)
+      interiorNeighbors.insert(select);
     indices[changed] = select;
     Value result = b.create<memref::LoadOp>(loc, ld.getMemRef(), indices);
     b.replaceOp(branch, result);
@@ -238,9 +116,9 @@ inline void normalizeColumns(scf::ForOp col, IRRewriter &b) {
        llvm::make_early_inc_range(col.getBody()->without_terminator()))
     if (!op.getNumRegions() && isPure(&op) &&
         llvm::all_of(op.getOperands(),
-                     [&](Value v) { return outside(v, col); }))
+                     [&](Value v) { return definedOutsideScope(v, col); }))
       op.moveBefore(col);
-  if (!split)
+  if (interiorNeighbors.empty())
     return;
   b.setInsertionPoint(col);
   Value one = b.create<arith::ConstantIndexOp>(loc, 1);
@@ -256,12 +134,11 @@ inline void normalizeColumns(scf::ForOp col, IRRewriter &b) {
     map.map(col.getInductionVar(), loop.getInductionVar());
     b.setInsertionPointToStart(loop.getBody());
     for (Operation &op : col.getBody()->without_terminator()) {
-      if (op.hasAttr("dhir.column_neighbor") && part == 1) {
+      if (part == 1 && interiorNeighbors.contains(&op)) {
         auto select = cast<arith::SelectOp>(op);
         map.map(select.getResult(), map.lookupOrDefault(select.getTrueValue()));
       } else {
-        Operation *cloned = b.clone(op, map);
-        cloned->removeAttr("dhir.column_neighbor");
+        b.clone(op, map);
       }
     }
   }

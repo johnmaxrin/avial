@@ -2,6 +2,7 @@
 #include "conversions/shardSchedule.h"
 
 #include "analysis/depGraph.h"
+#include "analysis/collectiveControl.h"
 #include "conversions/gpuStaging.h"
 #include "conversions/runtimeMemoryGuards.h"
 #include "includes/clusterConfig.h"
@@ -283,18 +284,22 @@ static LogicalResult emitLevelCommunication(
 // descriptor is empty or its span cannot be represented. This is emitted
 // after any requested MPI initialization and before rank-local work.
 static Value agreeOnDisjointness(ConversionPatternRewriter &rewriter,
-                                 DisjointOp check, IRMapping &mapping,
-                                 Value world) {
-  Location loc = check.getLoc();
+                                 Location loc, ValueRange buffers, Value world) {
   SmallVector<std::pair<Value, Value>> pairs;
-  for (unsigned i = 0; i < check.getNumOperands(); i += 2)
-    pairs.emplace_back(mapping.lookup(check.getOperand(i)),
-                       mapping.lookup(check.getOperand(i + 1)));
+  for (unsigned i = 0; i < buffers.size(); i += 2)
+    pairs.emplace_back(buffers[i], buffers[i + 1]);
   Value valid =
       RuntimeMemoryGuards::buildDisjointOrEmptyCondition(rewriter, loc, pairs);
   auto type = MemRefType::get({1}, rewriter.getI32Type());
-  Value local = memref::AllocaOp::create(rewriter, loc, type);
-  Value agreed = memref::AllocaOp::create(rewriter, loc, type);
+  // Allocate in the schedule entry, even for checks in a serial loop. A
+  // blocking vote has completed before either slot can be used again.
+  Value local, agreed;
+  {
+    OpBuilder::InsertionGuard insertion(rewriter);
+    rewriter.setInsertionPointAfter(world.getDefiningOp());
+    local = memref::AllocaOp::create(rewriter, loc, type);
+    agreed = memref::AllocaOp::create(rewriter, loc, type);
+  }
   Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
   Value vote =
       arith::ExtUIOp::create(rewriter, loc, rewriter.getI32Type(), valid);
@@ -567,10 +572,11 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                             DependencyGraph &graph) -> LogicalResult {
       // In the loop, a buffer would be another one in each iteration.
       deferred.emitFor(loop, rewriter, mapping);
-      auto newLoop = rewriter.create<scf::ForOp>(
-          loc, mapping.lookupOrDefault(loop.getLowerBound()),
+      auto newLoop = scf::ForOp::create(
+          rewriter, loop.getLoc(), mapping.lookupOrDefault(loop.getLowerBound()),
           mapping.lookupOrDefault(loop.getUpperBound()),
-          mapping.lookupOrDefault(loop.getStep()));
+          mapping.lookupOrDefault(loop.getStep()), ValueRange{}, nullptr,
+          loop.getUnsignedCmp());
       mapping.map(loop.getInductionVar(), newLoop.getInductionVar());
 
       OpBuilder::InsertionGuard guard(rewriter);
@@ -594,8 +600,11 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         for (Operation &constant :
              llvm::make_range(entry.begin(), check->getIterator()))
           rewriter.clone(constant, mapping);
-        Value decision =
-            agreeOnDisjointness(rewriter, check, mapping, cluster.comm);
+        SmallVector<Value> buffers;
+        for (Value buffer : check.getBuffers())
+          buffers.push_back(mapping.lookup(buffer));
+        Value decision = agreeOnDisjointness(rewriter, check.getLoc(), buffers,
+                                             cluster.comm);
         auto version =
             scf::IfOp::create(rewriter, loc, decision, /*withElseRegion=*/true);
         rewriter.setInsertionPoint(version.elseYield());
@@ -615,6 +624,18 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                                          : emitStraightLine(stage, graph)))
           return failure();
       }
+    }
+
+    // Both cloned source votes and graph votes now use the mapped descriptors
+    // and the schedule's communicator. Keep each at its original control site.
+    {
+      OpBuilder::InsertionGuard insertion(rewriter);
+      func.walk([&](AllDisjointOp check) {
+        rewriter.setInsertionPoint(check);
+        Value decision = agreeOnDisjointness(rewriter, check.getLoc(),
+                                             check.getBuffers(), cluster.comm);
+        rewriter.replaceOp(check, decision);
+      });
     }
 
     // The final barrier. The results do not need it, but without it a rank that
@@ -684,7 +705,7 @@ struct ConvertDhirToMPIPass
     // From an LLVM descriptor (getIdentityLayoutView in gpuStaging.cc).
     target.addLegalOp<UnrealizedConversionCastOp>();
 
-    target.addIllegalOp<dhir::ScheduleOp>();
+    target.addIllegalOp<dhir::ScheduleOp, dhir::AllDisjointOp>();
 
     // Only dhir.schedule is lowered, so a DHIR op outside one would be left
     // behind.
@@ -717,6 +738,13 @@ struct ConvertDhirToMPIPass
       return WalkResult::interrupt();
     });
     if (topology.wasInterrupted())
+      return signalPassFailure();
+
+    if (module.walk([](ScheduleOp schedule) {
+          return failed(verifyCollectiveControl(schedule))
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
+        }).wasInterrupted())
       return signalPassFailure();
 
     // A task loop is rebuilt without iter_args, so loop-carried values would be

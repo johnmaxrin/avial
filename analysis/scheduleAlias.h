@@ -2,6 +2,7 @@
 #define DHIR_SCHEDULE_ALIAS_H
 
 #include "accessProof.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 
 namespace mlir::dhir {
 

@@ -1,4 +1,5 @@
 #include "conversions/upliftWhileToFor.h"
+#include "analysis/accessProof.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -19,17 +20,6 @@
 namespace mlir {
 namespace dhir {
 namespace uplift_detail {
-// Returns true if `v` is defined outside `loop` (i.e., is loop-invariant).
-inline bool definedOutside(mlir::Value v, mlir::Operation *loop) {
-  if (!v)
-    return false;
-  if (mlir::Operation *def = v.getDefiningOp())
-    return !loop->isAncestor(def);
-  auto barg = mlir::cast<mlir::BlockArgument>(v);
-  mlir::Operation *owner = barg.getOwner()->getParentOp();
-  return owner && owner != loop && !loop->isAncestor(owner);
-}
-
 // Computes maximum nesting depth of scf.for and affine.for loops within
 // `region`.
 inline unsigned deepestForNest(mlir::Region &region) {
@@ -192,7 +182,7 @@ inline mlir::LogicalResult upliftCountedWhile(mlir::scf::WhileOp loop,
     for (mlir::Operation *d : derived)
       for (mlir::Value operand : d->getOperands()) {
         if (operand == ivBefore ||
-            definedOutside(operand, loop.getOperation()) ||
+            definedOutsideScope(operand, loop.getOperation()) ||
             isDerived(operand.getDefiningOp()))
           continue;
         report("refuse", "a before-region op reads something "
@@ -220,7 +210,7 @@ inline mlir::LogicalResult upliftCountedWhile(mlir::scf::WhileOp loop,
       return mlir::failure();
     }
     mlir::Value ub = cmp.getRhs();
-    if (!definedOutside(ub, loop.getOperation())) {
+    if (!definedOutsideScope(ub, loop.getOperation())) {
       report("refuse", "comparison bound is not loop-invariant");
       return mlir::failure();
     }
@@ -311,7 +301,7 @@ inline mlir::LogicalResult upliftCountedWhile(mlir::scf::WhileOp loop,
                        "induction variable");
       return mlir::failure();
     }
-    if (!definedOutside(step, loop.getOperation())) {
+    if (!definedOutsideScope(step, loop.getOperation())) {
       report("refuse", "step is not loop-invariant");
       return mlir::failure();
     }

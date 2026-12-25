@@ -54,6 +54,23 @@ class VerifiedAttr<Attr attr> : Attr<attr.predicate, attr.summary> {
   let convertFromStorage = "$_self";
 }
 
+// Intentionally effectful. Each evaluation is a collective, including when
+// all local spans are empty or its SSA result is unused.
+def AllDisjointOp : Op<DhirDialect, "all_disjoint"> {
+  let summary = "Collective byte-span disjointness predicate";
+  let description = [{
+    Consecutive operands are pairs of host descriptors. The result is true
+    on every rank exactly when every pair passes the checked span predicate
+    of dhir.if_disjoint on every rank of MPI_COMM_WORLD. This operation may
+    appear in uniform control flow inside a collective entry. A branch on
+    its result establishes the indicated facts only in the true arm and
+    only for the live descriptors supplied to the check.
+  }];
+  let arguments = (ins Variadic<AnyMemRef>:$buffers);
+  let results = (outs I1:$agreed);
+  let hasVerifier = 1;
+}
+
 def DisjointOp : Op<DhirDialect, "if_disjoint",
     [AffineScope, SingleBlockImplicitTerminator<"YieldOp">]> {
   let summary = "All ranks have disjoint byte spans for each argument pair";
@@ -160,6 +177,10 @@ def ScheduleOp : Op<DhirDialect, "schedule", [AutomaticAllocationScope,
     attributes `attrs` (a dictionary, such as {llvm.noalias}). `funcAttrs`
     holds the function's other attributes, such as its `sym_visibility` and
     `llvm.emit_c_interface`.
+    All ranks of MPI_COMM_WORLD collectively enter the schedule with the
+    same integer and index arguments and logical memref extents. Addresses,
+    descriptor offsets and strides, and alias relationships are local. A
+    load by itself does not prove agreement, including at schedule entry.
     convert-dhir-to-mpi turns it back into a function of that name, with
     those attributes, so the name must not be that of another symbol of the
     module.
