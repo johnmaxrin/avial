@@ -179,7 +179,7 @@ inline bool isInsideDistributedRegion(mlir::Operation *op) {
 inline bool hasReplicatedReaderPreLowering(mlir::Operation *scope,
                                            mlir::Value base,
                                            mlir::Operation *origin,
-                                           const DependencyGraph &graph) {
+                                           const ScheduleGuards &guards) {
   if (!scope || !base)
     return false; // Precondition unverified; retain distribution.
   bool found = false;
@@ -189,7 +189,7 @@ inline bool hasReplicatedReaderPreLowering(mlir::Operation *scope,
     if (mlir::isa<mlir::dhir::TaskOp, mlir::dhir::ReplicateOp>(op) ||
         isInsideDistributedRegion(op))
       return mlir::WalkResult::advance();
-    if (inMutuallyExclusiveRankAgreedBranch(origin, op, scope, &graph))
+    if (inMutuallyExclusiveRankAgreedBranch(origin, op, scope, guards))
       return mlir::WalkResult::advance();
     for (mlir::Value operand : op->getOperands()) {
       if (!mlir::isa<mlir::MemRefType>(operand.getType()))
@@ -419,20 +419,11 @@ decideDistribution(mlir::dhir::ReplicateOp op, llvm::ArrayRef<mlir::Value> outs,
   mlir::Operation *scope = ownershipScope(region);
   // The task graph does not exist yet. Recheck enclosing SCF votes before
   // excluding readers in the opposite arm, exactly as in planShards.
-  DependencyGraph graph;
-  if (auto schedule = dyn_cast<ScheduleOp>(scope)) {
-    for (auto *parent = region->getParentOp(); parent && parent != scope;
-         parent = parent->getParentOp()) {
-      if (auto branch = dyn_cast<scf::IfOp>(parent)) {
-        auto pairs = verifyScfVote(branch, schedule);
-        if (!pairs.empty())
-          graph.guards.try_emplace(branch, std::move(pairs));
-      }
-    }
-  }
+  ScheduleGuards guards;
+  guards.indexAncestors(region);
   for (mlir::Value out : outs) {
     mlir::Value base = uniqueBufferBase(out);
-    if (!base || !hasReplicatedReaderPreLowering(scope, base, region, graph)) {
+    if (!base || !hasReplicatedReaderPreLowering(scope, base, region, guards)) {
       keep.reason = "an output has no proven replicated reader; "
                     "its shard may not need materializing";
       return keep;

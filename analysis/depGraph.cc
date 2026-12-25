@@ -56,7 +56,7 @@ bool precedesVersion(Operation *producer, Operation *observer) {
 bool inMutuallyExclusiveRankAgreedBranch(mlir::Operation *origin,
                                          mlir::Operation *candidate,
                                          mlir::Operation *scope,
-                                         const DependencyGraph *graph) {
+                                         const ScheduleGuards &guards) {
   if (!origin || !candidate || !scope)
     return false;
   for (mlir::Operation *p = origin; p && p != scope; p = p->getParentOp()) {
@@ -64,7 +64,7 @@ bool inMutuallyExclusiveRankAgreedBranch(mlir::Operation *origin,
       return entry.getDistributed().isAncestor(origin->getParentRegion()) &&
              entry.getOrdered().isAncestor(candidate->getParentRegion());
     auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(p);
-    if (!ifOp || !graph || !graph->guards.contains(p))
+    if (!ifOp || !guards.contains(p))
       continue;
     bool inLoop = false;
     for (mlir::Operation *anc = ifOp->getParentOp(); anc;
@@ -362,17 +362,14 @@ Value uniqueBufferBase(Value value) {
              : Value();
 }
 
-// Nested CPU groups keep source order across effects and control flow.
-// All edges point forward, so the longest predecessor path gives each
-// task's earliest level in one pass over the group.
-bool DependencyGraph::provesDisjoint(Operation *origin, Value lhs,
-                                     Value rhs) const {
+bool ScheduleGuards::provesDisjoint(Operation *origin, Value lhs,
+                                    Value rhs) const {
   if (!lhs || !rhs || lhs == rhs)
     return false;
   for (Operation *parent = origin->getParentOp(); parent;
        parent = parent->getParentOp()) {
-    auto found = guards.find(parent);
-    if (found == guards.end() ||
+    auto found = pairs.find(parent);
+    if (found == pairs.end() ||
         !parent->getRegion(0).isAncestor(origin->getParentRegion()))
       continue;
     // These exclusions can be used for loop-carried demand as well as
@@ -396,28 +393,46 @@ bool DependencyGraph::provesDisjoint(Operation *origin, Value lhs,
   return false;
 }
 
+bool ScheduleGuards::provesSeparated(AliasAnalysis &aliases, Operation *origin,
+                                     Value lhs, Value rhs) const {
+  if (provesDisjoint(origin, lhs, rhs))
+    return true;
+  Value a = uniqueBufferBase(lhs), b = uniqueBufferBase(rhs);
+  return a && b && isSameOrSafeViewOf(lhs, a) && isSameOrSafeViewOf(rhs, b) &&
+         disjointStorage(aliases, a, b).isProven();
+}
+
 // The predicate itself is the proof. Only the true arm inherits the pairs
 // (provesDisjoint checks region dominance). Never infer pairs from attributes,
 // unrelated votes, or a reconstruction of lowered guard arithmetic.
-GuardPairs verifyScfVote(scf::IfOp branch, ScheduleOp schedule) {
-  GuardPairs pairs;
+void ScheduleGuards::index(Operation *guard) {
+  if (!guard || pairs.contains(guard))
+    return;
+  auto add = [&](ValueRange buffers) {
+    for (size_t i = 0; i < buffers.size(); i += 2)
+      pairs[guard].emplace_back(buffers[i], buffers[i + 1]);
+  };
+  if (auto check = dyn_cast<DisjointOp>(guard)) {
+    add(check.getBuffers());
+    return;
+  }
+  auto branch = dyn_cast<scf::IfOp>(guard);
+  if (!branch)
+    return;
+  auto schedule = branch->getParentOfType<ScheduleOp>();
+  if (!schedule)
+    return;
   for (Value term : positiveConjuncts(branch.getCondition())) {
     auto vote = term.getDefiningOp<AllDisjointOp>();
-    if (!vote || vote->getParentOfType<ScheduleOp>() != schedule)
-      continue;
-    auto buffers = vote.getBuffers();
-    for (size_t i = 0; i < buffers.size(); i += 2)
-      pairs.emplace_back(buffers[i], buffers[i + 1]);
+    if (vote && vote->getParentOfType<ScheduleOp>() == schedule)
+      add(vote.getBuffers());
   }
-  return pairs;
 }
 
-void DependencyGraph::indexEntryGuard(Block &body) {
-  if (auto check = dyn_cast<DisjointOp>(body.getParentOp())) {
-    auto buffers = check.getBuffers();
-    for (unsigned index = 0; index < buffers.size(); index += 2)
-      guards[check].emplace_back(buffers[index], buffers[index + 1]);
-  }
+void ScheduleGuards::indexAncestors(Operation *origin) {
+  for (auto *p = origin->getParentOp(); p && !isa<ScheduleOp>(p);
+       p = p->getParentOp())
+    index(p);
 }
 
 ArrayRef<TaskOpInfo> DependencyGraph::shards(const TaskOpInfo &member) const {
@@ -485,12 +500,8 @@ LogicalResult
 DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
                             const ScheduleObservations &inventory) {
   Block &body = *stage.ops.front()->getBlock();
-  indexEntryGuard(body);
-  body.walk([&](scf::IfOp branch) {
-    auto pairs = verifyScfVote(branch, schedule);
-    if (!pairs.empty())
-      guards.try_emplace(branch, std::move(pairs));
-  });
+  guards.index(body.getParentOp());
+  body.walk([&](scf::IfOp branch) { guards.index(branch); });
   DenseSet<Operation *> members(stage.ops.begin(), stage.ops.end());
   size_t group = 0;
   std::function<LogicalResult(Block &)> collect =
@@ -572,8 +583,8 @@ DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
               continue;
             Value x = uniqueBufferBase(a), y = uniqueBufferBase(b);
             auto proof = disjointStorage(aliases, x, y);
-            if (proof.isProven() || (provesDisjoint(tasks[i].op, a, b) &&
-                                     provesDisjoint(tasks[j].op, a, b)))
+            if (proof.isProven() || (guards.provesDisjoint(tasks[i].op, a, b) &&
+                                     guards.provesDisjoint(tasks[j].op, a, b)))
               continue;
             if (x && x == y) {
               if (i >= begin &&
@@ -586,10 +597,10 @@ DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
                 !supportsRuntimeDisjointLayout(x) ||
                 !supportsRuntimeDisjointLayout(y)) {
               hard = true;
-              if (wa && !provesDisjoint(tasks[i].op, a, b))
+              if (wa && !guards.provesDisjoint(tasks[i].op, a, b))
                 tasks[i].refresh[x] = "task-alias";
               if (wb && !precedesVersion(tasks[j].op, tasks[i].op) &&
-                  !provesDisjoint(tasks[j].op, a, b))
+                  !guards.provesDisjoint(tasks[j].op, a, b))
                 tasks[j].refresh[y] = "task-alias";
             } else
               pairs.emplace_back(x, y);
@@ -677,9 +688,9 @@ DependencyGraph::build(const ScheduleStage &stage,
   DHIR_DEPGRAPH_LOG(llvm::errs() << "Collected " << tasks.size() << " tasks\n");
 
   if (stage.taskLoop)
-    indexEntryGuard(*stage.taskLoop->getBlock());
+    guards.index(stage.taskLoop->getParentOp());
   else if (!stage.ops.empty())
-    indexEntryGuard(*stage.ops.front()->getBlock());
+    guards.index(stage.ops.front()->getParentOp());
   buildDependencies();
   return mlir::success();
 }
@@ -872,8 +883,8 @@ void DependencyGraph::buildDependencies() {
           for (const Use &y : usesByBase.find(b)->second) {
             if (x.task == y.task || (!x.write && !y.write))
               continue;
-            if (provesDisjoint(tasks[x.task].op, x.view, y.view) &&
-                provesDisjoint(tasks[y.task].op, x.view, y.view))
+            if (guards.provesDisjoint(tasks[x.task].op, x.view, y.view) &&
+                guards.provesDisjoint(tasks[y.task].op, x.view, y.view))
               continue;
             addConflict(x.task, y.task);
           }

@@ -89,7 +89,7 @@ class LoopProof {
 
   bool disjoint(Value a, Value b) {
     return disjointStorage(aliases, a, b).isProven() ||
-           graph.provesDisjoint(loop, a, b);
+           graph.guards.provesDisjoint(loop, a, b);
   }
 
   const ShardRegion &cuts(const TaskOpInfo &task) const {

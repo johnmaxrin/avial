@@ -33,10 +33,7 @@ LogicalResult checkPartial(TaskOp task, unsigned output, bool seeded,
           seeded && copy && buffer == destination &&
           resolveTaskOperand(task, copy.getTarget()) == scratch)
         continue;
-      if (!disjointStorage(aliases, uniqueBufferBase(destination),
-                           uniqueBufferBase(buffer))
-               .isProven() &&
-          !graph.provesDisjoint(task, destination, buffer))
+      if (!graph.guards.provesSeparated(aliases, task, destination, buffer))
         return op->emitOpError(
             "unproved separation from reduction destination");
       continue;
@@ -119,10 +116,7 @@ planReductionCompletion(const DependencyGraph &graph, const TaskOpInfo &leader,
     return task.emitOpError("unproved reduction destination storage");
   for (auto [i, other] : llvm::enumerate(leader.actualBuffer))
     if (i != output &&
-        !disjointStorage(aliases, uniqueBufferBase(destination),
-                         uniqueBufferBase(other))
-             .isProven() &&
-        !graph.provesDisjoint(task, destination, other))
+        !graph.guards.provesSeparated(aliases, task, destination, other))
       return task.emitOpError("unproved separation of reduction outputs");
   ReductionCompletion result{*kind, {}};
   DenseSet<Operation *> allowed;

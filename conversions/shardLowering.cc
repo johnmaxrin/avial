@@ -66,19 +66,8 @@ using namespace mlir;
 // serial reduction summing the T rows back into the shard histogram, which then
 // feeds the unchanged MPI partialReduce reduction.
 //
-// Correctness guarantees:
-//   * Partition Disjointness: Cyclic partitioning of unit-step loops forms an
-//     exact and disjoint partition of the iteration domain; each iteration is
-//     executed exactly once.
-//   * Commutativity and Associativity: Updates are restricted to integer
-//   addition,
-//     ensuring the reduction across tiles is order-independent and bit-exact
-//     regardless of thread scheduling (floating-point scatter reductions are
-//     rejected).
-//   * Intra-iteration Evaluation Integrity: Computation within each iteration
-//     (e.g., dot product and bin search) remains contiguous and unmodified
-//     within its tile, preserving original evaluation order.
-// ============================================================================
+// Only associative, commutative integer combiners with the matching
+// identity are eligible. Floating-point scatter remains serial.
 
 // Redirects all memref load and store operations referencing `hist` within
 // `body` to row `tile` of the privatized buffer `histPriv`, prepending `tile`
@@ -192,36 +181,37 @@ static void parallelizeLocalHistogramScatters(
       parallelizeLocalHistogramScatters(rewriter, loop.getBody(), histBufs);
       continue;
     }
-    // Guard ordinary outputs for layout injectivity and alias separation.
-    llvm::SetVector<mlir::Value> guarded(plan.ordinaryWrites.begin(),
-                                         plan.ordinaryWrites.end());
-    for (auto [a, b] : plan.runtimeDisjoint) {
-      guarded.insert(a);
-      guarded.insert(b);
-    }
-    if (DataLayout::closest(loop).getTypeSizeInBits(loop.getInductionVar().getType()) != 64 ||
-        !llvm::all_of(guarded, mlir::dhir::RuntimeMemoryGuards::supports)) {
+    // A resumable task cannot rely on local address arithmetic to select
+    // equivalent bodies. Prove storage separation and layout before tiling.
+    auto schedule = loop->getParentOfType<dhir::ScheduleOp>();
+    auto legal = [&] {
+      if (!schedule ||
+          DataLayout::closest(loop).getTypeSizeInBits(
+              loop.getInductionVar().getType()) != 64 ||
+          !llvm::all_of(plan.ordinaryWrites, [](Value v) {
+            return cast<MemRefType>(v.getType()).getLayout().isIdentity();
+          }))
+        return false;
+      if (plan.runtimeDisjoint.empty())
+        return true;
+      AliasAnalysis aliases(schedule);
+      aliases.addAnalysisImplementation(
+          dhir::ScheduleAllocationAliasAnalysis(schedule));
+      dhir::ScheduleGuards guards;
+      guards.indexAncestors(loop);
+      return llvm::all_of(plan.runtimeDisjoint, [&](auto pair) {
+        return guards.provesSeparated(aliases, loop, pair.first, pair.second);
+      });
+    };
+    if (!legal()) {
       parallelizeLocalHistogramScatters(rewriter, loop.getBody(), histBufs);
       continue;
     }
     auto task = loop->getParentOfType<mlir::dhir::TaskOp>();
-    auto target =
-        task ? mlir::dyn_cast<mlir::TargetDeviceSpecAttr>(task.getTarget())
-             : mlir::TargetDeviceSpecAttr();
-    auto gpuCount = target ? mlir::dyn_cast_or_null<mlir::IntegerAttr>(
-                                 getDeviceAttribute(target, "gpu_count"))
-                           : mlir::IntegerAttr();
-    if (!gpuCount || gpuCount.getInt() != 0) {
-      parallelizeLocalHistogramScatters(rewriter, loop.getBody(), histBufs);
-      continue; // Runtime pointer-range guard is CPU-only.
-    }
+    if (!task || deviceHasGpus(cast<TargetDeviceSpecAttr>(task.getTarget())))
+      continue;
     rewriter.setInsertionPoint(loop);
     mlir::dhir::RuntimeMemoryGuards guard(rewriter, loop.getLoc());
-    llvm::DenseMap<mlir::Value, std::pair<mlir::Value, mlir::Value>> spans;
-    for (mlir::Value value : guarded)
-      spans[value] = guard.span(value);
-    for (auto [a, b] : plan.runtimeDisjoint)
-      guard.disjoint(spans[a], spans[b]);
     // Guard against wrap when cyclic tiling adds at most T.
     guard.require(guard.cmp(mlir::arith::CmpIPredicate::sge,
                             guard.i64(loop.getLowerBound()), guard.zero));

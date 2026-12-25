@@ -179,11 +179,12 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     if (task && stages.lookup(use.op) < stage)
       return;
     if (precedesVersion(producer, use.op) ||
-        inMutuallyExclusiveRankAgreedBranch(producer, use.op, scope, &graph))
+        inMutuallyExclusiveRankAgreedBranch(producer, use.op, scope,
+                                            graph.guards))
       return;
     if (disjointStorage(aliases, base, use.base).isProven() ||
         (base && use.base && base != use.base &&
-         graph.provesDisjoint(producer, output, use.view)))
+         graph.guards.provesDisjoint(producer, output, use.view)))
       return;
     bool inside = loop && loop->isAncestor(use.op);
     if (!task && inside)

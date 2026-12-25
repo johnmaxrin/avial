@@ -2,6 +2,7 @@
 #pragma once
 
 #include "includes/dhirOps.h"
+#include "analysis/scheduleControl.h"
 
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "llvm/ADT/DenseSet.h"
@@ -100,9 +101,6 @@ struct EmissionGroupPlan {
 // Returns null for unknown or ambiguous storage.
 Value uniqueBufferBase(Value value);
 
-using GuardPairs = SmallVector<std::pair<Value, Value>>;
-GuardPairs verifyScfVote(scf::IfOp branch, ScheduleOp schedule);
-
 // The dependences between the tasks of one stage of a schedule.
 struct DependencyGraph {
   std::vector<TaskOpInfo> tasks;
@@ -111,8 +109,7 @@ struct DependencyGraph {
   ArrayRef<TaskOpInfo> shards(const TaskOpInfo &member) const;
   const TaskOpInfo *owner(const TaskOpInfo &member, Attribute device) const;
   llvm::DenseMap<size_t, EmissionGroupPlan> guardedGroups;
-  llvm::DenseMap<Operation *, GuardPairs> guards;
-  bool provesDisjoint(Operation *origin, Value lhs, Value rhs) const;
+  ScheduleGuards guards;
   LogicalResult planShards(ScheduleOp schedule, const ScheduleStage &stage,
                            const ScheduleObservations &inventory);
   // The levels schedule() makes, each the indices into `tasks` of the tasks
@@ -158,7 +155,6 @@ private:
   };
   DenseMap<int64_t, ShardGroup> shardGroups;
   LogicalResult indexShards();
-  void indexEntryGuard(Block &body);
 
   // The tasks in the body of a task loop. The other ops of the body are cloned
   // ahead of all tasks, except those after the last task from the first one

@@ -542,6 +542,12 @@ def stage4(ctx):
         "private_histograms": s2.stdout.count("dhir.local_histogram_private"),
     }
     assert summary["structural"]["private_histograms"] == 22, summary
+    # Tiling an independent ordinary output needs no rank-local address
+    # predicate. The entire checkpoint must still validate when reloaded.
+    assert "memref.extract_aligned_pointer_as_index" not in s2.stdout
+    checkpoint = out / "tiled.mlir"
+    checkpoint.write_text(s2.stdout)
+    ctx.run(out, "reload_tiled", [ctx.dhir_opt, checkpoint, ctx.config(2), "--dhir-to-mpi"])
     if ctx.baseline:
         before = ctx.run(out, "classify_before", [ctx.baseline, source, ctx.config(2), "--affine-to-dhir"])
         summary["structural"]["before_replicates"] = before.stdout.count("dhir.replicate")
