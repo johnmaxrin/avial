@@ -1,3 +1,4 @@
+#include "endJob.h"
 #include "runtimeTopology.h"
 
 #include <mpi.h>
@@ -7,28 +8,35 @@
 
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
+
+// In libdhir_gpu, which only programs with GPU tasks link: makes this process
+// use the GPU `device`, one of those it sees. 0 if that cannot run the
+// program's kernels, after printing why.
+extern "C" int dhir_gpu_use_device(int device) __attribute__((weak));
 
 struct DiscoveredNode {
   char cpuArch[32];
   int gpuCount;
 };
 
-// The number of devices CUDA_VISIBLE_DEVICES (`visible`) makes visible out of
-// `devices`. As the CUDA runtime does, entries count up to the first invalid
-// one: an entry is valid if, with surrounding blanks removed, it is an index
-// below `devices` or a GPU-/MIG- UUID (which cannot be checked here), and it
-// is not a repeat of an earlier entry. So an empty value, "-1", "NoDevFiles"
-// (SLURM's placeholder) or an index past the host's GPUs hide every GPU, and
-// "0,,1" shows only GPU 0.
-static int countVisibleDevices(const char *visible, int devices) {
+// The devices CUDA_VISIBLE_DEVICES (`visible`) makes visible out of `devices`.
+// As the CUDA runtime does, entries count up to the first invalid one: an entry
+// is valid if, with surrounding blanks removed, it is an index below `devices`
+// or a GPU-/MIG- UUID (which cannot be checked here), and it is not a repeat of
+// an earlier entry. So an empty value, "-1", "NoDevFiles" (SLURM's placeholder)
+// or an index past the host's GPUs hide every GPU, and "0,,1" shows only GPU 0.
+static std::vector<std::string> parseVisibleDevices(const char *visible,
+                                                    int devices) {
   std::vector<std::string> seen;
   for (const char *p = visible;; p++) {
     const char *end = strchr(p, ',');
@@ -60,17 +68,18 @@ static int countVisibleDevices(const char *visible, int devices) {
       break;
     p = end;
   }
-  return (int)seen.size();
+  return seen;
 }
 
-// The GPUs this process may use, out of the `hostGpus` hwloc found.
+// The GPUs this process may use, out of the `hostGpus` hwloc found, in the
+// order in which CUDA numbers them.
 //
 // DHIR_FAKE_GPU_COUNT, a testing override, replaces hwloc's count, so that a
 // configuration with GPU nodes can run on a host without NVIDIA hardware (under
 // the mock GPU runtime of tests/tools/mock_gpu). CUDA_VISIBLE_DEVICES, when
-// set, limits the count to the devices it makes visible (countVisibleDevices),
+// set, limits them to the devices it makes visible (parseVisibleDevices),
 // so that `CUDA_VISIBLE_DEVICES=` makes a rank on a GPU host match a CPU node.
-static int visibleGpuCount(int hostGpus) {
+static std::vector<std::string> getVisibleGpus(int hostGpus) {
   int count = hostGpus;
   if (const char *fake = getenv("DHIR_FAKE_GPU_COUNT")) {
     char *end = nullptr;
@@ -81,16 +90,20 @@ static int visibleGpuCount(int hostGpus) {
               "DHIR_FAKE_GPU_COUNT must be a non-negative integer, not "
               "\"%s\"\n",
               fake);
-      MPI_Abort(MPI_COMM_WORLD, 1);
+      endJob();
     }
     count = (int)n;
   }
   if (const char *visible = getenv("CUDA_VISIBLE_DEVICES")) {
-    int entries = countVisibleDevices(visible, count);
-    if (entries < count)
-      count = entries;
+    std::vector<std::string> gpus = parseVisibleDevices(visible, count);
+    if ((int)gpus.size() > count)
+      gpus.resize(count);
+    return gpus;
   }
-  return count;
+  std::vector<std::string> gpus;
+  for (int i = 0; i < count; i++)
+    gpus.push_back(std::to_string(i));
+  return gpus;
 }
 
 // Ends the job if a call to hwloc failed: without the topology, the rank would
@@ -100,10 +113,11 @@ static void checkHwloc(int result, const char *call) {
     return;
   fprintf(stderr, "dhir: cannot count this host's GPUs: %s failed: %s\n", call,
           strerror(errno));
-  MPI_Abort(MPI_COMM_WORLD, 1);
+  endJob();
 }
 
-static void discoverNode(DiscoveredNode *node) {
+// `gpus` are those of getVisibleGpus.
+static void discoverNode(DiscoveredNode *node, std::vector<std::string> *gpus) {
   struct utsname sysinfo;
   uname(&sysinfo);
 
@@ -124,8 +138,6 @@ static void discoverNode(DiscoveredNode *node) {
 
   while ((obj = hwloc_get_next_obj_by_type(topology, HWLOC_OBJ_PCI_DEVICE,
                                            obj)) != nullptr) {
-    // todo: compute capability isn't verified here. assumes any nvidia gpu is
-    // sm61 compatible. verify via CUDA driver API.
     if (obj->attr && obj->attr->pcidev.class_id >> 8 == 0x03 &&
         obj->attr->pcidev.vendor_id == PCI_VENDOR_NVIDIA) {
       gpuCount++;
@@ -133,7 +145,41 @@ static void discoverNode(DiscoveredNode *node) {
   }
 
   hwloc_topology_destroy(topology);
-  node->gpuCount = visibleGpuCount(gpuCount);
+  *gpus = getVisibleGpus(gpuCount);
+  node->gpuCount = (int)gpus->size();
+}
+
+// Which of the GPUs that this rank sees it uses: the ranks on one host that see
+// the same ones take them in turn. Ranks that see one GPU may share it; of
+// those that see several, there must not be more than GPUs. Collective.
+static int chooseDevice(const std::vector<std::string> &gpus) {
+  std::string names;
+  for (const std::string &gpu : gpus)
+    names += gpu + ",";
+  int group = (int)(std::hash<std::string>{}(names)&INT_MAX);
+  MPI_Comm host, sharing;
+  MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL,
+                      &host);
+  MPI_Comm_split(host, group, 0, &sharing);
+  int before; // How many lower ranks see the same GPUs
+  MPI_Comm_rank(sharing, &before);
+  MPI_Comm_free(&sharing);
+  MPI_Comm_free(&host);
+  int gpuCount = (int)gpus.size();
+  if (gpuCount == 0)
+    return 0;
+  // The ranks of several nodes with fake GPUs are on one host.
+  if (gpuCount > 1 && before >= gpuCount && !getenv("DHIR_FAKE_GPU_COUNT")) {
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    fprintf(
+        stderr,
+        "dhir: rank %d sees %d GPUs, but %d lower ranks on its host already "
+        "use them: run one rank per GPU\n",
+        rank, gpuCount, before);
+    endJob();
+  }
+  return before % gpuCount;
 }
 
 static bool matchNode(const RuntimeNode &cfg, const DiscoveredNode &local) {
@@ -207,22 +253,30 @@ static void computeRankNodeMaps(const RuntimeTopology *topology,
   MPI_Comm_rank(MPI_COMM_WORLD, &worldRank);
   MPI_Comm_size(MPI_COMM_WORLD, &worldSize);
 
+  bool severalGpus = false; // on one node
+  for (int n = 0; n < topology->numNodes; n++)
+    severalGpus |= topology->nodes[n].gpuCount > 1;
+
   // Every rank sees the mismatch; rank 0 alone reports it and aborts, so the
   // message is printed once and is not lost to another rank's abort.
   if (worldSize != topology->numNodes) {
     if (worldRank == 0) {
       fprintf(stderr,
-              "dhir: %d MPI ranks, but the cluster config has %d nodes: run "
-              "one rank per node\n",
+              severalGpus
+                  ? "dhir: %d MPI ranks, but the cluster config needs %d: run "
+                    "one rank per GPU, and one on each node without GPUs\n"
+                  : "dhir: %d MPI ranks, but the cluster config has %d nodes: "
+                    "run one rank per node\n",
               worldSize, topology->numNodes);
-      MPI_Abort(MPI_COMM_WORLD, 1);
+      endJob();
     }
     MPI_Barrier(MPI_COMM_WORLD); // until rank 0's abort ends the job
-    MPI_Abort(MPI_COMM_WORLD, 1);
+    endJob();
   }
 
   DiscoveredNode node;
-  discoverNode(&node);
+  std::vector<std::string> gpus;
+  discoverNode(&node, &gpus);
 
   std::vector<DiscoveredNode> rankHardware(worldSize);
   MPI_Gather(&node, sizeof(DiscoveredNode), MPI_BYTE, rankHardware.data(),
@@ -253,13 +307,28 @@ static void computeRankNodeMaps(const RuntimeTopology *topology,
                 "the GPU count honours CUDA_VISIBLE_DEVICES and "
                 "DHIR_FAKE_GPU_COUNT\n",
                 r, info.cpuArch, info.gpuCount);
-        MPI_Abort(MPI_COMM_WORLD, 1);
+        if (severalGpus && info.gpuCount > 0)
+          fprintf(stderr,
+                  "each rank must see all GPUs of its node: do not give it one "
+                  "with CUDA_VISIBLE_DEVICES, or if the launcher does, list "
+                  "every GPU as a node with one GPU in the cluster config\n");
+        endJob();
       }
     }
   }
 
   MPI_Bcast(rankToNode.data(), worldSize, MPI_INT, 0, MPI_COMM_WORLD);
   MPI_Bcast(nodeToRank.data(), topology->numNodes, MPI_INT, 0, MPI_COMM_WORLD);
+
+  // Now, as the kernels are only loaded when the first GPU task runs. A rank on
+  // a CPU node must not call into CUDA.
+  int device = severalGpus ? chooseDevice(gpus) : 0;
+  if (topology->nodes[rankToNode[worldRank]].gpuCount > 0 &&
+      dhir_gpu_use_device && !dhir_gpu_use_device(device)) {
+    fprintf(stderr, "dhir: rank %d, on node %s, cannot run its GPU tasks\n",
+            worldRank, topology->nodes[rankToNode[worldRank]].nodeId);
+    endJob();
+  }
 
   rankToNodeOut = std::move(rankToNode);
   nodeToRankOut = std::move(nodeToRank);

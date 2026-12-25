@@ -11,7 +11,8 @@ def AttachTopologyPass : Pass<"dhir-attach-topology", "::mlir::ModuleOp"> {
     Reads a system config JSON (see tests/configs) and stores the nodes listed
     in its cluster.node_ids, in that order, as the `dhir.target_devices` module
     attribute (replacing any it had), which the DHIR conversions use to
-    partition work. `mpi-impl` sets the "MPI:Implementation" DLTI entry that
+    partition work. A node with several GPUs becomes one entry per GPU, named
+    <node>:gpu<i>. `mpi-impl` sets the "MPI:Implementation" DLTI entry that
     selects the MPI ABI during lowering; without it an existing entry is kept.
   }];
   let options = [
@@ -110,7 +111,9 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
     the messages for what it writes and reads. An op whose rows cannot be sent,
     as its output has gaps, runs on node 0 if they would have to be. Work is
     counted as by dhir-parallelize-tasks. A message costs `min-work`, and as
-    much again for every 32 KiB that a node receives.
+    much again for every 32 KiB that a node receives. On a cluster whose nodes
+    all have GPUs, both count 32 times as much, as a GPU does about that much
+    more work in the same time.
 
     The default comes from measurements on one 2-core machine with
     Open MPI 5, where the ranks share memory: a
@@ -125,8 +128,8 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
 
   let options = [
     Option<"minWork", "min-work", "int64_t", defaultDistributeMinWork,
-           !strconcat("The work that takes as long as one message between the "
-                      "nodes; an op is split if that saves more than its "
+           !strconcat("The work that a CPU node does in the time of one message "
+                      "between the nodes; an op is split if that saves more than its "
                       "messages cost (0: every op that can be split is; "
                       "default: ", defaultDistributeMinWork, ")")>
   ];

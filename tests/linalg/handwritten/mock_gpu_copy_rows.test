@@ -1,0 +1,44 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: GPU tasks under the mock GPU runtime
+# Each of two GPUs has the rows of a buffer that its rank computed. A copy of
+# the buffer that is read by rows is made on each GPU, for these rows alone. A
+# copy of all rows would go through the host, as neither GPU has all of them.
+# Every padded convolution of a model makes such a copy.
+# RUN: env DHIR_FAKE_GPU_COUNT=2 DHIR_GPU_RESIDENCY=all %run_mpi %S/copy_rows.mlir --driver %S/copy_rows_driver.c --np 2 --config %configs/system_config_1_node_2_gpus.json --mock-gpu > %t.log
+# RUN: grep -v "module_\|get_function\|alloc" %t.log | FileCheck %s
+# CHECK: MOCK-GPU-DONE
+
+# blur_rows: 3 of 6 rows of 8 floats, into 3 of 10. The device fills the padded
+# buffer. Nothing is copied back before the result.
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[A:d[0-9]]]+0 bytes=96
+# CHECK-NEXT: mock-gpu rank 0: launch blur_rows_kernel
+# CHECK-NEXT: mock-gpu rank 0: memset [[P:d[0-9]]]+0 bytes=240 value=0
+# CHECK-NEXT: mock-gpu rank 0: launch blur_rows_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d [[O:d[0-9]]]+0 bytes=96
+# CHECK-NEXT: mock-gpu rank 0: memcpy h2d {{d[0-9]\+0}} bytes=12
+# CHECK-NEXT: mock-gpu rank 0: launch blur_rows_kernel
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2h [[O]]+0 bytes=96
+
+# blur_columns: only rank 0 blurs, and it needs all rows. It copies its own on
+# the GPU, into the 8 rows of 8 from the second on, and gets the others, which
+# rank 1 sent, from the host.
+# CHECK:      mock-gpu rank 0: launch blur_columns_kernel
+# CHECK-NEXT: mock-gpu rank 0: memset [[C:d[0-9]]]+0 bytes=256 value=0
+# CHECK-NEXT: mock-gpu rank 0: memcpy d2d [[C]]+32 <- {{d[0-9]\+0}} bytes=96
+# CHECK:      mock-gpu rank 0: memcpy h2d [[C]]+128 bytes=96
+# CHECK:      mock-gpu rank 0: launch blur_columns_kernel
+
+# CHECK:      mock-gpu rank 1: memcpy h2d [[B:d[0-9]]]+96 bytes=96 device=1
+# CHECK-NEXT: mock-gpu rank 1: launch blur_rows_kernel
+# CHECK-NEXT: mock-gpu rank 1: memset {{d[0-9]\+0}} bytes=240 value=0 device=1
+# CHECK-NEXT: mock-gpu rank 1: launch blur_rows_kernel
+# CHECK-NEXT: mock-gpu rank 1: memcpy h2d [[Q:d[0-9]]]+96 bytes=96 device=1
+# CHECK-NEXT: mock-gpu rank 1: memcpy h2d {{d[0-9]\+0}} bytes=12 device=1
+# CHECK-NEXT: mock-gpu rank 1: launch blur_rows_kernel
+# CHECK-NEXT: mock-gpu rank 1: memcpy d2h [[Q]]+96 bytes=96 device=1
+# CHECK:      mock-gpu rank 1: launch blur_columns_kernel
+# CHECK-NOT:  launch
+
+# With AddressSanitizer, the host may not read what is newer on the device.
+# RUN: env DHIR_FAKE_GPU_COUNT=2 DHIR_GPU_RESIDENCY=all DHIR_MOCK_GPU_ASAN=1 %run_mpi %S/copy_rows.mlir --driver %S/copy_rows_driver.c --np 2 --config %configs/system_config_1_node_2_gpus.json --mock-gpu | FileCheck %s --check-prefix=ASAN
+# ASAN: MOCK-GPU-DONE

@@ -4,11 +4,14 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools" / "colab"))
+import gpu_checks  # noqa: E402
 
 
 class KitCopy:
@@ -162,7 +165,7 @@ class MakeBundle(unittest.TestCase):
         subprocess.run([*git, "commit", "-qm", "init"], check=True)
         self.caller.mkdir()
         # mlp: one input and one output, and an input left by an older export with two; transformer_block: no input.
-        for model, n_in in (("mlp", 1), ("resnet18", 1), ("transformer_block", 0)):
+        for model, n_in in (("mlp", 1), ("resnet18", 1), ("transformer_block", 0), ("resnet18_224_b32", 1)):
             d = cache / model
             d.mkdir(parents=True)
             (d / f"{model}.mlir").write_text("// mlir\n")
@@ -198,6 +201,7 @@ class MakeBundle(unittest.TestCase):
                          ["models/mlp/mlp.expected0.bin", "models/mlp/mlp.in0.bin", "models/mlp/mlp.json",
                           "models/mlp/mlp.mlir"])
         self.assertIn("models/transformer_block/transformer_block.expected0.bin", names)
+        self.assertIn(f"models/{gpu_checks.LARGE_MODEL}/{gpu_checks.LARGE_MODEL}.mlir", names)
 
 
 class SetupUnpack(unittest.TestCase):

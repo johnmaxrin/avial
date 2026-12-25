@@ -90,6 +90,13 @@ void dhir_gpu_before_exchange(void *host, int64_t bytes, int32_t owner,
 void dhir_gpu_copy(void *dstBase, int64_t dstBaseBytes, void *dst, void *src,
                    int64_t bytes);
 
+// Before the host sets the `bytes` bytes at `host`, which are part of the
+// buffer [base, base + baseBytes), to a repeated 32-bit `value`: with
+// DHIR_GPU_RESIDENCY=all, on a rank with a GPU that has room for the buffer,
+// sets them there instead and returns 1; else 0, and the host has to.
+int32_t dhir_gpu_fill(void *base, int64_t baseBytes, void *host, int64_t bytes,
+                      int32_t value);
+
 // Whether a copy of the `bytes` bytes at `host` to another buffer should be
 // made by a GPU task: some of them are newer on the device, and all are there.
 int32_t dhir_gpu_copies_on_device(void *host, int64_t bytes);
@@ -107,6 +114,9 @@ int32_t dhir_gpu_free_unused(void);
 // Frees the device copies of constants: a program was unloaded, and others may
 // come to lie at the same addresses.
 void dhir_gpu_drop_constants(void);
+
+// In dhirGpu.c: whether this process runs a node with GPUs.
+int dhir_gpu_has_device(void);
 
 // Defined by the mock GPU runtime (tests/tools/mock_gpu), to check the calls
 // above; weak in libdhir_gpu.

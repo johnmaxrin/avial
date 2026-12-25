@@ -34,8 +34,8 @@ tests/tools/env.sh. Idle OpenMP threads spin (OMP_WAIT_POLICY=active) when ranks
 threads fit the CPUs this process may use, and sleep (passive) when they do not,
 unless OMP_WAIT_POLICY is set. DHIR_TASK_PARALLEL_MIN_WORK, if set, is the least work of a loop
 nest that runs on several threads (dhir-opt's --task-parallel-min-work), and
-DHIR_DISTRIBUTE_MIN_WORK the work that takes as long as one message between the ranks
-(--distribute-min-work). The summary names all four.
+DHIR_DISTRIBUTE_MIN_WORK the work that a CPU rank does in the time of one message
+between the ranks (--distribute-min-work). The summary names all four.
 """
 import argparse
 import csv

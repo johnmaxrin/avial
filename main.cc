@@ -129,10 +129,10 @@ StringRef getTaskParallelMinWorkDesc() {
 /// The description of distribute-min-work, with its default.
 StringRef getDistributeMinWorkDesc() {
   static const std::string desc =
-      "With linalg-to-dhir, the work (as for task-parallel-min-work) that "
-      "takes as long as one message between the nodes: an op is split over the "
-      "nodes if that saves more than its messages cost (0: split every op that "
-      "can be; default: " +
+      "With linalg-to-dhir, the work (as for task-parallel-min-work) that a "
+      "CPU node does in the time of one message between the nodes: an op is "
+      "split over the nodes if that saves more than its messages cost (0: "
+      "split every op that can be; default: " +
       std::to_string(dhir::ConvertLinalgToDhirPassOptions().minWork) + ")";
   return desc;
 }

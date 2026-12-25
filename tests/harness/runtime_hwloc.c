@@ -3,7 +3,13 @@
 // may have GPUs.
 //   fail: the load fails, as on a host where hwloc cannot read the hardware;
 //   threads: eight threads ask for the maps of one topology at once; prints how
-//     many times the hardware was discovered.
+//     many times the hardware was discovered;
+//   gpus XML NODES DEVICES...: on the host that XML describes, NODES nodes of
+//     two GPUs, one rank per GPU, rank r with the r-th DEVICES as its
+//     CUDA_VISIBLE_DEVICES ("unset": without it): each prints the GPU it is
+//     given.
+// MPI_Abort does nothing here, as MPICH's may return: the runtime has to end
+// the process itself.
 #define _GNU_SOURCE // RTLD_NEXT
 #include <dlfcn.h>
 #include <errno.h>
@@ -12,6 +18,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -46,6 +53,19 @@ int hwloc_topology_load(hwloc_topology_t topology) {
   return real(topology);
 }
 
+int MPI_Abort(MPI_Comm comm, int code) {
+  (void)comm;
+  (void)code;
+  return MPI_SUCCESS;
+}
+
+// libdhir_gpu's.
+static int rank;
+int dhir_gpu_use_device(int device) {
+  printf("rank %d: GPU %d\n", rank, device);
+  return 1;
+}
+
 static struct utsname host;
 static RuntimeNode node = {"node0", host.machine, 0, 1.0f};
 static RuntimeTopology topology = {1, &node};
@@ -66,11 +86,33 @@ static void *worker(void *arg) {
   return NULL;
 }
 
+static void assignGpus(char **argv) {
+  // For the runtime's call of hwloc, not for MPI's.
+  setenv("HWLOC_XMLFILE", argv[2], 1);
+  int devices = 2 * atoi(argv[3]);
+  if (strcmp(argv[4 + rank], "unset"))
+    setenv("CUDA_VISIBLE_DEVICES", argv[4 + rank], 1);
+  else
+    unsetenv("CUDA_VISIBLE_DEVICES");
+  RuntimeNode nodes[8];
+  for (int i = 0; i < devices; i++)
+    nodes[i] = (RuntimeNode){"gpu", host.machine, 2, 1.0f};
+  RuntimeTopology gpus = {devices, nodes};
+  int rankToNode[8], nodeToRank[8];
+  buildRankNodeMaps(&gpus, rankToNode, nodeToRank);
+}
+
 int main(int argc, char **argv) {
   int provided;
   MPI_Init_thread(&argc, &argv, MPI_THREAD_SERIALIZED, &provided);
   mock = 1;
   uname(&host);
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  if (argc > 4 && !strcmp(argv[1], "gpus")) {
+    assignGpus(argv);
+    MPI_Finalize();
+    return 0;
+  }
   fail = argc > 1 && strcmp(argv[1], "fail") == 0;
   if (fail) {
     build();

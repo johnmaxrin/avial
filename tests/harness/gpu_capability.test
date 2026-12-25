@@ -1,0 +1,50 @@
+# REQUIRES: tier1
+# DHIR-CATEGORY: GPU runtime (compute capability)
+# libdhir_gpu tells from a GPU module's header what compute capability it was
+# built for, and whether this process's GPU can run it: PTX runs on that
+# capability and all later ones, machine code only within its major version, and
+# a fat binary if one of its entries does.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %cc -pthread %S/gpu_capability.c %dhir_build/libdhir_gpu.a -o %t/capability
+# RUN: %t/capability 2>%t/errors | FileCheck %s
+# CHECK:      {{^}}PTX sm_61: 52=no 60=no 61=yes 62=yes 75=yes 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}PTX sm_100: 52=no 60=no 61=no 62=no 75=no 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}ELF sm_61: 52=no 60=no 61=yes 62=yes 75=no 100=no 103=no{{$}}
+# CHECK-NEXT: {{^}}ELF sm_100: 52=no 60=no 61=no 62=no 75=no 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}fat ELF sm_61: 52=no 60=no 61=yes 62=yes 75=no 100=no 103=no{{$}}
+# CHECK-NEXT: {{^}}fat ELF+PTX sm_61: 52=no 60=no 61=yes 62=yes 75=yes 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}PTX sm_61 and ELF sm_75: 52=no 60=no 61=no 62=no 75=yes 100=no 103=no{{$}}
+# CHECK-NEXT: {{^}}PTX without a target: 52=yes 60=yes 61=yes 62=yes 75=yes 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}PTX cut short: 52=yes 60=yes 61=yes 62=yes 75=yes 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}ELF cut short: 52=yes 60=yes 61=yes 62=yes 75=yes 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}other data: 52=yes 60=yes 61=yes 62=yes 75=yes 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}fat, unknown kind: 52=yes 60=yes 61=yes 62=yes 75=yes 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}fat, wrong size: 52=yes 60=yes 61=yes 62=yes 75=yes 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}no bytes: 52=yes 60=yes 61=yes 62=yes 75=yes 100=yes 103=yes{{$}}
+# CHECK-NEXT: {{^}}queries: 0{{$}}
+
+# The error names both. PTX would have helped only on a later GPU.
+# RUN: FileCheck %s --input-file=%t/errors --check-prefix=ERRORS
+# ERRORS:      {{^}}dhir_gpu: the program's GPU kernels were built for sm_61, but this GPU is an sm_52, which cannot run them: compile the program with "arch": "sm_52" for the GPUs in the cluster config{{$}}
+# ERRORS:      {{^}}dhir_gpu: the program's GPU kernels were built for sm_61, but this GPU is an sm_75, which cannot run them: compile the program with "arch": "sm_75" for the GPUs in the cluster config, or embed the kernels as PTX (gpu-binary-format=isa), which also runs on later GPUs{{$}}
+
+# RUN: %t/capability error 2>&1 | FileCheck %s --check-prefix=NODEVICE
+# NODEVICE-DAG: dhir_gpu: cannot read the compute capability of GPU 0: cuInit failed with CUDA error 100
+# NODEVICE-DAG: check: 0
+
+# A module that is recorded after the check is checked before it is loaded.
+# RUN: not --crash %t/capability late 2>&1 | FileCheck %s --check-prefix=LATE --implicit-check-not=loaded
+# LATE: check: 1
+# LATE: dhir_gpu: the program's GPU kernels were built for sm_61, but this GPU is an sm_52
+
+# A process that is given another GPU than the first: that one is checked, and
+# MLIR's wrappers use it, or the check fails.
+# RUN: %t/capability second 2>&1 | FileCheck %s --check-prefix=SECOND --implicit-check-not=dhir_gpu
+# SECOND:      GPU 1: 1
+# SECOND-NEXT: used: 1
+# RUN: %t/capability stream 2>&1 | FileCheck %s --check-prefix=STREAM
+# STREAM-DAG: dhir_gpu: cannot create a CUDA stream on GPU 1
+# STREAM-DAG: GPU 1: 0
+# RUN: %t/capability bound 2>&1 | FileCheck %s --check-prefix=BOUND
+# BOUND-DAG: dhir_gpu: cannot use GPU 1: the program used another one before its first DHIR function
+# BOUND-DAG: GPU 1: 0

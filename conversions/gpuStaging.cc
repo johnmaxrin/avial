@@ -1,7 +1,9 @@
 #include "conversions/gpuStaging.h"
 
 #include "analysis/bodyWrites.h"
+#include "analysis/linalgPartition.h"
 #include "conversions/mapGpuTasks.h"
+#include "includes/clusterConfig.h"
 #include "includes/memrefLayout.h"
 #include "includes/mpiExchange.h"
 #include "libs/dhirGpuMemory.h"
@@ -227,12 +229,153 @@ static bool overwritesBuffer(Operation &op, Value buffer) {
 
 void GpuMemory::cloneHostOp(OpBuilder &b, Operation &op, IRMapping &mapping) {
   auto copy = dyn_cast<memref::CopyOp>(op);
-  if (enabled && copy &&
-      (emitBlockCopy(b, copy, mapping) || emitCopyTask(b, copy, mapping)))
+  if (enabled && copy) {
+    if (!emitPartialCopy(b, copy, mapping))
+      emitCopy(b, copy.getLoc(), mapping.lookupOrDefault(copy.getSource()),
+               mapping.lookupOrDefault(copy.getTarget()));
+    return;
+  }
+  if (enabled && emitFill(b, op, mapping))
     return;
   if (enabled)
     beforeHostOp(b, op, mapping);
   b.clone(op, mapping);
+}
+
+// The store of a loop nest that writes one value to every element of a buffer
+// and does nothing else; else null.
+static memref::StoreOp getFillStore(Operation &op) {
+  Operation *current = &op;
+  while (auto loop = dyn_cast<scf::ForOp>(current)) {
+    if (loop.getNumResults() != 0 ||
+        !llvm::hasNItems(*loop.getBody(), 2)) // and the scf.yield
+      return nullptr;
+    current = &loop.getBody()->front();
+  }
+  auto store = dyn_cast<memref::StoreOp>(current);
+  return store && current != &op &&
+                 !op.isAncestor(
+                     store.getValue().getParentRegion()->getParentOp()) &&
+                 overwritesBuffer(op, store.getMemRef())
+             ? store
+             : nullptr;
+}
+
+// Whether GPU tasks use `root`, or views of it, and whatever is copied into it
+// comes from a buffer of the program: the caller's data are on the host.
+static bool isFilledForDevice(Value root) {
+  bool usedByTask = false;
+  SmallVector<Value> values{root};
+  while (!values.empty()) {
+    Value value = values.pop_back_val();
+    for (Operation *user : value.getUsers()) {
+      if (auto view = dyn_cast<ViewLikeOpInterface>(user))
+        values.append(view->result_begin(), view->result_end());
+      auto copy = dyn_cast<memref::CopyOp>(user);
+      if (copy && copy.getTarget() == value &&
+          !isAllocatedHere(copy.getSource()))
+        return false;
+      auto task = dyn_cast<TaskOp>(user);
+      if (!task)
+        task = user->getParentOfType<TaskOp>();
+      auto target =
+          task ? task->getAttrOfType<TargetDeviceSpecAttr>("target") : nullptr;
+      usedByTask |= target && deviceHasGpus(target);
+    }
+  }
+  return usedByTask;
+}
+
+// A fill of a buffer that the device uses next: the device makes it where data
+// stays there, rather than get the filled buffer from the host.
+bool GpuMemory::emitFill(OpBuilder &b, Operation &op, IRMapping &mapping) {
+  memref::StoreOp store = getFillStore(op);
+  if (!store)
+    return false;
+  auto type = cast<MemRefType>(store.getMemRef().getType());
+  Value root = getRootBuffer(module, store.getMemRef());
+  if (!isOneBlock(type) ||
+      !(type.getElementType().isF32() || type.getElementType().isInteger(32)) ||
+      !isAllocatedHere(root) || !isFilledForDevice(root))
+    return false;
+
+  Location loc = op.getLoc();
+  Value value = mapping.lookupOrDefault(store.getValue());
+  if (type.getElementType().isF32())
+    value = b.create<arith::BitcastOp>(loc, b.getI32Type(), value);
+  root = mapping.lookupOrDefault(root);
+  Span whole = getSpan(
+      b, loc, root, *getElementSize(module, cast<MemRefType>(root.getType())));
+  Span span = getSpan(b, loc, mapping.lookupOrDefault(store.getMemRef()),
+                      *getElementSize(module, type));
+  Value isFilled;
+  call(b, loc, "dhir_gpu_fill",
+       {whole.ptr, whole.bytes, span.ptr, span.bytes, value}, b.getI32Type(),
+       &isFilled);
+  if (!isFilled)
+    return true; // An error was reported.
+  Value onHost = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                         isFilled, makeI32(b, loc, 0));
+  b.create<scf::IfOp>(loc, onHost, [&](OpBuilder &b, Location loc) {
+    beforeHostOp(b, op, mapping);
+    IRMapping hostMapping = mapping;
+    b.clone(op, hostMapping);
+    b.create<scf::YieldOp>(loc);
+  });
+  return true;
+}
+
+void GpuMemory::emitCopy(OpBuilder &b, Location loc, Value source, Value target,
+                         bool isPart) {
+  if (!emitBlockCopy(b, loc, source, target) &&
+      !emitCopyTask(b, loc, source, target, isPart))
+    emitHostCopy(b, loc, source, target);
+}
+
+void GpuMemory::emitHostCopy(OpBuilder &b, Location loc, Value source,
+                             Value target) {
+  auto copy = b.create<memref::CopyOp>(loc, source, target);
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(copy);
+  beforeHostOp(b, *copy, IRMapping());
+}
+
+// A copy of which each node needs only some rows. A GPU has no more of them
+// than its node wrote or received, so a copy of all rows would go through the
+// host.
+bool GpuMemory::emitPartialCopy(OpBuilder &b, memref::CopyOp copy,
+                                const IRMapping &mapping) {
+  auto rows = copy->getAttrOfType<DenseI64ArrayAttr>(kCopyRowsAttrName);
+  int64_t dim = getCopyRowDim(copy);
+  if (!rows || dim < 0)
+    return false;
+  Location loc = copy.getLoc();
+  Value source = mapping.lookupOrDefault(copy.getSource());
+  Value target = mapping.lookupOrDefault(copy.getTarget());
+  ArrayRef<int64_t> shape = cast<MemRefType>(target.getType()).getShape();
+  auto getRows = [&](OpBuilder &b, Value buffer, int64_t first, int64_t end) {
+    SmallVector<OpFoldResult> offsets(shape.size(), b.getIndexAttr(0));
+    SmallVector<OpFoldResult> strides(shape.size(), b.getIndexAttr(1));
+    SmallVector<OpFoldResult> sizes =
+        getAsIndexOpFoldResult(b.getContext(), shape);
+    offsets[dim] = b.getIndexAttr(first);
+    sizes[dim] = b.getIndexAttr(end - first);
+    return b.create<memref::SubViewOp>(loc, buffer, offsets, sizes, strides)
+        .getResult();
+  };
+  for (int64_t node = 0, e = rows.size() / 2; node < e; ++node) {
+    int64_t first = rows[2 * node], end = rows[2 * node + 1];
+    if (first >= end)
+      continue;
+    Value isNode = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                           rankNode, makeI32(b, loc, node));
+    b.create<scf::IfOp>(loc, isNode, [&](OpBuilder &b, Location loc) {
+      Value from = getRows(b, source, first, end);
+      emitCopy(b, loc, from, getRows(b, target, first, end), /*isPart=*/true);
+      b.create<scf::YieldOp>(loc);
+    });
+  }
+  return true;
 }
 
 void GpuMemory::beforeHostOp(OpBuilder &b, Operation &op,
@@ -279,18 +422,15 @@ void GpuMemory::beforeHostOp(OpBuilder &b, Operation &op,
 
 // A copy between buffers that are one block each: the runtime makes it, on the
 // device where the device has the newer contents.
-bool GpuMemory::emitBlockCopy(OpBuilder &b, memref::CopyOp copy,
-                              const IRMapping &mapping) {
-  Value source = mapping.lookupOrDefault(copy.getSource());
-  Value target = mapping.lookupOrDefault(copy.getTarget());
+bool GpuMemory::emitBlockCopy(OpBuilder &b, Location loc, Value source,
+                              Value target) {
   auto sourceType = dyn_cast<MemRefType>(source.getType());
   auto targetType = dyn_cast<MemRefType>(target.getType());
   if (!sourceType || !targetType || !isOneBlock(sourceType) ||
       !isOneBlock(targetType) || !getElementSize(module, targetType))
     return false;
-  Location loc = copy.getLoc();
   int64_t elementBytes = *getElementSize(module, targetType);
-  Value root = mapping.lookupOrDefault(getRootBuffer(module, copy.getTarget()));
+  Value root = getRootBuffer(module, target);
   Span whole = getSpan(
       b, loc, root, *getElementSize(module, cast<MemRefType>(root.getType())));
   Span to = getSpan(b, loc, target, elementBytes);
@@ -304,38 +444,42 @@ bool GpuMemory::emitBlockCopy(OpBuilder &b, memref::CopyOp copy,
 static constexpr llvm::StringLiteral kDeviceCopyAttrName = "dhir.device_copy";
 
 // A copy to or from a buffer with gaps, such as the inside of a padded image:
-// if the source is newer on the device, a kernel makes it.
-bool GpuMemory::emitCopyTask(OpBuilder &b, memref::CopyOp copy,
-                             const IRMapping &mapping) {
-  Location loc = copy.getLoc();
-  auto sourceType = dyn_cast<MemRefType>(copy.getSource().getType());
-  auto targetType = dyn_cast<MemRefType>(copy.getTarget().getType());
+// if the source is newer on the device, a kernel makes it. It uses the whole
+// buffers, as the next tasks probably do, or of a copy that `isPart` of one
+// split over the nodes, only the memory from its first to its last element: the
+// rest may be out of date on this node.
+bool GpuMemory::emitCopyTask(OpBuilder &b, Location loc, Value source,
+                             Value target, bool isPart) {
+  auto sourceType = dyn_cast<MemRefType>(source.getType());
+  auto targetType = dyn_cast<MemRefType>(target.getType());
   if (!sourceType || !targetType || !targetType.hasStaticShape() ||
       !sourceType.hasStaticShape() || targetType.getRank() == 0 ||
       targetType.getNumElements() == 0)
     return false;
-  // The views that lead from each buffer's root to it, outermost last.
-  auto getViews = [&](Value value, Value &root) {
-    root = getRootBuffer(module, value);
-    SmallVector<Operation *> views;
-    for (Value v = value; v != root;) {
-      views.push_back(v.getDefiningOp());
-      v = cast<ViewLikeOpInterface>(views.back()).getViewSource();
-    }
-    auto type = dyn_cast<MemRefType>(root.getType());
-    return type && type.getLayout().isIdentity() && isOneBlock(type) &&
-                   getElementSize(module, type)
-               ? std::optional(views)
-               : std::nullopt;
+  Value sourceRoot = getRootBuffer(module, source);
+  Value targetRoot = getRootBuffer(module, target);
+  // How the elements lie from the first one on, to which the kernel gets a
+  // pointer: so the offset need not be known.
+  auto getLayout = [&](MemRefType type,
+                       Value root) -> std::optional<StridedLayoutAttr> {
+    SmallVector<int64_t> strides;
+    int64_t offset;
+    auto rootType = cast<MemRefType>(root.getType());
+    if (!rootType.getLayout().isIdentity() || !isOneBlock(rootType) ||
+        !getElementSize(module, rootType) ||
+        mlir::failed(type.getStridesAndOffset(strides, offset)) ||
+        llvm::any_of(strides, [](int64_t stride) { return stride < 0; }))
+      return std::nullopt; // Also for a dynamic stride, a negative number.
+    return StridedLayoutAttr::get(type.getContext(), /*offset=*/0, strides);
   };
-  Value sourceRoot, targetRoot;
-  auto sourceViews = getViews(copy.getSource(), sourceRoot);
-  auto targetViews = getViews(copy.getTarget(), targetRoot);
-  if (!sourceViews || !targetViews)
+  std::optional<StridedLayoutAttr> sourceLayout =
+      getLayout(sourceType, sourceRoot);
+  std::optional<StridedLayoutAttr> targetLayout =
+      getLayout(targetType, targetRoot);
+  if (!sourceLayout || !targetLayout)
     return false;
 
-  Span from = getSpan(b, loc, mapping.lookupOrDefault(copy.getSource()),
-                      *getElementSize(module, sourceType));
+  Span from = getSpan(b, loc, source, *getElementSize(module, sourceType));
   Value onDevice;
   call(b, loc, "dhir_gpu_copies_on_device", {from.ptr, from.bytes},
        b.getI32Type(), &onDevice);
@@ -344,25 +488,13 @@ bool GpuMemory::emitCopyTask(OpBuilder &b, memref::CopyOp copy,
   Value cond = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, onDevice,
                                        makeI32(b, loc, 0));
   auto makeCopy = [&](OpBuilder &b, Location loc) {
-    Value sourceBuffer = mapping.lookupOrDefault(sourceRoot);
-    Value targetBuffer = mapping.lookupOrDefault(targetRoot);
-    taskUses(b, loc, sourceBuffer, sourceBuffer, DHIR_GPU_READ);
+    Value usedSource = isPart ? source : sourceRoot;
+    Value usedTarget = isPart ? target : targetRoot;
+    taskUses(b, loc, usedSource, sourceRoot, DHIR_GPU_READ);
     // The task also writes what lies between the copied elements, as it was.
-    taskUses(b, loc, targetBuffer, targetBuffer,
-             DHIR_GPU_READ | DHIR_GPU_WRITE);
-    // The same views of the device copies of the roots.
-    auto getDeviceView = [&](Value value, Value root, Value buffer, int index,
-                             ArrayRef<Operation *> views) {
-      IRMapping deviceMapping = mapping;
-      deviceMapping.map(root, acquire(b, loc, buffer, index));
-      for (Operation *view : llvm::reverse(views))
-        b.clone(*view, deviceMapping);
-      return deviceMapping.lookup(value);
-    };
-    Value source = getDeviceView(copy.getSource(), sourceRoot, sourceBuffer, 0,
-                                 *sourceViews);
-    Value target = getDeviceView(copy.getTarget(), targetRoot, targetBuffer, 1,
-                                 *targetViews);
+    taskUses(b, loc, usedTarget, targetRoot, DHIR_GPU_READ | DHIR_GPU_WRITE);
+    Value from = acquirePart(b, loc, source, usedSource, 0, *sourceLayout);
+    Value to = acquirePart(b, loc, target, usedTarget, 1, *targetLayout);
     int64_t rank = targetType.getRank();
     Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
     Value one = b.create<arith::ConstantIndexOp>(loc, 1);
@@ -373,17 +505,15 @@ bool GpuMemory::emitCopyTask(OpBuilder &b, memref::CopyOp copy,
         loc, SmallVector<Value>(rank, zero), sizes,
         SmallVector<Value>(rank, one),
         [&](OpBuilder &b, Location loc, ValueRange indices) {
-          Value element = b.create<memref::LoadOp>(loc, source, indices);
-          b.create<memref::StoreOp>(loc, element, target, indices);
+          Value element = b.create<memref::LoadOp>(loc, from, indices);
+          b.create<memref::StoreOp>(loc, element, to, indices);
         });
     loop->setAttr(kDeviceCopyAttrName, b.getUnitAttr());
     call(b, loc, "dhir_gpu_task_done", {});
     b.create<scf::YieldOp>(loc);
   };
   b.create<scf::IfOp>(loc, cond, makeCopy, [&](OpBuilder &b, Location loc) {
-    beforeHostOp(b, *copy, mapping);
-    IRMapping hostMapping = mapping;
-    b.clone(*copy, hostMapping);
+    emitHostCopy(b, loc, source, target);
     b.create<scf::YieldOp>(loc);
   });
   return true;
@@ -477,23 +607,65 @@ void GpuMemory::taskUses(OpBuilder &b, Location loc, Value buffer, Value root,
        {whole.ptr, whole.bytes, span.ptr, span.bytes, makeI32(b, loc, access)});
 }
 
-// The device memory of `buffer`, which the task's taskUses number `index`
-// announced, as a memref of its shape and identity layout.
-Value GpuMemory::acquire(OpBuilder &b, Location loc, Value buffer, int index) {
-  auto type = cast<MemRefType>(buffer.getType());
+// The device memory that the task's taskUses number `index` announced; null
+// after an error.
+Value GpuMemory::acquirePtr(OpBuilder &b, Location loc, int index) {
   Value ptr;
   call(b, loc, "dhir_gpu_acquire", {makeI32(b, loc, index)},
        LLVM::LLVMPointerType::get(b.getContext()), &ptr);
-  if (!ptr)
-    return buffer; // An error was reported.
+  return ptr;
+}
 
-  auto elementType = MemRefType::get({}, type.getElementType());
+// The element at `ptr`, in device memory, as a memref without dimensions.
+static Value getDeviceElement(OpBuilder &b, Location loc, Value ptr,
+                              Type type) {
+  auto elementType = MemRefType::get({}, type);
   LLVMTypeConverter converter(b.getContext());
   Value descriptor =
       MemRefDescriptor::fromStaticShape(b, loc, converter, elementType, ptr);
   auto element =
       b.create<UnrealizedConversionCastOp>(loc, elementType, descriptor);
   element->setAttr(kDeviceMemoryAttrName, b.getUnitAttr());
+  return element.getResult(0);
+}
+
+// The device memory of `view`, of static shape, as a memref of its shape and
+// `layout`, whose offset is 0. The task's taskUses number `index` announced
+// `used`, which is `view` or a buffer that it is a part of.
+Value GpuMemory::acquirePart(OpBuilder &b, Location loc, Value view, Value used,
+                             int index, StridedLayoutAttr layout) {
+  Value ptr = acquirePtr(b, loc, index);
+  if (!ptr)
+    return view; // An error was reported.
+  auto type = cast<MemRefType>(view.getType());
+  if (used != view) {
+    // As far into the device memory as the view is into the host's. The types
+    // do not say how far: a memref.view moves the pointer, not the offset.
+    auto getAddress = [&](Value buffer) -> Value {
+      auto bufferType = cast<MemRefType>(buffer.getType());
+      Span span = getSpan(b, loc, buffer, *getElementSize(module, bufferType));
+      return b.create<LLVM::PtrToIntOp>(loc, b.getI64Type(), span.ptr);
+    };
+    Value viewAddress = getAddress(view), usedAddress = getAddress(used);
+    Value distance = b.create<arith::SubIOp>(loc, viewAddress, usedAddress);
+    ptr = b.create<LLVM::GEPOp>(loc, ptr.getType(), b.getI8Type(), ptr,
+                                ValueRange{distance});
+  }
+  return b.create<memref::ReinterpretCastOp>(
+      loc, MemRefType::get(type.getShape(), type.getElementType(), layout),
+      getDeviceElement(b, loc, ptr, type.getElementType()), b.getIndexAttr(0),
+      getAsIndexOpFoldResult(b.getContext(), type.getShape()),
+      getAsIndexOpFoldResult(b.getContext(), layout.getStrides()));
+}
+
+// The device memory of `buffer`, which the task's taskUses number `index`
+// announced, as a memref of its shape and the identity layout.
+Value GpuMemory::acquire(OpBuilder &b, Location loc, Value buffer, int index) {
+  Value ptr = acquirePtr(b, loc, index);
+  if (!ptr)
+    return buffer; // An error was reported.
+  auto type = cast<MemRefType>(buffer.getType());
+  Value element = getDeviceElement(b, loc, ptr, type.getElementType());
 
   SmallVector<OpFoldResult> sizes(type.getRank()), strides(type.getRank());
   OpFoldResult stride = b.getIndexAttr(1);
@@ -514,8 +686,7 @@ Value GpuMemory::acquire(OpBuilder &b, Location loc, Value buffer, int index) {
                    .getResult();
   }
   auto identityType = MemRefType::get(type.getShape(), type.getElementType());
-  return b.create<memref::ReinterpretCastOp>(loc, identityType,
-                                             element.getResult(0),
+  return b.create<memref::ReinterpretCastOp>(loc, identityType, element,
                                              b.getIndexAttr(0), sizes, strides);
 }
 

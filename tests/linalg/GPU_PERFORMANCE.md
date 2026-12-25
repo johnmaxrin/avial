@@ -13,7 +13,7 @@ main README.
 
 | | Colab | Kaggle |
 |---|---|---|
-| Date | 2026-12-25, 10:09 UTC | 2026-12-25, 10:02 UTC |
+| Date | 2026-12-26, 07:16 UTC | 2026-12-26, 07:16 UTC |
 | GPU | Tesla T4 (sm_75, 15 GB), driver 580.82.07, CUDA 13.0 | **2x** Tesla T4 (sm_75, 15 GB), driver 580.178.04, CUDA 13.0 |
 | Host | Colab VM, Ubuntu 24.04, **2 vCPUs**, 12 GB | Kaggle notebook ("GPU T4 x2"), Ubuntu 24.04, **4 vCPUs**, 31 GB |
 
@@ -28,9 +28,16 @@ sm_75, as `setup.sh` arranges through `DHIR_GPU_ARCH`):
 |---|---|---|
 | gpu1 | `system_config_1_gpu.json` | 1 rank on a GPU node |
 | gpu2 | `system_config_2_gpu.json` | 2 ranks on GPU nodes: on Colab **sharing the one T4**, on Kaggle **a T4 each** |
+| node2 | `system_config_1_node_2_gpus.json` | 2 ranks on one node with two GPUs, each on its own; Kaggle only |
 | hetero | `system_config_3_hetero.json` | 1 GPU rank (GPU 0) + 2 CPU ranks, one MPMD launch |
 | cpu1 | `system_config_1_cpu.json` | 1 CPU rank (GPU hidden) |
 | cpu3 | `system_config_3_cpu.json` | 3 CPU ranks (GPU hidden) |
+
+Each rank has its share of the vCPUs as OpenMP threads, at least one: with 3 ranks that is 1 on both hosts, and with
+1 rank 2 on Colab and 4 on Kaggle.
+
+resnet18 has 5 images of 64x64 and transformer_block a batch of 2 x 16 tokens. resnet18_224_b32 is resnet18 on 32
+images of 224x224: enough work for two GPUs.
 
 The times come from two of the kit's checks. Both make 1 warm-up call after the first call, and "per call" is the
 slowest rank's mean over the timed calls:
@@ -45,56 +52,62 @@ slowest rank's mean over the timed calls:
 Every model matches PyTorch on every config and with every setting, in the first call and in one after the timed ones,
 with the same largest absolute differences on Colab and Kaggle:
 
-| Model | gpu1, gpu2, hetero | cpu1, cpu3 |
+| Model | gpu1, gpu2, node2, hetero | cpu1, cpu3 |
 |---|---|---|
 | mlp | 5.96e-08 | 5.96e-08 |
 | resnet18 | 3.81e-06 | 3.81e-06 |
 | transformer_block | 4.77e-07 | 3.28e-07 |
+| resnet18_224_b32 (not on hetero) | 3.16e-06 | not run |
 
-The small kernels (matmul, conv2d, pool2d, matmul+relu, row argmax, exp, erf) also pass on gpu1, gpu2 and hetero
-against their C references, and compute-sanitizer memcheck finds no errors or leaks in `matmul_odd`: 50 of 50 checks
-on both.
+The small kernels (matmul, conv2d, pool2d, matmul+relu, row argmax, exp, erf, and two on data residency and copies) also
+pass on gpu1, gpu2, node2 and hetero against their C references, and compute-sanitizer memcheck finds no errors or
+leaks in `matmul_odd`. All 71 checks pass on Kaggle, and on Colab 55, all but the 16 that need two GPUs.
 
 ## Time per call
 
 Per-call time in ms:
 
-| Model | Host | `DHIR_GPU_RESIDENCY` | gpu1 | gpu2 | hetero | cpu1 | cpu3 |
-|---|---|---|---|---|---|---|---|
-| mlp | Colab | none | 0.617 | 1.75 | 0.851 | 0.0011 | 0.055 |
-| | | weights | 0.101 | 0.884 | 0.219 | | |
-| | | all | 0.049 | 0.459 | 0.070 | | |
-| | Kaggle | none | 0.791 | 1.22 | 1.40 | 0.0012 | 0.063 |
-| | | weights | 0.096 | 0.104 | 0.127 | | |
-| | | all | 0.049 | 0.055 | 0.062 | | |
-| resnet18 | Colab | none | 43.6 | 60.8 | 489 | 526 | 646 |
-| | | weights | 28.7 | 34.3 | 461 | | |
-| | | all | 14.3 | 27.8 | 482 | | |
-| | Kaggle | none | 48.1 | 49.3 | 256 | 501 | 320 |
-| | | weights | 25.6 | 22.9 | 243 | | |
-| | | all | 16.3 | 22.1 | 245 | | |
-| transformer_block | Colab | none | 7.79 | 16.0 | 11.3 | 1.38 | 3.54 |
-| | | weights | 1.65 | 10.2 | 3.86 | | |
-| | | all | 0.637 | 3.37 | 2.52 | | |
-| | Kaggle | none | 9.77 | 13.8 | 12.0 | 1.49 | 3.76 |
-| | | weights | 1.55 | 1.80 | 4.13 | | |
-| | | all | 0.633 | 0.938 | 3.41 | | |
+| Model | Host | `DHIR_GPU_RESIDENCY` | gpu1 | gpu2 | node2 | hetero | cpu1 | cpu3 |
+|---|---|---|---|---|---|---|---|---|
+| mlp | Colab | none | 0.618 | 1.64 | | 0.879 | 0.0014 | 0.028 |
+| | | weights | 0.085 | 0.898 | | 0.116 | | |
+| | | all | 0.049 | 0.466 | | 0.084 | | |
+| | Kaggle | none | 0.839 | 1.32 | 1.33 | 1.41 | 0.0009 | 0.058 |
+| | | weights | 0.083 | 0.106 | 0.104 | 0.134 | | |
+| | | all | 0.053 | 0.059 | 0.056 | 0.082 | | |
+| resnet18 | Colab | none | 43.2 | 63.4 | | 537 | 573 | 805 |
+| | | weights | 25.1 | 27.3 | | 490 | | |
+| | | all | 8.72 | 11.4 | | 431 | | |
+| | Kaggle | none | 48.7 | 49.1 | 46.2 | 557 | 535 | 518 |
+| | | weights | 28.8 | 17.6 | 21.2 | 519 | | |
+| | | all | 9.79 | 6.53 | 7.62 | 509 | | |
+| transformer_block | Colab | none | 7.55 | 9.27 | | 10.9 | 1.61 | 2.42 |
+| | | weights | 1.76 | 1.62 | | 2.53 | | |
+| | | all | 0.682 | 1.28 | | 2.60 | | |
+| | Kaggle | none | 10.4 | 10.1 | 10.2 | 14.5 | 1.78 | 1.39 |
+| | | weights | 1.85 | 1.70 | 1.94 | 2.08 | | |
+| | | all | 0.702 | 0.806 | 0.843 | 1.67 | | |
+| resnet18_224_b32 | Colab | all | 548 | 639 | | | | |
+| | Kaggle | all | 569 | 294 | 286 | | | |
 
-- **resnet18:** one GPU is 12x (Colab) and 10x (Kaggle) faster than one CPU rank with `none`, and 37x and 31x with
-  `all`.
-- **transformer_block** is faster on the GPU than on one CPU rank only with `all`, by 2.2x and 2.4x. With `none`, the
-  CPU is 5.6x and 6.6x faster: a call is 45 small kernels, and copies and allocations take most of its time.
+- **Two GPUs** (gpu2 and node2 on Kaggle) with `all` are 1.94x and 1.99x as fast as one for resnet18_224_b32. The small
+  resnet18 gains less, 1.50x on gpu2 and 1.28x on node2. With `none`, it gains nothing clear. mlp and transformer_block
+  gain nothing with `all`: they have too little work, and transformer_block, which runs on one of the two GPUs, still
+  sends its result to the other rank.
+- **gpu2 on Colab** is slower than gpu1 in all but one row, as its two ranks compete for the one T4 (and, with MPI, for
+  the 2 vCPUs): it is a check that two GPU ranks work, not a scaling result.
+- **resnet18** on one GPU of Kaggle is 11x as fast as on one CPU rank with `none`, and 55x with `all`.
+- **transformer_block** is faster on the GPU than on one CPU rank only with `all` (2.4x on Colab, 2.5x on Kaggle). With
+  `weights`, the CPU is a little faster, and with `none` about 5x on Colab and 6x on Kaggle: a call is 45 small kernels,
+  and copies and allocations take most of its time.
 - **mlp** is too small for the GPU: a call takes one CPU rank about 1 µs, and the GPU 49 µs at best.
-- **gpu2** is slower than gpu1, except for resnet18 on Kaggle with `weights` (22.9 against 25.6 ms). On Colab its two
-  ranks compete for the one T4 (and, with MPI, for the 2 vCPUs): it is a check that two GPU ranks work, not a scaling
-  result. With a T4 per rank (Kaggle) and `all`, it is 1.4x slower for resnet18 and 1.5x for transformer_block.
 - **hetero** is held back by its CPU ranks: the GPU rank finishes its share and waits for theirs. So for resnet18 the
-  setting makes no clear difference. It is faster there than cpu3 on both hosts, but far slower than gpu1.
-- **cpu3** gains only on resnet18 on Kaggle, where there is a vCPU per rank: 1.6x faster than cpu1. The other two models
-  are too small to split.
+  setting makes little difference, and it is far slower than gpu1.
+- **cpu3** gains little over cpu1, whose one rank has about as many threads as cpu3's three together: at most 1.3x, for
+  transformer_block on Kaggle. On Colab, it is slower for every model.
 - **The first call** also includes one-time setup, on a GPU rank mostly the CUDA context and the driver compiling the
-  PTX. For resnet18 on gpu1 it takes 917 ms (Colab) and 960 ms (Kaggle) in the first run on the VM, and 269 and 287 ms
-  in later runs, probably because the driver caches what it has compiled.
+  PTX. For resnet18 on gpu1 it takes 881 ms (Colab) and 917 ms (Kaggle) in the first run on the VM, and 251 and 287 ms
+  in later runs with `all`, probably because the driver caches what it has compiled.
 
 ## Where the GPU rank's time goes
 
@@ -103,22 +116,26 @@ so the copies are timed alone, and GPU sync is mostly the time of the kernels:
 
 | Model, config | Host | Copies | Copies (ms) | GPU sync (ms) | MPI (ms) | Rank's wall time (ms) |
 |---|---|---|---|---|---|---|
-| resnet18, gpu1 | Colab | 320 | 17.6 | 40.2 | 0.0 | 64.2 |
-| | Kaggle | 320 | 17.6 | 62.0 | 0.0 | 85.9 |
-| resnet18, gpu2 | Colab | 400 | 51.8 | 63.4 | 1.0 | 173.2 |
-| | Kaggle | 400 | 16.9 | 52.4 | 0.2 | 101.1 |
-| resnet18, hetero | Colab | 400 | 30.5 | 91.6 | 1748.1 | 2004.0 |
-| | Kaggle | 400 | 14.3 | 55.5 | 965.2 | 1153.7 |
-| transformer_block, gpu1 | Colab | 95 | 2.0 | 1.3 | 0.0 | 4.6 |
-| | Kaggle | 95 | 2.2 | 2.0 | 0.0 | 5.6 |
-| transformer_block, gpu2 | Colab | 140 | 29.4 | 38.1 | 2.6 | 72.6 |
-| | Kaggle | 140 | 2.0 | 2.3 | 0.2 | 6.0 |
-| transformer_block, hetero | Colab | 185 | 2.6 | 1.9 | 30.5 | 36.9 |
-| | Kaggle | 185 | 2.5 | 1.9 | 12.6 | 18.8 |
+| resnet18, gpu1 | Colab | 195 | 2.7 | 45.8 | 0.0 | 53.5 |
+| | Kaggle | 195 | 2.2 | 41.5 | 0.0 | 47.3 |
+| resnet18, gpu2 | Colab | 190 | 19.2 | 58.6 | 23.7 | 106.7 |
+| | Kaggle | 190 | 2.2 | 57.6 | 0.1 | 63.2 |
+| resnet18, node2 | Kaggle | 190 | 2.2 | 53.5 | 0.1 | 59.6 |
+| resnet18, hetero | Colab | 190 | 4.7 | 81.3 | 2121.7 | 2215.6 |
+| | Kaggle | 190 | 2.6 | 47.4 | 2862.7 | 2919.1 |
+| transformer_block, gpu1 | Colab | 60 | 1.6 | 1.1 | 0.0 | 4.1 |
+| | Kaggle | 60 | 1.9 | 1.3 | 0.0 | 4.6 |
+| transformer_block, gpu2 | Colab | 75 | 4.8 | 4.5 | 8.6 | 21.0 |
+| | Kaggle | 75 | 1.8 | 1.8 | 0.1 | 5.2 |
+| transformer_block, node2 | Kaggle | 75 | 2.0 | 2.0 | 0.1 | 5.6 |
+| transformer_block, hetero | Colab | 150 | 2.4 | 1.8 | 6.5 | 12.9 |
+| | Kaggle | 150 | 2.1 | 1.9 | 4.3 | 9.8 |
 
-- **resnet18 on gpu1** spends most of its time in kernels.
-- **Sharing one T4 between two ranks** (gpu2 on Colab) makes each rank's copies and kernels wait behind the other's:
-  transformer_block's take over 10 times as long as with a T4 per rank.
+- **resnet18** spends most of its time in kernels. On two GPUs, a rank has 3 or 2 of the 5 images, but its kernels do not
+  take less time in these profiled runs, although a call without the profiler is faster than on one GPU. Why is not
+  known.
+- **Sharing one T4 between two ranks** (gpu2 on Colab) makes each rank's copies wait behind the other's kernels:
+  resnet18's take about 9 times as long as with a T4 per rank.
 
 ## What is copied
 
@@ -129,49 +146,48 @@ What one call copies, allocates and launches on the GPU rank (rank 0), after the
 |---|---|---|---|---|---|
 | mlp, gpu1 | none | 10 | 4 | 12 | 4 |
 | | weights | 6 | 4 | 0 | 4 |
-| | all | 3 | 1 | 0 | 4 |
+| | all | 1 | 1 | 0 | 4 |
 | resnet18, gpu1 | none | 175, 62.92 MB | 41, 8.17 MB | 193 | 41 |
 | | weights | 93, 16.14 MB | 41, 8.17 MB | 0 | 41 |
-| | all | 62, 10.53 MB | 1, 0.02 MB | 0 | 58 |
+| | all | 22, 0.31 MB | 1, 0.02 MB | 0 | 58 |
 | resnet18, gpu2 | none | 175, 56.47 MB | 41, 4.90 MB | 193 | 41 |
 | | weights | 93, 9.69 MB | 41, 4.90 MB | 0 | 41 |
-| | all | 62, 6.33 MB | 18, 2.45 MB | 0 | 41 |
+| | all | 22, 0.20 MB | 1, 0.01 MB | 0 | 58 |
 | resnet18, hetero | none | 175, 53.25 MB | 41, 3.27 MB | 193 | 41 |
 | | weights | 93, 6.47 MB | 41, 3.27 MB | 0 | 41 |
-| | all | 62, 4.22 MB | 18, 1.63 MB | 0 | 41 |
+| | all | 22, 0.14 MB | 1, 0.01 MB | 0 | 58 |
 | transformer_block, gpu1 | none | 86, 1.54 MB | 45, 0.39 MB | 116 | 45 |
 | | weights | 74, 1.37 MB | 45, 0.39 MB | 0 | 45 |
-| | all | 17, 0.88 MB | 1, 0.01 MB | 0 | 45 |
-| transformer_block, gpu2 | none | 85, 0.85 MB | 44, 0.18 MB | 114 | 44 |
-| | weights | 73, 0.67 MB | 44, 0.18 MB | 0 | 44 |
-| | all | 23, 0.46 MB | 5, 0.03 MB | 0 | 44 |
+| | all | 7, 0.79 MB | 1, 0.01 MB | 0 | 45 |
+| transformer_block, gpu2 | none | 85, 1.52 MB | 44, 0.36 MB | 110 | 44 |
+| | weights | 73, 1.34 MB | 44, 0.36 MB | 0 | 44 |
+| | all | 10, 0.81 MB | 2, 0.03 MB | 0 | 44 |
 | transformer_block, hetero | none | 79, 0.69 MB | 38, 0.13 MB | 102 | 38 |
 | | weights | 67, 0.51 MB | 38, 0.13 MB | 0 | 38 |
-| | all | 26, 0.36 MB | 11, 0.07 MB | 0 | 38 |
+| | all | 16, 0.32 MB | 11, 0.07 MB | 0 | 38 |
 
 - **The weights** are 47 MB of what resnet18 copies to the GPU with `none`.
-- **What resnet18 still copies to the GPU** with `all` is what the host writes on every call: its input, and buffers
-  that host loops fill with zeros. What it copies back on gpu2 and hetero, it sends to other nodes, except its own rows
-  of the result.
-- **Some copies are made on the GPU:** with `all`, each model makes one on gpu1, which the table leaves out but the
-  profiles count, and resnet18 launches 17 more kernels there, as copies of what a task wrote into the zeros around it
-  are kernels too.
+- **What resnet18 still copies to the GPU** with `all` is its input and small buffers that the host computes on every
+  call, such as the scales of the batch norms. What it copies back are its rows of the result.
+- **Some copies are made on the GPU:** with `all`, resnet18 makes 16 on gpu1 and 15 on gpu2 and hetero, and
+  transformer_block 4 on gpu1 and 3 on gpu2 and hetero. This table leaves them out, but the profiles above count them.
+  resnet18 launches 17 more kernels, as copies of what a task wrote into the zeros around it are kernels too. The GPU
+  also fills 25 buffers with one value, such as these zeros.
+- **On gpu2, transformer_block runs on one GPU:** its ops are too small to pay for messages between two.
 - **The host waits for the GPU** once per kernel in a resnet18 call on gpu1 with `none` and `weights`, and once per call
   with `all`.
-- **Memory:** resnet18's data takes at most 53 MB of the GPU's on gpu1 with `all`, of which 47 MB are the weights, and
+- **Memory:** resnet18's data takes at most 58 MB of the GPU's on gpu1 with `all`, of which 47 MB are the weights, and
   10 MB with `none`. With `all`, a buffer takes its whole size on every GPU that uses a part of it.
 
 ## Caveats
 
-- Colab's and Kaggle's vCPUs are shared, and times vary: resnet18 with `all` on Colab's gpu2 took 27 to 47 ms a call in
-  its three runs, and with `none` on hetero 419 to 504 ms.
+- Colab's and Kaggle's vCPUs are shared, and times vary: resnet18 on Colab's cpu3 took 546 to 1130 ms a call within one
+  run, and with `none` on Colab's gpu2 54 to 76 ms in its three runs.
 - The Colab VM has 2 vCPUs, so the 3-rank configs (hetero, cpu3) are oversubscribed there: they show that the
-  configurations work, not how they scale. Kaggle's 4 vCPUs fit them.
-- The kit does not set `OMP_NUM_THREADS`, so each rank, cpu1's too, starts OpenMP's default number of threads: up to one
-  per vCPU, also when several ranks share the vCPUs.
+  configurations work, not how they scale.
 - Colab has one GPU, so its gpu2 ranks share it. On Kaggle each gpu2 rank is launched with its own T4
-  (`CUDA_VISIBLE_DEVICES=0` and `=1`; the report header says "a GPU per rank"), but the profiler does not record the
-  device. gpu2 splits one model over two ranks: it is still no multi-GPU scaling study.
+  (`CUDA_VISIBLE_DEVICES=0` and `=1`; the report header says "a GPU per rank"), and node2's ranks see both and take one
+  each. Two GPUs are the most that was measured, and never on two machines.
 - The hardware and driver can change between sessions. The report header of each run records what it ran on.
 
 ## Reproducing
@@ -181,5 +197,5 @@ tools/colab/make_bundle.sh        # here: build/colab/dhir-bundle-<sha>.tar.gz
 ```
 
 Then follow `tools/colab/COLAB.md`, on Colab or Kaggle: upload the bundle, run `setup.sh` (about 5 minutes on a
-fresh Colab runtime), then `run_gpu_checks.sh` (about 15 minutes). The report's last sections are the times of check (g)
-and the profiler table of every run of check (d).
+fresh Colab runtime), then `run_gpu_checks.sh` (roughly 20 to 30 minutes). The report's last sections are the times of
+check (g) and the profiler table of every run of check (d).

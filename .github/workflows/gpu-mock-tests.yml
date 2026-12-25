@@ -19,8 +19,9 @@ name: all tests on GPU clusters (mock GPU runtime)
 # Each job runs the whole lit suite (tiers 0-3), in which no test may be unsupported; the sm61-cuda9.0 jobs also run
 # tier 1 with the programs built with AddressSanitizer. The gpu jobs also run the
 # Colab kit's checks under the mock (run_gpu_checks.sh --mock): the small kernels and mlp, resnet18 and
-# transformer_block on 1 GPU node, 2 GPU nodes and 1 GPU + 2 CPU nodes in one MPMD launch. A run fails if the host
-# touches device memory, a GPU call is wrong (sizes, launch limits, frees) or a device buffer is never freed.
+# transformer_block on 1 GPU node, 2 GPU nodes, 1 node with 2 GPUs, and 1 GPU + 2 CPU nodes in one MPMD launch. A run
+# fails if the host touches device memory, a GPU call is wrong (sizes, launch limits, frees), a device buffer is never
+# freed, or two ranks of a node use the same GPU.
 #
 # The jobs use MPICH: Ubuntu 26.04's Open MPI (5.0.10, PRRTE 3.0.13) segfaults in PMIx on any MPMD launch
 # (`mpirun -np 1 a : -np 1 b`), which the 1 GPU + 2 CPU checks need. lit-suite.yml runs the CPU suite with both

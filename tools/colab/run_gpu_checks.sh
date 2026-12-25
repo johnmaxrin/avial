@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the GPU checks (a)-(g) on Colab, after setup.sh; see gpu_checks.py for what each check does, and COLAB.md.
+# Runs the GPU checks (a)-(h) on Colab, after setup.sh; see gpu_checks.py for what each check does, and COLAB.md.
 #
 #   bash run_gpu_checks.sh [--only REGEX] [--iters N] [--rounds N] [--mock] [--gpu-arch sm_NN]
 #

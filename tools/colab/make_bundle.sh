@@ -17,7 +17,7 @@
 set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 out=$repo/build/colab; export_models=1; since=""; baseline=""
-MODELS=(mlp resnet18 transformer_block)
+MODELS=(mlp resnet18 transformer_block resnet18_224_b32)
 # Before the cd below: a relative -o DIR is the caller's.
 while [[ $# -gt 0 ]]; do
   case $1 in
