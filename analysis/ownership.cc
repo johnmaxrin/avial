@@ -227,6 +227,10 @@ class VerifiedSchedule::Builder {
       auto &transfer = plan.lookup(*producer, slot);
       if (transfer.exitLoop && transfer.exitLoop->isAncestor(task.op))
         return true;
+      if (transfer.materializeAt &&
+          transfer.materializeAt->getBlock() == task.op->getBlock() &&
+          transfer.materializeAt->isBeforeInBlock(task.op))
+        continue;
       if (transfer.local() && producer->op->getBlock() == task.op->getBlock() &&
           producer->op->isBeforeInBlock(task.op))
         return true;
@@ -404,6 +408,12 @@ public:
             llvm::all_of(members, [&](const TaskOpInfo &member) {
               return member.floors[i] == OutputDelivery::Local;
             })) {
+          if (auto *end = inventory.ownerSuccessor(task, i, graph)) {
+            entry.materializeAt = end;
+            entry.delivery = OutputDelivery::Local;
+            entry.reason = "same owner carries the updated interval";
+            continue;
+          }
           if (auto *kill = inventory.replacement(members.back().op, base)) {
             entry.materializeAt = kill;
             entry.delivery = OutputDelivery::Local;
@@ -453,7 +463,8 @@ public:
       for (auto [i, out] : llvm::enumerate(writer.actualBuffer)) {
         auto &action = plan.outputs.find(writer.group)->second[i];
         Value base = baseOf(out);
-        if (action.local() && !action.exitLoop && published.contains(base)) {
+        if (action.local() && !action.exitLoop && published.contains(base) &&
+            !inventory.ownerSuccessor(writer, i, graph)) {
           action.delivery = OutputDelivery::NodeZero;
           action.reason = "supply complement before publication";
         }
@@ -884,9 +895,10 @@ public:
               "retained output has no materialization obligation");
         }
         if (task.floors[i] != OutputDelivery::Local ||
-            inventory.replacement(graph.shards(task).back().op,
-                                  baseOf(task.actualBuffer[i])) !=
-                entry.materializeAt)
+            (inventory.ownerSuccessor(task, i, graph) != entry.materializeAt &&
+             inventory.replacement(graph.shards(task).back().op,
+                                   baseOf(task.actualBuffer[i])) !=
+                 entry.materializeAt))
           return task.op->emitError(
               "retained output has no complete replacement");
       }

@@ -122,6 +122,9 @@ target_include_directories(MPIToLLVMConversion
 # The compiler and proof tests share one implementation of access queries.
 add_library(dhir_access STATIC
   analysis/accessProof.cc
+  analysis/integerScatterAnalysis.cc
+  analysis/localWorkshareAnalysis.cc
+  analysis/localExecutionPolicy.cc
   analysis/placementDemand.cc
   analysis/regionTransfer.cc
   analysis/accessDependence.cc
@@ -152,6 +155,7 @@ add_llvm_executable(dhir-opt
   analysis/costModel.cc
   analysis/depGraph.cc
   analysis/kernelDescription.cc
+  analysis/localExecution.cc
   analysis/kernelPlacement.cc
   analysis/polyhedralAnalysis.cc
   analysis/shardRegion.cc
@@ -174,6 +178,7 @@ add_llvm_executable(dhir-opt
   conversions/gpuTarget.cc
   conversions/linalgToDhir.cc
   conversions/localWorkshare.cc
+  conversions/localHistogram.cc
   conversions/lowerConvergeOp.cc
   conversions/lowerMPIDialect.cc
   conversions/lowerReplicateOp.cc

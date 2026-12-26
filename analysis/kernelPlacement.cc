@@ -301,6 +301,8 @@ using Assignment = Place::Execution;
 struct Footprint {
   Value view;
   int64_t axis = -1;
+  bool rootSeed = false;
+  bool preserveHoles = false;
 };
 struct Use {
   unsigned consumer;
@@ -476,6 +478,14 @@ class PlacementSearch {
         Value out = output;
         auto axis = analysis.analyzeArray(out).writes.axis.value_or(-1);
         write(out, axis);
+        // The checked scatter consumes the original accumulator exactly once
+        // at root completion. Ordinary reads still require a peer supply.
+        if (recipe->reduction && axis < 0) {
+          for (auto &use : t.reads)
+            if (use.view == out)
+              use.rootSeed = true;
+          continue;
+        }
         if (llvm::any_of(k.accesses, [&](const KernelAccess &a) {
               if (!a.writes || a.value != out)
                 return false;
@@ -501,7 +511,7 @@ class PlacementSearch {
             }))
           p.overwrites.push_back(slot);
         else
-          read(out, axis);
+          t.reads.push_back({out, axis, false, true});
       }
       t.work = getLoopWork(op);
     }
@@ -656,6 +666,37 @@ class PlacementSearch {
     return policy.messageWork * cost;
   }
 
+  // A partial store need not initialize its complement. A direct unit-step
+  // store covers the entire one-dimensional tile. This is sufficient for
+  // another projection of that interval, never for a whole-buffer load.
+  bool suppliesInterval(const Place &reader, Footprint use) const {
+    if (use.axis != 0 || !reader.axes || reader.kernel.domain.empty() ||
+        cast<MemRefType>(use.view.getType()).getRank() != 1)
+      return false;
+    auto &axis = reader.kernel.domain.front();
+    if (!axis.lower || !axis.upper || getConstantIntValue(axis.step) != 1)
+      return false;
+    auto covers = [&](const Place &writer) {
+      if (!writer.axes || writer.execution != Place::Split)
+        return false;
+      const auto &other = writer.kernel.domain.front();
+      return other.lower && other.upper && getConstantIntValue(other.step) == 1 &&
+             equalIndexExpressions(axis.lower, other.lower).isProven() &&
+             equalIndexExpressions(axis.upper, other.upper).isProven() &&
+             llvm::any_of(writer.kernel.accesses, [&](const KernelAccess &a) {
+               return a.writes && a.value == use.view && a.projection(0) == 0 &&
+                      a.site->getParentOp() == writer.kernel.source;
+             });
+    };
+    if (use.preserveHoles && covers(reader))
+      return true;
+    Operation *prev = reader.kernel.source->getPrevNode();
+    while (prev && isMemoryEffectFree(prev))
+      prev = prev->getPrevNode();
+    auto it = plans.find(prev);
+    return it != plans.end() && covers(it->second);
+  }
+
   void constrain(Trial &t, const BufferAvailability &available) {
     Place &p = *t.plan;
     Operation *op = p.kernel.source;
@@ -667,7 +708,10 @@ class PlacementSearch {
                                       ViewTraversal::Contained) &&
              llvm::all_of(bases, [&](Value base) {
                if (!isFreshAllocation(base) ||
-                   available.canSupply(op, use.view, base))
+                   available.canSupply(op, use.view, base) ||
+                   (base == use.view && suppliesInterval(p, use)) ||
+                   (use.rootSeed && base == use.view &&
+                    available.before(op, base) == Availability::NodeZero))
                  return true;
                // Loop entry publication can supply a private copy of the
                // root version. The fixed schedule checks every co-input,
@@ -728,7 +772,8 @@ class PlacementSearch {
   }
 
   template <class F> void eachPart(const Place &p, Footprint f, F visit) const {
-    if (p.execution == Place::NodeZero) {
+    if (p.execution == Place::NodeZero ||
+        (f.rootSeed && p.execution == Place::Split)) {
       visit(PlacedRegion{f.view});
       return;
     }

@@ -1,11 +1,9 @@
 #include "conversions/localWorkshare.h"
 #include "includes/dhirOps.h"
-#include "includes/clusterConfig.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "runtimeMemoryGuards.h"
+#include "analysis/localExecution.h"
 #include "analysis/localWorkshareAnalysis.h"
-#include "mlir/Dialect/DLTI/DLTI.h"
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -187,8 +185,9 @@ inline void transformGeneral(LocalWorksharePlan &plan, IRRewriter &b) {
   }
   // Local CPU policy only; fallback preserves the original schedule.
   guards.require(guards.cmp(arith::CmpIPredicate::ugt, workers, extents[0]));
-  guards.require(guards.cmp(arith::CmpIPredicate::uge, points,
-                            b.create<arith::ConstantIntOp>(loc, 4096, 64)));
+  guards.require(
+      guards.cmp(arith::CmpIPredicate::uge, points,
+                 b.create<arith::ConstantIntOp>(loc, plan.minimumPoints, 64)));
   auto branch = b.create<scf::IfOp>(loc, guards.valid, true);
   branch->setAttr("dhir.local_workshare_general_guard", b.getUnitAttr());
   b.setInsertionPointToStart(branch.elseBlock());
@@ -255,38 +254,9 @@ struct LocalWorksharePass : impl::LocalWorksharePassBase<LocalWorksharePass> {
     getOperation()->walk([&](scf::ParallelOp op) { candidates.push_back(op); });
     IRRewriter b(&getContext());
     for (auto op : candidates) {
-      bool alreadyGuarded = false;
-      bool isCpuRegion = false;
-      bool isGpuRegion = false;
-      for (Operation *p = op; p; p = p->getParentOp()) {
-        if (p->hasAttr("dhir.local_workshare_general_guard") ||
-            p->hasAttr("dhir.local_workshare_general")) {
-          alreadyGuarded = true;
-          break;
-        }
-        if (isa<gpu::GPUModuleOp, gpu::LaunchOp>(p)) {
-          isGpuRegion = true;
-          break;
-        }
-        if (p->hasAttr("dhir.local_cpu_region")) {
-          isCpuRegion = true;
-          break;
-        }
-        if (auto task = dyn_cast<dhir::TaskOp>(p)) {
-          auto target = dyn_cast<TargetDeviceSpecAttr>(task.getTarget());
-          isCpuRegion = target && !deviceHasGpus(target);
-          break;
-        }
-      }
-      if (alreadyGuarded || isGpuRegion || !isCpuRegion)
+      if (!canRetileOnHost(op))
         continue;
       auto plan = analyzeLocalWorkshare(op);
-      if (plan.proof.isProven())
-        for (Value mem :
-             llvm::concat<Value>(plan.memory.reads, plan.memory.writes))
-          if (!RuntimeMemoryGuards::supports(mem))
-            plan.proof = {ProofStatus::Unknown,
-                          "lowering:unsupported-memory-layout-or-type"};
       if (printDecisions)
         llvm::errs() << "[local-workshare] "
                      << (plan.proof.isProven() ? "accepted " : "refused ")

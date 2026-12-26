@@ -42,7 +42,7 @@ struct OutputTransfer {
   OutputDelivery inlineDelivery() const {
     return exitLoop ? OutputDelivery::Local : delivery;
   }
-  // Completion of a later unconditional full write discharging this version.
+  // A full replacement or the unconditional next owner of the same cells.
   Operation *materializeAt = nullptr;
 };
 

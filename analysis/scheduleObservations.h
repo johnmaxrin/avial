@@ -67,6 +67,10 @@ public:
   // Index definite full definitions after group membership is checked.
   void indexReplacements(const DependencyGraph &graph);
   Operation *replacement(Operation *producer, Value base) const;
+  // A successor can inherit the same partial intervals, including untouched
+  // cells. Its own input observations still see this producer's version.
+  Operation *ownerSuccessor(const TaskOpInfo &producer, unsigned slot,
+                            const DependencyGraph &graph) const;
   // Compute demand for this producer's version, including loop backedges.
   // The same footprint and placement test applies at every control depth.
   OutputDemand demand(Operation *producer, Value output,

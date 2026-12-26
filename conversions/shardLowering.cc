@@ -1,5 +1,3 @@
-#include "analysis/scheduleControl.h"
-#include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 #include "conversions/lowerReplicateOp.h"
@@ -8,8 +6,7 @@
 #include "includes/clusterConfig.h"
 #include "includes/taskBuilder.h"
 #include "includes/workSplit.h"
-#include "analysis/scheduleAlias.h"
-#include "analysis/shardPartition.h"
+#include "analysis/localExecution.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -17,217 +14,16 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "analysis/arrayPartitionAnalysis.h"
-#include "analysis/integerScatterAnalysis.h"
-#include "runtimeMemoryGuards.h"
 #include "reductionLowering.h"
 
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include <optional>
 
-namespace mlir {
-namespace dhir {
-// Number of privatized tiles into which a partialReduce scatter loop is
-// partitioned. Set sufficiently high relative to typical core counts so that
-// OpenMP work-sharing (scf.parallel -> omp.wsloop) maintains high thread
-// utilization. Tile t executes the cyclic iteration class i == t (mod T),
-// providing a disjoint, exhaustive, and load-balanced partition even across
-// triangular iteration spaces. The auxiliary privatized buffer size is
-// [T][bins] i64 and the serial reduction phase incurs O(T * bins) overhead,
-// which is negligible relative to the overall accumulation work.
-inline int64_t localHistogramTileFactor() { return 256; }
-} // namespace dhir
-} // namespace mlir
-
 using namespace mlir;
-
-// ============================================================================
-// Thread-level histogram privatization (dhir-opt --local-histogram)
-//
-// PartialReduce operations targeting histograms involve data-dependent scatter
-// updates (hist[bin]++). Shard loops remain serial by default to prevent data
-// races on shared histogram bins across concurrent threads. When
-// --local-histogram is enabled, each eligible scatter loop is partitioned into
-// T privatized tiles: tile t executes the cyclic iteration partition { i : i ==
-// t (mod T) } and accumulates into row t of an allocated [T][bins] private
-// buffer, ensuring disjoint access across tiles.
-//
-// The tiled computation is emitted as an scf.parallel over the T tiles (lowered
-// via standard pipeline passes to omp.parallel / omp.wsloop), followed by a
-// serial reduction summing the T rows back into the shard histogram, which then
-// feeds the unchanged MPI partialReduce reduction.
-//
-// Only associative, commutative integer combiners with the matching
-// identity are eligible. Floating-point scatter remains serial.
-
-// Redirects all memref load and store operations referencing `hist` within
-// `body` to row `tile` of the privatized buffer `histPriv`, prepending `tile`
-// to the index coordinates.
-static void redirectHistToPrivateRow(mlir::PatternRewriter &rewriter,
-                                     mlir::Block *body, mlir::Value hist,
-                                     mlir::Value histPriv, mlir::Value tile) {
-  llvm::SmallVector<mlir::memref::LoadOp> loads;
-  llvm::SmallVector<mlir::memref::StoreOp> stores;
-  body->walk([&](mlir::Operation *nop) {
-    if (auto ld = mlir::dyn_cast<mlir::memref::LoadOp>(nop)) {
-      if (ld.getMemRef() == hist)
-        loads.push_back(ld);
-    } else if (auto st = mlir::dyn_cast<mlir::memref::StoreOp>(nop)) {
-      if (st.getMemRef() == hist)
-        stores.push_back(st);
-    }
-  });
-  for (auto ld : loads) {
-    rewriter.setInsertionPoint(ld);
-    llvm::SmallVector<mlir::Value> idx;
-    idx.push_back(tile);
-    idx.append(ld.getIndices().begin(), ld.getIndices().end());
-    auto nl = rewriter.create<mlir::memref::LoadOp>(ld.getLoc(), histPriv, idx);
-    rewriter.replaceOp(ld, nl.getResult());
-  }
-  for (auto st : stores) {
-    rewriter.setInsertionPoint(st);
-    llvm::SmallVector<mlir::Value> idx;
-    idx.push_back(tile);
-    idx.append(st.getIndices().begin(), st.getIndices().end());
-    rewriter.create<mlir::memref::StoreOp>(st.getLoc(), st.getValueToStore(),
-                                           histPriv, idx);
-    rewriter.eraseOp(st);
-  }
-}
-
-// Privatizes each independent reduction target with its own identity and
-// combiner.
-static void tileHistogramScatterLoop(
-    mlir::PatternRewriter &rewriter, mlir::scf::ForOp loop,
-    llvm::ArrayRef<mlir::dhir::IntegerReductionTarget> reductions) {
-  auto loc = loop.getLoc();
-  rewriter.setInsertionPoint(loop);
-  SmallVector<Value> privateBuffers;
-  int64_t tiles = mlir::dhir::localHistogramTileFactor();
-  for (const auto &target : reductions) {
-    auto type = cast<MemRefType>(target.buffer.getType());
-    SmallVector<int64_t> shape{tiles};
-    shape.append(type.getShape().begin(), type.getShape().end());
-    SmallVector<Value> dynamic;
-    for (int64_t dim = 0; dim < type.getRank(); ++dim)
-      if (type.isDynamicDim(dim))
-        dynamic.push_back(
-            rewriter.create<memref::DimOp>(loc, target.buffer, dim));
-    Value buffer = rewriter.create<memref::AllocOp>(
-        loc, MemRefType::get(shape, type.getElementType()), dynamic);
-    buffer.getDefiningOp()->setAttr("dhir.local_histogram_private",
-                                    rewriter.getUnitAttr());
-    mlir::dhir::fillReductionIdentity(rewriter, loc, buffer, target.kind);
-    privateBuffers.push_back(buffer);
-  }
-  Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-  Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
-  Value count = rewriter.create<arith::ConstantIndexOp>(loc, tiles);
-  auto parallel = rewriter.create<scf::ParallelOp>(
-      loc, ValueRange{zero}, ValueRange{count}, ValueRange{one}, ValueRange{});
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(parallel.getBody());
-    Value tile = parallel.getInductionVars()[0];
-    // The enclosing guard reserves an entire tile count at both bounds.
-    Value start = arith::AddIOp::create(rewriter, loc, loop.getLowerBound(),
-                                        tile, arith::IntegerOverflowFlags::nsw);
-    auto inner =
-        rewriter.create<scf::ForOp>(loc, start, loop.getUpperBound(), count);
-    rewriter.setInsertionPointToStart(inner.getBody());
-    IRMapping mapping;
-    mapping.map(loop.getInductionVar(), inner.getInductionVar());
-    for (auto &op : loop.getBody()->without_terminator())
-      rewriter.clone(op, mapping);
-    for (auto [target, buffer] : llvm::zip(reductions, privateBuffers))
-      redirectHistToPrivateRow(rewriter, inner.getBody(), target.buffer, buffer,
-                               tile);
-  }
-  auto merge = rewriter.create<scf::ForOp>(loc, zero, count, one);
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(merge.getBody());
-    for (auto [target, buffer] : llvm::zip(reductions, privateBuffers))
-      mlir::dhir::combineReductionBuffers(rewriter, loc, target.buffer, buffer,
-                                          target.kind,
-                                          ValueRange{merge.getInductionVar()});
-  }
-  for (Value buffer : privateBuffers)
-    rewriter.create<memref::DeallocOp>(loc, buffer);
-  rewriter.eraseOp(loop);
-}
-
-// Tiles immediate scf.for loops with consistent exact integer reductions;
-// descends otherwise.
-static void parallelizeLocalHistogramScatters(
-    mlir::PatternRewriter &rewriter, mlir::Block *block,
-    const llvm::SmallPtrSetImpl<mlir::Value> &histBufs) {
-  llvm::SmallVector<mlir::scf::ForOp> loops;
-  for (auto f : block->getOps<mlir::scf::ForOp>())
-    loops.push_back(f);
-  for (auto loop : loops) {
-    auto plan = mlir::dhir::analyzeIntegerScatter(loop, histBufs);
-    if (!plan.proof.isProven()) {
-      parallelizeLocalHistogramScatters(rewriter, loop.getBody(), histBufs);
-      continue;
-    }
-    // A resumable task cannot rely on local address arithmetic to select
-    // equivalent bodies. Prove storage separation and layout before tiling.
-    auto schedule = loop->getParentOfType<dhir::ScheduleOp>();
-    auto legal = [&] {
-      if (!schedule ||
-          DataLayout::closest(loop).getTypeSizeInBits(
-              loop.getInductionVar().getType()) != 64 ||
-          !llvm::all_of(plan.ordinaryWrites, [](Value v) {
-            return cast<MemRefType>(v.getType()).getLayout().isIdentity();
-          }))
-        return false;
-      if (plan.runtimeDisjoint.empty())
-        return true;
-      AliasAnalysis aliases(schedule);
-      aliases.addAnalysisImplementation(
-          dhir::ScheduleAllocationAliasAnalysis(schedule));
-      dhir::ScheduleGuards guards;
-      guards.indexAncestors(loop);
-      return llvm::all_of(plan.runtimeDisjoint, [&](auto pair) {
-        return guards.provesSeparated(aliases, loop, pair.first, pair.second);
-      });
-    };
-    if (!legal()) {
-      parallelizeLocalHistogramScatters(rewriter, loop.getBody(), histBufs);
-      continue;
-    }
-    auto task = loop->getParentOfType<mlir::dhir::TaskOp>();
-    if (!task || deviceHasGpus(cast<TargetDeviceSpecAttr>(task.getTarget())))
-      continue;
-    rewriter.setInsertionPoint(loop);
-    mlir::dhir::RuntimeMemoryGuards guard(rewriter, loop.getLoc());
-    // Guard against wrap when cyclic tiling adds at most T.
-    guard.require(guard.cmp(mlir::arith::CmpIPredicate::sge,
-                            guard.i64(loop.getLowerBound()), guard.zero));
-    auto maximum = rewriter.create<mlir::arith::ConstantIntOp>(
-        loop.getLoc(), INT64_MAX - mlir::dhir::localHistogramTileFactor(), 64);
-    guard.require(guard.cmp(mlir::arith::CmpIPredicate::sle,
-                            guard.i64(loop.getLowerBound()), maximum));
-    guard.require(guard.cmp(mlir::arith::CmpIPredicate::sle,
-                            guard.i64(loop.getUpperBound()), maximum));
-    auto branch =
-        rewriter.create<mlir::scf::IfOp>(loop.getLoc(), guard.valid, true);
-    branch->setAttr("dhir.local_histogram_guard", rewriter.getUnitAttr());
-    rewriter.setInsertionPointToStart(branch.elseBlock());
-    rewriter.clone(*loop);
-    rewriter.setInsertionPointToStart(branch.thenBlock());
-    auto parallel = mlir::cast<mlir::scf::ForOp>(rewriter.clone(*loop));
-    tileHistogramScatterLoop(rewriter, parallel, plan.reductions);
-    rewriter.eraseOp(loop);
-  }
-}
 
 namespace {
 struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
-  bool histogram;
-  LowerShard(MLIRContext *ctx, bool enableHistogram)
-      : OpConversionPattern(ctx, 2), histogram(enableHistogram) {}
+  explicit LowerShard(MLIRContext *ctx) : OpConversionPattern(ctx, 2) {}
 
   LogicalResult
   matchAndRewrite(mlir::dhir::ReplicateOp op, OpAdaptor adaptor,
@@ -251,7 +47,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           "CPU sharding requires a signed unit-step index loop");
     Value partitionedIV = loop->iv;
     Operation *outerForOp = partitionedIV.getParentRegion()->getParentOp();
-    auto outerScfFor = dyn_cast<scf::ForOp>(outerForOp);
     if (outerForOp->getNumResults())
       return op.emitError("cannot partition a loop with iter_args");
     for (Operation &inner : op.getBody().front().without_terminator())
@@ -272,11 +67,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
     }
     if (!dynamicBounds && lb < 0)
       return op.emitError("negative CPU shard origin");
-    llvm::SmallVector<mlir::dhir::ArrayPartitioningInfo>
-        arrayPartitionInfoInVec;
-    llvm::SmallVector<mlir::dhir::ArrayPartitioningInfo>
-        arrayPartitionInfoOutVec;
-
     SmallVector<int64_t> chunk_sizes;
     if (!dynamicBounds) {
       auto shares = computeCostBasedChunks(op, deviceVec, lb, ub);
@@ -293,149 +83,13 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
     llvm::SmallVector<mlir::Value> outsVec(op.getWrites().begin(),
                                            op.getWrites().end());
 
-    bool isStencil = false;
-    if (auto stencilAttr = op->getAttrOfType<StringAttr>("pattern")) {
-      if (stencilAttr.getValue() == "stencil")
-        isStencil = true;
-    }
-
-    mlir::dhir::ArrayPartitioningAnalysis partition(outerForOp, partitionedIV);
-    for (Value memref : insVec) {
-      auto info = partition.analyzeArray(memref);
-      // Inputs without proven full coverage keep their original descriptor.
-      // In particular, a conditional read need not make every row valid.
-      if (info.strategy != info.NO_PARTITION && !info.haloLeft &&
-          !info.haloRight &&
-          !mlir::dhir::coversPartitionInterval(partitionedIV, memref,
-                                               info.partitionDimension))
-        info.strategy = info.NO_PARTITION;
-      arrayPartitionInfoInVec.push_back(info);
-    }
-    for (Value memref : outsVec)
-      arrayPartitionInfoOutVec.push_back(partition.analyzeArray(memref));
-
-    int64_t stencilPartitionDim = -1;
-    int64_t stencilHaloLeft = 0;
-    int64_t stencilHaloRight = 0;
-    auto collectHalo = [&](const auto &info) {
-      if (info.haloLeft == 0 && info.haloRight == 0)
-        return;
-      if (stencilPartitionDim == -1)
-        stencilPartitionDim = info.partitionDimension;
-      else if (stencilPartitionDim != info.partitionDimension)
-        stencilPartitionDim = -2;
-      stencilHaloLeft = std::max<int64_t>(stencilHaloLeft, info.haloLeft);
-      stencilHaloRight = std::max<int64_t>(stencilHaloRight, info.haloRight);
-    };
-    for (const auto &info : arrayPartitionInfoInVec)
-      collectHalo(info);
-    for (const auto &info : arrayPartitionInfoOutVec)
-      collectHalo(info);
-    if (isStencil && stencilPartitionDim == -2) {
-      op.emitError("stencil operands require halos on inconsistent dimensions");
+    auto payload = mlir::dhir::planAxisPayload(
+        op, partitionedIV, llvm::any_of(deviceVec, deviceHasGpus));
+    if (failed(payload))
       return failure();
-    }
-
-    // Only a unit ramp on one common axis denotes the transferred
-    // slab. Non-ramp stores must pass the exact reduction proof.
-    llvm::SmallVector<bool> partialReduceOut(outsVec.size(), false);
-    llvm::SmallVector<std::optional<mlir::dhir::IntegerReductionKind>>
-        reductionKinds(outsVec.size());
-    bool hasPartialReduceOutput = false;
-
-    for (size_t outIdx = 0; outIdx < outsVec.size(); ++outIdx) {
-      Value out = outsVec[outIdx];
-      auto type = dyn_cast<MemRefType>(out.getType());
-      if (!mlir::dhir::supportsPartitionTransfer(type)) {
-        op.emitError(
-            "output cannot be represented as a supported partition view");
-        return failure();
-      }
-
-      auto &info = arrayPartitionInfoOutVec[outIdx];
-      if (!info.writes.seen)
-        return op.emitError("replicate output is never stored to");
-      if (info.writes.axis) {
-        info.partitionDimension = *info.writes.axis;
-        if (!mlir::dhir::coversPartitionInterval(partitionedIV, out,
-                                                 *info.writes.axis))
-          return op.emitError()
-                 << "cannot prove complete transfer interval for output "
-                 << outIdx;
-        // A read at a displacement must retain global coordinates even if
-        // all stores use this axis. Slicing would truncate that read.
-        if (info.haloLeft || info.haloRight)
-          info.strategy = info.NO_PARTITION;
-      } else {
-        partialReduceOut[outIdx] = true;
-        hasPartialReduceOutput = true;
-        // Keep legacy SUM for existing outputs; require uniform descriptors for
-        // new algebras.
-        bool allMatched = true, newKind = false;
-        std::optional<mlir::dhir::IntegerReductionKind> kind;
-        mlir::AliasAnalysis aliases(op->getParentOp());
-        outerForOp->walk([&](memref::StoreOp store) {
-          if (store.getMemRef() != out)
-            return;
-          auto update = mlir::dhir::matchIntegerReduction(store, &aliases);
-          if (!update) {
-            allMatched = false;
-            return;
-          }
-          newKind |= update->kind != mlir::dhir::IntegerReductionKind::Add;
-          if (kind && *kind != update->kind)
-            allMatched = false;
-          kind = update->kind;
-        });
-        if (newKind && !allMatched) {
-          op.emitError(
-              "reduction output mixes unsupported or different combiners");
-          return failure();
-        }
-        if (newKind && !type.getLayout().isIdentity()) {
-          op.emitError(
-              "new integer reductions require an identity output layout");
-          return failure();
-        }
-        if (!allMatched || !kind || !type.getLayout().isIdentity()) {
-          // An unproven scatter or floating fold must keep its original order.
-          rewriter.setInsertionPoint(op);
-          for (auto &child : op.getRegion().front().without_terminator())
-            rewriter.clone(child);
-          rewriter.eraseOp(op);
-          return success();
-        }
-        reductionKinds[outIdx] = kind;
-      }
-    }
-
-    if (hasPartialReduceOutput) {
-      llvm::SmallPtrSet<Value, 4> targets;
-      for (auto [i, out] : llvm::enumerate(outsVec))
-        if (partialReduceOut[i])
-          targets.insert(out);
-      if (!outerScfFor ||
-          !mlir::dhir::analyzeIntegerScatter(outerScfFor, targets)
-               .proof.isProven())
-        return op.emitError("unverified integer scatter");
-    }
-
-    // Only change the IV's origin if every use has a checked translation.
-    // Private reductions use global coordinates throughout the body.
-    auto indexUses = hasPartialReduceOutput
-                         ? std::nullopt
-                         : mlir::dhir::collectShardIndexUses(partitionedIV);
-    if (!indexUses) {
-      for (auto &info : llvm::concat<mlir::dhir::ArrayPartitioningInfo>(
-               arrayPartitionInfoInVec, arrayPartitionInfoOutVec)) {
-        info.strategy = mlir::dhir::ArrayPartitioningInfo::NO_PARTITION;
-        info.partitionReason = "loop requires global indices";
-      }
-    }
-
-    if (isStencil && stencilPartitionDim >= 0)
-      prototype->stencil = TaskSpec::Stencil{stencilPartitionDim,
-                                             stencilHaloLeft, stencilHaloRight};
+    if (payload->stencilAxis >= 0)
+      prototype->stencil = TaskSpec::Stencil{payload->stencilAxis,
+                                             payload->left, payload->right};
 
     // Clone setup once, preserving SSA result numbers and the original
     // descriptor for queries such as memref.dim. No references to operations
@@ -478,18 +132,13 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
     // most one shard of a replicate, so one buffer per replicate is enough
     // and costs one output-sized allocation instead of num_devices of them.
     llvm::SmallVector<Value> privateOutBuffers(outsVec.size());
-    if (hasPartialReduceOutput) {
+    if (payload->hasReduction) {
       OpBuilder::InsertionGuard privGuard(rewriter);
       rewriter.setInsertionPoint(op);
       for (size_t i = 0; i < outsVec.size(); ++i) {
-        if (!partialReduceOut[i])
+        if (!payload->reductions[i])
           continue;
         auto ty = cast<MemRefType>(outsVec[i].getType());
-        if (!ty.getLayout().isIdentity()) {
-          op.emitError("partialReduce output requires an identity layout; "
-                       "non-contiguous subview reductions are unsupported");
-          return failure();
-        }
         SmallVector<Value> dynSizes;
         for (unsigned d = 0; d < (unsigned)ty.getRank(); ++d)
           if (ty.isDynamicDim(d))
@@ -581,10 +230,9 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
 
       for (int i = 0; i < (int)insVec.size(); ++i) {
         auto in = insVec[i];
-        auto partitionInfo = arrayPartitionInfoInVec[i];
+        auto partitionInfo = payload->inputs[i];
 
-        if (partitionInfo.strategy != partitionInfo.NO_PARTITION &&
-            partitionInfo.haloLeft == 0 && partitionInfo.haloRight == 0) {
+        if (partitionInfo.strategy != partitionInfo.NO_PARTITION) {
           Value subview = createPartitionSubview(in, partitionInfo);
           if (!subview)
             return op.emitError("failed to create input partition subview");
@@ -599,15 +247,15 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
 
       for (int i = 0; i < (int)outsVec.size(); ++i) {
         auto out = outsVec[i];
-        auto partitionInfo = arrayPartitionInfoOutVec[i];
+        auto partitionInfo = payload->outputs[i];
 
-        if (partialReduceOut[i]) {
+        if (payload->reductions[i]) {
           // Accumulate into this shard's private buffer.  The buffer
           // spans the whole output and the body keeps global indices,
           // so no rebasing is needed for it.
           spec.writes.push_back(privateOutBuffers[i]);
           mapping.map(out, privateOutBuffers[i]);
-          spec.partials.push_back({i, *reductionKinds[i]});
+          spec.partials.push_back({i, *payload->reductions[i]});
           spec.outputPartitionDims.push_back(-1);
         } else if (partitionInfo.strategy != partitionInfo.NO_PARTITION) {
           Value subview = createPartitionSubview(out, partitionInfo);
@@ -679,7 +327,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         if (!indicesRebased)
           return;
         OpBuilder::InsertionGuard guard(rewriter);
-        for (const auto &use : *indexUses) {
+        for (const auto &use : *payload->translations) {
           if (sliced.contains(use.buffer))
             continue;
           Operation *access = mapping.lookup(use.op);
@@ -761,7 +409,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           // concurrent iterations would lose updates.  The shard is
           // already the unit of MPI parallelism; keep its own loop
           // serial rather than emitting a racy scf.parallel.
-          if (hasPartialReduceOutput) {
+          if (payload->hasReduction) {
             clonedScfFor.getLowerBoundMutable().assign(lbVal);
             clonedScfFor.getUpperBoundMutable().assign(ubVal);
             continue;
@@ -802,7 +450,7 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           // Same scatter race as the scf.for path above: keep the
           // shard's loop serial when an output is updated through a
           // data-dependent index.
-          if (hasPartialReduceOutput) {
+          if (payload->hasReduction) {
             continue;
           }
 
@@ -820,24 +468,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           rewriter.eraseOp(clonedAffineFor);
         }
       }
-
-      // Thread-level histogram privatization (--local-histogram):
-      // Partitions rank-local partialReduce scatter loops across OpenMP
-      // workers. Rather than executing concurrently against a shared histogram
-      // (which introduces data races), each loop is decomposed into T
-      // privatized, disjoint iteration tiles followed by a serial integer
-      // reduction. Standard scf-to-openmp lowering distributes tile execution
-      // across node cores while preserving the downstream MPI reduction
-      // interface.
-      if (histogram && hasPartialReduceOutput) {
-        llvm::SmallPtrSet<mlir::Value, 4> histBufs;
-        for (size_t hb = 0; hb < outsVec.size(); ++hb)
-          if (partialReduceOut[hb] && privateOutBuffers[hb])
-            histBufs.insert(privateOutBuffers[hb]);
-        if (!histBufs.empty())
-          parallelizeLocalHistogramScatters(
-              rewriter, &taskOp.getRegion().front(), histBufs);
-      }
     }
 
     rewriter.setInsertionPoint(op);
@@ -850,6 +480,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
 };
 
 } // namespace
-void mlir::dhir::addShardLowering(RewritePatternSet &patterns, bool histogram) {
-  patterns.add<LowerShard>(patterns.getContext(), histogram);
+void mlir::dhir::addShardLowering(RewritePatternSet &patterns) {
+  patterns.add<LowerShard>(patterns.getContext());
 }

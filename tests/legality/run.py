@@ -433,7 +433,9 @@ def _stage3_fixtures():
     yield "private", private, 4, 0
     alias = original.replace("%n: index)", "%n: index, %b: memref<?xf32>)")
     alias = alias.replace("%v = memref.load %a[%i]", "%v = memref.load %b[%i]", 1)
-    yield "may_alias", alias, 0, None
+    # The first update has an alias guard and an ordered fallback. The two
+    # later updates only use %a and can share owners after a fresh snapshot.
+    yield "may_alias", alias, 2, None
 
 
 def stage3(ctx):
@@ -441,7 +443,7 @@ def stage3(ctx):
     summary = {"structural": {}, "native": [], "corpus": []}
 
     def counts(r):
-        return {"retained": r.stderr.count("(dataflow:"),
+        return {"retained": r.stderr.count("placement=inline action=retain"),
                 "sends": len(re.findall(r"\bmpi.send\b", r.stdout)),
                 "receives": len(re.findall(r"\bmpi.recv\b", r.stdout)),
                 "broadcasts": r.stdout.count("call @dhir_comm_bcast("),
@@ -462,6 +464,11 @@ def stage3(ctx):
         snapshots = 1 + (name == "middle_reader")
         entry_copies = result.stdout.count("memref.copy %arg")
         assert entry_copies >= 1
+        if name == "may_alias":
+            arm = fast_arm(result.stdout)
+            assert arm.count("mpi.send(") == 1 and "memref.copy %arg2" in arm
+            assert result.stdout.index("\n    } else {") < result.stdout.index("memref.copy %arg0")
+            assert result.stderr.count("version=2 out=0 guards=0 proposed=RetainOwnedShard") == 2
         preheader = int(name == "zero_trip_writer")
         broadcasts = entry_copies + preheader + snapshots + {"post_reader": 1,
                       "different_ranges": 2}.get(name, 0)
@@ -521,9 +528,11 @@ def stage3(ctx):
             continue
         assert res.returncode == 0, res.stderr
         result = counts(res)
-        # The hidden whole-buffer read forces a refresh of the first version.
-        # The last pair may still coalesce the remaining owner-local updates.
-        assert result["broadcasts"] == 2 + res.stdout.count("memref.copy %arg") and result["retained"] == 2, (name, result)
+        # The inserted read is on logical zero. Gather the previous version
+        # before this task, but do not publish it back to all the peers.
+        assert res.stderr.count("version=1 out=0 guards=0 proposed=MaterializeOnRoot") == 2
+        assert result["broadcasts"] == 1 + res.stdout.count("memref.copy %arg")
+        assert result["retained"] == 2 and result["sends"] == result["receives"] == 2
         summary["structural"][name] = {"after": result}
         print(f"PASS [stage3]: {name} refuses new elision", flush=True)
 
@@ -536,7 +545,7 @@ def stage3(ctx):
                    "sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "ranks": {}}
             for p in (1, 2, 4):
                 r = ctx.corpus_llvm(suite, source, p, print_ownership=True)
-                entry = {"retained": r.stderr.count("(dataflow:"),
+                entry = {"retained": r.stderr.count("placement=inline action=retain"),
                          "mpi_calls": len(re.findall(r"llvm.call @MPI_", r.stdout))}
                 if ctx.baseline:
                     before = ctx.corpus_llvm(suite, source, p, binary=ctx.baseline)
@@ -889,7 +898,7 @@ def stage5(ctx):
         summary["structural"]["unrelated_alias"] = {"resident": True, "refresh": True}
         print("PASS [stage5]: independent alias refresh beside resident stencil", flush=True)
 
-        match = re.search(r"(    scf.for [^\n]+ {\n)(.*?)(\n    }\n    memref.copy)", task_ir, re.S)
+        match = re.search(r'(    scf.for [^\n]+ {\n)(.*?)(\n    }\n(?:    "dhir\.observe"[^\n]*\n)?    memref.copy)', task_ir, re.S)
         # A complete reaching copy is insufficient if a later serial effect
         # uses or clobbers the replaced peer version. A peer must also have
         # a coherent version of each input read alongside a published field.
@@ -1591,7 +1600,7 @@ def stage7(ctx):
 # ---------------------------------------------------------------------------
 
 _STAGE8_GUARD_MSG = "[depGraph] emitted rank-agreed alias guard"
-_STAGE8_HARD_DEP_MSG = "Memory dependency detected"
+_STAGE8_HARD_DEP_MSG = "Dependency (memory): Task "
 
 _STAGE8_MAYALIAS_MLIR = """module {
   func.func @f(%a: memref<8xi32>, %b: memref<8xi32>) {
@@ -1856,7 +1865,10 @@ def stage8(ctx):
         assert re.search(r"mpi.allreduce\(%\w+, (%\w+), MPI_MIN, .*\n"
                          r"\s*(%\w+) = memref.load \1\[.*\n\s*%\w+ = arith.constant 0 : i32\n"
                          r"\s*(%\w+) = arith.cmpi ne, \2, .*\n\s*scf.if \3 \{", mid)
-        assert mid.index("mpi.allreduce(") < mid.index("mpi.send(") < mid.index("\n    } else {")
+        arm = fast_arm(mid)
+        assert arm.count("call @dhir_comm_gather(") == 2
+        assert mid.count("call @dhir_comm_gather(") == 2
+        assert "call @dhir_comm_" not in mid[:mid.index("mpi.allreduce(")]
         mvt_driver = f"#define MVT_ROWS {rows}\n#define MVT_COLS {cols}\n" + _STAGE8_POLY_MVT_CC
         native_cases = [
             ("depgraph_mayalias_native", _STAGE8_MAYALIAS_MLIR, _STAGE8_MAYALIAS_CC, (1, 2, 4), (2, 4)),

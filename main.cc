@@ -443,6 +443,7 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
     pm.addPass(dhir::createConvertStdToDhirPass());
   if (options.lowerReplicate) {
     dhir::LowerReplicateOpPassOptions replicate;
+    replicate.minimumWork = options.taskParallelMinWork;
     replicate.localHistogram =
         options.localHistogram && options.taskParallelLoops;
     pm.addPass(dhir::createLowerReplicateOpPass(replicate));

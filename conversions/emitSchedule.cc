@@ -270,17 +270,22 @@ LogicalResult mlir::dhir::emitSchedule(
     auto trace = [&](StringRef name) {
       if (!printOwnership)
         return;
+      auto actual = exit ? action.delivery : action.inlineDelivery();
+      if (strict && action.broadcastOnAlias)
+        actual = OutputDelivery::EveryNode;
       for (auto &task : members) {
         llvm::errs() << "[ownership] repId=" << task.repId << " out#" << slot
-                     << " -> " << ownershipKindName(action.inlineDelivery())
+                     << " -> " << ownershipKindName(actual)
                      << " (" << action.reason << ")\n";
         llvm::errs() << "[transfer] group=" << leader.group
                      << " version=" << task.repId << " out=" << slot
                      << " guards=" << action.guardDepth << " proposed="
-                     << ownershipKindName(action.inlineDelivery())
+                     << ownershipKindName(actual)
                      << " reason=";
         if (strict && action.broadcastOnAlias)
           llvm::errs() << "strict-alias";
+        else if (action.reader && action.refreshReason == "task-alias")
+          llvm::errs() << action.reason;
         else if (!action.refreshReason.empty())
           llvm::errs() << action.refreshReason;
         else

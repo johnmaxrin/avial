@@ -7,7 +7,7 @@ namespace mlir {
 class RewritePatternSet;
 namespace dhir {
 
-void addShardLowering(RewritePatternSet &patterns, bool histogram);
+void addShardLowering(RewritePatternSet &patterns);
 
 #define GEN_PASS_DECL_LOWERREPLICATEOPPASS
 #include "dialect/Passes.h.inc"

@@ -262,6 +262,8 @@ def ParallelizeTasksPass : Pass<"dhir-parallelize-tasks", "::mlir::ModuleOp"> {
 def LowerReplicateOpPass : Pass<"dhir-lower-replicate", "::mlir::ModuleOp">
 {
   let options = [
+    Option<"minimumWork", "min-work", "int64_t", defaultMinWork,
+           "Least local work for a private integer update">,
     Option<"localHistogram", "local-histogram", "bool", "true", "Privatize exact integer scatters">
   ];
   let summary = "Lower dhir.replicate to one dhir.task per node, sized by "

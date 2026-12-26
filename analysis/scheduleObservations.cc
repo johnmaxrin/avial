@@ -276,6 +276,44 @@ Operation *ScheduleObservations::replacement(Operation *producer,
   return nullptr;
 }
 
+Operation *
+ScheduleObservations::ownerSuccessor(const TaskOpInfo &producer, unsigned slot,
+                                     const DependencyGraph &graph) const {
+  auto group = graph.shards(producer);
+  size_t next = producer.group + group.size();
+  if (next >= graph.tasks.size() || producer.op->getParentOp() != scope ||
+      graph.guardedGroups.contains(producer.emissionGroup))
+    return nullptr;
+  const auto &later = graph.tasks[next];
+  auto peers = graph.shards(later);
+  // A run cannot span a serial effect or a control boundary. Require all
+  // owners, even empty ones, to agree on the descriptor and both cuts.
+  if (later.emissionGroup != producer.emissionGroup ||
+      group.size() != peers.size() ||
+      later.op->getBlock() != producer.op->getBlock())
+    return nullptr;
+  Value base = producer.actualBuffer[slot];
+  if (!base || uniqueBufferBase(base) != base)
+    return nullptr;
+  auto match = llvm::find(later.actualBuffer, base);
+  if (match == later.actualBuffer.end())
+    return nullptr;
+  unsigned j = match - later.actualBuffer.begin();
+  for (const auto &member : group) {
+    auto *peer = graph.owner(later, cast<TaskOp>(member.op).getTarget());
+    if (!peer)
+      return nullptr;
+    auto &a = regions.find(member.op)->second[slot];
+    auto &b = regions.find(peer->op)->second[j];
+    if (a.axis < 0 || a.axis != b.axis || a.logical != base ||
+        b.logical != base ||
+        !equalIndexExpressions(a.start, b.start).isProven() ||
+        !equalIndexExpressions(a.end, b.end).isProven())
+      return nullptr;
+  }
+  return peers.back().op;
+}
+
 OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
                                           const DependencyGraph &graph) {
   OutputDemand result;
@@ -291,10 +329,14 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
   Operation *loop = nearestEnclosingSerialLoop(producer);
   const auto &writer = graph.tasks[graph.position.find(producer)->second];
   PlacedRegion owned{output, -1, {}, {}, writer.node};
-  for (auto &region : regions.find(producer)->second)
-    if (region.written == output && region.axis >= 0 && !region.sliced())
-      owned = {region.logical, region.axis, region.start, region.end,
-               writer.node};
+  std::optional<unsigned> slot;
+  for (auto [i, region] : llvm::enumerate(regions.find(producer)->second))
+    if (region.written == output && region.axis >= 0) {
+      slot = i;
+      if (!region.sliced())
+        owned = {region.logical, region.axis, region.start, region.end,
+                 writer.node};
+    }
   Operation *kill = nullptr;
   bool freshInLoop = false;
   auto inspect = [&](const BufferObservation &use) {
@@ -356,6 +398,18 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     }
     if (task) {
       const auto &reader = graph.tasks[graph.position.find(use.op)->second];
+      // Ordered, disjoint group intervals were checked at import. A view
+      // proved inside the reader's owner cannot read another owner's cells.
+      if (slot && !loop && base && base == use.base && use.view &&
+          reader.node != writer.node) {
+        auto *peer = graph.owner(writer, cast<TaskOp>(reader.op).getTarget());
+        if (peer) {
+          auto &part = regions.find(peer->op)->second[*slot];
+          if (shardOwnsView(part, use.view) ||
+              (part.axis >= 0 && matchesShardSlice(part, use.view)))
+            return;
+        }
+      }
       auto required = delivery(owned, {use.view, -1, {}, {}, reader.node},
                                inside && !freshInLoop ? loop : nullptr);
       if (required > result.readers) {
@@ -374,7 +428,9 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
   };
   for (Value alternative : bases) {
     base = alternative;
-    kill = replacement(graph.shards(writer).back().op, base);
+    kill = slot ? ownerSuccessor(writer, *slot, graph) : nullptr;
+    if (!kill)
+      kill = replacement(graph.shards(writer).back().op, base);
     freshInLoop = loop && isFreshAllocation(base) &&
                   loop->isAncestor(base.getDefiningOp()) &&
                   isPrivateAllocation(base, loop);

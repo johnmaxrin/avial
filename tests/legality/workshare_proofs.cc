@@ -1,4 +1,5 @@
 #include "analysis/localWorkshareAnalysis.h"
+#include "analysis/localExecution.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -14,6 +15,24 @@ int main() {
   registerAccessProofInterfaces(registry);
   MLIRContext context(registry);
   unsigned checks = 0, failures = 0;
+  auto policy = [&](LocalBand band, int64_t threshold, bool enabled,
+                    LocalExecution::Kind kind, unsigned dims) {
+    auto result = chooseLocalExecution(band, threshold, enabled);
+    ++checks;
+    if (result.kind != kind || result.dimensions != dims) {
+      ++failures;
+      llvm::errs() << "FAIL local execution policy at work=" << band.work
+                   << " threshold=" << threshold << '\n';
+    }
+  };
+  policy({95, {8, 6}, false}, 96, true, LocalExecution::Serial, 0);
+  policy({96, {8, 6}, false}, 96, true, LocalExecution::Workshare, 1);
+  policy({96, {8, 6}, false}, 0, false, LocalExecution::Serial, 0);
+  policy({96, {8, 6}, true}, 128, true, LocalExecution::Device, 2);
+  policy({96, {8, 6}, false, true}, 128, true, LocalExecution::Workshare, 2);
+  policy({100000, {1, 4, 100}, false}, 1024, true, LocalExecution::Workshare,
+         3);
+  policy({100000, {}, false}, 0, true, LocalExecution::Serial, 0);
   auto check = [&](StringRef name, StringRef body, bool accepted,
                    bool third = false, StringRef header = "") {
     std::string source = R"mlir(module {

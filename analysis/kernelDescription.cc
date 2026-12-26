@@ -170,6 +170,16 @@ KernelDescription describeKernel(Operation *source) {
       bool reads = isa<MemoryEffects::Read>(effect.getEffect());
       bool writes = isa<MemoryEffects::Write>(effect.getEffect());
       Value value = effect.getValue();
+      // A private object allocated by each payload invocation has a new
+      // storage generation. Preserve its accesses without inventing an
+      // unknown effect on the kernel's boundary.
+      if (value &&
+          isa<MemoryEffects::Allocate, MemoryEffects::Free>(
+              effect.getEffect()) &&
+          isFreshAllocation(value) &&
+          source->isAncestor(value.getDefiningOp()) &&
+          isPrivateAllocation(value, source))
+        continue;
       if ((!reads && !writes) || !value ||
           !isa<BaseMemRefType>(value.getType())) {
         kernel.unknownEffects = true;

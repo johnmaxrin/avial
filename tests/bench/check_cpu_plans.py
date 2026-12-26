@@ -86,9 +86,11 @@ def fast_arm(mid):
     return arm
 
 
-def check_time_loop(arm, ranks, static):
+def check_time_loop(arm, ranks, static, threaded=True):
     loop = re.search(r'^( +)scf.for [^\n]*\{\n(.*?)^\1\}', arm, re.M | re.S)
-    require(loop and 'omp.parallel' in loop[2], 'missing distributed timestep loop')
+    worker = 'omp.parallel' if threaded else 'scf.for'
+    require(loop and worker in loop[2] and 'dhir.local_cpu_region' in loop[2],
+            'missing distributed timestep loop')
     body = loop[2]
     # Dynamic cuts have a whole-buffer fallback only in the else arm of a
     # chunk-depth check. Inspect the sufficiently wide path independently.
@@ -105,7 +107,7 @@ def check_time_loop(arm, ranks, static):
     require(body.count('mpi.send(') == faces and body.count('mpi.recv(') == faces,
             'unexpected per-step face transfers')
     if ranks > 1:
-        require(body.index('mpi.send(') < body.index('omp.parallel') and
+        require(body.index('mpi.send(') < body.index(worker) and
                 arm[loop.end():].count('mpi.send(') >= 2 * (ranks - 1), 'halo or exit placement')
 
 
@@ -126,14 +128,15 @@ def check_product_chain(arm, log, ranks):
             sent.append(source)
     expected = ['%arg10', '%arg7', '%arg8', '%arg9'] if ranks > 1 else []
     require(sorted(sent) == expected, 'missing or repeated product-chain input')
-    require(log.count('reason=same-owner shard read') == ranks and
+    require(log.count('placement=inline action=gather') == 2 * ranks and
             all(len(re.findall(rf'version={v} .*placement=inline action=gather', log)) == ranks
                 for v in (1, 2)) and
-            arm.count('mpi.send(') == arm.count('mpi.recv(') == 2 * (ranks - 1) and
+            arm.count('call @dhir_comm_gather(') == (2 if ranks > 1 else 0) and
+            'mpi.send(' not in arm and 'mpi.recv(' not in arm and
             'dhir_comm_allgather' not in arm, 'product-chain visibility')
 
 
-def check(suite, name, ranks, sel, tasks, mid, log, ll):
+def check(suite, name, ranks, sel, tasks, mid, log, ll, forced=False):
     expected = OUTPUTS[suite][name].split()
     selected = list(regions(sel, 'replicate'))
     placed = list(regions(tasks, 'task'))
@@ -156,6 +159,9 @@ def check(suite, name, ranks, sel, tasks, mid, log, ll):
         expected_axes[rid] = 'dhir.partition_axes' in attrs
         ids.add(rid)
     require(len(ids) == len(expected), 'duplicate replicate ID')
+    # These small bands fall below the default worker threshold. Recheck
+    # both the cost decision and the independent parallel recipe below.
+    small = set() if forced else {'jacobi': {1, 2}, 'gemver': {3}, 'bicg': {1}}.get(name, set())
     owners = set()
     for header, body, attrs in placed:
         rid = int(re.search(r'repId = (\d+)', attrs)[1])
@@ -165,10 +171,12 @@ def check(suite, name, ranks, sel, tasks, mid, log, ll):
                 == expected_axes[rid], 'task geometry differs from the selected recipe')
         require('localOutputs =' in header and 'needBroadcast = true' not in header,
                 'generated task acquired a premature publication obligation')
-        require(('scf.parallel' in body) == (name != 'bicg' or rid != 1), 'local task threshold')
+        require(('scf.parallel' in body) == (rid not in small), 'local task threshold')
     require(owners == {(rid, node) for rid in ids for node in range(ranks)}, 'missing owner')
+    threaded = bool(ids - small)
     require('mpi.barrier(' in mid and mid.count('dhir.local_cpu_region') >= len(placed)
-            and 'omp.parallel' in mid and re.search(r'call .*@__kmpc_fork_call\(', ll), 'worker lowering')
+            and ('omp.parallel' in mid) == threaded and
+            bool(re.search(r'call .*@__kmpc_fork_call\(', ll)) == threaded, 'worker lowering')
     if ranks > 1:
         require(re.search(r'call .*@(MPI_Send|dhir_comm_)', ll), 'missing LLVM exchange')
     # A single owner reading and writing only its one output has no
@@ -183,7 +191,7 @@ def check(suite, name, ranks, sel, tasks, mid, log, ll):
                 'unexpected single-owner exchange')
     elif name != 'lud':
         arm = fast_arm(mid)
-        require('dhir.local_cpu_region' in arm and 'omp.parallel' in arm, 'inactive fast arm')
+        require('dhir.local_cpu_region' in arm and ('omp.parallel' in arm) == threaded, 'inactive fast arm')
     if '"dhir.if_disjoint"' in sel:
         for text, op in [(sel, 'replicate'), (tasks, 'task')]:
             _, sep, fallback = text.partition('\n    }, {')
@@ -206,7 +214,7 @@ def check(suite, name, ranks, sel, tasks, mid, log, ll):
     if name in STENCILS:
         require('stencilPartitionDim' in tasks and '[residency] checked' in log and
                 log.count('placement=exit') >= 2 * ranks, 'resident plan')
-        check_time_loop(arm, ranks, name.startswith('jacobi'))
+        check_time_loop(arm, ranks, name.startswith('jacobi'), threaded)
     if name == '2mm':
         check_product_chain(arm, log, ranks)
     if name == 'hotspot':
@@ -217,8 +225,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('translation', type=Path, help='output of check_lowering.py')
     args = parser.parse_args()
-    compiler = subprocess.check_output(['bash', '-ec', 'source tests/tools/env.sh; echo "$DHIR_OPT"'],
-                                       text=True, cwd=ROOT).strip()
+    compiler, abi, translate = subprocess.check_output(
+        ['bash', '-ec', 'source tests/tools/env.sh; echo "$DHIR_OPT"; echo "$DHIR_MPI_IMPL"; echo "$MLIR_TRANSLATE"'],
+        text=True, cwd=ROOT).splitlines()
     checked = 0
     mismatches = []
     for suite, src in verified_corpus():
@@ -233,6 +242,18 @@ def main():
             try:
                 check(suite, src.stem, ranks, *((dest / f).read_text() for f in
                       ('selected.mlir', 'task.mlir', 'mid.mlir', 'mid.log', 'kernel.ll')))
+                if src.stem in ('gemver', 'jacobi'):
+                    def force(flags):
+                        return subprocess.run([*cmd, *flags, '--task-parallel-min-work=0',
+                                               '--print-ownership', '--print-local-workshare-decisions'],
+                                              capture_output=True, text=True, check=True, timeout=120, cwd=ROOT)
+                    forced = force(STAGES[:5])
+                    llvm = subprocess.run([translate, '--mlir-to-llvmir'],
+                                          input=force([*STAGES, f'--mpi-impl={abi}']).stdout,
+                                          capture_output=True, text=True, check=True, timeout=120)
+                    check(suite, src.stem, ranks, (dest / 'selected.mlir').read_text(),
+                          force(STAGES[:3]).stdout, forced.stdout, forced.stderr,
+                          llvm.stdout, forced=True)
             except Exception as error:
                 mismatches.append(f"{dest.name}: {error}")
             checked += 1

@@ -1,6 +1,7 @@
 #include "conversions/lowerReplicateOp.h"
 
 #include "analysis/accessProof.h"
+#include "conversions/localHistogram.h"
 #include "conversions/entryGuard.h"
 #include "analysis/shardPartition.h"
 #include "analysis/arrayPartitionAnalysis.h"
@@ -512,11 +513,15 @@ struct LowerReplicateOpPass
     target.addLegalDialect<mlir::math::MathDialect>();
 
     RewritePatternSet patterns(context);
-    addShardLowering(patterns, localHistogram);
+    addShardLowering(patterns);
     patterns.add<ConvertReplicateOp>(context);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
-      signalPassFailure();
+      return signalPassFailure();
+    // The completed task exposes actual aliases and private storage. Keep
+    // local policy out of both partition builders.
+    if (hasReplicate && localHistogram)
+      materializeLocalHistograms(module, minimumWork);
   }
 };
 
