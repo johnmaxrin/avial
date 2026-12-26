@@ -55,28 +55,49 @@ LogicalResult DeviceScope::stage(OpBuilder &b, Location loc,
       return emitError(loc,
                        "missing or incompatible host binding for GPU staging");
     auto type = binding.deviceType;
+    Value device;
+    if (binding.readAlias) {
+      device = staged[*binding.readAlias].device;
+      rankMapping.map(binding.value, device);
+      staged.push_back({buffer, {}, device});
+      continue;
+    }
+    if (binding.fromPrevious) {
+      device = retained[*binding.fromPrevious];
+      if (!device || device.getType() != type)
+        return emitError(loc, "missing planned GPU tile");
+      if (!binding.download) {
+        rankMapping.map(binding.value, device);
+        staged.push_back({buffer, {}, device});
+        continue;
+      }
+    }
     SmallVector<Value> sizes;
     for (int64_t i = 0; i < type.getRank(); ++i)
       if (type.isDynamicDim(i))
         sizes.push_back(memref::DimOp::create(b, loc, buffer, i));
     if (!sizes.empty())
       checkDeviceSize(b, loc, binding, sizes);
-    Value host = buffer;
-    switch (binding.host) {
-    case HostTransfer::Direct:
-      break;
-    case HostTransfer::FirstElement:
-      host = firstElementView(b, loc, buffer, binding);
-      break;
-    case HostTransfer::Pack:
-      host = memref::AllocOp::create(b, loc, type, sizes);
-      if (binding.upload)
-        memref::CopyOp::create(b, loc, buffer, host);
-      break;
+    Value host;
+    if (binding.upload || binding.download) {
+      switch (binding.host) {
+      case HostTransfer::Direct:
+        host = buffer;
+        break;
+      case HostTransfer::FirstElement:
+        host = firstElementView(b, loc, buffer, binding);
+        break;
+      case HostTransfer::Pack:
+        host = memref::AllocOp::create(b, loc, type, sizes);
+        if (binding.upload)
+          memref::CopyOp::create(b, loc, buffer, host);
+        break;
+      }
     }
-    Value device = gpu::AllocOp::create(b, loc, TypeRange(type), ValueRange{},
-                                        sizes, ValueRange{})
-                       .getMemref();
+    if (!device)
+      device = gpu::AllocOp::create(b, loc, TypeRange(type), ValueRange{},
+                                    sizes, ValueRange{})
+                   .getMemref();
     if (binding.upload)
       gpu::MemcpyOp::create(b, loc, TypeRange{}, ValueRange{}, device, host);
     rankMapping.map(binding.value, device);
@@ -94,9 +115,12 @@ void DeviceScope::finish(OpBuilder &b, Location loc, const DevicePlan &plan) {
     if (binding.host == HostTransfer::Pack)
       memref::CopyOp::create(b, loc, storage.host, storage.buffer);
   }
+  retained.clear();
   for (auto [binding, storage] : llvm::zip_equal(plan.buffers, staged)) {
-    gpu::DeallocOp::create(b, loc, TypeRange{}, ValueRange{}, storage.device);
-    if (binding.host == HostTransfer::Pack)
+    retained.push_back(binding.retain ? storage.device : Value());
+    if (!binding.retain && !binding.readAlias)
+      gpu::DeallocOp::create(b, loc, TypeRange{}, ValueRange{}, storage.device);
+    if (binding.host == HostTransfer::Pack && storage.host)
       memref::DeallocOp::create(b, loc, storage.host);
   }
   staged.clear();

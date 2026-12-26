@@ -477,6 +477,8 @@ public:
     planAllgathers(regions, accesses, aliases);
     if (failed(freeze(regions)))
       return failure();
+    if (!plan.devices.empty())
+      planDeviceReuse(graph, plan, inventory, scope, plan.devices);
     return verify(inventory, regions);
   }
 
@@ -651,15 +653,28 @@ public:
       for (Value v : expired)
         last.erase(v);
     };
-    size_t run = SIZE_MAX;
-    for (auto &level : graph.levels) {
-      size_t current = graph.tasks[level.front()].emissionGroup;
-      if (run != current)
+    // Visit each block in emission order. A pure subview between launches
+    // does not read or modify the entry field, so keep a shared snapshot
+    // through it. Control and both arms of an alias guard are independent.
+    for (const auto &[block, events] : graph.blocks) {
+      for (auto event : events) {
+        if (event.kind == ScheduleEvent::Level) {
+          visit(graph.levels[event.index], false);
+          continue;
+        }
+        if (event.kind == ScheduleEvent::Serial && !plan.devices.empty() &&
+            isDeviceProjection(event.op))
+          continue;
         close(false);
-      run = current;
-      visit(level, false);
+        if (event.kind == ScheduleEvent::Guarded) {
+          for (auto li :
+               graph.guardedGroups.find(event.index)->second.optimisticLevels)
+            visit(graph.levels[li], false);
+          close(false);
+        }
+      }
+      close(false);
     }
-    close(false);
     for (auto &[id, guard] : graph.guardedGroups) {
       for (auto &level : guard.conservativeLevels)
         visit(level, true);
@@ -785,6 +800,8 @@ public:
           strict[id] = li;
         }
     }
+    if (failed(verifyDevices(graph, plan, inventory, scope)))
+      return failure();
     DenseSet<Value> live;
     auto replay = [&](ArrayRef<size_t> level, bool conservative) {
       auto &batch = plan.levelInputs(level.front(), conservative);
@@ -822,13 +839,8 @@ public:
                        [&](size_t d) { return strict[d] >= strict[id]; }))
         return task.op->emitOpError(
             "unsatisfied dependency or split completion");
-      if (task.isGPU()) {
-        auto *device = plan.device(task.op);
-        if (!device || failed(verifyDevice(task, *device)))
-          return failure();
-        if (print)
-          printDevice(*device, llvm::errs());
-      }
+      if (task.isGPU() && print)
+        printDevice(task, id, *plan.device(task.op), llvm::errs());
       for (Value v : entries.find(task.op)->second) {
         bool found = false;
         for (auto *p = task.op; p && p != scope; p = p->getParentOp())

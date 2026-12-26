@@ -18,7 +18,7 @@ Checks:
                    both ranks sharing GPU 0
   c/<kernel>       heterogeneous: 1 GPU rank + 2 CPU ranks (MPMD)
   d/<model>.<cfg>  mlp, resnet18, transformer_block against the PyTorch goldens, on gpu1, gpu2, hetero, and on
-                   CPU-only configs of 1 and 3 ranks for comparison
+                   CPU-only configs of 1 and 3 ranks for comparison. Also checks mlp_wide when exported.
   e/sanitizer      compute-sanitizer memcheck on a/matmul_odd
   f                the d runs are built with the profiler and run in bench mode (first call checked, then
                    --iters timed calls): their profiler tables close the report
@@ -44,7 +44,7 @@ import tempfile
 import time
 import zipfile
 
-KERNELS = ["matmul_odd", "conv2d", "pool2d", "matmul_relu", "argmax_rows", "math_exp", "math_erf"]
+KERNELS = ["matmul_odd", "conv2d", "pool2d", "matmul_relu", "gpu_reuse", "argmax_rows", "math_exp", "math_erf"]
 MODELS = ["mlp", "resnet18", "transformer_block"]
 # name: (config file, ranks, kind)
 CONFIGS = {
@@ -393,7 +393,10 @@ class Runner:
             self.kernel(f"b/{k}", k, "gpu2")
         for k in KERNELS:
             self.kernel(f"c/{k}", k, "hetero")
-        for m in MODELS:
+        models = list(MODELS)
+        if (self.models / "mlp_wide" / "mlp_wide.mlir").is_file():
+            models.append("mlp_wide")
+        for m in models:
             for cfg in CONFIGS:
                 self.model(m, cfg)
 

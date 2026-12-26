@@ -1,6 +1,9 @@
 #include "analysis/devicePlan.h"
 #include "analysis/bodyWrites.h"
 #include "analysis/depGraph.h"
+#include "analysis/ownershipPlan.h"
+#include "analysis/scheduleAlias.h"
+#include "analysis/scheduleObservations.h"
 #include "includes/memrefLayout.h"
 #include "includes/mpiExchange.h"
 
@@ -85,7 +88,215 @@ FailureOr<DevicePlan> planDevice(const TaskOpInfo &task) {
   return plan;
 }
 
-LogicalResult verifyDevice(const TaskOpInfo &task, const DevicePlan &plan) {
+bool isDeviceProjection(Operation *op) {
+  return isa<memref::SubViewOp, memref::CastOp>(op) && isPure(op);
+}
+
+namespace {
+// Only carry exact physical tiles to the next launch. Since every retained
+// slot replaces an allocation of the same dense type, and all other slots
+// are released first, the peak cannot exceed task-at-a-time staging.
+bool sameTile(const DeviceBinding &a, const DeviceBinding &b) {
+  if (a.deviceType != b.deviceType || !a.deviceType.hasStaticShape() ||
+      llvm::is_contained(a.deviceType.getShape(), 0))
+    return false;
+  if (a.value == b.value)
+    return true;
+  auto x = getStaticViewLayout(a.value), y = getStaticViewLayout(b.value);
+  return x && y && x->base == y->base && x->offset == y->offset &&
+         x->shape == y->shape && x->strides == y->strides;
+}
+
+// One node can keep a copy across a level boundary only if nothing on that
+// path can observe or change it between the two launches. The other nodes'
+// local CPU or GPU work executes in mutually exclusive rank arms.
+struct LaunchEdge {
+  size_t source;
+  SmallVector<Operation *> setup;
+};
+using LaunchEdges = DenseMap<size_t, LaunchEdge>;
+
+LaunchEdges launchEdges(const DependencyGraph &graph,
+                        const VerifiedSchedule &schedule,
+                        const ScheduleObservations &inventory) {
+  LaunchEdges edges;
+  for (const auto &[block, events] : graph.blocks) {
+    DenseMap<unsigned, size_t> last;
+    SmallVector<Operation *> setup;
+    for (const auto &event : events) {
+      if (event.kind != ScheduleEvent::Level) {
+        if (event.kind == ScheduleEvent::Serial && !last.empty() &&
+            isDeviceProjection(event.op)) {
+          setup.push_back(event.op);
+          continue;
+        }
+        last.clear();
+        setup.clear();
+        continue;
+      }
+      auto &level = graph.levels[event.index];
+      auto &inputs = schedule.levelInputs(level.front(), false);
+      bool barrier = !inputs.acquire.empty();
+      bool publishes = false;
+      DenseMap<unsigned, size_t> byNode;
+      DenseSet<unsigned> multiple;
+      for (size_t id : level) {
+        auto &task = graph.tasks[id];
+        barrier |= !schedule.inputHalos(task.op).empty();
+        for (const auto &[i, r] :
+             llvm::enumerate(inventory.regions.find(task.op)->second)) {
+          auto &action = schedule.lookup(task, i);
+          // Root-visible results on a single owner can have an empty
+          // exchange. Preserve their host write-back and keep the device
+          // copy for the next launch. Every real exchange is a boundary.
+          publishes |= action.exitLoop || action.broadcastOnAlias ||
+                       (!action.local() &&
+                        (!action.exactViews || !action.transfers.empty()));
+          barrier |=
+              r.axis >= 0 &&
+              (!isa<Attribute>(r.start) || !isa<Attribute>(r.end) ||
+               cast<MemRefType>(r.logical.getType()).isDynamicDim(r.axis));
+        }
+        if (!byNode.try_emplace(task.node, id).second)
+          multiple.insert(task.node);
+      }
+      DenseMap<unsigned, size_t> pending;
+      for (auto [node, id] : byNode) {
+        auto &task = graph.tasks[id];
+        auto *device = schedule.device(task.op);
+        if (!device || !device->work.empty() || task.touchesUnknownMemory ||
+            !task.capturedWrites.empty() || multiple.contains(node))
+          continue;
+        auto it = last.find(node);
+        if (!barrier && it != last.end())
+          edges.try_emplace(id, LaunchEdge{it->second, setup});
+        // A released input may have rebound a peer's host view. Only node
+        // zero is guaranteed never to use those private snapshots.
+        if (!publishes && (!node || inputs.release.empty()))
+          pending[node] = id;
+      }
+      last.swap(pending);
+      setup.clear();
+    }
+  }
+  return edges;
+}
+
+// A read-only device snapshot becomes stale if any other slot might have
+// written its bytes. A writer itself needs the same exclusion for a unique
+// reaching version. Unknown relationships keep the host round trip.
+bool current(const DependencyGraph &graph, AliasAnalysis &aliases,
+             const TaskOpInfo &task, const DeviceBinding &binding) {
+  for (Value out : task.writes)
+    if (out != binding.value && !disjointStaticSubviews(out, binding.value) &&
+        !graph.guards.provesSeparated(aliases, task.op, binding.value, out))
+      return false;
+  return true;
+}
+
+// A current host copy is unnecessary only when every possible remaining
+// observer receives this version from the carried slot, or a verified full
+// store replaces it in the next launch. Keep caller-visible destinations.
+bool discharged(const DependencyGraph &graph, const VerifiedSchedule &plan,
+                const ScheduleObservations &inventory, Operation *scope,
+                const TaskOpInfo &task, unsigned index,
+                const TaskOpInfo &consumer, AliasAnalysis &aliases) {
+  auto &source = plan.device(task.op)->buffers[index];
+  auto &next = *plan.device(consumer.op);
+  Value base = uniqueBufferBase(source.value);
+  // planDevice binds writes first, but verification must not assume the
+  // slot order. A host delivery floor remains in force with no MPI peers.
+  for (auto [i, out] : llvm::enumerate(task.writes))
+    if (source.value == out && !plan.lookup(task, i).local())
+      return false;
+  if (!base || !isPrivateAllocation(base, scope) ||
+      nearestEnclosingSerialLoop(task.op))
+    return false;
+  bool replaced = false;
+  for (auto &other : next.buffers) {
+    if (other.fromPrevious == index ||
+        (other.readAlias && *other.readAlias < next.buffers.size() &&
+         next.buffers[*other.readAlias].fromPrevious == index) ||
+        disjointStaticSubviews(source.value, other.value) ||
+        graph.guards.provesSeparated(aliases, consumer.op, source.value,
+                                     other.value))
+      continue;
+    if (needsInitialContents(consumer, other.value))
+      return false;
+    replaced |= written(consumer, other.value) && sameTile(source, other);
+  }
+  if (replaced)
+    return true;
+  bool needed = false;
+  inventory.forPotentialUses(base, [&](const BufferObservation &use) {
+    if (use.kind == BufferObservation::Release || use.op == task.op ||
+        use.op == consumer.op || precedesVersion(task.op, use.op) ||
+        disjointStaticSubviews(source.value, use.view))
+      return;
+    needed = true;
+  });
+  return !needed;
+}
+} // namespace
+
+void planDeviceReuse(const DependencyGraph &graph, const VerifiedSchedule &plan,
+                     const ScheduleObservations &inventory, Operation *scope,
+                     DenseMap<Operation *, DevicePlan> &devices) {
+  AliasAnalysis aliases(scope);
+  aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
+  auto edges = launchEdges(graph, plan, inventory);
+  // Process in launch order so a reused read-only slot can feed another
+  // launch without accidentally extending the lifetime of a read alias.
+  for (const auto &level : graph.levels)
+    for (size_t id : level) {
+      auto found = edges.find(id);
+      if (found == edges.end())
+        continue;
+      auto &edge = found->second;
+      auto &task = graph.tasks[edge.source];
+      auto &consumer = graph.tasks[id];
+      auto &before = devices.find(task.op)->second;
+      auto &after = devices.find(consumer.op)->second;
+      for (auto [slot, dst] : llvm::enumerate(after.buffers)) {
+        if (!dst.upload)
+          continue;
+        if (!written(consumer, dst.value))
+          for (unsigned i = 0; i < slot; ++i) {
+            auto &owner = after.buffers[i];
+            if (owner.fromPrevious && !written(consumer, owner.value) &&
+                sameTile(owner, dst)) {
+              dst.readAlias = i;
+              dst.upload = false;
+              break;
+            }
+          }
+        if (dst.readAlias)
+          continue;
+        for (auto [i, src] : llvm::enumerate(before.buffers)) {
+          if (src.retain || src.readAlias || !sameTile(src, dst) ||
+              !current(graph, aliases, task, src))
+            continue;
+          src.retain = true;
+          dst.fromPrevious = i;
+          dst.upload = false;
+          break;
+        }
+      }
+      if (!llvm::any_of(before.buffers, [](auto &b) { return b.retain; }))
+        continue;
+      before.next = id;
+      after.previous = edge.source;
+      after.setup = std::move(edge.setup);
+      for (auto [i, src] : llvm::enumerate(before.buffers))
+        if (src.retain && src.download &&
+            discharged(graph, plan, inventory, scope, task, i, consumer,
+                       aliases))
+          src.download = false;
+    }
+}
+
+static LogicalResult verifyDevice(const TaskOpInfo &task,
+                                  const DevicePlan &plan) {
   if (!task.isGPU() || plan.node != task.node)
     return task.op->emitOpError("device plan names the wrong executor");
   if (requiresWorkGuard(task) ? !llvm::equal(task.writes, plan.work)
@@ -114,10 +325,11 @@ LogicalResult verifyDevice(const TaskOpInfo &task, const DevicePlan &plan) {
         (binding.host == HostTransfer::FirstElement &&
          !firstElementCompatible(type, *bytes)))
       return task.op->emitOpError("invalid GPU staging layout for ") << type;
-    if (!binding.upload && needsInitialContents(task, binding.value))
+    if (!binding.upload && !binding.fromPrevious && !binding.readAlias &&
+        needsInitialContents(task, binding.value))
       return task.op->emitOpError(
           "GPU read or partial write lacks initial contents");
-    if (binding.download != written(task, binding.value))
+    if (binding.download && !written(task, binding.value))
       return task.op->emitOpError("GPU write-back disagrees with task effects");
   }
   if (!required.empty())
@@ -126,16 +338,115 @@ LogicalResult verifyDevice(const TaskOpInfo &task, const DevicePlan &plan) {
   return success();
 }
 
-void printDevice(const DevicePlan &plan, llvm::raw_ostream &os) {
+// Replay lifetime edges separately from the choice to retain a tile. Every
+// retained allocation has exactly one owner at a time, and every missing
+// upload has a matching current source. Recheck dropped write-backs against
+// actual uses after planning the entire chain.
+LogicalResult verifyDevices(const DependencyGraph &graph,
+                            const VerifiedSchedule &plan,
+                            const ScheduleObservations &inventory,
+                            Operation *scope) {
+  if (llvm::none_of(graph.tasks, [](auto &task) { return task.isGPU(); }))
+    return success();
+  AliasAnalysis aliases(scope);
+  aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
+  auto allowed = launchEdges(graph, plan, inventory);
+  for (auto [id, task] : llvm::enumerate(graph.tasks)) {
+    auto *device = plan.device(task.op);
+    if (!task.isGPU() && !device)
+      continue;
+    if (!device)
+      return task.op->emitOpError("missing GPU launch plan");
+    if (failed(verifyDevice(task, *device)))
+      return failure();
+    if (device->previous) {
+      auto edge = allowed.find(id);
+      if (edge == allowed.end() || edge->second.source != *device->previous ||
+          device->setup != edge->second.setup ||
+          plan.device(graph.tasks[*device->previous].op)->next != id)
+        return task.op->emitOpError("GPU reuse crosses a schedule boundary");
+    } else if (!device->setup.empty() ||
+               llvm::any_of(device->buffers, [](auto &slot) {
+                 return slot.fromPrevious.has_value();
+               }))
+      return task.op->emitOpError("GPU binding has no preceding launch");
+    for (auto [i, slot] : llvm::enumerate(device->buffers)) {
+      if (!slot.readAlias)
+        continue;
+      unsigned owner = *slot.readAlias;
+      if (owner >= i || slot.upload || slot.fromPrevious || slot.retain ||
+          written(task, slot.value) || !device->buffers[owner].fromPrevious ||
+          written(task, device->buffers[owner].value) ||
+          !sameTile(device->buffers[owner], slot))
+        return task.op->emitOpError("invalid shared GPU read binding");
+    }
+    DenseSet<unsigned> used;
+    const TaskOpInfo *consumer = nullptr;
+    if (device->next) {
+      auto edge = allowed.find(*device->next);
+      if (edge == allowed.end() || edge->second.source != id)
+        return task.op->emitOpError("invalid GPU reuse destination");
+      consumer = &graph.tasks[*device->next];
+      auto *next = plan.device(consumer->op);
+      if (!next || next->previous != id)
+        return task.op->emitOpError("inconsistent GPU allocation lifetime");
+      for (auto &dst : next->buffers) {
+        if (!dst.fromPrevious)
+          continue;
+        auto index = *dst.fromPrevious;
+        if (dst.upload || index >= device->buffers.size() ||
+            !used.insert(index).second ||
+            !sameTile(device->buffers[index], dst) ||
+            !current(graph, aliases, task, device->buffers[index]))
+          return consumer->op->emitOpError("invalid or stale GPU tile");
+      }
+      if (used.empty())
+        return task.op->emitOpError("empty GPU reuse edge");
+    }
+    for (auto [index, src] : llvm::enumerate(device->buffers)) {
+      if (src.retain != used.contains(index))
+        return task.op->emitOpError(
+            "dangling or prematurely freed GPU allocation");
+      if (written(task, src.value) && !src.download &&
+          (!src.retain || !consumer ||
+           !discharged(graph, plan, inventory, scope, task, index, *consumer,
+                       aliases)))
+        return task.op->emitOpError("GPU write-back has an uncovered observer");
+    }
+  }
+  return success();
+}
+
+void printDevice(const TaskOpInfo &task, size_t id, const DevicePlan &plan,
+                 llvm::raw_ostream &os) {
   os << "device node=" << plan.node
-     << " guard=" << (plan.work.empty() ? "rank" : "rank-and-nonempty") << '\n';
+     << " guard=" << (plan.work.empty() ? "rank" : "rank-and-nonempty")
+     << " task=" << id << " group=" << task.group << '\n';
   for (auto [i, buffer] : llvm::enumerate(plan.buffers)) {
     os << "  binding=" << i << " type=" << buffer.deviceType << " host="
        << (buffer.host == HostTransfer::Direct         ? "direct"
            : buffer.host == HostTransfer::FirstElement ? "offset"
                                                        : "pack")
-       << " upload=" << buffer.upload << " download=" << buffer.download
-       << '\n';
+       << " upload=" << buffer.upload << " download=" << buffer.download;
+    if (buffer.fromPrevious)
+      os << " reuse-task=" << *plan.previous
+         << " slot=" << *buffer.fromPrevious;
+    if (buffer.readAlias)
+      os << " shared-read=" << *buffer.readAlias;
+    if (buffer.retain)
+      os << " retain-until-task=" << *plan.next;
+    if (written(task, buffer.value) && !buffer.download)
+      os << " writeback=private-discharge";
+    os << " bytes=";
+    if (buffer.deviceType.hasStaticShape()) {
+      // The layout check proved every suffix product representable.
+      int64_t bytes = buffer.elementBytes;
+      for (auto extent : llvm::reverse(buffer.deviceType.getShape()))
+        bytes *= extent;
+      os << bytes;
+    } else
+      os << "dynamic";
+    os << '\n';
   }
 }
 } // namespace mlir::dhir

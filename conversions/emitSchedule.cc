@@ -395,6 +395,8 @@ LogicalResult mlir::dhir::emitSchedule(
       auto op = cast<TaskOp>(task.op);
       auto loc = op.getLoc();
       auto *device = plan.device(task.op);
+      if (device && device->previous)
+        continue; // Already emitted in its producer's rank arm.
       Value node = arith::ConstantIntOp::create(rewriter, loc, task.node, 32);
       Value cond = arith::CmpIOp::create(
           rewriter, loc, arith::CmpIPredicate::eq, rankNode, node);
@@ -405,31 +407,47 @@ LogicalResult mlir::dhir::emitSchedule(
         branch->setAttr("dhir.local_cpu_region", rewriter.getUnitAttr());
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPoint(branch.thenYield());
-      IRMapping local = mapping;
-      if (task.node) {
-        for (auto *copies : invariants)
-          copies->bind(rewriter, task, local);
-        inputs.bind(rewriter, task, local);
-      }
-      IRMapping host = local;
       DeviceScope scope;
-      if (device && failed(scope.stage(rewriter, loc, *device, local)))
-        return failure();
-      cloneTaskBody(rewriter, payloads.lookup(op), local, bindings);
-      if (device)
-        scope.finish(rewriter, loc, *device);
-      for (auto &r : regions.find(task.op)->second) {
-        Value from = host.lookup(r.written), to = mapping.lookup(r.written);
-        if (from == to)
-          continue;
-        if (!r.sliced() && r.axis >= 0) {
-          Value lo = mappedIndex(rewriter, mapping, r.start);
-          Value hi = mappedIndex(rewriter, mapping, r.end);
-          Value len = arith::SubIOp::create(rewriter, loc, hi, lo);
-          from = axisSlab(rewriter, loc, from, r.axis, lo, len);
-          to = axisSlab(rewriter, loc, to, r.axis, lo, len);
+      std::optional<IRMapping> arm;
+      if (device && device->next)
+        arm.emplace(mapping);
+      IRMapping &prepared = arm ? *arm : mapping;
+      for (size_t launch = id;;) {
+        const auto &task = order.tasks[launch];
+        auto op = cast<TaskOp>(task.op);
+        auto loc = op.getLoc();
+        auto *device = plan.device(task.op);
+        if (device)
+          for (auto *view : device->setup)
+            rewriter.clone(*view, prepared);
+        IRMapping local = prepared;
+        if (task.node) {
+          for (auto *copies : invariants)
+            copies->bind(rewriter, task, local);
+          inputs.bind(rewriter, task, local);
         }
-        memref::CopyOp::create(rewriter, loc, from, to);
+        IRMapping host = local;
+        if (device && failed(scope.stage(rewriter, loc, *device, local)))
+          return failure();
+        cloneTaskBody(rewriter, payloads.lookup(op), local, bindings);
+        if (device)
+          scope.finish(rewriter, loc, *device);
+        for (auto &r : regions.find(task.op)->second) {
+          Value from = host.lookup(r.written), to = prepared.lookup(r.written);
+          if (from == to)
+            continue;
+          if (!r.sliced() && r.axis >= 0) {
+            Value lo = mappedIndex(rewriter, prepared, r.start);
+            Value hi = mappedIndex(rewriter, prepared, r.end);
+            Value len = arith::SubIOp::create(rewriter, loc, hi, lo);
+            from = axisSlab(rewriter, loc, from, r.axis, lo, len);
+            to = axisSlab(rewriter, loc, to, r.axis, lo, len);
+          }
+          memref::CopyOp::create(rewriter, loc, from, to);
+        }
+        if (!device || !device->next)
+          break;
+        launch = *device->next;
       }
     }
     for (Value field : batch.release)
@@ -451,7 +469,8 @@ LogicalResult mlir::dhir::emitSchedule(
       auto *op = event.op;
       auto loc = op->getLoc();
       if (event.kind == ScheduleEvent::Serial) {
-        if (isa<ObserveOp>(op)) continue; // Its readers are already supplied.
+        if (isa<ObserveOp>(op))
+          continue; // Its readers are already supplied.
         if (failed(bindings.cloneSerial(rewriter, *op, mapping)))
           return failure();
         continue;

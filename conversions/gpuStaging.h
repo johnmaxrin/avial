@@ -13,6 +13,7 @@ class DeviceScope {
     Value buffer, host, device;
   };
   SmallVector<Storage> staged;
+  SmallVector<Value> retained;
 
 public:
   LogicalResult stage(OpBuilder &b, Location loc, const DevicePlan &plan,
