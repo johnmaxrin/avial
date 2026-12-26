@@ -207,6 +207,7 @@ static LogicalResult emitReductionCompletion(OpBuilder &b, Location loc,
 // in the base allocation's coordinates.  A slot is Value() until the task that
 // writes that node's shard fills it.
 struct AllgathervEntry {
+  Value column;
   llvm::SmallVector<mlir::Value> startByNode;
   llvm::SmallVector<mlir::Value> sizeByNode;
 };
@@ -302,43 +303,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
     return false;
   };
 
-  // A retained owner is newer than node zero until its gather. Never
-  // replace it with an entry snapshot. For loop-carried fields seed all
-  // owners once, before the first iteration, alongside private inputs.
-  DenseMap<Operation *, llvm::SetVector<Value>> loopInputs, invariantInputs;
   DenseMap<Operation *, TaskInputs> invariantCopies;
-  DenseMap<Operation *, DenseSet<Value>> supplied;
-  for (auto &task : dependencyGraph.tasks) {
-    auto loop = dyn_cast<scf::ForOp>(task.op->getParentOp());
-    auto needed = observations.entryInputs(task, dependencyGraph.guards);
-    if (failed(needed))
-      return failure();
-    for (Value field : *needed) {
-      auto demand = observations.demand(task.op, field, dependencyGraph);
-      bool invariant = loop && observations.loopInvariant(
-                                   field, loop, dependencyGraph.guards);
-      for (const auto &producer : dependencyGraph.tasks) {
-
-        if (producer.op->getBlock() != task.op->getBlock())
-          continue;
-        for (auto [i, output] : llvm::enumerate(producer.actualBuffer)) {
-          if (output != field)
-            continue;
-          const auto &transfer = transferPlan->lookup(producer, i);
-          if (loop && !demand.serialConflictInLoop && !demand.unresolvedAlias) {
-            loopInputs[loop].insert(field);
-            supplied[task.op].insert(field);
-          } else if (transfer.local() && producer.repId != task.repId &&
-                     producer.op->isBeforeInBlock(task.op))
-            supplied[task.op].insert(field);
-        }
-      }
-      if (invariant) {
-        invariantInputs[loop].insert(field);
-        supplied[task.op].insert(field);
-      }
-    }
-  }
 
   // The task bodies of one level, each guarded by a rank check. Emitted at
   // whatever the current insertion point is.
@@ -367,14 +332,13 @@ LogicalResult mlir::dhir::emitShardSchedule(
       }
     }
     TaskInputs inputs;
-    DenseSet<Value> current;
+    DenseSet<Value> staged;
     for (auto *task : level)
-      if (auto it = supplied.find(task->op); it != supplied.end())
-        current.insert(it->second.begin(), it->second.end());
-    if (failed(inputs.prepare(rewriter, cluster, rankNode, mapping,
-                              observations, dependencyGraph.guards, level,
-                              current)))
-      return failure();
+      for (Value field : transferPlan->snapshotsAt(task->op))
+        if (staged.insert(field).second &&
+            failed(inputs.snapshot(rewriter, task->op->getLoc(), cluster,
+                                   rankNode, mapping, field)))
+          return failure();
     for (auto task : level) {
       auto taskOp = cast<TaskOp>(task->op);
       auto node = rewriter.create<arith::ConstantIntOp>(
@@ -385,9 +349,11 @@ LogicalResult mlir::dhir::emitShardSchedule(
           loc, selected, [&](OpBuilder &b, Location loc) {
             IRMapping local = mapping;
             if (deviceToIndex[taskOp.getTarget()]) {
-              if (auto it = invariantCopies.find(task->op->getParentOp());
-                  it != invariantCopies.end())
-                it->second.bind(b, *task, local);
+              for (auto *p = task->op->getParentOp(); p && p != op;
+                   p = p->getParentOp())
+                if (auto it = invariantCopies.find(p);
+                    it != invariantCopies.end())
+                  it->second.bind(b, *task, local);
               inputs.bind(b, *task, local);
             }
             cloneTaskBody(b, taskOp, local, bindings);
@@ -592,7 +558,9 @@ LogicalResult mlir::dhir::emitShardSchedule(
               materializeOpFoldResult(rangeStart, rewriter);
           parts.sizeByNode[targetNodeIdx] =
               materializeOpFoldResult(rangeSize, rewriter);
-          trace("allgather");
+          if (planned.column)
+            parts.column = mapping.lookup(planned.column);
+          trace(planned.column ? "allgather-column" : "allgather");
           continue;
         }
 
@@ -624,9 +592,45 @@ LogicalResult mlir::dhir::emitShardSchedule(
       if (!llvm::all_of(e.startByNode, [](Value v) { return bool(v); }) ||
           !llvm::all_of(e.sizeByNode, [](Value v) { return bool(v); }))
         return op.emitError("missing allgather shard");
-      if (failed(emitShardAllgather(rewriter, loc, cluster, kv.first,
-                                    e.startByNode, e.sizeByNode)))
+      // The runtime consumes a dense prefix relative to the transferred
+      // descriptor. A seeded moving interval can begin at a nonzero row.
+      Value slab = kv.first;
+      Value origin = e.startByNode.front();
+      if (getConstantIntValue(origin) != 0) {
+        Value end = arith::AddIOp::create(rewriter, loc, e.startByNode.back(),
+                                          e.sizeByNode.back());
+        Value size = arith::SubIOp::create(rewriter, loc, end, origin);
+        slab = axisSlab(rewriter, loc, slab, 0, origin, size);
+        for (Value &start : e.startByNode)
+          start = arith::SubIOp::create(rewriter, loc, start, origin);
+      }
+      // A conditional store can be skipped everywhere even for an
+      // out-of-range column. Use a zero-width view in that case. The
+      // selected index and logical extents agree across all participants.
+      Value column;
+      if (e.column) {
+        Value width = memref::DimOp::create(rewriter, loc, slab, 1);
+        Value valid = arith::CmpIOp::create(
+            rewriter, loc, arith::CmpIPredicate::ult, e.column, width);
+        Value count = arith::IndexCastUIOp::create(
+            rewriter, loc, rewriter.getIndexType(), valid);
+        // axisSlab resets the offset to zero for an empty slice.
+        column = axisSlab(rewriter, loc, slab, 1, e.column, count);
+        auto element = cast<MemRefType>(slab.getType()).getElementType();
+        auto type = MemRefType::get(
+            {ShapedType::kDynamic, ShapedType::kDynamic}, element);
+        Value rows = memref::DimOp::create(rewriter, loc, slab, 0);
+        slab = memref::AllocOp::create(rewriter, loc, type,
+                                       ValueRange{rows, count});
+        memref::CopyOp::create(rewriter, loc, column, slab);
+      }
+      if (failed(emitShardAllgather(rewriter, loc, cluster, slab, e.startByNode,
+                                    e.sizeByNode)))
         return failure();
+      if (column) {
+        memref::CopyOp::create(rewriter, loc, slab, column);
+        memref::DeallocOp::create(rewriter, loc, slab);
+      }
     }
     return success();
   };
@@ -849,16 +853,12 @@ LogicalResult mlir::dhir::emitShardSchedule(
                 scf::IfOp::create(rewriter, loc, tripPredicate(), false);
             rewriter.setInsertionPointToStart(guard.thenBlock());
           };
-          if (auto it = invariantInputs.find(forOp);
-              it != invariantInputs.end())
-            for (Value field : it->second)
-              if (failed(invariantCopies[forOp].snapshot(
-                      rewriter, loc, cluster, rankNode, mapping, field,
-                      tripPredicate())))
-                return failure();
-          SmallVector<Value> initial(transferPlan->initialPublications(forOp));
-          if (auto it = loopInputs.find(forOp); it != loopInputs.end())
-            llvm::append_range(initial, it->second);
+          for (Value field : transferPlan->snapshotsAt(forOp))
+            if (failed(invariantCopies[forOp].snapshot(rewriter, loc, cluster,
+                                                       rankNode, mapping, field,
+                                                       tripPredicate())))
+              return failure();
+          auto initial = transferPlan->initialPublications(forOp);
           if (!initial.empty()) {
             SmallVector<Value> fields;
             for (Value field : initial) {

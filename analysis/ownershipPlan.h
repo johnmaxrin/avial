@@ -18,6 +18,8 @@ struct OutputTransfer {
   unsigned guardDepth = 0;
   // A complete group can implement publication in one row collective.
   bool allgather = false;
+  // Optional shared coordinate when only one matrix column can change.
+  Value column;
   // The checked alias fallback may require a publication even if the fast
   // schedule does not. Both paths share a single completion per output.
   bool broadcastOnAlias = false;
@@ -42,6 +44,8 @@ struct OutputTransfer {
 class OwnershipTransferPlan {
   class Builder;
   LoopResidencyPlan residency;
+  // Private copies, keyed by the loop preheader or consuming task.
+  EntryInputs snapshots;
   // One row per validated group, shared by every contributing owner.
   DenseMap<int64_t, SmallVector<OutputTransfer>> outputs;
   OwnershipTransferPlan() = default;
@@ -51,6 +55,11 @@ public:
   build(const DependencyGraph &graph, Operation *scope,
         ScheduleObservations &observations, const ShardRegions &regions,
         const ShardAccesses &accesses, bool print);
+
+  ArrayRef<Value> snapshotsAt(Operation *op) const {
+    auto it = snapshots.find(op);
+    return it == snapshots.end() ? ArrayRef<Value>() : it->second;
+  }
 
   ArrayRef<Value> initialPublications(Operation *loop) const {
     return residency.initialPublications(loop);

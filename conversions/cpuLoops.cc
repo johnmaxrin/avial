@@ -662,7 +662,9 @@ struct CpuLoops {
                                                                parent);
             });
         if (!allOutside || !llvm::all_of(cand.plan.extents, [&](auto check) {
-              return definedOutsideScope(check.upper, parent) &&
+              return (!check.lower ||
+                      definedOutsideScope(check.lower, parent)) &&
+                     definedOutsideScope(check.upper, parent) &&
                      definedOutsideScope(check.buffer, parent);
             }))
           break;
@@ -721,7 +723,16 @@ struct CpuLoops {
       Value safe;
       if (!kv.second.pairs.empty())
         safe = emitRankAgreedAliasGuard(guardRewriter, loc, kv.second.pairs);
-      for (auto [upper, buffer, axis] : kv.second.extents) {
+      DenseSet<Value> checkedOrigins;
+      for (auto [lower, upper, buffer, axis] : kv.second.extents) {
+        if (lower && checkedOrigins.insert(lower).second) {
+          Value zero = arith::ConstantIndexOp::create(guardRewriter, loc, 0);
+          Value valid = arith::CmpIOp::create(
+              guardRewriter, loc, arith::CmpIPredicate::sge, lower, zero);
+          safe = safe ? arith::AndIOp::create(guardRewriter, loc, safe, valid)
+                            .getResult()
+                      : valid;
+        }
         Value dim = memref::DimOp::create(guardRewriter, loc, buffer, axis);
         Value fits = arith::CmpIOp::create(
             guardRewriter, loc, arith::CmpIPredicate::sle, upper, dim);

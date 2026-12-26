@@ -310,6 +310,122 @@ public:
     aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
   }
 
+  // The inventory describes observed views. A completion can also replace
+  // the entire logical destination, even when only a slice was observed.
+  // Exempt only the verified writer group and its exact output slot.
+  bool otherOutputsSeparated(Operation *at, Value field,
+                             const TaskOpInfo &writer, unsigned slot) {
+    for (const auto &member : graph.tasks) {
+      if (!at->isAncestor(member.op))
+        continue;
+      bool sameGroup = &graph.shards(member).front() == &writer;
+      for (auto [index, output] : llvm::enumerate(member.actualBuffer)) {
+        if (sameGroup && index == slot && output == field)
+          continue;
+        if (!graph.guards.provesSeparated(aliases, at, field, output))
+          return false;
+      }
+    }
+    return true;
+  }
+
+  // Independent fallback for a field with one unconditional writer
+  // group. The full loop proof above is still required for halos, private
+  // storage and cooperating writers. A peer may keep its slab only if
+  // every actual reader, including a nested loop, uses that same owner.
+  struct FieldProof {
+    bool isolated = false;
+    bool local = false;
+  };
+  FieldProof analyzeField(const TaskOpInfo &writer, unsigned slot,
+                          const ScheduleObservations &inventory) {
+    Value field = writer.actualBuffer[slot];
+    auto arg = dyn_cast<BlockArgument>(field);
+    if (!arg || arg.getOwner() != &scope->getRegion(0).front() ||
+        !cast<MemRefType>(field.getType()).getLayout().isIdentity() ||
+        loop.getUnsignedCmp() || !loop.getInitArgs().empty() ||
+        writer.op->getParentOp() != loop || !devices ||
+        graph.guardedGroups.contains(writer.emissionGroup) ||
+        !graph.hasContiguousOwners(writer, devices) ||
+        regions.find(writer.op)->second[slot].axis < 0 ||
+        !otherOutputsSeparated(loop, field, writer, slot))
+      return {};
+    for (const auto &use : inventory.all()) {
+      if (!loop->isAncestor(use.op))
+        continue;
+      if (!use.base)
+        return {};
+      if (use.base != field) {
+        if (!graph.guards.provesSeparated(aliases, loop, field, use.view))
+          return {};
+      } else if (use.kind != BufferObservation::Task)
+        return {};
+    }
+    bool local = llvm::all_of(graph.shards(writer), [&](const auto &member) {
+      return hasStableCuts(cast<TaskOp>(member.op), loop);
+    });
+    for (const auto &member : graph.tasks) {
+      if (!local)
+        break;
+      if (!loop->isAncestor(member.op))
+        continue;
+      auto task = cast<TaskOp>(member.op);
+      auto *owner = graph.owner(writer, task.getTarget());
+      if (!owner)
+        return {};
+      const auto &region = regions.find(owner->op)->second[slot];
+      for (const auto &access : accesses.find(member.op)->second) {
+        if (access.isWrite)
+          continue;
+        Value view = resolveTaskOperand(task, access.memref);
+        if (graph.guards.provesSeparated(aliases, loop, field, view))
+          continue;
+        // A reader in a different group must follow the producer in
+        // each iteration. It cannot rely on an unseeded first iteration.
+        auto *anchor = loop.getBody()->findAncestorOpInBlock(*member.op);
+        if (!isSameOrSafeViewOf(view, field) ||
+            (&graph.shards(member).front() != &writer &&
+             (!anchor ||
+              !graph.shards(writer).back().op->isBeforeInBlock(anchor))) ||
+            !shardOwnsRead(region, task, access, view))
+          local = false;
+      }
+    }
+    return {true, local};
+  }
+
+  // Lift a seed across an unconditional, nonempty inner loop. An eager
+  // writer restores the complete version each time. Retained owners must
+  // keep identical coordinates and be the only observers of dirty data.
+  scf::ForOp seedScope(const TaskOpInfo &writer, unsigned slot, bool local,
+                       const ScheduleObservations &inventory) {
+    auto parent = dyn_cast<scf::ForOp>(loop->getParentOp());
+    if (!parent || !parent.getInitArgs().empty() || parent.getUnsignedCmp())
+      return loop;
+    auto trips =
+        cast<LoopLikeOpInterface>(loop.getOperation()).getStaticTripCount();
+    Value field = writer.actualBuffer[slot];
+    if (!trips || trips->isZero() ||
+        !otherOutputsSeparated(parent, field, writer, slot))
+      return loop;
+    if (local && !llvm::all_of(graph.shards(writer), [&](const auto &member) {
+          return hasStableCuts(cast<TaskOp>(member.op), parent);
+        }))
+      return loop;
+    for (const auto &use : inventory.all()) {
+      if (!parent->isAncestor(use.op) || loop->isAncestor(use.op))
+        continue;
+      if (graph.guards.provesSeparated(aliases, parent, field, use.view))
+        continue;
+      if (local || use.kind != BufferObservation::Task || use.base != field)
+        return loop;
+      const auto &task = inventory.taskInfo(cast<TaskOp>(use.op));
+      if (task.touchesUnknownMemory)
+        return loop;
+    }
+    return parent;
+  }
+
   // A publication replaces the peer's former contents. Even a private
   // allocation can have a serial user relying on those local bytes. Check
   // the entire input set before committing to an eager or resident path.
@@ -473,7 +589,7 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
                                        const ShardRegions &regions,
                                        const ShardAccesses &accesses,
                                        ScheduleObservations &inventory,
-                                       bool print) {
+                                       const EntryInputs &entries, bool print) {
   auto module = scope->getParentOfType<ModuleOp>();
   if (!module)
     return success();
@@ -499,8 +615,7 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
       if (!access.isWrite)
         consider(resolveTaskOperand(cast<TaskOp>(task.op), access.memref));
   }
-  if (candidates.empty())
-    return success();
+
   BufferAvailability available(scope);
   for (auto &[candidate, fields] : candidates) {
     if (devices && devices.size() > 1 && !fields.empty() &&
@@ -510,7 +625,7 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
             isPrivateAllocation(field, scope) &&
             cast<MemRefType>(field.getType()).getLayout().isIdentity() &&
             supportsRuntimeDisjointLayout(field))
-          publications[candidate].push_back(field);
+          publications[candidate].insert(field);
     }
     LoopProof proof(scope, graph, regions, accesses,
                     cast<scf::ForOp>(candidate), devices);
@@ -523,6 +638,45 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
       return failure();
     if (*resident)
       loops.insert(candidate);
+  }
+  // A peer read or a partial overwrite can require the old bytes. Index
+  // those obligations once per block, including readers in other groups.
+  DenseSet<std::pair<Block *, Value>> needed;
+  for (const auto &[task, fields] : entries)
+    for (Value field : fields)
+      needed.insert({task->getBlock(), field});
+
+  for (const auto &writer : graph.tasks) {
+    auto loop = dyn_cast<scf::ForOp>(writer.op->getParentOp());
+    if (!loop || &graph.shards(writer).front() != &writer)
+      continue;
+    LoopProof proof(scope, graph, regions, accesses, loop, devices);
+    for (unsigned slot = 0; slot < writer.actualBuffer.size(); ++slot) {
+      Value field = writer.actualBuffer[slot];
+      auto result = contains(loop)
+                        ? LoopProof::FieldProof{}
+                        : proof.analyzeField(writer, slot, inventory);
+      if (result.local)
+        fixed.insert({loop, field});
+      if (!needed.contains({writer.op->getBlock(), field}))
+        continue;
+
+      // Only an isolated writer that itself needs a seed may use a
+      // partial collective. A general preheader refresh alone says
+      // nothing about the unchanged complement on later iterations.
+      if (result.isolated &&
+          llvm::any_of(graph.shards(writer), [&](const auto &member) {
+            return llvm::is_contained(entries.find(member.op)->second, field);
+          })) {
+        auto home = proof.seedScope(writer, slot, result.local, inventory);
+        publications[home].insert(field);
+        seeded.insert({loop, field});
+        continue;
+      }
+      auto demand = inventory.demand(writer.op, field, graph);
+      if (!demand.serialConflictInLoop && !demand.unresolvedAlias)
+        publications[loop].insert(field);
+    }
   }
   return success();
 }

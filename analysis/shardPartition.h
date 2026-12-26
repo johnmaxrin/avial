@@ -21,13 +21,14 @@ bool supportsPartitionTransfer(MemRefType type);
 // Empty dynamic domains must use [0,0) or clamp to the descriptor separately.
 bool coversPartitionInterval(Value iv, Value buffer, unsigned axis);
 
-// For a signed unit-step loop with a nonnegative constant origin, checking
-// upper <= dim(buffer, axis) covers every nonempty partition.
+// Check both signed endpoints for a unit-step loop. An absent lower
+// means the origin is already known nonnegative.
 struct PartitionExtent {
-  Value upper, buffer;
+  Value lower, upper, buffer;
   unsigned axis;
   bool operator==(const PartitionExtent &rhs) const {
-    return upper == rhs.upper && buffer == rhs.buffer && axis == rhs.axis;
+    return lower == rhs.lower && upper == rhs.upper && buffer == rhs.buffer &&
+           axis == rhs.axis;
   }
 };
 

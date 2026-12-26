@@ -165,16 +165,23 @@ bool coversPartitionInterval(Value iv, Value buffer, unsigned axis) {
     return true;
   // Recover only facts implied by the enclosing true arm. Check the
   // actual operands again after cloning or loading a checkpoint.
-  if (lo && upper) {
+  if (lower && upper) {
+    bool nonnegative = lo.has_value(), fits = false;
     for (auto branch = loop->getParentOfType<scf::IfOp>(); branch;
          branch = branch->getParentOfType<scf::IfOp>()) {
       if (!branch.getThenRegion().isAncestor(loop->getParentRegion()))
         continue;
       for (Value term : positiveConjuncts(branch.getCondition())) {
         auto cmp = term.getDefiningOp<arith::CmpIOp>();
-        if (cmp && cmp.getPredicate() == arith::CmpIPredicate::sle &&
-            equalIndexExpressions(cmp.getLhs(), upper).isProven() &&
-            matchesDimension(cmp.getRhs(), buffer, axis))
+        if (!cmp)
+          continue;
+        nonnegative |= cmp.getPredicate() == arith::CmpIPredicate::sge &&
+                       cmp.getLhs() == dyn_cast<Value>(lower) &&
+                       getConstantIntValue(cmp.getRhs()) == 0;
+        fits |= cmp.getPredicate() == arith::CmpIPredicate::sle &&
+                equalIndexExpressions(cmp.getLhs(), upper).isProven() &&
+                matchesDimension(cmp.getRhs(), buffer, axis);
+        if (nonnegative && fits)
           return true;
       }
     }
@@ -238,10 +245,10 @@ checkShardAccesses(scf::ForOp loop, ArrayRef<ScalarAccess> accesses,
       continue;
     Value upper = loop.getUpperBound();
     auto type = cast<MemRefType>(buffer.getType());
-    if (!pending || !lower ||
-        (getConstantIntValue(upper) && !type.isDynamicDim(axis)))
+    if (!pending || (getConstantIntValue(upper) && !type.isDynamicDim(axis)))
       return false;
-    pending->push_back({upper, buffer, axis});
+    pending->push_back(
+        {lower ? Value{} : loop.getLowerBound(), upper, buffer, axis});
   }
 
   // Every ordinary store writes coordinate iv on its buffer's owner axis.

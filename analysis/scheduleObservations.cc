@@ -299,6 +299,7 @@ bool ScheduleObservations::loopInvariant(Value base, Operation *loop,
     if (use.kind == BufferObservation::Task) {
       const auto &info = tasks.find(use.op)->second;
       if (info.touchesUnknownMemory || llvm::any_of(info.writes, conflicts) ||
+          llvm::any_of(info.actualBuffer, conflicts) ||
           llvm::any_of(info.capturedWrites, conflicts) ||
           llvm::any_of(info.reduceTargets, conflicts))
         return false;

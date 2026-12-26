@@ -40,6 +40,7 @@ CORPUS_OPT_FLAGS = ["--uplift-while-to-for", "--profitability-fallback",
                     "--local-histogram", "--local-workshare"]
 sys.path.insert(0, str(ROOT / "tests/bench"))
 from kernels import SUITES, parse_mlir, verified_corpus
+from check_cpu_plans import fast_arm
 
 
 def corpus_inputs():
@@ -1811,6 +1812,34 @@ def stage8(ctx):
     summary = {"structural": {}, "native": []}
     cfg2 = ctx.config(2)
 
+    # Source selection can discharge MayAlias before graph construction.
+    # Verify the operands and both arms, then exercise graph planning on the
+    # very same tasks with the entry guard removed from the checkpoint.
+    src = out / "mayalias.mlir"
+    src.write_text(_STAGE8_MAYALIAS_MLIR)
+    for p in (4, 2):
+        label = f"entry_p{p}"
+        checkpoint = ctx.run(out, label, [ctx.dhir_opt, src, ctx.config(p),
+                                         "--local-workshare=false", *LOCAL_FLAGS]).stdout
+        match = re.search(r'^    "dhir.if_disjoint"\(%arg0, %arg1\) \(\{\n'
+                          r'(.*?)^      "dhir.yield"\(\) : \(\) -> \(\)\n    \}, \{\n'
+                          r'(.*?)^    \}\) : [^\n]*\n', checkpoint, re.M | re.S)
+        assert match and match[1].count('"dhir.task"') == 2 * p
+        assert '"dhir.task"' not in match[2] and match[2].count("memref.store") == 2
+        mid = ctx.run(out, label + "_vote", [ctx.dhir_opt, src, ctx.config(p), *MID_FLAGS]).stdout
+        arm = fast_arm(mid)
+        assert mid.count("mpi.allreduce(") == 1 and arm.count("mpi.send(") == 2 * (p - 1)
+        summary["structural"][label] = {"entry_votes": 1, "tasks": 2 * p}
+        if p == 2:
+            task_ir = checkpoint[:match.start()] + match[1] + checkpoint[match.end():]
+
+    direct = out / "direct_mayalias.mlir"
+    direct.write_text(task_ir)
+    res = ctx.run(out, "direct_mayalias", [ctx.dhir_opt, direct, cfg2,
+                                          "--dhir-to-mpi", "--print-ownership"])
+    assert _STAGE8_GUARD_MSG in res.stderr and "mpi.allreduce(" in res.stdout
+    summary["structural"]["direct_mayalias"] = {"depgraph_guards": res.stderr.count(_STAGE8_GUARD_MSG)}
+
     if not ctx.args.skip_native:
         mvt_root = ROOT / "tests/polybench" if ctx.args.small_mvt else SUITES["polybench"]
         mvt = mvt_root / "mvt.mlir"
@@ -1842,8 +1871,9 @@ def stage8(ctx):
                 exe = ctx.link_exe(out, label, cc_path, obj)
                 run_res = ctx.run_mpi(out, f"{label}_run", exe, p, 2, check=False)
                 dg = lowered.stderr.count(_STAGE8_GUARD_MSG)
-                if p in expect_guard_ranks and dg < 1:
-                    raise RuntimeError(f"{name} P={p}: expected depGraph guard, got dg={dg}")
+                if p in expect_guard_ranks:
+                    guarded = re.findall(r"\[transfer\] .*?version=(\d+) out=0 guards=1 ", lowered.stderr)
+                    assert sorted(guarded) == ["1"] * p + ["2"] * p and dg == 0, (name, p, guarded, dg)
                 if run_res.returncode != 0:
                     detail = run_res.stdout.strip().replace("\n", " | ")
                     raise RuntimeError(f"{name} P={p} (rc={run_res.returncode}): {detail}")
@@ -1863,12 +1893,6 @@ def stage8(ctx):
         summary["structural"][name] = {"depgraph_guards": dg}
         print(f"PASS [stage8]: {name} [rc=0 dg={dg}]", flush=True)
 
-    src = out / "reinterpret_src.mlir"
-    src.write_text(_STAGE8_MAYALIAS_MLIR)
-    # Disable local-workshare in step 1 so clean dhir.task ops remain for patching.
-    mid = ctx.run(out, "reinterpret_step1",
-                  [ctx.dhir_opt, src, cfg2, "--local-workshare=false", *LOCAL_FLAGS])
-    task_ir = mid.stdout
     if "%subview =" not in task_ir:
         raise RuntimeError("direct_dhir_reinterpret_cast: expected %subview in lowered task IR")
     patched = (

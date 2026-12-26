@@ -315,6 +315,8 @@ bool ScheduleGuards::provesDisjoint(Operation *origin, Value lhs,
 
 bool ScheduleGuards::provesSeparated(AliasAnalysis &aliases, Operation *origin,
                                      Value lhs, Value rhs) const {
+  if (!origin || !lhs || !rhs || lhs == rhs)
+    return false;
   if (provesDisjoint(origin, lhs, rhs))
     return true;
   Value a = uniqueBufferBase(lhs), b = uniqueBufferBase(rhs);

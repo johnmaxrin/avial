@@ -3,6 +3,8 @@
 #include "analysis/bodyWrites.h"
 #include "includes/clusterConfig.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
 #include "analysis/scheduleObservations.h"
 #include "analysis/bufferDemand.h"
@@ -310,6 +312,7 @@ class OwnershipTransferPlan::Builder {
   const DependencyGraph &graph;
   Operation *scope;
   OwnershipTransferPlan plan;
+  EntryInputs entries;
   bool print;
   static Value baseOf(Value value) {
     return value ? uniqueBufferBase(value) : Value();
@@ -398,9 +401,16 @@ public:
     ShardOwnership ownership(graph, regions, inventory);
     AliasAnalysis aliases(scope);
     aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
-    if (failed(verifyShardIndependence(graph, regions, accesses, aliases)) ||
-        failed(plan.residency.build(scope, graph, regions, accesses, inventory,
-                                    print)))
+    if (failed(verifyShardIndependence(graph, regions, accesses, aliases)))
+      return failure();
+    for (const auto &task : graph.tasks) {
+      auto needed = inventory.entryInputs(task, graph.guards);
+      if (failed(needed))
+        return failure();
+      entries.try_emplace(task.op, std::move(*needed));
+    }
+    if (failed(plan.residency.build(scope, graph, regions, accesses, inventory,
+                                    entries, print)))
       return failure();
     // An immediate whole-field broadcast would overwrite another owner's
     // still-dirty slab. Decide once per field, across all writers and groups,
@@ -463,7 +473,7 @@ public:
           return task.op->emitOpError()
                  << "cannot establish loop-carried visibility of output " << i
                  << " across possibly aliased descriptors";
-        if (!plan.residency.contains(loop))
+        if (!plan.residency.contains(loop, base))
           continue;
         auto &field = fields[{loop, base}];
         field.outputs.emplace_back(task.repId, i);
@@ -491,7 +501,7 @@ public:
     }
     auto observations = inventory.all();
     if (observations.size() > 4096) {
-      planAllgathers(regions, aliases);
+      planAllgathers(regions, accesses, aliases);
       return verify();
     }
     DemandEvents events;
@@ -624,14 +634,119 @@ public:
                              "writer materializes it";
       }
     }
-    planAllgathers(regions, aliases);
+    planAllgathers(regions, accesses, aliases);
     return verify();
   }
 
-  // The unfused action publishes the entire logical field. A dense prefix
-  // is insufficient: the remaining rows would keep their old peer values.
+  // Resolve the remaining entry obligations after exit placement and
+  // elision are final. A root snapshot would overwrite a retained owner's
+  // newer bytes, including when its consumer runs inside another loop.
+  void planSnapshots(ScheduleObservations &inventory) {
+    DenseMap<Value, SmallVector<std::pair<const TaskOpInfo *, unsigned>>>
+        writers;
+    for (const auto &task : graph.tasks)
+      if (&graph.shards(task).back() == &task)
+        for (auto [i, field] : llvm::enumerate(task.actualBuffer))
+          writers[field].emplace_back(&task, i);
+
+    auto supplied = [&](const TaskOpInfo &task, Value field) {
+      for (auto *p = task.op->getParentOp(); p && p != scope;
+           p = p->getParentOp())
+        if (llvm::is_contained(plan.initialPublications(p), field))
+          return true;
+      auto found = writers.find(field);
+      if (found == writers.end())
+        return false;
+      for (auto [producer, slot] : found->second) {
+        const auto &transfer = plan.lookup(*producer, slot);
+        if (transfer.exitLoop && transfer.exitLoop->isAncestor(task.op))
+          return true;
+        if (transfer.local() &&
+            producer->op->getBlock() == task.op->getBlock() &&
+            producer->op->isBeforeInBlock(task.op))
+          return true;
+      }
+      return false;
+    };
+
+    // Resolve all candidate scopes first. An outer snapshot also supplies
+    // an optional inner loop, regardless of the order of their consumers.
+    llvm::MapVector<Operation *, llvm::SetVector<Value>> candidates;
+    for (const auto &task : graph.tasks) {
+      for (Value field : entries.find(task.op)->second) {
+        if (supplied(task, field))
+          continue;
+        // An invariant input uses a private copy, never an in-place
+        // publication. Cross an inner loop only if it must execute.
+        Operation *home = task.op;
+        while (auto loop = dyn_cast<scf::ForOp>(home->getParentOp())) {
+          if (home != task.op) {
+            auto trips = cast<LoopLikeOpInterface>(home).getStaticTripCount();
+            if (!trips || trips->isZero())
+              break;
+          }
+          if (!inventory.loopInvariant(field, loop, graph.guards))
+            break;
+          home = loop;
+        }
+        candidates[home].insert(field);
+      }
+    }
+    for (const auto &[home, fields] : candidates) {
+      for (Value field : fields) {
+        bool covered = false;
+        for (auto *p = home->getParentOp(); p && p != scope;
+             p = p->getParentOp()) {
+          auto it = candidates.find(p);
+          if (it != candidates.end() && it->second.contains(field)) {
+            covered = true;
+            break;
+          }
+        }
+        if (!covered)
+          plan.snapshots[home].push_back(field);
+      }
+    }
+  }
+
+  // All other cells in the seeded rectangle are already common. Inspect
+  // every verified store on every owner. The coordinate must be shared
+  // and available at completion, independently of local task predicates.
+  Value singleColumn(const TaskOpInfo &writer, unsigned slot,
+                     const ShardAccesses &accesses) const {
+    auto loop = dyn_cast<scf::ForOp>(writer.op->getParentOp());
+    if (!loop)
+      return {};
+    Value column;
+    for (const auto &member : graph.shards(writer)) {
+      auto task = cast<TaskOp>(member.op);
+      for (const auto &access : accesses.find(member.op)->second) {
+        if (!access.isWrite ||
+            resolveTaskOperand(task, access.memref) != member.writes[slot])
+          continue;
+        auto store = dyn_cast<memref::StoreOp>(access.op);
+        if (!store || store.getIndices().size() != 2)
+          return {};
+        Value index = store.getIndices()[1];
+        if ((column && column != index) ||
+            (index != loop.getInductionVar() &&
+             !(definedOutsideScope(index, task) &&
+               (getConstantIntValue(index) ||
+                (isa<BlockArgument>(index) &&
+                 index.getParentRegion() == &scope->getRegion(0))))))
+          return {};
+        column = index;
+      }
+    }
+    return column;
+  }
+
+  // An unfused refresh publishes the entire logical field. A subinterval
+  // suffices only if the single writer has a common initial version and
+  // every iteration refreshes all its modified rows before any other use.
   // Use just one group, slot and schedule for the whole collective.
-  void planAllgathers(const ShardRegions &regions, AliasAnalysis &aliases) {
+  void planAllgathers(const ShardRegions &regions,
+                      const ShardAccesses &accesses, AliasAnalysis &aliases) {
     auto devices = scope->getParentOfType<ModuleOp>()->getAttrOfType<ArrayAttr>(
         kTargetDevicesAttrName);
     for (const auto &level : graph.levels) {
@@ -656,9 +771,13 @@ public:
         Value buffer = first.logical;
         auto type = cast<MemRefType>(buffer.getType());
         if (first.axis != 0 || !type.getLayout().isIdentity() ||
-            type.getRank() < 1 || type.getRank() > 3 ||
-            getConstantIntValue(first.start) != 0 ||
-            !matchesDimension(last.end, buffer, 0))
+            type.getRank() < 1 || type.getRank() > 3)
+          continue;
+        bool complete = getConstantIntValue(first.start) == 0 &&
+                        matchesDimension(last.end, buffer, 0);
+        if (!complete &&
+            (cast<TaskOp>(task->op).getRangeOperands().empty() ||
+             !plan.residency.hasSeededWriter(task->op->getParentOp(), buffer)))
           continue;
         // Avoid changing the order of overlapping publications in a level.
         if (llvm::any_of(outputs, [&](const auto &other) {
@@ -674,6 +793,9 @@ public:
           return ShapedType::isDynamic(size) ||
                  (!llvm::MulOverflow(count, size, count) && count <= INT_MAX);
         });
+        if (entry.allgather && type.getRank() == 2 &&
+            plan.residency.hasSeededWriter(task->op->getParentOp(), buffer))
+          entry.column = singleColumn(*task, i, accesses);
       }
     }
   }
@@ -684,7 +806,7 @@ public:
       for (unsigned i = 0; i < task.writes.size(); ++i) {
         const auto &entry = plan.lookup(task, i);
         auto *loop = task.op->getParentOp();
-        if (plan.residency.contains(loop)) {
+        if (plan.residency.contains(loop, task.actualBuffer[i])) {
           auto key = std::make_pair(loop, task.actualBuffer[i]);
           auto [it, inserted] = placements.try_emplace(key, entry.exitLoop);
           if (!inserted && it->second != entry.exitLoop)
@@ -692,7 +814,7 @@ public:
         }
         if (entry.exitLoop &&
             (task.op->getParentOp() != entry.exitLoop ||
-             !plan.residency.contains(entry.exitLoop) ||
+             !plan.residency.contains(entry.exitLoop, task.actualBuffer[i]) ||
              !entry.refreshReason.empty() ||
              graph.guardedGroups.contains(task.emissionGroup)))
           return task.op->emitError("unverified loop exit transfer");
@@ -742,6 +864,7 @@ OwnershipTransferPlan::build(const DependencyGraph &graph, Operation *scope,
   Builder builder(graph, scope, print);
   if (failed(builder.build(inventory, regions, accesses)))
     return failure();
+  builder.planSnapshots(inventory);
   return builder.finish();
 }
 } // namespace mlir::dhir

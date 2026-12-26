@@ -10,20 +10,27 @@ int main(int argc, char **argv) {
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &size);
   Kernel *kernels[] = {blend, blend_reversed, blend_dependent};
-  // The second run tags inputs to prove that each independent sibling
-  // contributed its own remote half, including after swapping their order.
-  for (int tag = 0; tag <= (size == 2); ++tag) {
+  // Remote tasks must use logical node zero's version even when their
+  // caller's storage differs. Delivery must leave that storage intact.
+  for (int tag = 0; tag <= (size > 1); ++tag) {
     for (int t = 0; t < 3; ++t) {
       int32_t a[64], b[64] = {0}, c[64] = {0};
       for (int i = 0; i < 64; ++i)
         a[i] = i + 1 + 100 * tag * rank;
       kernels[t](MR1(a, 64), MR1(b, 64), MR1(c, 64));
+      for (int i = 0; i < 64; ++i)
+        if (a[i] != i + 1 + 100 * tag * rank) {
+          fprintf(stderr, "blend case %d changed input on rank %d at %d\n", t,
+                  rank, i);
+          bad = 1;
+          break;
+        }
       if (rank != 0)
         continue;
       for (int i = 0; i < 64; ++i) {
         int j = kernels[t] == blend_dependent ? 63 - i : i;
-        int want_b = j + 1 + 100 * tag * (j >= 32);
-        int want_c = i + 1 + 100 * tag * (i >= 32);
+        int want_b = j + 1;
+        int want_c = i + 1;
         if (b[i] != want_b || c[i] != want_c) {
           fprintf(stderr, "blend case %d at %d got %d,%d expected %d,%d\n", t,
                   i, b[i], c[i], want_b, want_c);
