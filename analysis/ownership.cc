@@ -397,17 +397,18 @@ public:
           continue;
         // A subsequent unconditional fill in the same block replaces the
         // entire version. Only its exact buffer can discharge an exit.
-        if (task.floors[i]==OutputDelivery::Local && !demand.rootReader &&
-            !demand.serialReader && demand.readers==OutputDelivery::Local &&
+        if (task.floors[i] == OutputDelivery::Local && !demand.rootReader &&
+            !demand.serialReader && demand.readers == OutputDelivery::Local &&
             !demand.unresolvedAlias && !task.shardGroup && base) {
-          inventory.forPotentialUses(base,[&](const BufferObservation &use){
-            if(use.kind!=BufferObservation::Write || use.view!=base)return;
-            auto *domain=fullStoreDomain(use.op);
-            if(domain && domain->getBlock()==task.op->getBlock() &&
-               members.back().op->isBeforeInBlock(domain)) {
-              entry.materializeAt=domain;
-              entry.delivery=OutputDelivery::Local;
-              entry.reason="replaced by unconditional full write";
+          inventory.forPotentialUses(base, [&](const BufferObservation &use) {
+            if (use.kind != BufferObservation::Write || use.view != base)
+              return;
+            auto *domain = fullStoreDomain(use.op);
+            if (domain && domain->getBlock() == task.op->getBlock() &&
+                members.back().op->isBeforeInBlock(domain)) {
+              entry.materializeAt = domain;
+              entry.delivery = OutputDelivery::Local;
+              entry.reason = "replaced by unconditional full write";
             }
           });
         }
@@ -420,7 +421,8 @@ public:
         auto &field = fields[{loop, base}];
         field.outputs.emplace_back(task.group, i);
         field.immediate |=
-            demand.serialConflictInLoop || !entry.refreshReason.empty();
+            demand.serialConflictInLoop || !entry.refreshReason.empty() ||
+            (!task.shardGroup && task.floors[i] != OutputDelivery::Local);
         field.afterLoop |= demand.afterLoop;
         field.rootReader |= demand.rootReader;
       }
@@ -444,19 +446,22 @@ public:
     // A whole publication consumes earlier retained pieces even when the
     // publishing task writes a disjoint part. Materialize them first.
     DenseSet<Value> published;
-    for(const auto &writer : llvm::reverse(graph.tasks)) {
-      if (&graph.shards(writer).front()!=&writer)continue;
-      for(auto [i,out]:llvm::enumerate(writer.actualBuffer)) {
-        auto &action=plan.outputs.find(writer.group)->second[i];
-        Value base=baseOf(out);
+    for (const auto &writer : llvm::reverse(graph.tasks)) {
+      if (&graph.shards(writer).front() != &writer)
+        continue;
+      for (auto [i, out] : llvm::enumerate(writer.actualBuffer)) {
+        auto &action = plan.outputs.find(writer.group)->second[i];
+        Value base = baseOf(out);
         if (action.local() && !action.exitLoop && published.contains(base)) {
-          action.delivery=OutputDelivery::NodeZero;
-          action.reason="supply complement before publication";
+          action.delivery = OutputDelivery::NodeZero;
+          action.reason = "supply complement before publication";
         }
-        if (writer.shardGroup && action.publishes(true))published.insert(base);
+        if (writer.shardGroup && action.publishes(true))
+          published.insert(base);
       }
     }
     planSnapshots(inventory);
+    planLifetimes(aliases);
     planAllgathers(regions, accesses, aliases);
     if (failed(freeze(regions)))
       return failure();
@@ -596,6 +601,60 @@ public:
     }
   }
 
+  // A snapshot may survive adjacent levels until a possible write. Each
+  // path has its own bindings. End the lifetime at the last actual consumer
+  // before a clobber or a serial/control boundary.
+  void planLifetimes(AliasAnalysis &aliases) {
+    llvm::MapVector<Value, size_t> last;
+    auto close = [&](bool strict) {
+      for (auto [v, id] : last)
+        plan.lifetimes[{id, strict}].release.push_back(v);
+      last.clear();
+    };
+    auto visit = [&](ArrayRef<size_t> level, bool strict) {
+      size_t id = level.front();
+      auto &batch = plan.lifetimes[{id, strict}];
+      for (size_t i : level)
+        for (Value v : plan.snapshotsAt(graph.tasks[i].op)) {
+          if (!last.count(v))
+            batch.acquire.push_back(v);
+          last[v] = id;
+        }
+      SmallVector<Value> expired;
+      for (auto [v, consumer] : last) {
+        for (size_t i : level) {
+          auto &t = graph.tasks[i];
+          auto overlaps = [&](Value out) {
+            return !graph.guards.provesSeparated(aliases, t.op, v, out);
+          };
+          if (t.touchesUnknownMemory ||
+              llvm::any_of(t.actualBuffer, overlaps) ||
+              llvm::any_of(t.capturedWrites, overlaps)) {
+            plan.lifetimes[{consumer, strict}].release.push_back(v);
+            expired.push_back(v);
+            break;
+          }
+        }
+      }
+      for (Value v : expired)
+        last.erase(v);
+    };
+    size_t run = SIZE_MAX;
+    for (auto &level : graph.levels) {
+      size_t current = graph.tasks[level.front()].emissionGroup;
+      if (run != current)
+        close(false);
+      run = current;
+      visit(level, false);
+    }
+    close(false);
+    for (auto &[id, guard] : graph.guardedGroups) {
+      for (auto &level : guard.conservativeLevels)
+        visit(level, true);
+      close(true);
+    }
+  }
+
   // All other cells in the seeded rectangle are already common. Inspect
   // every verified store on every owner. The coordinate must be shared
   // and available at completion, independently of local task predicates.
@@ -657,6 +716,10 @@ public:
             regions.find(graph.shards(*task).back().op)->second[i];
         Value buffer = first.logical;
         auto type = cast<MemRefType>(buffer.getType());
+        // A complete set of exact dense views already has a checked static
+        // collective. Reserve dynamic row tables for runtime intervals.
+        if (!task->shardGroup && first.sliced())
+          continue;
         if (first.axis != 0 || !type.getLayout().isIdentity() ||
             type.getRank() < 1 || type.getRank() > 3)
           continue;
@@ -709,6 +772,33 @@ public:
             return scope->emitError("invalid strict task schedule");
           strict[id] = li;
         }
+    }
+    DenseSet<Value> live;
+    auto replay = [&](ArrayRef<size_t> level, bool conservative) {
+      auto &batch = plan.levelInputs(level.front(), conservative);
+      for (Value field : batch.acquire)
+        if (!live.insert(field).second)
+          return false;
+      for (auto i : level)
+        for (Value field : plan.snapshotsAt(graph.tasks[i].op))
+          if (!live.contains(field))
+            return false;
+      for (Value field : batch.release)
+        if (!live.erase(field))
+          return false;
+      return true;
+    };
+    for (auto &level : graph.levels)
+      if (!replay(level, false))
+        return scope->emitError("invalid input lifetime");
+    if (!live.empty())
+      return scope->emitError("unreleased input");
+    for (auto &[id, guard] : graph.guardedGroups) {
+      for (auto &level : guard.conservativeLevels)
+        if (!replay(level, true))
+          return scope->emitError("invalid strict input lifetime");
+      if (!live.empty())
+        return scope->emitError("unreleased strict input");
     }
     for (auto [id, task] : llvm::enumerate(graph.tasks)) {
       if (levelOf[id] == SIZE_MAX || strict[id] == SIZE_MAX ||
@@ -791,10 +881,17 @@ public:
           return task.op->emitError(
               "retained output has no materialization obligation");
         }
-        if(entry.materializeAt->getBlock()==task.op->getBlock() && task.op->isBeforeInBlock(entry.materializeAt) &&
-           entry.materializeAt->walk([&](memref::StoreOp store){
-             return store.getMemRef()==baseOf(task.actualBuffer[i]) && fullStoreDomain(store)==entry.materializeAt ? WalkResult::interrupt():WalkResult::advance();
-           }).wasInterrupted())continue;
+        if (entry.materializeAt->getBlock() == task.op->getBlock() &&
+            task.op->isBeforeInBlock(entry.materializeAt) &&
+            entry.materializeAt
+                ->walk([&](memref::StoreOp store) {
+                  return store.getMemRef() == baseOf(task.actualBuffer[i]) &&
+                                 fullStoreDomain(store) == entry.materializeAt
+                             ? WalkResult::interrupt()
+                             : WalkResult::advance();
+                })
+                .wasInterrupted())
+          continue;
         // A materialization must move forward to an actual gather.
         bool found = false;
         for (const auto &later : graph.tasks) {

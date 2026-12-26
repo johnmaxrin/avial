@@ -60,6 +60,7 @@ def ConvertDhirToMPIPass : Pass<"convert-dhir-to-mpi", "::mlir::ModuleOp"> {
   // the rank logic, LLVM for the runtime topology, gpu for staging GPU
   // tasks' buffers (math and cf for the task bodies it clones).
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::gpu::GPUDialect",
+                           "mlir::affine::AffineDialect",
                            "mlir::memref::MemRefDialect",
                            "mlir::arith::ArithDialect", "mlir::scf::SCFDialect",
                            "mlir::func::FuncDialect", "mlir::mpi::MPIDialect",

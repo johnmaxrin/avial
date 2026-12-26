@@ -1,10 +1,16 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: depgraph-regression
-// Non-task ops in the task loop are cloned ahead of the tasks, except those
-// after the last task, so a fill between two tasks must error.
-// RUN: not %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi 2>&1 | FileCheck %s
+// RUN: %dhir_opt %s %config_4_cpu --std-to-dhir --linalg-to-dhir --dhir-to-mpi | FileCheck %s --implicit-check-not=dhir.task
 
-// CHECK: error: 'scf.for' op has memory effects between dhir.tasks in the task loop; hoisting would reorder it
+// CHECK-LABEL: func.func @fill_between_tasks
+// CHECK: scf.for {{.*}} to %c3
+// CHECK: arith.mulf
+// CHECK: dhir.local_cpu_region
+// CHECK: memref.store %cst, %arg2
+// CHECK: arith.addf
+// CHECK: dhir.local_cpu_region
+// CHECK: mpi.barrier
+
 func.func @fill_between_tasks(%a: memref<8x8xf32>, %b: memref<8x8xf32>, %c: memref<8x8xf32>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index

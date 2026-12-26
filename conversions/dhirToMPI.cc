@@ -1,5 +1,5 @@
 #include "conversions/dhirToMPI.h"
-#include "conversions/shardSchedule.h"
+#include "conversions/emitSchedule.h"
 
 #include "analysis/depGraph.h"
 #include "analysis/ownershipPlan.h"
@@ -8,7 +8,7 @@
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "analysis/scheduleObservations.h"
 #include "analysis/collectiveControl.h"
-#include "conversions/gpuStaging.h"
+#include "mlir/IR/Verifier.h"
 #include "conversions/runtimeMemoryGuards.h"
 #include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
@@ -40,31 +40,6 @@ namespace dhir {
 
 #define GEN_PASS_DEF_CONVERTDHIRTOMPIPASS
 #include "dialect/Passes.h.inc"
-
-LogicalResult TaskInputs::prepare(OpBuilder &b, const ClusterValues &cluster,
-                                  Value rankNode, const IRMapping &mapping,
-                                  ScheduleObservations &inventory,
-                                  const ScheduleGuards &guards,
-                                  ArrayRef<TaskOpInfo *> level,
-                                  const DenseSet<Value> &supplied) {
-  if (cluster.numNodes == 1)
-    return success();
-  for (auto *task : level) {
-    if (task->isMemoryOp)
-      continue;
-    Location loc = task->op->getLoc();
-    auto inputs = inventory.entryInputs(*task, guards);
-    if (failed(inputs))
-      return failure();
-    for (Value arg : *inputs) {
-      if (supplied.contains(arg) || copies.contains(arg))
-        continue;
-      if (failed(snapshot(b, loc, cluster, rankNode, mapping, arg)))
-        return failure();
-    }
-  }
-  return success();
-}
 
 LogicalResult TaskInputs::snapshot(OpBuilder &b, Location loc,
                                    const ClusterValues &cluster, Value rankNode,
@@ -123,7 +98,7 @@ LogicalResult TaskInputs::snapshot(OpBuilder &b, Location loc,
       b.setInsertionPoint(branch.thenYield());
       memref::CopyOp::create(b, loc, source, copy);
     }
-    if (failed(emitRegionExchange(b, loc, cluster, {{copy, 0, true}})))
+    if (failed(emitRegionExchange(b, loc, cluster, {copy, 0, true})))
       return failure();
     if (allocation != copy)
       memref::CopyOp::create(b, loc, copy, view);
@@ -165,27 +140,9 @@ void TaskInputs::bind(OpBuilder &b, const TaskOpInfo &task,
       bindView(v);
 }
 
-void TaskInputs::invalidate(OpBuilder &b, Location loc,
-                            ArrayRef<TaskOpInfo *> level,
-                            const ScheduleGuards &guards,
-                            AliasAnalysis &aliases) {
-  SmallVector<Value> expired;
-  for (auto &[base, copy] : copies) {
-    for (auto *task : level) {
-      auto conflicts = [&](Value out) {
-        return !guards.provesSeparated(aliases, task->op, base, out);
-      };
-      if (task->touchesUnknownMemory || llvm::any_of(task->writes, conflicts) ||
-          llvm::any_of(task->capturedWrites, conflicts) ||
-          llvm::any_of(task->reduceTargets, conflicts)) {
-        memref::DeallocOp::create(b, loc, copy.allocation);
-        expired.push_back(base);
-        break;
-      }
-    }
-  }
-  for (Value base : expired)
-    copies.erase(base);
+void TaskInputs::release(OpBuilder &b, Location loc, Value field) {
+  memref::DeallocOp::create(b, loc, copies.find(field)->second.allocation);
+  copies.erase(field);
 }
 
 void TaskInputs::release(OpBuilder &b, Location loc) const {
@@ -235,7 +192,7 @@ static LogicalResult publishScalars(ScalarBindings &bindings, OpBuilder &b,
                                 ValueRange{index});
     }
   }
-  if (failed(emitRegionExchange(b, loc, bindings.cluster, {{slot, 0, true}})))
+  if (failed(emitRegionExchange(b, loc, bindings.cluster, {slot, 0, true})))
     return failure();
   for (auto [arg, index] : llvm::zip_equal(fields, indices)) {
     Value published = memref::LoadOp::create(b, loc, slot, ValueRange{index});
@@ -421,88 +378,6 @@ createRuntimeTopology(ModuleOp module, ConversionPatternRewriter &rewriter,
   return topology;
 }
 
-// The memref.alloc ops that a schedule has beside its tasks, outside any task
-// loop, and the pure ops that use them (views, sizes). Emitted at the top of
-// the function, all of the schedule's intermediate buffers would exist at once;
-// each of these is instead emitted just before the first level, task loop or
-// other op that uses it. The deallocations are scheduled in levels already.
-//
-// memref.alloca ops are not deferred: they stay in the function's entry block,
-// as the stack is only released when the function returns and elsewhere they
-// would become dynamic allocations.
-class DeferredAllocations {
-public:
-  // Takes `op`, one of the schedule's unscheduled ops, visited in program
-  // order, if it is to be emitted later.
-  bool take(Operation &op) {
-    if (!isa<memref::AllocOp>(op) &&
-        !DependencyGraph::usesScheduledResult(op, pending))
-      return false;
-    pending.insert(&op);
-    return true;
-  }
-
-  // Emits what `user`, or an op nested in it, needs and is not emitted yet.
-  void emitFor(Operation *user, ConversionPatternRewriter &rewriter,
-               IRMapping &mapping) {
-    if (pending.empty())
-      return;
-    user->walk([&](Operation *nested) {
-      for (Value operand : nested->getOperands()) {
-        Operation *def = operand.getDefiningOp();
-        if (!def || !pending.erase(def))
-          continue;
-        emitFor(def, rewriter, mapping);
-        rewriter.clone(*def, mapping);
-      }
-    });
-  }
-
-private:
-  llvm::DenseSet<Operation *> pending;
-};
-
-// Emits the communication after the tasks of `level`: what they wrote goes to
-// node 0, or to every node if a later task needs it there.
-static LogicalResult emitLevelCommunication(
-    ConversionPatternRewriter &rewriter, Location loc,
-    const ClusterValues &cluster, ArrayRef<TaskOpInfo *> level,
-    const IRMapping &mapping, const VerifiedSchedule &plan,const DependencyGraph &order,
-    function_ref<FailureOr<int>(dhir::TaskOp)> resolveNodeIndex) {
-  SmallVector<TaskOutputRegion> regions;
-  for (const TaskOpInfo *task : level) {
-    // Memory ops never communicate.
-    if (task->isMemoryOp)
-      continue;
-
-    auto taskOp = cast<dhir::TaskOp>(task->op);
-    FailureOr<int> node = resolveNodeIndex(taskOp);
-    if (failed(node))
-      return failure();
-
-    auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
-    bool isPartitioned = !partAttr || partAttr.getValue();
-    const auto &writer = order.tasks[order.position.find(taskOp)->second];
-    for (auto [index, write] : llvm::enumerate(task->writes)) {
-      if (plan.lookup(writer,index).delivery == OutputDelivery::Local)
-        continue;
-      Value buffer = mapping.lookupOrNull(write);
-      if (!buffer)
-        return taskOp.emitError("task output buffer not found in mapping");
-      if (isPartitioned) {
-        FailureOr<Value> region =
-            getTaskOutputRegion(rewriter, loc, buffer, taskOp.getOutRanges());
-        if (failed(region))
-          return failure();
-        buffer = *region;
-      }
-      regions.push_back(
-          {buffer, *node, plan.lookup(writer,index).delivery == OutputDelivery::EveryNode});
-    }
-  }
-  return emitRegionExchange(rewriter, loc, cluster, regions);
-}
-
 // The branch controls collectives, so every rank votes even when a local
 // descriptor is empty or its span cannot be represented. This is emitted
 // after any requested MPI initialization and before rank-local work.
@@ -551,27 +426,24 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     auto scalars = verifyCollectiveControl(op);
     if (failed(scalars))
       return failure();
-    auto stages = getScheduleStages(op);
     ScheduleObservations observations(op);
     Block *body = &op.getBody().front();
-    if (auto guard = dyn_cast_or_null<DisjointOp>(body->getTerminator()->getPrevNode()))
+    if (auto guard =
+            dyn_cast_or_null<DisjointOp>(body->getTerminator()->getPrevNode()))
       body = &guard.getDistributed().front();
     SmallVector<Operation *> roots;
-    for(Operation &child : body->without_terminator())roots.push_back(&child);
+    for (Operation &child : body->without_terminator())
+      roots.push_back(&child);
     DependencyGraph order;
-    if (failed(observations.import(roots, *scalars)) || failed(order.indexSchedule(op,roots,observations)))
+    if (failed(observations.import(roots, *scalars)) ||
+        failed(order.indexSchedule(op, roots, observations)))
       return failure();
-    auto plan=VerifiedSchedule::build(order,op,observations,observations.regions,observations.accesses,printOwnership);
-    if(failed(plan))return failure();
-    std::vector<DependencyGraph> graphs(stages.size());
-    for (auto [stage, graph] : llvm::zip_equal(stages, graphs)) {
-      if (stage.advanced)continue;
-      if (failed(graph.build(stage, observations)) || failed(graph.schedule(op)))return failure();
-      graph.printDiGraph();
-    }
-
-    // Now that we have the level vectors. Let's generate code for them!
-
+    auto plan =
+        VerifiedSchedule::build(order, op, observations, observations.regions,
+                                observations.accesses, printOwnership);
+    if (failed(plan))
+      return failure();
+    order.printDiGraph();
     auto loc = op.getLoc();
     auto module = op->getParentOfType<mlir::ModuleOp>();
 
@@ -668,225 +540,6 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     if (failed(bindings.publishArguments(rewriter, loc, mapping)))
       return failure();
 
-    // we take target device information from the taskOp rather than relying on
-    // ordering in the DLTI attributes
-    DenseMap<Attribute, int> deviceToIndex;
-
-    for (auto [idx, dev] : llvm::enumerate(devicesAttr))
-      deviceToIndex[dev] = idx;
-
-    auto resolveNodeIndex = [&](dhir::TaskOp taskOp) -> FailureOr<int> {
-      auto devIt = deviceToIndex.find(taskOp.getTarget());
-      if (devIt == deviceToIndex.end())
-        return taskOp.emitError(
-            "task target device not found in dhir.target_devices");
-      return devIt->second;
-    };
-
-    DeferredAllocations deferred;
-    // Lowers the tasks and memory ops of a stage at the insertion point.
-    auto emitLevels = [&](DependencyGraph &graph, TaskInputs *invariants,
-                          const DenseSet<Value> &supplied) -> LogicalResult {
-      TaskInputs inputs;
-      AliasAnalysis aliases(op);
-      DHIR_DEPGRAPH_LOG(llvm::errs()
-                        << "Size: " << graph.levels.size() << "\n");
-      for (const std::vector<size_t> &levelIndices : graph.levels) {
-        std::vector<TaskOpInfo *> level = graph.tasksAt(levelIndices);
-
-        // The ops of a level are independent of each other: free buffers before
-        // allocating the ones this level is the first to use.
-        auto isDealloc = [](TaskOpInfo *task) {
-          return isa<memref::DeallocOp>(task->op);
-        };
-        std::stable_partition(level.begin(), level.end(), isDealloc);
-        for (auto task : level) {
-          // Outside every rank's scf.if, so that later levels can use it.
-          deferred.emitFor(task->op, rewriter, mapping);
-          if (isDealloc(task))
-            rewriter.clone(*task->op, mapping);
-        }
-
-        if (failed(inputs.prepare(rewriter, cluster, rankNode, mapping,
-                                  observations, graph.guards, level, supplied)))
-          return failure();
-        for (auto task : level) {
-          if (isDealloc(task))
-            continue;
-
-          // Run non-task memory ops unconditionally on every node in scheduled
-          // level order.
-          if (task->isMemoryOp) {
-            if (failed(bindings.cloneSerial(rewriter, *task->op, mapping)))
-              return failure();
-            continue;
-          }
-
-          auto taskOp = cast<dhir::TaskOp>(task->op);
-          auto nodeIdxOr = resolveNodeIndex(taskOp);
-          if (failed(nodeIdxOr))
-            return failure();
-          int targetNodeIdx = *nodeIdxOr;
-
-          // Only outputs are communicated: the other nodes would silently keep
-          // the old contents.
-          if (devicesAttr.size() > 1 && !task->capturedWrites.empty())
-            return taskOp.emitError("task writes a buffer of type ")
-                   << task->capturedWrites.front().getType()
-                   << " that is not one of its outputs, so the other nodes "
-                      "would not receive it";
-
-          auto targetNode =
-              rewriter.create<arith::ConstantIntOp>(loc, targetNodeIdx, 32);
-          Value cond = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
-                                                      arith::CmpIPredicate::eq,
-                                                      rankNode, targetNode);
-          const DevicePlan *device =
-              plan->device(task->op);
-          if (Value hasWork = makeHasWork(rewriter, loc, device, mapping))
-            cond = rewriter.create<arith::AndIOp>(loc, cond, hasWork);
-
-          LogicalResult staged = success();
-          auto rankIf = rewriter.create<mlir::scf::IfOp>(
-              loc, cond, [&](OpBuilder &ifbuilder, Location loc) {
-                IRMapping rankMapping = mapping;
-                if (targetNodeIdx) {
-                  if (invariants)
-                    invariants->bind(ifbuilder, *task, rankMapping);
-                  inputs.bind(ifbuilder, *task, rankMapping);
-                }
-                IRMapping host = rankMapping;
-                DeviceScope scope;
-                if (device) {
-                  staged = scope.stage(ifbuilder, loc, *device, rankMapping);
-                  if (failed(staged)) {
-                    scf::YieldOp::create(ifbuilder, loc);
-                    return;
-                  }
-                }
-                cloneTaskBody(ifbuilder, taskOp, rankMapping, bindings);
-                if (device)
-                  scope.finish(ifbuilder, loc, *device);
-                for (Value output : task->writes) {
-                  Value from = host.lookup(output), to = mapping.lookup(output);
-                  if (from == to)
-                    continue;
-                  auto part = taskOp->getAttrOfType<BoolAttr>("partitioned");
-                  if (!part || part.getValue()) {
-                    auto source = getTaskOutputRegion(ifbuilder, loc, from,
-                                                      taskOp.getOutRanges());
-                    auto dest = getTaskOutputRegion(ifbuilder, loc, to,
-                                                    taskOp.getOutRanges());
-                    if (failed(source) || failed(dest))
-                      continue; // Diagnosed by emitLevelCommunication.
-                    from = *source;
-                    to = *dest;
-                  }
-                  memref::CopyOp::create(ifbuilder, loc, from, to);
-                }
-
-                ifbuilder.create<mlir::scf::YieldOp>(loc);
-              });
-          if (failed(staged))
-            return failure();
-          if (!task->isGPU() && taskOp->getParentOfType<DisjointOp>())
-            rankIf->setAttr("dhir.local_cpu_region", rewriter.getUnitAttr());
-        }
-
-        inputs.invalidate(rewriter, loc, level, graph.guards, aliases);
-        if (failed(emitLevelCommunication(rewriter, loc, cluster, level,
-                                          mapping, *plan, order,
-                                          resolveNodeIndex)))
-          return failure();
-      }
-      inputs.release(rewriter, loc);
-      return success();
-    };
-
-    // A stage without a task loop. First its ops without memory effects,
-    // memref.alloca ops included; then the levels, which hold the tasks and the
-    // ops with memory effects. Allocations and what uses them wait for the
-    // first level that needs them. An alloca is in a level only if its size
-    // comes from an op that is, and it is outside every rank's scf.if there
-    // too.
-    auto emitStraightLine = [&](const ScheduleStage &stage,
-                                DependencyGraph &graph) -> LogicalResult {
-      // A stage without tasks beside task loops: every node runs its ops as
-      // they are.
-      if (stages.size() > 1 && !stage.hasTasks()) {
-        for (Operation *o : stage.ops) {
-          deferred.emitFor(o, rewriter, mapping);
-          if (failed(bindings.cloneSerial(rewriter, *o, mapping)))
-            return failure();
-        }
-        return success();
-      }
-      llvm::DenseSet<Operation *> scheduled;
-      for (const TaskOpInfo &info : graph.tasks)
-        scheduled.insert(info.op);
-      for (Operation *o : stage.ops)
-        if (!scheduled.contains(o) && !deferred.take(*o) &&
-            failed(bindings.cloneSerial(rewriter, *o, mapping)))
-          return failure();
-      return emitLevels(graph, nullptr, {});
-    };
-
-    // A task loop. In each iteration, the ops of its body (subviews, constants,
-    // allocations, ...) come before the tasks, except those from the first one
-    // with memory effects after the last task on, which come after the last
-    // level.
-    auto emitTaskLoop = [&](scf::ForOp loop,
-                            DependencyGraph &graph) -> LogicalResult {
-      // In the loop, a buffer would be another one in each iteration.
-      deferred.emitFor(loop, rewriter, mapping);
-      TaskInputs invariants;
-      DenseSet<Value> supplied;
-      Value active;
-      for (auto &task : graph.tasks) {
-        if (task.isMemoryOp)
-          continue;
-        auto needed = observations.entryInputs(task, graph.guards);
-        if (failed(needed))
-          return failure();
-        for (Value field : *needed) {
-          if (!observations.loopInvariant(field, loop, graph.guards) ||
-              !supplied.insert(field).second)
-            continue;
-          if (!active)
-            active = arith::CmpIOp::create(
-                rewriter, loc,
-                loop.getUnsignedCmp() ? arith::CmpIPredicate::ult
-                                      : arith::CmpIPredicate::slt,
-                mapping.lookupOrDefault(loop.getLowerBound()),
-                mapping.lookupOrDefault(loop.getUpperBound()));
-          if (failed(invariants.snapshot(rewriter, loc, cluster, rankNode,
-                                         mapping, field, active)))
-            return failure();
-        }
-      }
-      auto newLoop =
-          scf::ForOp::create(rewriter, loop.getLoc(),
-                             mapping.lookupOrDefault(loop.getLowerBound()),
-                             mapping.lookupOrDefault(loop.getUpperBound()),
-                             mapping.lookupOrDefault(loop.getStep()),
-                             ValueRange{}, nullptr, loop.getUnsignedCmp());
-      mapping.map(loop.getInductionVar(), newLoop.getInductionVar());
-
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPoint(newLoop.getBody()->getTerminator());
-      for (Operation &o : loop.getBody()->without_terminator())
-        if (!isa<dhir::TaskOp>(o) && !graph.inLoopEpilogue(&o))
-          rewriter.clone(o, mapping);
-      if (failed(emitLevels(graph, &invariants, supplied)))
-        return failure();
-      for (Operation &o : loop.getBody()->without_terminator())
-        if (graph.inLoopEpilogue(&o))
-          rewriter.clone(o, mapping);
-      rewriter.setInsertionPointAfter(newLoop);
-      invariants.release(rewriter, loc);
-      return success();
-    };
-
     {
       OpBuilder::InsertionGuard insertion(rewriter);
       Block &entry = op.getBody().front();
@@ -908,18 +561,10 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           rewriter.clone(child, ordered);
         rewriter.setInsertionPoint(version.thenYield());
       }
-      for (auto [stage, graph] : llvm::zip_equal(stages, graphs)) {
-        if (stage.advanced) {
-          for (Operation *member : stage.ops)
-            deferred.emitFor(member, rewriter, mapping);
-          if (failed(emitShardSchedule(op, stage, observations,*plan,order, rewriter,
-                                       mapping, cluster, rankNode,
-                                       printOwnership, bindings)))
-            return failure();
-        } else if (failed(stage.taskLoop ? emitTaskLoop(stage.taskLoop, graph)
-                                         : emitStraightLine(stage, graph)))
-          return failure();
-      }
+      if (failed(emitSchedule(*body, observations, *plan, order, rewriter,
+                              mapping, cluster, rankNode, printOwnership,
+                              bindings)))
+        return failure();
     }
 
     // Both cloned source votes and graph votes now use the mapped descriptors
@@ -983,7 +628,10 @@ struct ConvertDhirToMPIPass
   void runOnOperation() override {
     mlir::MLIRContext *context = &getContext();
 
-    ModuleOp module = getOperation();
+    // Runtime declarations and globals are shared by all schedules. Commit
+    // them together only after the whole replacement module verifies.
+    OwningOpRef<ModuleOp> scratch = getOperation().clone();
+    ModuleOp module = *scratch;
 
     ConversionTarget target(getContext());
     target.addLegalDialect<mlir::scf::SCFDialect>();
@@ -1036,32 +684,6 @@ struct ConvertDhirToMPIPass
     if (topology.wasInterrupted())
       return signalPassFailure();
 
-    // A task loop is rebuilt without iter_args, so loop-carried values would be
-    // left referring to the erased loop.
-    WalkResult carried = module.walk([](dhir::ScheduleOp schedule) {
-      for (const ScheduleStage &stage : getScheduleStages(schedule)) {
-        scf::ForOp taskLoop = stage.taskLoop;
-        if (!taskLoop || taskLoop.getNumRegionIterArgs() == 0)
-          continue;
-        // The recursive CPU emitter maps every iter_arg, result and yield.
-        // The direct task-loop emitter only maps the induction variable.
-        if (!taskLoop
-                 .walk([](TaskOp task) {
-                   return task->hasAttr("shardGroup") ? WalkResult::advance()
-                                                      : WalkResult::interrupt();
-                 })
-                 .wasInterrupted())
-          continue;
-        taskLoop.emitOpError()
-            << "is the task loop of a dhir.schedule and carries values "
-               "(iter_args), which convert-dhir-to-mpi does not support";
-        return WalkResult::interrupt();
-      }
-      return WalkResult::advance();
-    });
-    if (carried.wasInterrupted())
-      return signalPassFailure();
-
     // Each schedule becomes a function of its name, which must therefore be
     // the name of no other schedule or symbol.
     llvm::StringMap<dhir::ScheduleOp> scheduleNames;
@@ -1096,8 +718,11 @@ struct ConvertDhirToMPIPass
     if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
       return signalPassFailure();
     }
+    if (failed(verify(module)))
+      return signalPassFailure();
     if (commReport)
       reportCommunication(module);
+    getOperation().getBodyRegion().takeBody(module.getBodyRegion());
   }
 };
 

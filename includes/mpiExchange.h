@@ -22,14 +22,6 @@ mlir::Value axisSlab(mlir::OpBuilder &b, mlir::Location loc, mlir::Value buffer,
                      int64_t axis, mlir::OpFoldResult start,
                      mlir::OpFoldResult size);
 
-/// The region of its output `written` that a task wrote: `written` itself if it
-/// is a subview, which linalg-to-dhir and dhir-lower-replicate make per task,
-/// or has rank 0, otherwise its rows [outRanges[0], outRanges[1]). An error if
-/// it has no such rows.
-mlir::FailureOr<mlir::Value>
-getTaskOutputRegion(mlir::OpBuilder &b, mlir::Location loc, mlir::Value written,
-                    llvm::ArrayRef<int64_t> outRanges);
-
 /// The declaration of the runtime library's function `name`, made once per
 /// module. An error if another symbol has that name.
 mlir::FailureOr<mlir::func::FuncOp>
@@ -73,10 +65,11 @@ mlir::LogicalResult emitPlannedExchange(
     mlir::OpBuilder &b, mlir::Location loc, const ClusterValues &cluster,
     llvm::ArrayRef<RegionTransfer> transfers, const mlir::IRMapping &mapping);
 
-mlir::LogicalResult
-emitRegionExchange(mlir::OpBuilder &b, mlir::Location loc,
-                   const ClusterValues &cluster,
-                   llvm::ArrayRef<TaskOutputRegion> regions);
+/// Emit one specified publication of a newly materialized buffer. Merged
+/// exchanges are supplied by the planner through emitPlannedExchange.
+mlir::LogicalResult emitRegionExchange(mlir::OpBuilder &b, mlir::Location loc,
+                                       const ClusterValues &cluster,
+                                       TaskOutputRegion region);
 
 mlir::LogicalResult emitShardAllgather(mlir::OpBuilder &b, mlir::Location loc,
                                        const ClusterValues &cluster,

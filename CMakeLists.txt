@@ -168,7 +168,7 @@ add_llvm_executable(dhir-opt
   conversions/checkDeviceAccess.cc
   conversions/deallocateBuffers.cc
   conversions/dhirToMPI.cc
-  conversions/shardSchedule.cc
+  conversions/emitSchedule.cc
   conversions/foldConstantTransposes.cc
   conversions/gpuStaging.cc
   conversions/gpuTarget.cc

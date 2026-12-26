@@ -25,8 +25,8 @@
 // MPI:         %[[RELU2:[a-z_0-9]+]] = memref.alloc() {{.*}}: memref<16x16xf32>
 // MPI-NOT:     memref.dealloc
 // MPI:         call @dhir_comm_allgather(
-// MPI-NEXT:    memref.dealloc %[[MM2]]
 // MPI-NEXT:    memref.copy %[[RELU2]], %arg2
+// MPI-NEXT:    memref.dealloc %[[MM2]]
 // MPI-NEXT:    memref.dealloc %[[RELU2]]
 // MPI-NOT:     {{memref.dealloc|call|mpi\.(send|recv)}}
 // MPI:         mpi.barrier

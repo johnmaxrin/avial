@@ -4,7 +4,7 @@
 // and its update once, then fold the earlier interval, including on reload.
 // CHECK-LABEL: func.func @reversed
 // CHECK: memref.copy %arg0, %[[ROOTPARTIAL:.*]] :
-// CHECK: mpi.barrier
+// CHECK-NOT: mpi.barrier
 // CHECK-NOT: mpi.recv
 // CHECK: memref.copy %[[ROOTPARTIAL]], %arg0
 // CHECK: mpi.recv

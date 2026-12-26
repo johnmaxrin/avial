@@ -620,9 +620,11 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
         consider(resolveTaskOperand(cast<TaskOp>(task.op), access.memref));
   }
 
-  if (candidates.empty() && llvm::none_of(graph.tasks, [](const auto &t) {return isa<scf::ForOp>(t.op->getParentOp());}))
+  if (candidates.empty() && llvm::none_of(graph.tasks, [](const auto &t) {
+        return isa<scf::ForOp>(t.op->getParentOp());
+      }))
     return success();
-  BufferAvailability available(scope);
+  const auto &available = *inventory.available;
   for (auto &[candidate, fields] : candidates) {
     if (devices && devices.size() > 1 && !fields.empty() &&
         hasUniformDistributionDomain(candidate)) {

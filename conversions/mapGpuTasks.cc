@@ -1,8 +1,8 @@
 #include "conversions/mapGpuTasks.h"
 
+#include "analysis/depGraph.h"
 #include "conversions/wrapAsserts.h"
 #include "includes/clusterConfig.h"
-#include "includes/dhirOps.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -15,6 +15,7 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/FoldUtils.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <functional>
@@ -48,17 +49,59 @@ static std::optional<int64_t> getStaticTripCount(mlir::scf::ParallelOp op,
   std::optional<int64_t> step = mlir::getConstantIntValue(op.getStep()[dim]);
   if (!lb || !ub || !step || *step <= 0)
     return std::nullopt;
-  return std::max<int64_t>(0, llvm::divideCeil(*ub - *lb, *step));
+  if (*ub <= *lb)
+    return 0;
+  int64_t span;
+  if (llvm::SubOverflow(*ub, *lb, span))
+    return std::nullopt;
+  return llvm::divideCeil(span, *step);
 }
 
-static void setMapping(mlir::scf::ParallelOp op,
-                       llvm::ArrayRef<mlir::gpu::Processor> processors) {
+static LogicalResult setMapping(scf::ParallelOp op,
+                                ArrayRef<gpu::Processor> processors) {
   mlir::Builder b(op.getContext());
   llvm::SmallVector<mlir::gpu::ParallelLoopDimMappingAttr> attrs;
   for (mlir::gpu::Processor processor : processors)
     attrs.push_back(b.getAttr<mlir::gpu::ParallelLoopDimMappingAttr>(
         processor, b.getDimIdentityMap(), b.getDimIdentityMap()));
-  (void)mlir::gpu::setMappingAttr(op, attrs);
+  return gpu::setMappingAttr(op, attrs);
+}
+
+// Validate both imported mappings and those just produced. A mapping on a
+// checkpoint is an instruction to the GPU conversion, so a non-identity map
+// can change the covered cells even if the scf.parallel itself is unchanged.
+static LogicalResult checkGrid(scf::ParallelOp outer) {
+  DenseSet<gpu::Processor> processors;
+  int64_t threads = 1;
+  auto result = outer.walk([&](scf::ParallelOp loop) -> WalkResult {
+    auto mappings = loop->getAttrOfType<ArrayAttr>(gpu::getMappingAttrName());
+    if (!mappings || mappings.size() != loop.getNumLoops())
+      return loop.emitError("expected one GPU mapping per loop dimension");
+    for (auto [dim, attr] : llvm::enumerate(mappings)) {
+      auto map = dyn_cast<gpu::ParallelLoopDimMappingAttr>(attr);
+      if (!map || !map.getMap().isIdentity() || !map.getBound().isIdentity() ||
+          map.getMap().getNumDims() != 1 || map.getBound().getNumDims() != 1)
+        return loop.emitError("expected identity GPU index and bound mappings");
+      auto id = map.getProcessor();
+      if (id == gpu::Processor::Sequential)
+        continue;
+      if (!processors.insert(id).second)
+        return loop.emitError("GPU launch uses the same processor twice");
+      auto count = getStaticTripCount(loop, dim);
+      if (!count)
+        continue;
+      if (id == gpu::Processor::BlockX || id == gpu::Processor::BlockY ||
+          id == gpu::Processor::BlockZ) {
+        if (*count > (id == gpu::Processor::BlockX ? kMaxGridX : kMaxGridYZ))
+          return loop.emitError("mapped GPU grid exceeds CUDA block limit");
+      } else if ((id == gpu::Processor::ThreadZ && *count > kMaxBlockZ) ||
+                 *count > 1024 || llvm::MulOverflow(threads, *count, threads) ||
+                 threads > 1024)
+        return loop.emitError("mapped GPU block exceeds CUDA thread limit");
+    }
+    return WalkResult::advance();
+  });
+  return failure(result.wasInterrupted());
 }
 
 /// Prepares the outermost parallel loop nest `op` of a GPU task for
@@ -72,9 +115,7 @@ static void setMapping(mlir::scf::ParallelOp op,
 /// z, innermost first. Parallel loops nested in the body (between reductions)
 /// stay sequential in each thread. A nest that is already mapped (by the
 /// input, or by an earlier run of this pass) is left as it is.
-static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
-  if (op->hasAttr(mlir::gpu::getMappingAttrName()))
-    return mlir::success();
+static LogicalResult tileAndMapForGpu(TaskOp task, scf::ParallelOp op) {
   // scf::tileParallelLoop cannot tile a loop with reductions: it builds the
   // new loops without their init values and leaves the old results in use.
   if (op.getNumReductions() != 0)
@@ -85,6 +126,23 @@ static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
               "an scf.for inside the parallel loop instead";
 
   unsigned numLoops = op.getNumLoops();
+  if (!numLoops)
+    return op.emitError("expected a nonempty GPU parallel band");
+  if (op->hasAttr(gpu::getMappingAttrName()))
+    return checkGrid(op);
+  int64_t product = 1;
+  for (unsigned dim = 0; dim < numLoops; ++dim) {
+    auto step = getConstantIntValue(op.getStep()[dim]);
+    if (step && *step <= 0)
+      return op.emitError("expected a positive GPU loop step");
+    auto count = getStaticTripCount(op, dim);
+    if (!count && step && getConstantIntValue(op.getLowerBound()[dim]) &&
+        getConstantIntValue(op.getUpperBound()[dim]))
+      return op.emitError("GPU loop span overflows int64");
+    if (count && dim + 2 < numLoops &&
+        llvm::MulOverflow(product, *count, product))
+      return op.emitError("collapsed GPU loop extent overflows int64");
+  }
   // tileParallelLoop's in-bounds check (noMinMaxBounds) multiplies the inner
   // induction variable, which already advances by the step, by the step
   // again: with a step other than 1 and a trip count that is not a multiple
@@ -118,7 +176,9 @@ static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
   mlir::OperationFolder folder(op.getContext());
   std::function<void(mlir::Value)> foldValue = [&](mlir::Value v) {
     mlir::Operation *def = v.getDefiningOp();
-    if (!def)
+    // Captured bounds may depend on arbitrary schedule operations. Folding
+    // a producer outside this clone would mutate the verified schedule.
+    if (!def || !task->isProperAncestor(def))
       return;
     for (mlir::Value operand : def->getOperands())
       foldValue(operand);
@@ -139,18 +199,13 @@ static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
   for (unsigned i = 0; i < numLoops; ++i) {
     unsigned dim = numLoops - 1 - i;
     std::optional<int64_t> trip = trips[dim];
-    int64_t want = trip ? static_cast<int64_t>(
-                              llvm::PowerOf2Ceil(std::max<int64_t>(*trip, 1)))
+    int64_t want = trip ? static_cast<int64_t>(llvm::PowerOf2Ceil(
+                              std::clamp<int64_t>(*trip, 1, budget)))
                         : budget;
     int64_t cap = i == 2 ? std::min(budget, kMaxBlockZ) : budget;
     tileSizes[dim] = std::min(want, cap);
     budget /= tileSizes[dim];
   }
-  auto [tiles, inner] =
-      mlir::scf::tileParallelLoop(op, tileSizes, /*noMinMaxBounds=*/true);
-  foldOperands(tiles);
-  foldOperands(inner);
-
   // Blocks: the grid's x allows by far the most blocks, so it goes to the
   // innermost dimension whose number of tiles is only known at run time, or
   // else to the one with the most tiles (innermost on a tie); the others get y
@@ -184,7 +239,7 @@ static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
       tooBig = dim;
   }
   if (tooBig) {
-    mlir::InFlightDiagnostic diag = tiles.emitError()
+    mlir::InFlightDiagnostic diag = op.emitError()
                                     << "the GPU task's loop nest needs ";
     llvm::interleave(
         counts,
@@ -204,7 +259,12 @@ static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
          << (isX ? kMaxGridX : kMaxGridYZ);
     return diag;
   }
-  setMapping(tiles, blocks);
+  auto [tiles, inner] =
+      mlir::scf::tileParallelLoop(op, tileSizes, /*noMinMaxBounds=*/true);
+  foldOperands(tiles);
+  foldOperands(inner);
+  if (failed(setMapping(tiles, blocks)))
+    return tiles.emitError("invalid GPU block mapping");
 
   const mlir::gpu::Processor threadIds[kNumHardwareIds] = {
       mlir::gpu::Processor::ThreadX, mlir::gpu::Processor::ThreadY,
@@ -212,60 +272,108 @@ static mlir::LogicalResult tileAndMapForGpu(mlir::scf::ParallelOp op) {
   llvm::SmallVector<mlir::gpu::Processor> threads(numLoops);
   for (unsigned i = 0; i < numLoops; ++i)
     threads[numLoops - 1 - i] = threadIds[i];
-  setMapping(inner, threads);
+  if (failed(setMapping(inner, threads)))
+    return inner.emitError("invalid GPU thread mapping");
 
-  inner.walk([&](mlir::scf::ParallelOp nested) {
-    if (nested != inner && !nested->hasAttr(mlir::gpu::getMappingAttrName()))
-      setMapping(nested,
-                 llvm::SmallVector<mlir::gpu::Processor>(
-                     nested.getNumLoops(), mlir::gpu::Processor::Sequential));
+  auto result =
+      inner.walk([inner = inner](scf::ParallelOp nested) -> WalkResult {
+        if (nested != inner && !nested->hasAttr(gpu::getMappingAttrName()) &&
+            failed(setMapping(
+                nested, SmallVector<gpu::Processor>(
+                            nested.getNumLoops(), gpu::Processor::Sequential))))
+          return nested.emitError("invalid nested GPU mapping");
+        return WalkResult::advance();
+      });
+  if (result.wasInterrupted())
+    return failure();
+  return checkGrid(tiles);
+}
+
+static LogicalResult mapPayload(TaskOp source, TaskOp payload) {
+  // The GPU conversion cannot move cf.assert directly. The device lowering
+  // inlines the wrapper and lowers the assertion in the kernel.
+  SmallVector<cf::AssertOp> asserts;
+  SmallVector<scf::ParallelOp> nests;
+  payload.walk([&](Operation *op) {
+    if (auto check = dyn_cast<cf::AssertOp>(op)) {
+      if (check->getParentOfType<scf::ParallelOp>() &&
+          check->getParentOp()->hasTrait<OpTrait::SingleBlock>())
+        asserts.push_back(check);
+    } else if (auto loop = dyn_cast<scf::ParallelOp>(op)) {
+      if (!loop->getParentOfType<scf::ParallelOp>())
+        nests.push_back(loop);
+    }
   });
-  return mlir::success();
+  for (auto check : asserts)
+    wrapAssertInExecuteRegion(check);
+  for (auto nest : nests)
+    if (failed(tileAndMapForGpu(payload, nest)))
+      return failure();
+
+  // Binding by position must still supply every task argument. A folded
+  // bound may drop a scalar capture but mapping cannot create dependencies.
+  llvm::SetVector<Value> before;
+  getUsedValuesDefinedAbove(source.getBody(), before);
+  // Detached clones have no parent region. Enumerate their operands directly
+  // instead of asking for values defined by their (absent) ancestors.
+  auto bindings = payload.getBody().walk([&](Operation *op) {
+    for (Value value : op->getOperands())
+      if (!payload.getBody().isAncestor(value.getParentRegion()) &&
+          !before.contains(value))
+        return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  if (!llvm::equal(source->getOperands(), payload->getOperands()) ||
+      !llvm::equal(source.getBody().front().getArgumentTypes(),
+                   payload.getBody().front().getArgumentTypes()) ||
+      bindings.wasInterrupted())
+    return source.emitOpError("GPU mapping changed task bindings");
+  return success();
 }
 
 struct SelectiveGPUConversionPass
     : public impl::SelectiveGPUConversionPassBase<SelectiveGPUConversionPass> {
   void runOnOperation() override {
     SmallVector<TaskOp> gpuTasks;
-    getOperation().walk([&](TaskOp taskOp) {
-      if (hasGPU(taskOp))
-        gpuTasks.push_back(taskOp);
+    getOperation().walk([&](TaskOp task) {
+      if (deviceHasGpus(cast<TargetDeviceSpecAttr>(task.getTarget())))
+        gpuTasks.push_back(task);
     });
-    // Stops at the first task it cannot map.
-    for (TaskOp taskOp : gpuTasks) {
-
-      // convert-parallel-loops-to-gpu refuses to move an op that writes
-      // memory it cannot name, such as cf.assert (torch-mlir's index bounds
-      // checks), into a kernel; an scf.execute_region around it has no
-      // effects of its own. The device lowering inlines it again.
-      SmallVector<cf::AssertOp> asserts;
-      taskOp.walk([&](cf::AssertOp assertOp) {
-        if (assertOp->getParentOfType<scf::ParallelOp>() &&
-            assertOp->getParentOp()->hasTrait<OpTrait::SingleBlock>())
-          asserts.push_back(assertOp);
-      });
-      for (cf::AssertOp assertOp : asserts)
-        wrapAssertInExecuteRegion(assertOp);
-
-      // Tile and map each outermost parallel loop nest of this GPU task.
-      SmallVector<scf::ParallelOp> nests;
-      taskOp.walk([&](scf::ParallelOp parallelOp) {
-        if (!parallelOp->getParentOfType<scf::ParallelOp>())
-          nests.push_back(parallelOp);
-      });
-      for (scf::ParallelOp nest : nests)
-        if (failed(tileAndMapForGpu(nest)))
-          return signalPassFailure();
-    }
-  }
-
-private:
-  static bool hasGPU(TaskOp taskOp) {
-    auto target = taskOp->getAttrOfType<TargetDeviceSpecAttr>("target");
-    return target && deviceHasGpus(target);
+    GpuPayloads payloads;
+    if (failed(payloads.prepare(gpuTasks)))
+      return signalPassFailure();
+    // Install all bodies together, preserving task IDs and result uses.
+    for (TaskOp task : gpuTasks)
+      task.getBody().takeBody(payloads.lookup(task).getBody());
   }
 };
 
 } // namespace
+
+LogicalResult GpuPayloads::prepare(const DependencyGraph &graph) {
+  SmallVector<TaskOp> tasks;
+  for (const auto &info : graph.tasks)
+    if (info.isGPU())
+      tasks.push_back(cast<TaskOp>(info.op));
+  return prepare(tasks);
+}
+
+LogicalResult GpuPayloads::prepare(ArrayRef<TaskOp> gpuTasks) {
+  decltype(mapped) prepared;
+  for (TaskOp task : gpuTasks) {
+    OwningOpRef<TaskOp> payload(cast<TaskOp>(task->clone()));
+    if (failed(mapPayload(task, *payload)))
+      return failure();
+    prepared.try_emplace(task, std::move(payload));
+  }
+  mapped.swap(prepared);
+  return success();
+}
+
+TaskOp GpuPayloads::lookup(TaskOp task) const {
+  auto it = mapped.find(task);
+  return it == mapped.end() ? task : *it->second;
+}
+
 } // namespace dhir
 } // namespace mlir

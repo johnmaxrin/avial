@@ -82,15 +82,15 @@ func.func @stack(%a: memref<8xf32>, %out: memref<8xf32>) {
   return
 }
 
-// The intermediate outlives the task loop. A separate snapshot seeds
-// the read of the loop-carried output and is freed inside the loop.
+// The intermediate outlives the task loop. A nonempty preheader seeds the
+// loop-carried output. Its owners retain their updates until exit.
 // CHECK-LABEL: func.func @loop(
 // CHECK:         %[[T:.*]] = memref.alloc() : memref<8xf32>
+// CHECK:         call @dhir_comm_bcast(
 // CHECK:         scf.for
-// CHECK:         %[[IN:.*]] = memref.alloc() : memref<8xf32>
-// CHECK:         memref.copy %arg1, %[[IN]]
+// CHECK-NOT:     call @dhir_comm
 // CHECK-NOT:     memref.alloc()
-// CHECK:         memref.dealloc %[[IN]]
+// CHECK:         call @dhir_comm_gather(
 // CHECK-NOT:     memref.alloc()
 // CHECK:         memref.dealloc %[[T]]
 func.func @loop(%a: memref<8xf32> {dhir.replicated}, %out: memref<8xf32> {dhir.replicated}) {

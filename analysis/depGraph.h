@@ -50,9 +50,6 @@ struct TaskOpInfo {
 
   int64_t repId = -1; // Which replicate this task came from, or -1
 
-  // Non-task memory op (e.g. memref.copy): runs on every rank, never
-  // communicates.
-  bool isMemoryOp = false;
   bool touchesUnknownMemory = false; // Conflicts with every other task
 
   bool isGPU() const { return target == TargetType::GPU; }
@@ -77,26 +74,6 @@ bool &depGraphDebugEnabled();
     }                                                                          \
   } while (0)
 
-// A part of a schedule's body: a task loop, which is an scf.for of the body
-// that contains dhir.tasks, or the ops before, between or after the task loops.
-// dhir-to-mpi emits the stages in order, so no op moves past a task loop,
-// except that an allocation may be emitted later, where it is first used
-// (DeferredAllocations).
-struct ScheduleStage {
-  mlir::scf::ForOp taskLoop; // Null for the other ops
-  // The other ops in program order, without the schedule's terminator; empty
-  // for a task loop.
-  llvm::SmallVector<mlir::Operation *> ops;
-
-  bool advanced = false;
-  bool hasTasks() const {
-    return taskLoop || llvm::any_of(ops, llvm::IsaPred<TaskOp>);
-  }
-};
-
-llvm::SmallVector<ScheduleStage>
-getScheduleStages(mlir::dhir::ScheduleOp schedule);
-
 struct ScheduleEvent {
   enum Kind { Serial, Control, Level, Guarded } kind;
   Operation *op;
@@ -112,7 +89,7 @@ struct EmissionGroupPlan {
 // Returns null for unknown or ambiguous storage.
 Value uniqueBufferBase(Value value);
 
-// The dependences between the tasks of one stage of a schedule.
+// Indexed control tree and the task dependencies in each run.
 struct DependencyGraph {
   std::vector<TaskOpInfo> tasks;
   DenseMap<Block *, SmallVector<ScheduleEvent>> blocks;
@@ -120,7 +97,7 @@ struct DependencyGraph {
   // Strict order is also the order on the false arm of an alias check.
   LogicalResult indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
                               const ScheduleObservations &inventory);
-  // Advanced CPU groups are contiguous in tasks. A group is scoped to this
+  // Owner groups are contiguous in tasks. A group is scoped to this
   // graph, one block and one emission region. Valid only after indexSchedule.
   ArrayRef<TaskOpInfo> shards(const TaskOpInfo &member) const;
   const TaskOpInfo *owner(const TaskOpInfo &member, Attribute device) const;
@@ -130,38 +107,9 @@ struct DependencyGraph {
   llvm::DenseMap<size_t, EmissionGroupPlan> guardedGroups;
   ScheduleGuards guards;
 
-  // The levels schedule() makes, each the indices into `tasks` of the tasks
+  // Topological levels, each the indices into `tasks` of the tasks
   // that run in it, in program order.
   std::vector<std::vector<size_t>> levels;
-
-  // The tasks of a level; the pointers last while `tasks` is unchanged.
-  std::vector<TaskOpInfo *> tasksAt(llvm::ArrayRef<size_t> level);
-
-  // Of a task loop: the first op of its body that runs after the tasks (the
-  // first with memory effects after the last task, e.g. a dealloc of
-  // dhir-bufferize); null if none. dhir-to-mpi emits it and the ops after it
-  // after the levels, in program order.
-  mlir::Operation *loopEpilogueStart = nullptr;
-
-  // Whether `op`, of a task loop's body, runs after the tasks.
-  bool inLoopEpilogue(mlir::Operation *op) const {
-    return loopEpilogueStart && !op->isBeforeInBlock(loopEpilogueStart);
-  }
-
-  // True if `op` or an op nested in it uses a result of a scheduled op.
-  static bool
-  usesScheduledResult(mlir::Operation &op,
-                      const llvm::DenseSet<mlir::Operation *> &scheduledOps);
-
-  // Collects the tasks of `stage` and their dependences.
-  mlir::LogicalResult build(const ScheduleStage &stage,
-                            const ScheduleObservations &inventory);
-
-  // Groups the tasks into `levels`. buildDependencies() only adds
-  // edges from a task to later ones, so the graph has no cycle; if that ever
-  // changes, a cycle is an error at `scheduleOp` rather than tasks silently
-  // left out of every level.
-  mlir::LogicalResult schedule(dhir::ScheduleOp scheduleOp);
 
   // With --debug-depgraph, prints the graph to stderr in DOT format.
   void printDiGraph();
@@ -174,24 +122,6 @@ private:
   DenseMap<size_t, ShardGroup> shardGroups;
   LogicalResult indexGroups(const ScheduleObservations &inventory,
                             AliasAnalysis &aliases);
-
-  // The tasks in the body of a task loop. The other ops of the body are cloned
-  // ahead of all tasks, except those after the last task from the first one
-  // with memory effects on, which run after the tasks; only shapes where that
-  // keeps program order are accepted.
-  mlir::LogicalResult collectLoopTasks(mlir::scf::ForOp taskLoop,
-                                       const ScheduleObservations &inventory);
-
-  // The tasks among `ops`, consecutive ops of the schedule's body, and those of
-  // the other ops that must stay in order with them: the ones with memory
-  // effects (including whole scf.for loops) or that use a result of one. The
-  // rest are cloned ahead of all of these.
-  mlir::LogicalResult collectTasks(llvm::ArrayRef<mlir::Operation *> ops,
-                                   const ScheduleObservations &inventory);
-
-  // Makes task j depend on an earlier task i if j uses a result of i, or if
-  // they may touch the same memory and one of them writes it.
-  void buildDependencies();
 };
 
 } // namespace dhir

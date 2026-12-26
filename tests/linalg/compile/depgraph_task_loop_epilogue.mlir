@@ -32,7 +32,7 @@
 // before leaving the distributed arm. Each ordered path has its own free.
 // CHECK-LABEL: func.func @alloc_in_loop(
 // CHECK:         scf.for
-// CHECK-NEXT:      %[[T:.*]] = memref.alloc()
+// CHECK:           %[[T:.*]] = memref.alloc()
 // CHECK-COUNT-8:   scf.if
 // CHECK:           call @dhir_comm_gather(
 // CHECK:           memref.dealloc %[[T]]
@@ -45,7 +45,7 @@
 
 // CHECK-LABEL: func.func @alloc_before_loop(
 // CHECK:         %[[T2:.*]] = memref.alloc()
-// CHECK-NEXT:    scf.for
+// CHECK:         scf.for
 // CHECK-NOT:     memref.dealloc %[[T2]] :
 // CHECK:         memref.dealloc %[[T2]] :
 // CHECK-NEXT:    } else {

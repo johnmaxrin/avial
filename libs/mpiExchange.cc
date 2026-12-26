@@ -63,39 +63,6 @@ Value axisSlab(OpBuilder &b, Location loc, Value buffer, int64_t axis,
   return memref::SubViewOp::create(b, loc, buffer, offsets, sizes, strides);
 }
 
-FailureOr<Value> getTaskOutputRegion(OpBuilder &b, Location loc, Value written,
-                                     ArrayRef<int64_t> outRanges) {
-  // A subview is the region the task wrote: linalg-to-dhir and
-  // dhir-lower-replicate make one per task, along the partitioned dimension,
-  // which is not always dimension 0, so outRanges cannot be checked against
-  // it.
-  if (written.getDefiningOp<memref::SubViewOp>())
-    return written;
-
-  auto type = dyn_cast<MemRefType>(written.getType());
-  if (!type)
-    return emitError(loc) << "task output is not a memref";
-  if (type.getRank() == 0)
-    return written;
-  // TaskOp's verifier checks the shape of outRanges; these checks only guard
-  // the subview below.
-  if (outRanges.size() != 2 || outRanges[0] < 0 || outRanges[0] > outRanges[1])
-    return emitError(loc) << "task has malformed outRanges";
-  int64_t size = outRanges[1] - outRanges[0];
-  if (size && !type.isDynamicDim(0) && outRanges[1] > type.getDimSize(0))
-    return emitError(loc) << "task's outRanges [" << outRanges[0] << ", "
-                          << outRanges[1] << ") exceed dimension 0 of its "
-                          << "output " << type;
-
-  if (size && type.isDynamicDim(0)) {
-    Value first = arith::ConstantIndexOp::create(b, loc, outRanges[0]);
-    Value last = arith::ConstantIndexOp::create(b, loc, outRanges[1]);
-    checkTransferEndpoints(b, loc, written, 0, first, last);
-  }
-  return axisSlab(b, loc, written, 0, b.getIndexAttr(outRanges[0]),
-                  b.getIndexAttr(size));
-}
-
 FailureOr<func::FuncOp> getOrDeclareRuntimeFunction(ModuleOp module,
                                                     OpBuilder &b, Location loc,
                                                     StringRef name,
@@ -325,15 +292,20 @@ static LogicalResult emitBroadcast(OpBuilder &b, Location loc,
 
 LogicalResult emitRegionExchange(OpBuilder &b, Location loc,
                                  const ClusterValues &cluster,
-                                 ArrayRef<TaskOutputRegion> regions) {
-  auto transfers = planRegionExchange(regions, cluster.numNodes);
-  if (failed(verifyRegionExchange(loc, regions, cluster.numNodes, transfers)))
+                                 TaskOutputRegion region) {
+  RegionTransfer transfer{};
+  transfer.protocol =
+      region.toAllNodes ? RegionTransfer::Broadcast : RegionTransfer::ToRoot;
+  transfer.buffer = region.buffer;
+  transfer.node = region.node;
+  transfer.sources.push_back(0);
+  ArrayRef<RegionTransfer> transfers;
+  if (cluster.numNodes > 1 && (region.toAllNodes || region.node != 0))
+    transfers = ArrayRef<RegionTransfer>(transfer);
+  if (failed(verifyRegionExchange(loc, region, cluster.numNodes, transfers)))
     return failure();
   IRMapping mapping;
-  for (const auto &transfer : transfers) {
-    Value source = transfer.base ? transfer.base : transfer.buffer;
-    mapping.map(source, source);
-  }
+  mapping.map(region.buffer, region.buffer);
   return emitPlannedExchange(b, loc, cluster, transfers, mapping);
 }
 

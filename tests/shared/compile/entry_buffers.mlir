@@ -17,8 +17,8 @@ module attributes {dhir.target_devices = [#n0, #n1]} {
   // CHECK-NOT: call @dhir_comm_bcast
   // CHECK: memref.load %arg0[
   // CHECK: memref.load %[[COPY]][
-  // CHECK: memref.load %arg1[
   // CHECK: memref.dealloc %[[COPY]]
+  // CHECK: memref.load %arg1[
   func.func @mixed(%a: memref<1xi32> {dhir.replicated}, %b: memref<1xi32>) {
     %z = arith.constant 0 : index
     %out = memref.alloc() : memref<1xi32>

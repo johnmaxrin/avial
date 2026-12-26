@@ -47,6 +47,10 @@ struct OutputTransfer {
   Operation *materializeAt = nullptr;
 };
 
+struct LevelInputs {
+  SmallVector<Value> acquire, release;
+};
+
 // Immutable transfer plan computed before schedule mutation; unknowns preserve
 // baseline transfers.
 class VerifiedSchedule {
@@ -54,6 +58,7 @@ class VerifiedSchedule {
   LoopResidencyPlan residency;
   // Private copies, keyed by the loop preheader or consuming task.
   EntryInputs snapshots;
+  DenseMap<std::pair<size_t, unsigned>, LevelInputs> lifetimes;
   // One row per validated group, shared by every contributing owner.
   DenseMap<size_t, SmallVector<OutputTransfer, 1>> outputs;
   DenseMap<Operation *, DevicePlan> devices;
@@ -74,6 +79,9 @@ public:
     auto it = exits.find(loop);
     return it == exits.end() ? ArrayRef<std::pair<size_t, unsigned>>()
                              : it->second;
+  }
+  const LevelInputs &levelInputs(size_t first, bool strict) const {
+    return lifetimes.find({first, strict})->second;
   }
   ArrayRef<Value> snapshotsAt(Operation *op) const {
     auto it = snapshots.find(op);

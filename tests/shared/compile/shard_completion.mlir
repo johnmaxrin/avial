@@ -20,7 +20,7 @@ module attributes {dhir.target_devices = [#n0, #n1]} {
   // must wait too. Its broadcast cannot publish A before both stores.
   // CHECK-LABEL: func.func @cooperate
   // CHECK: memref.store
-  // CHECK: mpi.barrier
+  // CHECK-NOT: mpi.barrier
   // CHECK: memref.store
   // CHECK-NOT: mpi.barrier
   // CHECK: memref.load

@@ -56,7 +56,7 @@ FailureOr<int64_t> elementSize(const TaskOpInfo &task, MemRefType type) {
 } // namespace
 
 FailureOr<DevicePlan> planDevice(const TaskOpInfo &task) {
-  if (!task.isGPU() || task.isMemoryOp)
+  if (!task.isGPU())
     return task.op->emitOpError("expected a GPU task for device planning");
   DevicePlan plan;
   plan.node = task.node;
@@ -86,7 +86,7 @@ FailureOr<DevicePlan> planDevice(const TaskOpInfo &task) {
 }
 
 LogicalResult verifyDevice(const TaskOpInfo &task, const DevicePlan &plan) {
-  if (!task.isGPU() || task.isMemoryOp || plan.node != task.node)
+  if (!task.isGPU() || plan.node != task.node)
     return task.op->emitOpError("device plan names the wrong executor");
   if (requiresWorkGuard(task) ? !llvm::equal(task.writes, plan.work)
                               : !plan.work.empty())

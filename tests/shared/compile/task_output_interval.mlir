@@ -8,11 +8,11 @@ module attributes {dhir.target_devices = [#n0, #n1]} {
   // CHECK-LABEL: func.func @checked_interval
   // CHECK: memref.copy %arg0, %[[OLD:.*]] :
   // CHECK: call @dhir_comm_bcast(
-  // CHECK: memref.dealloc %[[OLD]]
   // CHECK: %[[END:.*]] = arith.constant 100 : index
   // CHECK: %[[DIM:.*]] = memref.dim %arg0,
   // CHECK: %[[FIT:.*]] = arith.cmpi ule, %[[END]], %[[DIM]]
   // CHECK: cf.assert %[[FIT]], "invalid task transfer endpoints"
+  // CHECK: memref.dealloc %[[OLD]]
   // CHECK: memref.subview %arg0[0] [100] [1]
   // CHECK: mpi.send
   func.func @checked_interval(%out: memref<?xi32>) {

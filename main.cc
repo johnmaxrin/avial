@@ -443,7 +443,8 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
     pm.addPass(dhir::createLowerConvergeOpPass());
 
   if (options.dhirToMpi) {
-    pm.addPass(dhir::createSelectiveGPUConversionPass());
+    // Schedule verification needs the original, untiled access relations.
+    // The MPI pass prepares isolated GPU payloads after verification.
     dhir::ConvertDhirToMPIPassOptions mpiOptions;
     mpiOptions.emitMpiInit = options.emitMpiInit;
     mpiOptions.printOwnership = options.printOwnership;

@@ -2,6 +2,7 @@
 
 #include "includes/outputDelivery.h"
 #include "analysis/depGraph.h"
+#include "analysis/bufferAvailability.h"
 #include "analysis/shardRegion.h"
 #include "mlir/Analysis/AliasAnalysis.h"
 
@@ -45,6 +46,7 @@ class ScheduleObservations {
   LogicalResult collectTask(TaskOp task);
 
 public:
+  std::optional<BufferAvailability> available;
   ShardRegions regions;
   ShardAccesses accesses;
   explicit ScheduleObservations(ScheduleOp schedule);

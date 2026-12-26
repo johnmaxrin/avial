@@ -134,6 +134,15 @@ LogicalResult ScheduleObservations::collectTask(TaskOp task) {
 
 ScheduleObservations::ScheduleObservations(ScheduleOp schedule)
     : scope(schedule), aliases(schedule) {
+  // Sparse constant propagation may materialize constants. Finish this before
+  // indexing any operation or recording SSA bindings for the schedule.
+  if (schedule
+          .walk([](TaskOp task) {
+            return task->getParentOfType<scf::ForOp>() ? WalkResult::interrupt()
+                                                       : WalkResult::advance();
+          })
+          .wasInterrupted())
+    available.emplace(schedule);
   aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
 }
 LogicalResult ScheduleObservations::import(ArrayRef<Operation *> roots,
@@ -237,8 +246,10 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
         (base && use.base && base != use.base &&
          graph.guards.provesDisjoint(producer, output, use.view)))
       return;
-    if (task && !writer.node && !graph.tasks[graph.position.find(use.op)->second].node &&
-        graph.shards(writer).size()==1 && !writer.shardGroup) return;
+    if (task && !writer.node &&
+        !graph.tasks[graph.position.find(use.op)->second].node &&
+        graph.shards(writer).size() == 1 && !writer.shardGroup)
+      return;
     bool inside = loop && loop->isAncestor(use.op);
     if (!task && inside)
       result.serialConflictInLoop = true;
@@ -253,9 +264,9 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     // A peer reading a distinct entry descriptor receives a private root
     // snapshot. Assemble the root before taking it. A send into that other
     // descriptor on every rank would clobber rank-local storage.
-    if(task && base && use.base && base!=use.base && !writer.shardGroup && !loop &&
-       isa<BlockArgument>(base) && isa<BlockArgument>(use.base)) {
-      result.rootReader=true;
+    if (task && base && use.base && base != use.base && !writer.shardGroup &&
+        !loop && isa<BlockArgument>(base) && isa<BlockArgument>(use.base)) {
+      result.rootReader = true;
       return;
     }
     if (hasPeers && use.kind != BufferObservation::Escape &&

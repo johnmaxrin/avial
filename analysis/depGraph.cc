@@ -224,58 +224,6 @@ bool &depGraphDebugEnabled() {
   return enabled;
 }
 
-static bool containsTaskOp(mlir::Operation &op) {
-  return op.walk([](TaskOp) { return mlir::WalkResult::interrupt(); })
-      .wasInterrupted();
-}
-
-llvm::SmallVector<ScheduleStage>
-getScheduleStages(mlir::dhir::ScheduleOp schedule) {
-  llvm::SmallVector<ScheduleStage> stages;
-  Block *body = &schedule.getBody().front();
-  // DisjointOp verifies the complete entry shape. Its fallback never contains
-  // tasks and is cloned in source order by dhir-to-mpi.
-  if (auto guard =
-          dyn_cast_or_null<DisjointOp>(body->getTerminator()->getPrevNode()))
-    body = &guard.getDistributed().front();
-  // Inventory whole top-level operations first, including every nested
-  // task. A loop/control region is indivisible. Preserve the indexed
-  // scheduler and its allocation deferral unchanged on ordinary entries.
-  DenseMap<Operation *, bool> routes;
-  bool ordinary = false, advanced = false;
-  for (Operation &op : body->without_terminator())
-    op.walk([&](TaskOp task) {
-      bool shard = task->hasAttr("outputPartitionDims");
-      routes[&op] |= shard;
-      ordinary |= !shard;
-      advanced |= shard;
-    });
-  bool route = advanced && !ordinary;
-  for (Operation &op : body->without_terminator()) {
-    auto it = routes.find(&op);
-    if (it != routes.end())
-      route = it->second;
-    if (!route && isa<scf::ForOp>(op) && it != routes.end()) {
-      stages.emplace_back().taskLoop = cast<scf::ForOp>(op);
-      continue;
-    }
-    if (stages.empty() || stages.back().taskLoop ||
-        stages.back().advanced != route)
-      stages.emplace_back().advanced = route;
-    stages.back().ops.push_back(&op);
-  }
-  return stages;
-}
-
-std::vector<TaskOpInfo *>
-DependencyGraph::tasksAt(llvm::ArrayRef<size_t> level) {
-  std::vector<TaskOpInfo *> result;
-  result.reserve(level.size());
-  for (size_t index : level)
-    result.push_back(&tasks[index]);
-  return result;
-}
-
 Value uniqueBufferBase(Value value) {
   SmallVector<Value> bases;
   return value && collectUnderlyingMemRefs(value, bases) && bases.size() == 1
@@ -483,11 +431,69 @@ DependencyGraph::indexGroups(const ScheduleObservations &inventory,
   return success();
 }
 
+// A heap allocation and the pure views rooted in it must dominate every
+// use, including captures, but need not precede earlier independent levels.
+// Compute deadlines once, within the original block and allocation lifetime.
+static void scheduleAllocations(Block *block,
+                                SmallVector<ScheduleEvent> &events,
+                                const DependencyGraph &graph) {
+  DenseMap<Operation *, size_t> at;
+  DenseSet<Operation *> pending;
+  for (auto [i, event] : llvm::enumerate(events)) {
+    if (event.kind == ScheduleEvent::Level) {
+      for (size_t id : graph.levels[event.index])
+        at[graph.tasks[id].op] = i;
+    } else if (event.kind == ScheduleEvent::Guarded) {
+      for (size_t level :
+           graph.guardedGroups.find(event.index)->second.optimisticLevels)
+        for (size_t id : graph.levels[level])
+          at[graph.tasks[id].op] = i;
+    } else {
+      Operation *op = event.op;
+      at[op] = i;
+      if (isa<memref::AllocOp>(op) ||
+          (isPure(op) && !op->getNumRegions() &&
+           llvm::any_of(op->getOperands(), [&](Value v) {
+             return pending.contains(v.getDefiningOp());
+           })))
+        pending.insert(op);
+    }
+  }
+  if (pending.empty())
+    return;
+  for (auto &event : llvm::reverse(events)) {
+    Operation *op = event.op;
+    if (!pending.contains(op))
+      continue;
+    size_t deadline = events.size();
+    for (Operation *user : op->getUsers()) {
+      auto *owner = block->findAncestorOpInBlock(*user);
+      auto found = at.find(owner);
+      if (found != at.end())
+        deadline = std::min(deadline, found->second);
+    }
+    at[op] = deadline;
+  }
+  SmallVector<SmallVector<ScheduleEvent, 1>> before(events.size() + 1);
+  for (auto &event : events)
+    if (pending.contains(event.op))
+      before[at.lookup(event.op)].push_back(event);
+  SmallVector<ScheduleEvent> ordered;
+  for (auto [i, event] : llvm::enumerate(events)) {
+    llvm::append_range(ordered, before[i]);
+    if (!pending.contains(event.op))
+      ordered.push_back(event);
+  }
+  llvm::append_range(ordered, before.back());
+  events.swap(ordered);
+}
+
 // Serial effects and control are hard cuts. A run can contain pure setup and
 // allocations. Compute its topological levels from indexed storage conflicts.
 LogicalResult
 DependencyGraph::indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
                                const ScheduleObservations &inventory) {
+  DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Building task dependency graph\n");
   AliasAnalysis aliases(schedule);
   aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
   DenseSet<Operation *> controls;
@@ -507,14 +513,12 @@ DependencyGraph::indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
           break;
       return WalkResult::skip();
     });
-  DenseSet<Operation *> selected(roots.begin(), roots.end());
+
   std::function<LogicalResult(Block &)> collect =
       [&](Block &block) -> LogicalResult {
     ++run;
     blocks.try_emplace(&block);
     for (Operation &op : block.without_terminator()) {
-      if (&block == entry && !selected.contains(&op))
-        continue;
       if (auto task = dyn_cast<TaskOp>(op)) {
         auto info = inventory.taskInfo(task);
         info.emissionGroup = run;
@@ -602,6 +606,8 @@ DependencyGraph::indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
                                 ProofStatus::Unknown &&
                             isSameOrSafeViewOf(p.view, p.base) &&
                             isSameOrSafeViewOf(use.view, use.base) &&
+                            !p.base.getDefiningOp<memref::GetGlobalOp>() &&
+                            !use.base.getDefiningOp<memref::GetGlobalOp>() &&
                             supportsRuntimeDisjointLayout(p.base) &&
                             supportsRuntimeDisjointLayout(use.base) &&
                             definedOutsideScope(p.base, t.op) &&
@@ -675,8 +681,6 @@ DependencyGraph::indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
   }
   for (auto &[block, events] : blocks) {
     for (Operation &op : block->without_terminator()) {
-      if (block == entry && !selected.contains(&op))
-        continue;
       if (!isa<TaskOp>(op)) {
         events.push_back({controls.contains(&op) ? ScheduleEvent::Control
                                                  : ScheduleEvent::Serial,
@@ -692,6 +696,7 @@ DependencyGraph::indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
         for (size_t l : byRun[id])
           events.push_back({ScheduleEvent::Level, &op, l});
     }
+    scheduleAllocations(block, events, *this);
   }
   DHIR_DEPGRAPH_LOG(llvm::errs() << "Collected " << tasks.size() << " tasks\n";
                     for (auto [i, l] : llvm::enumerate(levels)) llvm::errs()
@@ -700,273 +705,6 @@ DependencyGraph::indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
                     << "Scheduling complete: " << levels.size() << " levels, "
                     << comparisons << " candidate pairs\n");
   return success();
-}
-
-bool DependencyGraph::usesScheduledResult(
-    mlir::Operation &op,
-    const llvm::DenseSet<mlir::Operation *> &scheduledOps) {
-  mlir::Block *block = op.getBlock();
-  auto walkResult = op.walk([&](mlir::Operation *nested) {
-    for (mlir::Value operand : nested->getOperands()) {
-      mlir::Operation *def = operand.getDefiningOp();
-      while (def && def->getBlock() != block)
-        def = def->getParentOp();
-      if (def && scheduledOps.count(def))
-        return mlir::WalkResult::interrupt();
-    }
-    return mlir::WalkResult::advance();
-  });
-  return walkResult.wasInterrupted();
-}
-
-mlir::LogicalResult
-DependencyGraph::build(const ScheduleStage &stage,
-                       const ScheduleObservations &inventory) {
-  DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Building task dependency graph\n");
-  if (stage.taskLoop)
-    DHIR_DEPGRAPH_LOG(llvm::errs() << "Found tasks inside scf.for loop\n");
-  if (failed(stage.taskLoop ? collectLoopTasks(stage.taskLoop, inventory)
-                            : collectTasks(stage.ops, inventory)))
-    return mlir::failure();
-  DHIR_DEPGRAPH_LOG(llvm::errs() << "Collected " << tasks.size() << " tasks\n");
-
-  if (stage.taskLoop)
-    guards.index(stage.taskLoop->getParentOp());
-  else if (!stage.ops.empty())
-    guards.index(stage.ops.front()->getParentOp());
-  buildDependencies();
-  return mlir::success();
-}
-
-mlir::LogicalResult
-DependencyGraph::collectLoopTasks(mlir::scf::ForOp taskLoop,
-                                  const ScheduleObservations &inventory) {
-  mlir::Operation *lastTask = nullptr;
-  for (mlir::Operation &o : taskLoop.getBody()->getOperations())
-    if (mlir::isa<TaskOp>(&o))
-      lastTask = &o;
-  bool seenTask = false;
-  for (mlir::Operation &o : taskLoop.getBody()->getOperations()) {
-    if (auto task = mlir::dyn_cast<TaskOp>(&o)) {
-      seenTask = true;
-      tasks.push_back(inventory.taskInfo(task));
-      continue;
-    }
-    if (o.hasTrait<mlir::OpTrait::IsTerminator>())
-      continue;
-    if (o.getNumRegions() > 0 && containsTaskOp(o))
-      return o.emitOpError(
-          "nested dhir.task inside the task loop body is not supported");
-    if (!seenTask || loopEpilogueStart)
-      continue;
-    llvm::SmallVector<mlir::Value> r, w;
-    bool unk = false;
-    if (!collectMemoryEffects(&o, r, w, unk))
-      continue;
-    if (lastTask->isBeforeInBlock(&o)) {
-      loopEpilogueStart = &o;
-      continue;
-    }
-    return o.emitOpError()
-           << (unk ? "has unknown memory effects" : "has memory effects")
-           << " between dhir.tasks in the task loop; hoisting would "
-              "reorder it";
-  }
-  return mlir::success();
-}
-
-mlir::LogicalResult
-DependencyGraph::collectTasks(llvm::ArrayRef<mlir::Operation *> ops,
-                              const ScheduleObservations &inventory) {
-  llvm::DenseSet<mlir::Operation *> scheduledOps;
-  for (mlir::Operation *o : ops) {
-    if (auto task = mlir::dyn_cast<TaskOp>(o)) {
-      tasks.push_back(inventory.taskInfo(task));
-      scheduledOps.insert(o);
-      continue;
-    }
-
-    if (o->getNumRegions() > 0 && containsTaskOp(*o))
-      return o->emitOpError(
-          "has a dhir.task nested in it, which is supported only in an "
-          "scf.for");
-
-    TaskOpInfo info;
-    bool hasEffects = collectMemoryEffects(o, info.reads, info.writes,
-                                           info.touchesUnknownMemory);
-    // A pure op is hoisted ahead of the tasks, unless it uses the result of a
-    // scheduled op (e.g. the metadata of a buffer an scf.if picks): then it
-    // is scheduled too, after its producer.
-    if (!hasEffects && !usesScheduledResult(*o, scheduledOps))
-      continue;
-
-    info.op = o;
-    info.target = TargetType::CPU;
-    info.isMemoryOp = true;
-    info.repId = -1;
-    scheduledOps.insert(o);
-    tasks.push_back(std::move(info));
-  }
-
-  // An op of a later stage may use the results: it is emitted after this one.
-  llvm::DenseSet<mlir::Operation *> stageOps(ops.begin(), ops.end());
-  auto topLevelInStage = [&](mlir::Operation *u) -> mlir::Operation * {
-    while (u && !stageOps.contains(u))
-      u = u->getParentOp();
-    return u;
-  };
-  for (const TaskOpInfo &info : tasks) {
-    if (!info.isMemoryOp)
-      continue;
-    for (mlir::Value res : info.op->getResults()) {
-      for (mlir::Operation *user : res.getUsers()) {
-        mlir::Operation *topUser = topLevelInStage(user);
-        if (topUser && !scheduledOps.count(topUser))
-          return info.op->emitOpError(
-              "has results used by prologue-hoisted op; hoisting would "
-              "reorder it before tasks");
-      }
-    }
-  }
-  return mlir::success();
-}
-
-// A base identifies an allocation or an external descriptor. Only fresh
-// allocations have exclusive buckets. Distinct external descriptors can
-// refer to the same storage, including in ordinary serial operations.
-void DependencyGraph::buildDependencies() {
-  DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Analyzing task dependencies\n");
-  size_t n = tasks.size();
-
-  struct Use {
-    size_t task;
-    Value view;
-    bool write;
-  };
-  llvm::DenseMap<mlir::Value, llvm::SmallVector<Use>> usesByBase;
-  std::vector<bool> readsUnknown(n), writesUnknown(n), touchesMemory(n),
-      writesMemory(n);
-  for (size_t t = 0; t < n; ++t) {
-    TaskOpInfo &task = tasks[t];
-    auto addUse = [&](mlir::Value value, bool write) {
-      SmallVector<Value> bases;
-      bool known = collectUnderlyingMemRefs(value, bases);
-      touchesMemory[t] = true;
-      if (write)
-        writesMemory[t] = true;
-      if (!known) {
-        (write ? writesUnknown : readsUnknown)[t] = true;
-        return;
-      }
-      for (mlir::Value base : bases)
-        usesByBase[base].push_back({t, value, write});
-    };
-    for (Value value : task.isMemoryOp ? task.reads : task.memoryReads)
-      addUse(value, false);
-    for (mlir::Value value : llvm::concat<mlir::Value>(
-             task.writes, task.capturedWrites, task.reduceTargets))
-      addUse(value, true);
-  }
-
-  // Memory conflicts, as candidates[j] = the earlier tasks j conflicts with.
-  std::vector<llvm::SmallVector<size_t>> candidates(n);
-  auto addConflict = [&](size_t a, size_t b) {
-    if (a != b)
-      candidates[std::max(a, b)].push_back(std::min(a, b));
-  };
-  auto ordered = [&](size_t t) {
-    return tasks[t].touchesUnknownMemory || isa<AllDisjointOp>(tasks[t].op);
-  };
-  for (size_t t = 0; t < n; ++t) {
-    if (!ordered(t) && !writesUnknown[t] && !readsUnknown[t])
-      continue;
-    for (size_t u = 0; u < n; ++u)
-      if (ordered(t) || ordered(u) || (writesUnknown[t] && touchesMemory[u]) ||
-          (readsUnknown[t] && writesMemory[u]))
-        addConflict(t, u);
-  }
-  // Use coordinates only within one base. Across external bases a guard
-  // must cover both actual views, including any intervening view changes.
-  // Keep fresh allocations out of the pairwise alias queries entirely.
-  SmallVector<Value> writers, readers;
-  for (const auto &entry : usesByBase) {
-    Value base = entry.first;
-    ArrayRef<Use> uses = entry.second;
-    if (!isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(
-            base.getDefiningOp())) {
-      bool written = llvm::any_of(uses, [](const Use &u) { return u.write; });
-      (written ? writers : readers).push_back(base);
-    }
-    for (const Use &w : uses) {
-      if (!w.write)
-        continue;
-      for (const Use &other : uses)
-        if (other.task != w.task && !disjointSubviews(w.view, other.view))
-          addConflict(w.task, other.task);
-    }
-  }
-  if (!writers.empty()) {
-    auto schedule = tasks.front().op->getParentOfType<ScheduleOp>();
-    AliasAnalysis aliases(schedule);
-    aliases.addAnalysisImplementation(
-        ScheduleAllocationAliasAnalysis(schedule));
-    SmallVector<Value> external(writers);
-    external.append(readers);
-    for (auto [i, a] : llvm::enumerate(writers)) {
-      for (Value b : ArrayRef<Value>(external).drop_front(i + 1)) {
-        if (disjointStorage(aliases, a, b).isProven())
-          continue;
-        for (const Use &x : usesByBase.find(a)->second)
-          for (const Use &y : usesByBase.find(b)->second) {
-            if (x.task == y.task || (!x.write && !y.write))
-              continue;
-            if (guards.provesDisjoint(tasks[x.task].op, x.view, y.view) &&
-                guards.provesDisjoint(tasks[y.task].op, x.view, y.view))
-              continue;
-            addConflict(x.task, y.task);
-          }
-      }
-    }
-  }
-
-  // SSA uses: the task that contains a user of i's result.
-  llvm::DenseMap<mlir::Operation *, size_t> taskOf;
-  for (size_t t = 0; t < n; ++t)
-    taskOf[tasks[t].op] = t;
-  std::vector<llvm::SmallVector<size_t>> ssaDeps(n);
-  for (size_t i = 0; i < n; ++i)
-    for (mlir::Value res : tasks[i].op->getResults())
-      for (mlir::Operation *user : res.getUsers())
-        for (mlir::Operation *o = user; o; o = o->getParentOp())
-          if (auto it = taskOf.find(o); it != taskOf.end()) {
-            if (it->second > i)
-              ssaDeps[it->second].push_back(i);
-            break;
-          }
-
-  for (size_t j = 0; j < n; ++j) {
-    llvm::SmallVector<size_t> &deps = tasks[j].deps;
-    deps = ssaDeps[j];
-    // A replicate number survives checkpoint reload and can be reused.
-    // Only the storage and view proofs above can discharge memory edges.
-    llvm::append_range(deps, candidates[j]);
-    llvm::sort(deps);
-    deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
-
-    if (depGraphDebugEnabled())
-      for (size_t i : deps) {
-        auto nameAttrI = tasks[i].op->getAttrOfType<mlir::StringAttr>("name");
-        auto nameAttrJ = tasks[j].op->getAttrOfType<mlir::StringAttr>("name");
-        llvm::errs() << "  Dependency ("
-                     << (llvm::is_contained(ssaDeps[j], i) ? "SSA def-use"
-                                                           : "memory")
-                     << "): Task " << i << " "
-                     << (nameAttrI ? nameAttrI.getValue() : "unnamed")
-                     << " (repId=" << tasks[i].repId << ") -> Task " << j << " "
-                     << (nameAttrJ ? nameAttrJ.getValue() : "unnamed")
-                     << " (repId=" << tasks[j].repId << ")\n";
-      }
-  }
 }
 
 void DependencyGraph::printDiGraph() {
@@ -1030,68 +768,6 @@ void DependencyGraph::printDiGraph() {
 
   llvm::errs() << "}\n";
   llvm::errs() << "-- End Task Dependency Graph --\n\n";
-}
-
-mlir::LogicalResult DependencyGraph::schedule(dhir::ScheduleOp scheduleOp) {
-  DHIR_DEPGRAPH_LOG(llvm::errs()
-                    << "-- Scheduling tasks using topological sort\n");
-
-  // Kahn's algorithm, a level at a time: a level is the tasks whose
-  // dependences are all in earlier levels, in program order.
-  size_t n = tasks.size();
-  std::vector<size_t> inDegree(n);
-  std::vector<llvm::SmallVector<size_t>> successors(n);
-  for (size_t j = 0; j < n; ++j) {
-    inDegree[j] = tasks[j].deps.size();
-    for (size_t i : tasks[j].deps)
-      successors[i].push_back(j);
-  }
-  std::vector<size_t> currentLevel;
-  for (size_t i = 0; i < n; ++i)
-    if (inDegree[i] == 0)
-      currentLevel.push_back(i);
-
-  size_t numScheduled = 0;
-  int level = 0;
-  while (!currentLevel.empty()) {
-    if (depGraphDebugEnabled()) {
-      llvm::errs() << "Level " << level << ": " << currentLevel.size()
-                   << " tasks\n";
-
-      // Print tasks in this level
-      for (size_t i : currentLevel) {
-        auto nameAttr = tasks[i].op->getAttrOfType<mlir::StringAttr>("name");
-        std::string name = nameAttr ? nameAttr.getValue().str() : "unnamed";
-        llvm::errs() << "  - Task " << name << " (repId=" << tasks[i].repId
-                     << ")\n";
-      }
-    }
-
-    numScheduled += currentLevel.size();
-    std::vector<size_t> nextLevel;
-    for (size_t t : currentLevel)
-      for (size_t s : successors[t])
-        if (--inDegree[s] == 0)
-          nextLevel.push_back(s);
-    llvm::sort(nextLevel);
-    levels.push_back(std::move(currentLevel));
-    currentLevel = std::move(nextLevel);
-    level++;
-  }
-
-  if (numScheduled < n) {
-    mlir::InFlightDiagnostic diag = scheduleOp.emitError()
-                                    << "dependence cycle: " << n - numScheduled
-                                    << " tasks cannot be scheduled";
-    for (size_t i = 0; i < n; ++i)
-      if (inDegree[i] > 0)
-        diag.attachNote(tasks[i].op->getLoc()) << "not scheduled";
-    return diag;
-  }
-
-  DHIR_DEPGRAPH_LOG(llvm::errs()
-                    << "Scheduling complete: " << level << " levels\n");
-  return mlir::success();
 }
 
 } // namespace dhir

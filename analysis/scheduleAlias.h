@@ -32,8 +32,9 @@ public:
       auto arg = dyn_cast<BlockArgument>(input);
       Operation *def = fresh.getDefiningOp();
       return def && isa<memref::AllocOp, memref::AllocaOp>(def) &&
-             scope->isAncestor(def) && arg &&
-             arg.getOwner() == &scope->getRegion(0).front();
+             scope->isAncestor(def) &&
+             ((arg && arg.getOwner() == &scope->getRegion(0).front()) ||
+              input.getDefiningOp<memref::GetGlobalOp>());
     };
     return freshVsInput(a, b) || freshVsInput(b, a) ? AliasResult::NoAlias
                                                     : AliasResult::MayAlias;

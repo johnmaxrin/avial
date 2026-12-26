@@ -91,14 +91,15 @@ module attributes {dhir.target_devices = [#n0, #n1]} {
   // Only node zero requests an immediate broadcast of A. Both owners
   // must contribute before it. B is independent and can wait until exit.
   // CHECK-LABEL: func.func @mixed
+  // CHECK: %[[ACTIVE:.*]] = arith.cmpi slt
+  // CHECK: scf.for
   // CHECK: call @dhir_comm_allgather_rows(
   // CHECK-NOT: call @dhir_comm_allgather_rows(
-  // CHECK: arith.cmpi slt
-  // CHECK: scf.if
+  // CHECK: scf.if %[[ACTIVE]]
   // CHECK: mpi.send
   // CHECK: return
-  // PLAN-COUNT-2: version=3 out=1 {{.*}}placement=inline action=defer
   // PLAN-COUNT-2: version=3 out=0 {{.*}}placement=inline action=allgather
+  // PLAN-COUNT-2: version=3 out=1 {{.*}}placement=inline action=defer
   // PLAN-COUNT-2: version=3 out=1 {{.*}}placement=exit action=gather
   func.func @mixed(%b: memref<2xi32>, %trips: index) {
     %a = memref.alloc() : memref<2xi32>
