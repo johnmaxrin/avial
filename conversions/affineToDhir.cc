@@ -12,7 +12,7 @@
 #include "analysis/collectiveControl.h"
 #include "analysis/shardPartition.h"
 #include "analysis/reduction.h"
-#include "analysis/insoutAnalysis.h"
+#include "analysis/kernelDescription.h"
 #include "analysis/linalgPartition.h"
 #include "analysis/polyhedralAnalysis.h"
 #include "includes/dhirDialect.h"
@@ -61,8 +61,8 @@ static bool eligibleCpuEntry(func::FuncOp func) {
 
 static bool hasHalo(affine::AffineForOp loop) {
   ArrayPartitioningAnalysis analysis(loop, loop.getInductionVar());
-  auto operands = InsOutsAnalysis::getInsandOut(loop);
-  for (auto v : operands.front()) {
+  auto operands = describeKernel(loop);
+  for (auto v : operands.inputs) {
     auto a = analysis.analyzeArray(v);
     if (a.haloLeft || a.haloRight)
       return true;
@@ -217,8 +217,8 @@ struct ConvertAffineToDhirPass
         continue;
       Value iv = loop.getInductionVar(), upper;
       ArrayPartitioningAnalysis partition(loop, iv);
-      auto io = InsOutsAnalysis::getInsandOut(loop);
-      for (Value out : io[1]) {
+      auto io = describeKernel(loop);
+      for (Value out : io.outputs) {
         auto axis = partition.analyzeArray(out).writes.axis;
         if (!axis || coversPartitionInterval(iv, out, *axis) ||
             !canCheckExtent(loop, out))
@@ -381,9 +381,10 @@ struct ConvertAffineToDhirPass
   // to `id`.
   template <typename OpTy>
   static void wrapLoop(affine::AffineForOp loop, StringRef idName, int64_t id) {
-    auto insouts = InsOutsAnalysis::getInsandOut(loop);
+    auto insouts = describeKernel(loop);
     OpBuilder builder(loop);
-    auto wrapper = builder.create<OpTy>(loop.getLoc(), insouts[0], insouts[1]);
+    auto wrapper =
+        builder.create<OpTy>(loop.getLoc(), insouts.inputs, insouts.outputs);
     wrapper->setAttr(idName, builder.getI64IntegerAttr(id));
     Block *block = builder.createBlock(&wrapper.getBodyRegion());
     loop->moveBefore(block, block->end());
@@ -507,8 +508,9 @@ struct ConvertAffineToDhirPass
     // Promoting direct rows to an advanced group removes runtime clamping.
     // Recheck that each ordinary output admits the entire unclamped slab.
     auto canPromoteRows = [&](affine::AffineForOp loop) {
-      auto io = InsOutsAnalysis::getInsandOut(loop);
-      return loop.getStepAsInt() == 1 && llvm::all_of(io[1], [&](Value out) {
+      auto io = describeKernel(loop);
+      return loop.getStepAsInt() == 1 &&
+             llvm::all_of(io.outputs, [&](Value out) {
                auto type = dyn_cast<MemRefType>(out.getType());
                return supportsPartitionTransfer(type) &&
                       type.getLayout().isIdentity() &&
@@ -632,18 +634,19 @@ struct ConvertAffineToDhirPass
             finish();
           continue;
         }
-        auto io = InsOutsAnalysis::getInsandOut(l);
+        auto io = describeKernel(l);
         if (!canPromoteRows(l)) {
           finish();
           continue;
         }
         run.push_back(l);
         scatter |= advanced.contains(l) && isIntegerScatter(l);
-        inPlace &= io[1].size() == 1 && l.walk([&](affine::AffineLoadOp ld) {
-                                           return ld.getMemRef() == io[1][0]
-                                                      ? WalkResult::interrupt()
-                                                      : WalkResult::advance();
-                                         }).wasInterrupted();
+        inPlace &=
+            io.outputs.size() == 1 && l.walk([&](affine::AffineLoadOp ld) {
+                                         return ld.getMemRef() == io.outputs[0]
+                                                    ? WalkResult::interrupt()
+                                                    : WalkResult::advance();
+                                       }).wasInterrupted();
       }
       finish();
     }

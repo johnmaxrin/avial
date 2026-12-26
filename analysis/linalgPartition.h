@@ -3,6 +3,7 @@
 #pragma once
 
 #include "includes/outputDelivery.h"
+#include "includes/workSplit.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 
@@ -11,8 +12,13 @@
 namespace mlir {
 namespace dhir {
 
-// The dimension of `opd` that the loop dim `dp` of `op` picks alone, or -1.
-int64_t getOperandSliceDim(linalg::LinalgOp op, OpOperand &opd, int64_t dp);
+// A positional recipe. Even if two operands use the same buffer, each uses
+// its own map. The builder consumes exactly the cuts tested in analysis.
+struct KernelTiles {
+  SmallVector<int64_t> sliceDims;
+  SmallVector<DeviceChunk> chunks;
+  SmallVector<int64_t> overwrites;
+};
 
 // Whether convert-linalg-to-dhir may turn the op into tasks; the others run on
 // every rank as non-task ops. LinalgDistribution decides which of these ops do
@@ -23,12 +29,6 @@ bool becomesLinalgTasks(linalg::LinalgOp op);
 // `producer` writes: its function or schedule. Only ops in there can use the
 // same values.
 Operation *linalgDistributionScope(Operation *producer);
-
-// Whether `op`, or each of its tiles along `parallelDim` (-1 for none), writes
-// every element of its output `init` and reads none of them: the payload does
-// not use the output's value, nor the buffer by itself, and the iterations
-// cover the output.
-bool overwritesInit(linalg::LinalgOp op, OpOperand &init, int64_t parallelDim);
 
 // How the linalg ops of a function are distributed, and which nodes need what
 // they write. Decided once, before any of the ops is converted.
@@ -54,6 +54,7 @@ public:
 
   // The loop dim over which the op is split, or -1.
   int64_t parallelDim(linalg::LinalgOp op) const;
+  const KernelTiles &tiles(linalg::LinalgOp op) const;
   // The memrefs that `op` writes, and which nodes need all of what it writes to
   // each.
   ArrayRef<Value> outputs(linalg::LinalgOp op) const;

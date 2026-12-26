@@ -363,14 +363,14 @@ void ScheduleGuards::indexAncestors(Operation *origin) {
 }
 
 ArrayRef<TaskOpInfo> DependencyGraph::shards(const TaskOpInfo &member) const {
-  const auto &group = shardGroups.find(member.repId)->second;
+  const auto &group = shardGroups.find(member.group)->second;
   return ArrayRef<TaskOpInfo>(tasks).slice(group.first,
                                            group.placements.size());
 }
 
 const TaskOpInfo *DependencyGraph::owner(const TaskOpInfo &member,
                                          Attribute device) const {
-  const auto &group = shardGroups.find(member.repId)->second;
+  const auto &group = shardGroups.find(member.group)->second;
   auto it = group.placements.find(device);
   return it == group.placements.end() ? nullptr : &tasks[it->second];
 }
@@ -384,30 +384,71 @@ bool DependencyGraph::hasContiguousOwners(const TaskOpInfo &member,
     auto task = cast<TaskOp>(info.op);
     if (task.getTarget() != devices[node])
       return false;
-    // indexShards already proves equality of adjacent dynamic endpoints.
-    if (node && task.getRangeOperands().empty() &&
-        cast<TaskOp>(group[node - 1].op).getOutRanges()[1] !=
-            task.getOutRanges()[0])
-      return false;
+    if (node && !devices.empty()) {
+      auto previous = cast<TaskOp>(group[node - 1].op);
+      if (task.getRangeOperands().empty() &&
+          previous.getOutRanges()[1] != task.getOutRanges()[0])
+        return false;
+    }
   }
   return true;
 }
 
 // IDs propose membership only. Validate the common control point, interval
 // order, output correspondence and unique logical placements first.
-LogicalResult DependencyGraph::indexShards() {
+LogicalResult
+DependencyGraph::indexGroups(const ScheduleObservations &inventory,
+                             AliasAnalysis &aliases) {
+  DenseMap<int64_t, size_t> explicitGroups;
+  auto canJoin = [&](const TaskOpInfo &member, size_t index) {
+    if (!index || member.writes.empty() || member.touchesUnknownMemory)
+      return false;
+    const auto &prev = tasks[index - 1];
+    if (prev.shardGroup || prev.emissionGroup != member.emissionGroup ||
+        prev.actualBuffer != member.actualBuffer || prev.node >= member.node ||
+        prev.floors != member.floors)
+      return false;
+    // Only disjoint slabs with matching slots can form one completed value.
+    // Check RAW and WAR for every peer, including implicit reads.
+    for (auto [a, b] :
+         llvm::zip_equal(inventory.regions.find(prev.op)->second,
+                         inventory.regions.find(member.op)->second)) {
+      if (!a.sliced() || !b.sliced() || a.axis != b.axis ||
+          !equalIndexExpressions(a.end, b.start).isProven())
+        return false;
+    }
+    auto independent = [&](const TaskOpInfo &a, const TaskOpInfo &b) {
+      if (a.touchesUnknownMemory || !a.capturedWrites.empty())
+        return false;
+      for (Value out : a.writes)
+        for (Value other : llvm::concat<const Value>(b.memoryReads, b.writes))
+          if (!disjointSubviews(out, other) &&
+              !guards.provesSeparated(aliases, a.op, out, other))
+            return false;
+      return true;
+    };
+    for (size_t k = prev.group; k < index; ++k)
+      if (!independent(tasks[k], member) || !independent(member, tasks[k]))
+        return false;
+    return true;
+  };
   for (auto [i, t] : llvm::enumerate(tasks)) {
+    bool explicitGroup = bool(t.shardGroup);
+    if (explicitGroup)
+      t.group = explicitGroups.try_emplace(*t.shardGroup, i).first->second;
+    else
+      t.group = canJoin(t, i) ? tasks[i - 1].group : i;
     auto [it, fresh] = shardGroups.try_emplace(
-        t.repId, ShardGroup{i, DenseMap<Attribute, size_t>()});
+        t.group, ShardGroup{t.group, DenseMap<Attribute, size_t>()});
     auto &first = tasks[it->second.first];
     if (!fresh && (first.emissionGroup != t.emissionGroup ||
                    first.op->getBlock() != t.op->getBlock() ||
-                   tasks[i - 1].repId != t.repId ||
+                   tasks[i - 1].group != t.group ||
                    first.actualBuffer != t.actualBuffer ||
                    first.op->getAttr("outputPartitionDims") !=
                        t.op->getAttr("outputPartitionDims")))
       return t.op->emitError("inconsistent CPU shard group");
-    if (!fresh) {
+    if (!fresh && explicitGroup) {
       auto current = cast<TaskOp>(t.op);
       auto previous = cast<TaskOp>(tasks[i - 1].op);
       if (previous.getRangeOperands().empty() !=
@@ -441,165 +482,222 @@ LogicalResult DependencyGraph::indexShards() {
   return success();
 }
 
+// Serial effects and control are hard cuts. A run can contain pure setup and
+// allocations. Compute its topological levels from indexed storage conflicts.
 LogicalResult
-DependencyGraph::planShards(ScheduleOp schedule, const ScheduleStage &stage,
-                            const ScheduleObservations &inventory) {
-  Block &body = *stage.ops.front()->getBlock();
-  guards.index(body.getParentOp());
-  body.walk([&](scf::IfOp branch) { guards.index(branch); });
-  DenseSet<Operation *> members(stage.ops.begin(), stage.ops.end());
-  size_t group = 0;
+DependencyGraph::indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
+                               const ScheduleObservations &inventory) {
+  AliasAnalysis aliases(schedule);
+  aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
+  DenseSet<Operation *> controls;
+  DenseMap<size_t, Operation *> last;
+  size_t run = 0;
+  Block *entry = &schedule.getBody().front();
+  if (!roots.empty())
+    entry = roots.front()->getBlock();
+  guards.index(entry->getParentOp());
+  for (Operation *root : roots)
+    root->walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (!isa<TaskOp>(op))
+        return WalkResult::advance();
+      for (auto *p = op->getParentOp(); p != entry->getParentOp();
+           p = p->getParentOp())
+        if (!controls.insert(p).second)
+          break;
+      return WalkResult::skip();
+    });
+  DenseSet<Operation *> selected(roots.begin(), roots.end());
   std::function<LogicalResult(Block &)> collect =
       [&](Block &block) -> LogicalResult {
+    ++run;
+    blocks.try_emplace(&block);
     for (Operation &op : block.without_terminator()) {
-      if (&block == &body && !members.contains(&op))
+      if (&block == entry && !selected.contains(&op))
         continue;
       if (auto task = dyn_cast<TaskOp>(op)) {
         auto info = inventory.taskInfo(task);
-        info.emissionGroup = group;
-        if (info.isGPU() || !info.shardGroup || *info.shardGroup != info.repId)
+        info.emissionGroup = run;
+        if (task.getOutputPartitionDimsAttr() &&
+            (!info.shardGroup || *info.shardGroup != info.repId))
           return task.emitOpError(
               "expected CPU shards with matching shardGroup and repId");
-        if (!info.capturedWrites.empty())
+        if (info.shardGroup && !info.capturedWrites.empty())
           return task.emitOpError("undeclared write in CPU shard");
+        position[&op] = tasks.size();
+        last[run] = &op;
         tasks.push_back(std::move(info));
         continue;
       }
-      if (containsTaskOp(op)) {
+      if (controls.contains(&op)) {
         if (!isa<scf::ForOp, scf::WhileOp, scf::IfOp>(op))
           return op.emitError("unsupported nested task control flow");
-        for (Region &region : op.getRegions()) {
-          if (region.empty())
-            continue;
-          ++group;
-          if (failed(collect(region.front())))
+        guards.index(&op);
+        for (Region &region : op.getRegions())
+          if (!region.empty() && failed(collect(region.front())))
             return failure();
-        }
-      } else if (isMemoryEffectFree(&op) ||
-                 isa<memref::AllocOp, memref::AllocaOp>(op))
+      } else if (isa<memref::AllocOp, memref::AllocaOp>(op) ||
+                 (isMemoryEffectFree(&op) && !isa<AllDisjointOp>(op)))
         continue;
-      ++group;
+      ++run;
     }
     return success();
   };
-  if (failed(collect(body)) || failed(indexShards()))
+  if (failed(collect(*entry)) || failed(indexGroups(inventory, aliases)))
     return failure();
-  AliasAnalysis aliases(schedule);
-  aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
-  std::vector<size_t> fast(tasks.size()), strict(tasks.size());
-  std::vector<SmallVector<std::pair<Value, bool>>> uses(tasks.size());
-  for (size_t i = 0; i < tasks.size(); ++i) {
-    auto &t = tasks[i];
-    auto add = [&](Value value, bool write) {
-      if (isa<MemRefType>(value.getType()))
-        uses[i].emplace_back(value, write);
-    };
-    for (auto v : t.memoryReads)
-      add(v, false);
-    for (auto v : t.writes)
-      add(v, true);
-    // A completion may publish the entire logical destination, including
-    // cells outside the written view. Keep these effects ordered as well as
-    // any accesses to a private partial buffer.
-    for (auto [slot, value] : llvm::enumerate(t.actualBuffer))
-      if (value != t.writes[slot])
-        add(value, true);
-  }
+  struct Use {
+    size_t index;
+    Value view, base;
+    bool write;
+  };
+  DenseMap<Value, SmallVector<Use>> buckets;
+  SmallVector<Use> external, unknown, all;
+  SmallVector<size_t> fast(tasks.size()), strict(tasks.size());
+  DenseMap<size_t, SmallVector<size_t>> byRun;
+  size_t comparisons = 0;
   for (size_t begin = 0; begin < tasks.size();) {
-    size_t end = begin;
-    size_t id = tasks[begin].emissionGroup;
+    size_t end = begin, id = tasks[begin].emissionGroup, offset = levels.size();
     while (end < tasks.size() && tasks[end].emissionGroup == id)
       ++end;
     EmissionGroupPlan plan;
-    size_t offset = levels.size();
-    // Contract only contiguous groups. All external edges point forward,
-    // so the maximum predecessor level over every member is final before
-    // any successor is visited. Keep per-pair alias evidence for both arms.
+    buckets.clear();
+    external.clear();
+    unknown.clear();
+    all.clear();
     for (size_t j = begin; j < end; ++j) {
-      const auto &group = shardGroups.find(tasks[j].repId)->second;
-      size_t first = group.first;
-      for (size_t i = 0; i < first; ++i) {
-        bool hard =
-            tasks[i].touchesUnknownMemory || tasks[j].touchesUnknownMemory;
-        SmallVector<std::pair<Value, Value>> pairs;
-        for (auto [a, wa] : uses[i])
-          for (auto [b, wb] : uses[j]) {
-            if (!wa && !wb)
+      auto &t = tasks[j];
+      size_t first = t.group;
+      SmallVector<Use> uses;
+      auto add = [&](Value v, bool w) {
+        uses.push_back({j, v, uniqueBufferBase(v), w});
+      };
+      for (Value v : t.memoryReads)
+        add(v, false);
+      for (Value v : t.writes)
+        add(v, true);
+      for (Value v : t.capturedWrites)
+        add(v, true);
+      // An absolute completion can touch the entire assembled field.
+      if (t.shardGroup)
+        for (auto [i, v] : llvm::enumerate(t.actualBuffer))
+          if (v != t.writes[i])
+            add(v, true);
+      if (t.touchesUnknownMemory)
+        add({}, true);
+      for (auto use : uses) {
+        auto inspect = [&](ArrayRef<Use> prior) {
+          for (const auto &p : prior) {
+            if (p.index >= first || (!p.write && !use.write))
               continue;
-            Value x = uniqueBufferBase(a), y = uniqueBufferBase(b);
-            auto proof = disjointStorage(aliases, x, y);
-            if (proof.isProven() || (guards.provesDisjoint(tasks[i].op, a, b) &&
-                                     guards.provesDisjoint(tasks[j].op, a, b)))
-              continue;
-            if (x && x == y) {
-              if (i >= begin && !disjointStaticSubviews(a, b))
-                hard = true;
-              continue;
+            ++comparisons;
+            bool guardable = false;
+            if (p.base && use.base) {
+              if (p.base == use.base) {
+                if (disjointSubviews(p.view, use.view))
+                  continue;
+              } else {
+                if (guards.provesSeparated(aliases, t.op, p.view, use.view))
+                  continue;
+                guardable = disjointStorage(aliases, p.base, use.base).status ==
+                                ProofStatus::Unknown &&
+                            isSameOrSafeViewOf(p.view, p.base) &&
+                            isSameOrSafeViewOf(use.view, use.base) &&
+                            supportsRuntimeDisjointLayout(p.base) &&
+                            supportsRuntimeDisjointLayout(use.base) &&
+                            definedOutsideScope(p.base, t.op) &&
+                            definedOutsideScope(use.base, t.op);
+              }
             }
-            if (i < begin || proof.status != ProofStatus::Unknown || !x || !y ||
-                !isSameOrSafeViewOf(a, x) || !isSameOrSafeViewOf(b, y) ||
-                !supportsRuntimeDisjointLayout(x) ||
-                !supportsRuntimeDisjointLayout(y)) {
-              hard = true;
-              if (wa && !guards.provesDisjoint(tasks[i].op, a, b))
-                tasks[i].refresh[x] = "task-alias";
-              if (wb && !precedesVersion(tasks[j].op, tasks[i].op) &&
-                  !guards.provesDisjoint(tasks[j].op, a, b))
-                tasks[j].refresh[y] = "task-alias";
-            } else
-              pairs.emplace_back(x, y);
+            t.strictDeps.push_back(p.index);
+            strict[first] = std::max(strict[first], strict[p.index] + 1);
+            if (guardable) {
+              auto pair = std::make_pair(p.base, use.base);
+              if (!llvm::is_contained(plan.guardPairs, pair) &&
+                  !llvm::is_contained(plan.guardPairs,
+                                      std::make_pair(use.base, p.base)))
+                plan.guardPairs.push_back(pair);
+            } else {
+              t.deps.push_back(p.index);
+              fast[first] = std::max(fast[first], fast[p.index] + 1);
+            }
           }
-        if (i < begin || (!hard && pairs.empty()))
-          continue;
-        strict[first] = std::max(strict[first], strict[i] + 1);
-        if (hard) {
-          fast[first] = std::max(fast[first], fast[i] + 1);
-          tasks[j].deps.push_back(i);
-          DHIR_DEPGRAPH_LOG(llvm::errs()
-                            << "Memory dependency detected between CPU tasks "
-                            << i << " and " << j << "\n");
-          for (auto [a, b] : pairs) {
-            tasks[i].refresh[a] = "ordered-alias";
-            tasks[j].refresh[b] = "ordered-alias";
-          }
-        } else
-          for (auto [a, b] : pairs)
-            if (!llvm::is_contained(plan.guardPairs, std::make_pair(a, b)) &&
-                !llvm::is_contained(plan.guardPairs, std::make_pair(b, a)))
-              plan.guardPairs.emplace_back(a, b);
-      }
-      if (j + 1 != first + group.placements.size())
-        continue;
-      if (offset + fast[first] >= levels.size())
-        levels.emplace_back();
-      if (strict[first] >= plan.conservativeLevels.size())
-        plan.conservativeLevels.emplace_back();
-      for (size_t member = first; member <= j; ++member) {
-        fast[member] = fast[first];
-        strict[member] = strict[first];
-        levels[offset + fast[first]].push_back(member);
-        plan.conservativeLevels[strict[first]].push_back(member);
-      }
-    }
-    if (!plan.guardPairs.empty() &&
-        std::equal(fast.begin() + begin, fast.begin() + end,
-                   strict.begin() + begin)) {
-      // Even a pre-existing hard edge cannot make a remote reader current.
-      for (auto [a, b] : plan.guardPairs) {
-        for (size_t index = begin; index < end; ++index) {
-          tasks[index].refresh[a] = "suppressed-guard";
-          tasks[index].refresh[b] = "suppressed-guard";
+        };
+        if (!use.base)
+          inspect(all);
+        else {
+          inspect(unknown);
+          if (isFreshAllocation(use.base))
+            inspect(buckets[use.base]);
+          else
+            inspect(external);
         }
       }
-      plan.guardPairs.clear();
+      for (auto use : uses) {
+        all.push_back(use);
+        if (!use.base)
+          unknown.push_back(use);
+        else if (isFreshAllocation(use.base))
+          buckets[use.base].push_back(use);
+        else
+          external.push_back(use);
+      }
+      for (auto *deps : {&t.deps, &t.strictDeps}) {
+        llvm::sort(*deps);
+        deps->erase(std::unique(deps->begin(), deps->end()), deps->end());
+      }
+      for (size_t i : t.deps)
+        DHIR_DEPGRAPH_LOG(llvm::errs()
+                          << "  Dependency (memory): Task " << i
+                          << " (repId=" << tasks[i].repId << ") -> Task " << j
+                          << " (repId=" << t.repId << ")\n");
+      if (j + 1 < end && tasks[j + 1].group == first)
+        continue;
+      while (offset + fast[first] >= levels.size())
+        levels.emplace_back();
+      while (strict[first] >= plan.conservativeLevels.size())
+        plan.conservativeLevels.emplace_back();
+      for (size_t k = first; k <= j; ++k) {
+        fast[k] = fast[first];
+        strict[k] = strict[first];
+        levels[offset + fast[first]].push_back(k);
+        plan.conservativeLevels[strict[first]].push_back(k);
+      }
     }
-    if (!plan.guardPairs.empty()) {
-      for (size_t k = offset; k < levels.size(); ++k)
-        plan.optimisticLevels.push_back(k);
+    for (size_t l = offset; l < levels.size(); ++l)
+      byRun[id].push_back(l);
+    if (!plan.guardPairs.empty() &&
+        !std::equal(fast.begin() + begin, fast.begin() + end,
+                    strict.begin() + begin)) {
+      plan.optimisticLevels.assign(byRun[id].begin(), byRun[id].end());
       guardedGroups.try_emplace(id, std::move(plan));
     }
     begin = end;
   }
+  for (auto &[block, events] : blocks) {
+    for (Operation &op : block->without_terminator()) {
+      if (block == entry && !selected.contains(&op))
+        continue;
+      if (!isa<TaskOp>(op)) {
+        events.push_back({controls.contains(&op) ? ScheduleEvent::Control
+                                                 : ScheduleEvent::Serial,
+                          &op});
+        continue;
+      }
+      size_t id = tasks[position.lookup(&op)].emissionGroup;
+      if (last.lookup(id) != &op)
+        continue;
+      if (guardedGroups.contains(id))
+        events.push_back({ScheduleEvent::Guarded, &op, id});
+      else
+        for (size_t l : byRun[id])
+          events.push_back({ScheduleEvent::Level, &op, l});
+    }
+  }
+  DHIR_DEPGRAPH_LOG(llvm::errs() << "Collected " << tasks.size() << " tasks\n";
+                    for (auto [i, l] : llvm::enumerate(levels)) llvm::errs()
+                    << "Level " << i << ": " << l.size() << " tasks\n";
+                    llvm::errs()
+                    << "Scheduling complete: " << levels.size() << " levels, "
+                    << comparisons << " candidate pairs\n");
   return success();
 }
 

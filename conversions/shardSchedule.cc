@@ -231,25 +231,11 @@ LogicalResult mlir::dhir::emitShardSchedule(
   Operation *before = stage.ops.front()->getPrevNode();
   Operation *after = stage.ops.back()->getNextNode();
   DependencyGraph dependencyGraph;
-  if (failed(dependencyGraph.planShards(op, stage, observations)))
+  if (failed(dependencyGraph.indexSchedule(op, stage.ops, observations)))
     return failure();
   dependencyGraph.printDiGraph();
-  // Re-derive the logical regions on checkpoint reload before cloning any
-  // task. Neither allocation identity nor the written operand alone tells
-  // us where a relative interval starts.
-  ShardRegions regions;
-  ShardAccesses accesses;
-  for (const auto &task : dependencyGraph.tasks) {
-    for (unsigned i = 0; i < task.writes.size(); ++i) {
-      auto region = getShardRegion(cast<TaskOp>(task.op), i);
-      if (failed(region))
-        return failure();
-      regions[task.op].push_back(*region);
-    }
-    if (failed(verifyShardWriters(cast<TaskOp>(task.op), regions[task.op],
-                                  &accesses[task.op])))
-      return failure();
-  }
+  const auto &regions = observations.regions;
+  const auto &accesses = observations.accesses;
   auto transferPlan = OwnershipTransferPlan::build(
       dependencyGraph, op, observations, regions, accesses, printOwnership);
   if (failed(transferPlan))
@@ -316,7 +302,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
       if (!deviceToIndex.count(taskOp.getTarget()))
         return taskOp.emitError(
             "task target device not found in dhir.target_devices");
-      for (const auto &region : regions[task->op]) {
+      for (const auto &region : regions.find(task->op)->second) {
         if (region.axis < 0)
           continue;
         auto type = cast<MemRefType>(region.logical.getType());
@@ -357,7 +343,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
               inputs.bind(b, *task, local);
             }
             cloneTaskBody(b, taskOp, local, bindings);
-            for (auto &region : regions[task->op]) {
+            for (auto &region : regions.find(task->op)->second) {
               Value from = local.lookup(region.written);
               Value to = mapping.lookup(region.written);
               if (from == to)
@@ -501,7 +487,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
           trace("retain");
           continue;
         }
-        const ShardRegion &region = regions[task->op][writeIndex];
+        const ShardRegion &region = regions.find(task->op)->second[writeIndex];
         Value sourceBuffer = syncValue(region.logical);
         if (!sourceBuffer)
           return taskOp.emitOpError("cannot rematerialize logical output");

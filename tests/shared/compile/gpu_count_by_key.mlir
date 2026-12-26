@@ -18,12 +18,13 @@
 // CHECK:           memref.store {{.*}}, %[[S0]]
 // CHECK-NOT:       gpu.
 // CHECK:         }
-// The GPU node's task writes them through a device buffer.
+// The GPU node's task writes them through a device buffer. The loop
+// covers both elements without reading either one, so no upload is owed.
 // CHECK:         scf.if
 // CHECK-NEXT:      memref.extract_aligned_pointer_as_index %[[S1]]
 // CHECK:           %[[HOST:.*]] = builtin.unrealized_conversion_cast {{.*}} to memref<2xf32>
 // CHECK-NEXT:      %[[DEV:.*]] = gpu.alloc () : memref<2xf32>
-// CHECK-NEXT:      gpu.memcpy %[[DEV]], %[[HOST]]
+// CHECK-NOT:       gpu.memcpy
 // CHECK:           memref.store {{.*}}, %[[DEV]]
 // CHECK:           gpu.memcpy %[[HOST]], %[[DEV]]
 // CHECK-NEXT:      gpu.dealloc %[[DEV]]

@@ -1,6 +1,8 @@
 #include "analysis/bodyWrites.h"
 #include "analysis/accessDependence.h"
 #include "analysis/accessProof.h"
+#include "analysis/depGraph.h"
+#include "analysis/shardRegion.h"
 
 #include "includes/dhirOps.h"
 
@@ -21,6 +23,88 @@
 
 namespace mlir {
 namespace dhir {
+
+// A dominating store with exactly the same SSA coordinates initializes the
+// loaded cell even for a load in a serial inner reduction.
+static bool initializedInTask(TaskOp task, memref::LoadOp load) {
+  for (Operation *at = load; at != task; at = at->getParentOp())
+    for (Operation *p = at->getPrevNode(); p; p = p->getPrevNode())
+      if (auto store = dyn_cast<memref::StoreOp>(p);
+          store && store.getMemRef() == load.getMemRef() &&
+          llvm::equal(store.getIndices(), load.getIndices()))
+        return true;
+  return false;
+}
+
+void collectTaskReads(TaskOp task, TaskOpInfo &info) {
+  llvm::SetVector<Value> reads, entry, covered;
+  for (Value value :
+       llvm::concat<Value>(info.reads, info.capturedReads, info.reduceTargets))
+    if (isa<BaseMemRefType>(value.getType()))
+      reads.insert(value);
+  task.getBody().walk([&](Operation *op) {
+    auto memory = dyn_cast<MemoryEffectOpInterface>(op);
+    if (!memory) {
+      info.touchesUnknownMemory |=
+          !op->hasTrait<OpTrait::HasRecursiveMemoryEffects>();
+      return;
+    }
+    if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      if (Operation *domain = fullStoreDomain(store);
+          domain && domain->getParentOp() == task)
+        covered.insert(resolveTaskOperand(task, store.getMemRef()));
+    } else if (auto copy = dyn_cast<memref::CopyOp>(op);
+               copy && copy->getParentOp() == task)
+      covered.insert(resolveTaskOperand(task, copy.getTarget()));
+
+    SmallVector<MemoryEffects::EffectInstance> effects;
+    memory.getEffects(effects);
+    for (const auto &effect : effects) {
+      if (!isa<MemoryEffects::Read>(effect.getEffect()))
+        continue;
+      Value value = effect.getValue();
+      if (!value || !isa<BaseMemRefType>(value.getType())) {
+        info.touchesUnknownMemory = true;
+        continue;
+      }
+      value = resolveTaskOperand(task, value);
+      SmallVector<Value> bases;
+      if (!collectUnderlyingMemRefs(value, bases, nullptr, nullptr,
+                                    ViewTraversal::Contained) ||
+          bases.empty())
+        info.touchesUnknownMemory = true;
+      else if (llvm::all_of(bases, [&](Value base) {
+                 return isFreshAllocation(base) &&
+                        task->isAncestor(base.getDefiningOp());
+               }))
+        continue;
+      else
+        reads.insert(value);
+      auto load = dyn_cast<memref::LoadOp>(op);
+      if (!load || !initializedInTask(task, load))
+        entry.insert(value);
+    }
+  });
+  info.memoryReads.assign(reads.begin(), reads.end());
+  info.entryReads.assign(entry.begin(), entry.end());
+  for (Value output : info.writes)
+    if (covered.contains(output))
+      info.fullyWritten.push_back(output);
+}
+
+bool needsInitialContents(const TaskOpInfo &info, Value binding) {
+  if (info.touchesUnknownMemory ||
+      !llvm::is_contained(info.fullyWritten, binding))
+    return true;
+  auto &body = cast<TaskOp>(info.op).getBody();
+  for (Value view : info.entryReads) {
+    SmallVector<Value> bindings;
+    if (!collectUnderlyingMemRefs(view, bindings, &body) ||
+        llvm::is_contained(bindings, binding))
+      return true;
+  }
+  return false;
+}
 
 bool isFreshAllocation(Value base) {
   return base && isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(

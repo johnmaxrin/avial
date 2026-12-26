@@ -449,8 +449,8 @@ public:
           entry.reason = demand.serialReader->getName().getStringRef().str();
         bool explicitBroadcast = false;
         for (const auto &member : members) {
-          if (auto reason = member.refresh.lookup(base); !reason.empty())
-            entry.refreshReason = reason;
+          if (demand.unresolvedAlias && !graph.guardedGroups.contains(task.emissionGroup))
+            entry.refreshReason = "task-alias";
           explicitBroadcast |= requestedDelivery(cast<TaskOp>(member.op), i) ==
                                OutputDelivery::EveryNode;
         }

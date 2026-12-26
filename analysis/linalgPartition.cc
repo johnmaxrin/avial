@@ -5,6 +5,7 @@
 #include "analysis/bufferAvailability.h"
 #include "analysis/collectiveControl.h"
 #include "analysis/depGraph.h"
+#include "analysis/kernelDescription.h"
 #include "analysis/opCost.h"
 #include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
@@ -25,79 +26,46 @@
 namespace mlir {
 namespace dhir {
 
-int64_t getOperandSliceDim(linalg::LinalgOp op, OpOperand &opd, int64_t dp) {
-  AffineMap m = op.getMatchingIndexingMap(&opd);
-  for (auto [i, r] : llvm::enumerate(m.getResults()))
-    if (auto d = mlir::dyn_cast<AffineDimExpr>(r))
-      if (d.getPosition() == static_cast<unsigned>(dp))
-        return static_cast<int64_t>(i);
-  return -1;
-}
-
-// Returns the loop dim to distribute, or -1 for a single unpartitioned task.
-// It is that of the first output's outermost dimension that is larger than 1.
-// Each node then writes one contiguous part of every output, which can be sent,
-// if the outputs have it as their outermost such dimension too.
-// An op whose body writes memory is not distributed: which part of the buffer
-// each node would write is unknown, so it could not be communicated. Nor is one
-// with an operand whose layout has no strides, of which there is no subview.
-static int64_t chooseParallelDim(linalg::LinalgOp op) {
-  if (op.getNumDpsInits() == 0)
+// A transportable projected band has a common outermost non-singleton
+// output axis. Prove every operand occurrence can be realized independently.
+static int64_t chooseParallelDim(const KernelDescription &kernel) {
+  if (kernel.sideWrites || kernel.outputs.empty())
     return -1;
-  bool writesUnknown = false;
-  if (!collectBodyWrites(op->getRegion(0), &writesUnknown).empty() ||
-      writesUnknown)
-    return -1;
-  for (Type t : op->getOperandTypes())
-    if (mlir::isa<TensorType>(t))
+  auto outermost = [](Value value) -> int64_t {
+    auto type = dyn_cast<MemRefType>(value.getType());
+    if (!type)
       return -1;
-
-  // The outermost dimension of an output that is not 1, or its rank.
-  auto outermostDim = [](OpOperand &init) -> size_t {
-    ArrayRef<int64_t> shape = cast<ShapedType>(init.get().getType()).getShape();
-    return llvm::find_if(shape, [](int64_t size) { return size != 1; }) -
+    auto shape = type.getShape();
+    return llvm::find_if(shape, [](int64_t extent) { return extent != 1; }) -
            shape.begin();
   };
-  OpOperand *firstInit = op.getDpsInitOperand(0);
-  AffineMap m0 = op.getMatchingIndexingMap(firstInit);
-  size_t outermost = outermostDim(*firstInit);
-  if (outermost >= m0.getNumResults())
+  auto first = llvm::find_if(kernel.operands(),
+                             [](const KernelAccess &op) { return op.writes; });
+  if (first == kernel.operands().end() || !first->map)
     return -1;
-  auto e = mlir::dyn_cast<AffineDimExpr>(m0.getResult(outermost));
-  if (!e)
+  int64_t axis = outermost(first->value);
+  if (axis < 0 || axis >= first->map.getNumResults())
     return -1;
-  int64_t d = e.getPosition();
-
-  auto iters = op.getIteratorTypesArray();
-  auto ranges = op.getStaticLoopRanges();
-  if (d >= static_cast<int64_t>(iters.size()) ||
-      iters[d] != utils::IteratorType::parallel)
+  auto projected = dyn_cast<AffineDimExpr>(first->map.getResult(axis));
+  if (!projected)
     return -1;
-  if (ShapedType::isDynamic(ranges[d]) || ranges[d] < 2)
+  unsigned dim = projected.getPosition();
+  if (dim >= kernel.domain.size() ||
+      kernel.domain[dim].order != KernelAxis::Parallel ||
+      kernel.domain[dim].trips < 2)
     return -1;
-
-  for (OpOperand &opd : op->getOpOperands()) {
-    AffineMap m = op.getMatchingIndexingMap(&opd);
-    int count = 0;
-    for (AffineExpr r : m.getResults()) {
-      if (auto de = mlir::dyn_cast<AffineDimExpr>(r);
-          de && de.getPosition() == static_cast<unsigned>(d))
-        ++count;
-      else if (r.isFunctionOfDim(d))
-        return -1;
-    }
-
-    if (count > 1)
+  for (const KernelAccess &operand : kernel.operands()) {
+    Type type = operand.value.getType();
+    auto slice = operand.projection(dim);
+    if (!slice || isa<TensorType>(type))
       return -1;
-    if (auto type = dyn_cast<MemRefType>(opd.get().getType());
-        type && count == 1 && !type.isStrided())
+    if (auto memref = dyn_cast<MemRefType>(type);
+        memref && *slice >= 0 && !memref.isStrided())
       return -1;
-
-    if (op.isDpsInit(&opd) && getOperandSliceDim(op, opd, d) !=
-                                  static_cast<int64_t>(outermostDim(opd)))
+    if (operand.writes && *slice != outermost(operand.value))
       return -1;
   }
-  return d;
+  return dim;
 }
 
 static bool hasPurePayload(linalg::LinalgOp op) {
@@ -207,46 +175,30 @@ Operation *linalgDistributionScope(Operation *producer) {
   return producer->getParentWithTrait<OpTrait::IsIsolatedFromAbove>();
 }
 
-bool overwritesInit(linalg::LinalgOp op, OpOperand &init, int64_t parallelDim) {
-  if (!isa<MemRefType>(init.get().getType()) ||
-      !op.getMatchingBlockArgument(&init).use_empty())
+// Ignoring an old scalar does not prove that the writes cover the view.
+// Match dynamic bounds to the actual descriptor used to drive the loop.
+static bool overwritesInit(const KernelDescription &kernel,
+                           const KernelAccess &init) {
+  auto type = dyn_cast<MemRefType>(init.value.getType());
+  AffineMap map = init.map;
+  if (!type || !init.writes || init.reads || !map ||
+      !map.isProjectedPermutation() ||
+      llvm::is_contained(kernel.captured, init.value) ||
+      kernel.unknownEffects || map.getNumResults() != type.getRank())
     return false;
-  llvm::SetVector<Value> captured;
-  getUsedValuesDefinedAbove(op->getRegion(0), captured);
-  if (captured.contains(init.get()))
-    return false;
-  AffineMap map = op.getMatchingIndexingMap(&init);
-  if (!map.isProjectedPermutation())
-    return false;
-  if (parallelDim >= 0 && getOperandSliceDim(op, init, parallelDim) < 0)
-    return false;
-  // A dimension the output does not have must have an iteration, or nothing is
-  // written.
-  for (auto [dim, extent] : llvm::enumerate(op.getStaticLoopRanges()))
-    if (!map.isFunctionOfDim(dim) &&
-        (ShapedType::isDynamic(extent) || extent == 0))
+  for (auto [i, result] : llvm::enumerate(map.getResults())) {
+    auto &axis = kernel.domain[cast<AffineDimExpr>(result).getPosition()];
+    if (type.isDynamicDim(i)) {
+      if (axis.extentOf != init.value ||
+          axis.dimension != static_cast<int64_t>(i))
+        return false;
+    } else if (type.getDimSize(i) != axis.trips)
+      return false;
+  }
+  for (auto [dim, axis] : llvm::enumerate(kernel.domain))
+    if (!map.isFunctionOfDim(dim) && axis.trips <= 0)
       return false;
   return true;
-}
-
-// What the op writes: its outs, then the buffers its body stores into. Only a
-// task's outputs reach the other nodes, so the latter are outputs too. A body
-// that may write memory it cannot name may write the op's own memref operands
-// as well.
-static SmallVector<Value> collectOutputs(linalg::LinalgOp op) {
-  llvm::SmallSetVector<Value, 4> bodyWrites;
-  bool writesUnknown = false;
-  for (Value written : collectBodyWrites(op->getRegion(0), &writesUnknown))
-    bodyWrites.insert(written);
-  if (writesUnknown)
-    for (Value in : op.getDpsInputs())
-      if (isa<BaseMemRefType>(in.getType()))
-        bodyWrites.insert(in);
-  SmallVector<Value> outputs(op.getDpsInits());
-  for (Value written : bodyWrites)
-    if (!llvm::is_contained(op.getDpsInits(), written))
-      outputs.push_back(written);
-  return outputs;
 }
 
 // How the linalg ops of a function are distributed, and which nodes need what
@@ -326,6 +278,9 @@ public:
     return info.isSplit() ? info.splitDim : -1;
   }
 
+  const KernelTiles &tiles(linalg::LinalgOp op) const {
+    return infoOf(op).tiles;
+  }
   ArrayRef<Value> outputs(linalg::LinalgOp op) const {
     return infoOf(op).outputs;
   }
@@ -353,6 +308,7 @@ private:
   };
   struct LinalgInfo {
     linalg::LinalgOp op;
+    KernelTiles tiles;
     unsigned position;
     int64_t outerLoop; // Position of its outermost enclosing loop, or -1
     Placement placement;
@@ -449,19 +405,27 @@ private:
     if (info.isSplit()) {
       for (OpOperand &init : info.op.getDpsInitsMutable())
         if (init.get() == out)
-          written.dim = getOperandSliceDim(info.op, init, info.splitDim);
+          written.dim = info.tiles.sliceDims[init.getOperandNumber()];
       written.rows = shares.at(info.extent);
     }
     return needAfter({info.op, info.position, info.outerLoop}, written);
   }
 
   LogicalResult computeShares(Operation *anchor) {
-    for (const LinalgInfo &info : linalgOps) {
-      if (info.splitDim < 0 || shares.count(info.extent))
+    std::map<int64_t, SmallVector<DeviceChunk>> chunksByExtent;
+    for (LinalgInfo &info : linalgOps) {
+      if (info.splitDim < 0)
         continue;
+      auto [it, first] = chunksByExtent.try_emplace(info.extent);
+      if (!first) {
+        info.tiles.chunks = it->second;
+        continue;
+      }
       auto chunks = computeCostBasedChunks(anchor, devices, 0, info.extent);
       if (failed(chunks))
         return failure();
+      it->second = *chunks;
+      info.tiles.chunks = *chunks;
       SmallVector<Range> &share = shares[info.extent];
       share.assign(devices.size(), {0, 0});
       for (const DeviceChunk &chunk : *chunks)
@@ -688,6 +652,7 @@ private:
     info.op = op;
     info.position = position;
     info.outerLoop = outerLoop;
+    const auto kernel = describeKernel(op);
     bool isTasks = becomesLinalgTasks(op);
     // An operation left ordered because control can diverge still needs all
     // of its inputs on every rank. Retain it as a reader, unlike pure init.
@@ -699,34 +664,40 @@ private:
         isTasks && uniform &&
         (supported || !deviceHasGpus(devices.front()) ||
          hasSupportedScalarSources(op, PayloadPlacement::RootGPU));
-    info.splitDim = distribute && supported ? chooseParallelDim(op) : -1;
+    info.splitDim = distribute && supported ? chooseParallelDim(kernel) : -1;
     info.placement = !distribute          ? Placement::EveryNode
                      : info.splitDim >= 0 ? Placement::Split
                                           : Placement::NodeZero;
     if (info.splitDim >= 0)
-      info.extent = op.getStaticLoopRanges()[info.splitDim];
+      info.extent = kernel.domain[info.splitDim].trips;
+    unsigned slot = 0;
+    for (const KernelAccess &operand : kernel.operands()) {
+      if (info.splitDim >= 0)
+        info.tiles.sliceDims.push_back(*operand.projection(info.splitDim));
+      if (operand.writes) {
+        if (overwritesInit(kernel, operand))
+          info.tiles.overwrites.push_back(slot);
+        ++slot;
+      }
+    }
 
     size_t number = linalgOps.size();
     linalgIndex[op] = number;
     // A pure initializer, or an op on constants, reads nothing that another op
     // writes.
     if (isTasks) {
-      info.outputs = collectOutputs(op);
-      llvm::SetVector<Value> captured;
-      getUsedValuesDefinedAbove(op->getRegion(0), captured);
-      for (Value v : captured)
+      info.outputs = kernel.outputs;
+      for (Value v : kernel.captured)
         if (isa<BaseMemRefType>(v.getType()))
           info.captured.push_back(v);
       SmallVector<Value> read = info.captured;
-      for (OpOperand &opd : op->getOpOperands()) {
-        if (!isa<BaseMemRefType>(opd.get().getType()) ||
-            (op.isDpsInit(&opd) && overwritesInit(op, opd, info.splitDim)))
+      for (auto [i, operand] : llvm::enumerate(kernel.operands())) {
+        if (!isa<BaseMemRefType>(operand.value.getType()) ||
+            (operand.writes && overwritesInit(kernel, operand)))
           continue;
         info.operands.push_back(
-            {opd.get(), info.splitDim < 0
-                            ? -1
-                            : getOperandSliceDim(op, opd, info.splitDim)});
-        read.push_back(opd.get());
+            {operand.value, info.splitDim < 0 ? -1 : info.tiles.sliceDims[i]});
+        read.push_back(operand.value);
       }
       Reader reader{op, position};
       reader.linalg = number;
@@ -741,18 +712,17 @@ private:
     // Reader placement and the forward proof must describe the same
     // operations, including the original init of a reduction and an input
     // that aliases a write-only output.
-    if (uniform && op.hasPureBufferSemantics() && hasPurePayload(op) &&
-        (isTasks || llvm::all_of(op.getDpsInitsMutable(), [&](OpOperand &init) {
-           return overwritesInit(op, init, -1);
-         }))) {
+    if (uniform && op.hasPureBufferSemantics() && kernel.purePayload &&
+        (isTasks || info.tiles.overwrites.size() == op.getNumDpsInits())) {
       auto &writer = writers[op];
       writer.replicated = !isTasks;
       for (const auto &operand : info.operands)
         writer.reads.push_back(operand.value);
       llvm::append_range(writer.outputs, op.getDpsInits());
     }
-    for (OpOperand &init : op.getDpsInitsMutable())
-      if (distribute || (!isTasks && overwritesInit(op, init, -1)))
+    for (auto [i, init] : llvm::enumerate(op.getDpsInitsMutable()))
+      if (distribute ||
+          (!isTasks && llvm::is_contained(info.tiles.overwrites, i)))
         writersOf[init.get()].push_back(number);
     linalgOps.push_back(std::move(info));
   }
@@ -813,7 +783,7 @@ private:
     for (OpOperand &init : linalg::LinalgOp(info.op).getDpsInitsMutable()) {
       if (init.get() != out)
         continue;
-      int64_t &rows = shape[getOperandSliceDim(info.op, init, info.splitDim)];
+      int64_t &rows = shape[info.tiles.sliceDims[init.getOperandNumber()]];
       rows = 0;
       for (Range share : shares.at(info.extent))
         rows = std::max(rows, share.second - share.first);
@@ -1130,6 +1100,10 @@ bool LinalgDistribution::becomesTasks(linalg::LinalgOp op) const {
 
 int64_t LinalgDistribution::parallelDim(linalg::LinalgOp op) const {
   return analysis->parallelDim(op);
+}
+
+const KernelTiles &LinalgDistribution::tiles(linalg::LinalgOp op) const {
+  return analysis->tiles(op);
 }
 
 ArrayRef<Value> LinalgDistribution::outputs(linalg::LinalgOp op) const {

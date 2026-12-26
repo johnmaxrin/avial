@@ -14,40 +14,84 @@ Value resolveTaskOperand(TaskOp task, Value mem) {
   return mem;
 }
 
+// A tiled dimension covers the original interval only when the outer
+// stride equals the inner extent and the address is exactly outer + inner.
+static bool tileCoordinate(Value value, Value outer, Value inner) {
+  auto add = value.getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return false;
+  auto matches = [&](Value x, Value y) {
+    if (x != outer)
+      return false;
+    // tileParallelLoop keeps a multiplication by the original step in
+    // its tail test. A non-unit factor could discard an in-bounds cell.
+    if (auto mul = y.getDefiningOp<arith::MulIOp>();
+        mul && getConstantIntValue(mul.getRhs()) == 1)
+      y = mul.getLhs();
+    return y == inner;
+  };
+  return matches(add.getLhs(), add.getRhs()) ||
+         matches(add.getRhs(), add.getLhs());
+}
+
+static Operation *fullTileDomain(memref::StoreOp store, MemRefType type) {
+  auto guard = dyn_cast<scf::IfOp>(store->getParentOp());
+  if (guard && store->getParentRegion() != &guard.getThenRegion())
+    return nullptr;
+  auto inner = dyn_cast<scf::ParallelOp>(guard ? guard->getParentOp()
+                                               : store->getParentOp());
+  if (!inner || inner.getNumLoops() != type.getRank() || !type.hasStaticShape())
+    return nullptr;
+  auto outer = dyn_cast<scf::ParallelOp>(inner->getParentOp());
+  if (!outer || outer.getNumLoops() != inner.getNumLoops())
+    return nullptr;
+  // Check both directions. Each partial tile needs a limit, and each
+  // conjunct must be true on every element in the requested rectangle.
+  SmallVector<bool> limited(inner.getNumLoops(), false);
+  if (guard) {
+    for (Value term : positiveConjuncts(guard.getCondition())) {
+      if (auto c = term.getDefiningOp<arith::ConstantOp>();
+          c && cast<IntegerAttr>(c.getValue()).getValue().isOne())
+        continue;
+      auto cmp = term.getDefiningOp<arith::CmpIOp>();
+      if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::ult)
+        return nullptr;
+      bool valid = false;
+      for (unsigned i = 0; i < inner.getNumLoops(); ++i)
+        if (getConstantIntValue(cmp.getRhs()) == type.getDimSize(i) &&
+            tileCoordinate(cmp.getLhs(), outer.getInductionVars()[i],
+                           inner.getInductionVars()[i]))
+          valid = limited[i] = true;
+      if (!valid)
+        return nullptr;
+    }
+  }
+  for (unsigned i = 0; i < inner.getNumLoops(); ++i) {
+    auto tile = getConstantIntValue(outer.getStep()[i]);
+    int64_t n = type.getDimSize(i);
+    if (!tile || *tile <= 0 || n > INT64_MAX - (*tile - 1) ||
+        (n % *tile && !limited[i]) ||
+        !tileCoordinate(store.getIndices()[i], outer.getInductionVars()[i],
+                        inner.getInductionVars()[i]) ||
+        getConstantIntValue(outer.getLowerBound()[i]) != 0 ||
+        getConstantIntValue(inner.getLowerBound()[i]) != 0 ||
+        getConstantIntValue(inner.getStep()[i]) != 1 ||
+        getConstantIntValue(inner.getUpperBound()[i]) != tile ||
+        getConstantIntValue(outer.getUpperBound()[i]) != n)
+      return nullptr;
+  }
+  return outer;
+}
+
 Operation *fullStoreDomain(Operation *op) {
   auto store = dyn_cast<memref::StoreOp>(op);
   if (!store)
     return nullptr;
   Value buffer = store.getMemRef();
   auto type = cast<MemRefType>(buffer.getType());
+  if (auto *tiles = fullTileDomain(store, type))
+    return tiles;
   Operation *domain = op;
-  // Two parallel bands can enumerate a rectangle in complete tiles.
-  // Require the exact Cartesian product, including the last tile. A
-  // predicated edge or a zero-trip extra dimension cannot certify a fill.
-  auto inner = dyn_cast<scf::ParallelOp>(op->getParentOp());
-  if (inner && inner.getNumLoops() == type.getRank() && type.hasStaticShape()) {
-    auto outer = dyn_cast<scf::ParallelOp>(inner->getParentOp());
-    if (outer && outer.getNumLoops() == inner.getNumLoops()) {
-      bool full = true;
-      for (unsigned i = 0; i < inner.getNumLoops(); ++i) {
-        auto add = store.getIndices()[i].getDefiningOp<arith::AddIOp>();
-        Value x = outer.getInductionVars()[i], y = inner.getInductionVars()[i];
-        auto tile = getConstantIntValue(outer.getStep()[i]);
-        full &=
-            add &&
-            ((add.getLhs() == x && add.getRhs() == y) ||
-             (add.getLhs() == y && add.getRhs() == x)) &&
-            getConstantIntValue(outer.getLowerBound()[i]) == 0 &&
-            getConstantIntValue(inner.getLowerBound()[i]) == 0 &&
-            getConstantIntValue(inner.getStep()[i]) == 1 && tile && *tile > 0 &&
-            type.getDimSize(i) % *tile == 0 &&
-            getConstantIntValue(inner.getUpperBound()[i]) == tile &&
-            getConstantIntValue(outer.getUpperBound()[i]) == type.getDimSize(i);
-      }
-      if (full)
-        return outer;
-    }
-  }
   // Peel a rectangular, unconditionally executed nest from the inside.
   // A singleton coordinate can also be covered by a single scalar store.
   int64_t remaining = type.getRank();
@@ -248,6 +292,89 @@ LogicalResult verifyShardWriters(TaskOp task, ArrayRef<ShardRegion> regions,
              << ": cannot prove the store at " << access.op->getLoc()
              << " writes its owned coordinate";
   }
+  return success();
+}
+
+LogicalResult importTaskRegions(TaskOp task, ShardRegions &regions,
+                                ShardAccesses &accesses) {
+  auto &slots = regions[task];
+  auto &effects = accesses[task];
+  if (task.getOutputPartitionDimsAttr()) {
+    for (unsigned i = 0; i < task.getOutputs().size(); ++i) {
+      auto region = getShardRegion(task, i);
+      if (failed(region))
+        return failure();
+      slots.push_back(*region);
+    }
+    return verifyShardWriters(task, slots, &effects);
+  }
+  Builder b(task.getContext());
+  auto part = task->getAttrOfType<BoolAttr>("partitioned");
+  auto range = task.getOutRanges();
+  bool checkStores = false;
+  for (Value out : task.getOutputs()) {
+    auto type = cast<MemRefType>(out.getType());
+    ShardRegion region{out, out, ShardRegion::Whole, {}, {}};
+    if (out.getDefiningOp<memref::SubViewOp>()) {
+      // Recover the projected axis from the view itself. Arbitrary views
+      // remain exact operands and already include their own offset.
+      for (int64_t axis = 0; axis < type.getRank(); ++axis) {
+        auto slab = getSlabRegion(out, axis);
+        if (!slab)
+          continue;
+        auto start = getConstantIntValue(slab->offset);
+        auto size = getConstantIntValue(slab->extent);
+        int64_t end;
+        if (!start || !size || *start < 0 || *size < 0 ||
+            llvm::AddOverflow(*start, *size, end))
+          continue;
+        auto parent = cast<MemRefType>(slab->base.getType());
+        if (!parent.isDynamicDim(axis) && end > parent.getDimSize(axis))
+          return task.emitOpError()
+                 << "region mismatch for output " << slots.size()
+                 << ": view exceeds logical extent";
+        region = {slab->base, out, axis, b.getIndexAttr(*start),
+                  b.getIndexAttr(end)};
+        break;
+      }
+    } else if (type.getRank() && (!part || part.getValue())) {
+      if (!type.isDynamicDim(0) && range[0] != range[1] &&
+          range[1] > type.getDimSize(0))
+        return task.emitError()
+               << "task's outRanges [" << range[0] << ", " << range[1]
+               << ") exceed dimension 0 of its output " << type;
+      region = {out, out, 0, b.getIndexAttr(range[0]),
+                b.getIndexAttr(range[1])};
+      checkStores |= range[0] || range[1] != type.getDimSize(0);
+    }
+    slots.push_back(region);
+  }
+  // A narrowed transport of an unsliced operand needs a coordinate proof.
+  if (auto *unknown = collectBufferAccesses(task, effects)) {
+    if (checkStores)
+      return unknown->emitOpError(
+          "cannot establish partitioned write footprint");
+    effects.clear();
+    return success();
+  }
+  if (checkStores)
+    for (const auto &access : effects) {
+      if (!access.isWrite)
+        continue;
+      Value out = resolveTaskOperand(task, access.memref);
+      for (auto [i, r] : llvm::enumerate(slots)) {
+        if (out != r.written || r.whole() || r.sliced())
+          continue;
+        if (auto store = dyn_cast<memref::StoreOp>(access.op)) {
+          auto index = getConstantIntValue(store.getIndices().front());
+          if (index && *index >= range[0] && *index < range[1])
+            continue;
+        }
+        if (!accessesOwnedCoordinate(access.op, task, r, out))
+          return task.emitOpError() << "region mismatch for output " << i
+                                    << ": cannot prove store inside outRanges";
+      }
+    }
   return success();
 }
 

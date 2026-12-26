@@ -1,4 +1,5 @@
 #include "analysis/accessProof.h"
+#include "analysis/placementDemand.h"
 #include "analysis/affineBandAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -236,6 +237,54 @@ module {
         .isProven();
   };
   auto regions = module->lookupSymbol<func::FuncOp>("regions");
+  // Exhaustively compare an independent enumeration of cells against the
+  // demand inferred for a pair of projected regions. Include empty owners,
+  // crossing row/column cuts and a remote reader on logical zero.
+  Value matrix = regions.getArgument(0);
+  Builder builder(&context);
+  auto part = [&](Value v, int axis, int lo, int hi, unsigned node) {
+    return PlacedRegion{v, axis, builder.getIndexAttr(lo),
+                        builder.getIndexAttr(hi), node};
+  };
+  for (int x = 0; x < 2; ++x)
+    for (int y = 0; y < 2; ++y)
+      for (int lb = 0; lb <= 5; ++lb)
+        for (int ub = lb; ub <= 5; ++ub)
+          for (int lo = 0; lo <= 5; ++lo)
+            for (int hi = lo; hi <= 5; ++hi) {
+              bool overlaps = false;
+              for (int i = 0; i < 16; ++i)
+                for (int j = 0; j < 16; ++j) {
+                  int a = x ? j : i, b = y ? j : i;
+                  overlaps |= lb <= a && a < ub && lo <= b && b < hi;
+                }
+              auto owner = part(matrix, x, lb, ub, 1);
+              for (unsigned node : {0u, 1u, 2u}) {
+                auto read = part(matrix, y, lo, hi, node);
+                auto expected = !overlaps || node == 1 ? OutputDelivery::Local
+                                : node == 0 ? OutputDelivery::NodeZero
+                                            : OutputDelivery::EveryNode;
+                expect(delivery(owner, read) == expected, "projected demand");
+                expect(disjointRegions(owner, read) == !overlaps,
+                       "placement-independent precedence");
+              }
+            }
+  auto rows = part(matrix, 0, 8, 16, 1);
+  PlacedRegion top{values.lookup("slab")};
+  expect(delivery(rows, top) == OutputDelivery::Local,
+         "already rebased view adjacent to its producer");
+  rows.begin = builder.getIndexAttr(7);
+  expect(delivery(rows, top) == OutputDelivery::NodeZero,
+         "shifted cut intersects the rebased view");
+  expect(delivery(rows, {values.lookup("stride")}) == OutputDelivery::NodeZero,
+         "gapped access cannot be treated as a unit-stride rectangle");
+  auto carried = module->lookupSymbol<func::FuncOp>("band3");
+  auto loop = *carried.getOps<affine::AffineForOp>().begin();
+  Value iv = loop.getInductionVar(), buf = carried.getArgument(0);
+  PlacedRegion left{buf, 0, builder.getIndexAttr(0), iv, 1};
+  PlacedRegion right{buf, 0, iv, carried.getArgument(2), 0};
+  expect(disjointRegions(left, right), "shared cut in one iteration");
+  expect(!disjointRegions(left, right, loop), "moving cut on a backedge");
   expect(!getStaticViewLayout(regions.getArgument(2)),
          "reject an unrepresentable span before comparing intervals");
   expect(disjointStaticSubviews(values.lookup("owned"),

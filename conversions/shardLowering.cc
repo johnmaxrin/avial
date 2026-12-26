@@ -1,27 +1,20 @@
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include "conversions/lowerReplicateOp.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirTypes.h"
 #include "includes/clusterConfig.h"
+#include "includes/taskBuilder.h"
 #include "includes/workSplit.h"
 #include "analysis/scheduleAlias.h"
-#include "mlir/Dialect/MPI/IR/MPI.h"
 #include "analysis/shardPartition.h"
 
-#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/OpenMP/OpenMPDialect.h"
-#include "mlir/Dialect/Math/IR/Math.h"
-#include "mlir/Dialect/Index/IR/IndexDialect.h"
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
-#include "analysis/insoutAnalysis.h"
 #include "analysis/arrayPartitionAnalysis.h"
 #include "analysis/ownership.h"
 #include "analysis/integerScatterAnalysis.h"
@@ -29,11 +22,7 @@
 #include "reductionLowering.h"
 
 #include "mlir/Dialect/Arith/Utils/Utils.h"
-#include <functional>
-#include <limits>
-#include <map>
 #include <optional>
-#include <set>
 
 namespace mlir {
 namespace dhir {
@@ -245,6 +234,9 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
                   ConversionPatternRewriter &rewriter) const override {
 
     if (!op->hasAttr("dhir.cpu_shard"))
+      return failure();
+    auto prototype = TaskSpec::forReplicate(op, /*axisGroup=*/true);
+    if (failed(prototype))
       return failure();
     auto devices = getTargetDevices(op);
     if (failed(devices))
@@ -507,8 +499,9 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
       }
     }
 
-    llvm::SmallVector<mlir::Value> subViewIns;
-    llvm::SmallVector<mlir::Value> subViewOuts;
+    if (isStencil && stencilPartitionDim >= 0)
+      prototype->stencil = TaskSpec::Stencil{stencilPartitionDim, stencilHaloLeft,
+                                            stencilHaloRight};
 
     // Clone setup once, preserving SSA result numbers and the original
     // descriptor for queries such as memref.dim. No references to operations
@@ -583,6 +576,9 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
       Value endVal;
       Value shardZeroVal;
 
+      TaskSpec spec = *prototype;
+      spec.device = deviceVec[i];
+      spec.name = std::to_string(i);
       IRMapping mapping = setup;
       PatternRewriter::InsertionGuard guard(rewriter);
       rewriter.setInsertionPoint(op);
@@ -656,19 +652,17 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         if (partitionInfo.strategy != partitionInfo.NO_PARTITION &&
             partitionInfo.haloLeft == 0 && partitionInfo.haloRight == 0) {
           Value subview = createPartitionSubview(in, partitionInfo);
-          if (subview) {
-            subViewIns.push_back(subview);
-            mapping.map(in, subview);
-            sliced.insert(in);
-          }
+          if (!subview)
+            return op.emitError("failed to create input partition subview");
+          spec.reads.push_back(subview);
+          mapping.map(in, subview);
+          sliced.insert(in);
         } else {
           mapping.map(in, in);
-          subViewIns.push_back(in);
+          spec.reads.push_back(in);
         }
       }
 
-      llvm::SmallVector<int64_t, 4> partialReduceIdx;
-      llvm::SmallVector<int64_t, 4> outputPartitionDims;
       for (int i = 0; i < (int)outsVec.size(); ++i) {
         auto out = outsVec[i];
         auto partitionInfo = arrayPartitionInfoOutVec[i];
@@ -677,10 +671,10 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           // Accumulate into this shard's private buffer.  The buffer
           // spans the whole output and the body keeps global indices,
           // so no rebasing is needed for it.
-          subViewOuts.push_back(privateOutBuffers[i]);
+          spec.writes.push_back(privateOutBuffers[i]);
           mapping.map(out, privateOutBuffers[i]);
-          partialReduceIdx.push_back(i);
-          outputPartitionDims.push_back(-1);
+          spec.partials.push_back({i, *reductionKinds[i]});
+          spec.outputPartitionDims.push_back(-1);
         } else if (partitionInfo.strategy != partitionInfo.NO_PARTITION) {
           Value subview = createPartitionSubview(out, partitionInfo);
           if (!subview) {
@@ -688,101 +682,41 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
             return failure();
           }
 
-          subViewOuts.push_back(subview);
+          spec.writes.push_back(subview);
           mapping.map(out, subview);
           sliced.insert(out);
-          outputPartitionDims.push_back(partitionInfo.partitionDimension);
-        }
-
-        else {
-          subViewOuts.push_back(out);
+          spec.outputPartitionDims.push_back(partitionInfo.partitionDimension);
+        } else {
+          // Absolute indexing keeps the same proved transfer axis.
+          spec.writes.push_back(out);
           mapping.map(out, out);
-          // No local subview for this output: either replicated, or
-          // slicing was disabled while the
-          // iteration is still sharded on the analyzed axis.  Using
-          // dim 0 there reassembles the wrong axis — heap corruption
-          // when it's larger (leukocyte np=4 crash).  Use the analyzed
-          // dim when real (>=0), else 0 for replicated outputs.
-          if (partitionInfo.partitionDimension >= 0)
-            outputPartitionDims.push_back(partitionInfo.partitionDimension);
-          else
-            outputPartitionDims.push_back(0);
+          spec.outputPartitionDims.push_back(partitionInfo.partitionDimension);
         }
       }
 
-      // Runtime shards carry their [start, end) range as operands so the
-      // gather/scatter extent can be sliced dynamically downstream; the
-      // compile-time attributes remain authoritative for the static path
-      // and its codegen is left untouched.
-      mlir::DenseI64ArrayAttr outRanges =
-          dynamicBounds ? rewriter.getDenseI64ArrayAttr({0, 0})
-                        : rewriter.getDenseI64ArrayAttr({start, end});
-      // Own the operands: a ValueRange built from an initializer list
-      // only borrows storage that dies at the end of its statement.
-      llvm::SmallVector<mlir::Value, 2> shardRangeStorage;
-      if (dynamicBounds) {
-        shardRangeStorage.push_back(startVal);
-        shardRangeStorage.push_back(endVal);
-      }
-      auto taskOp = rewriter.create<dhir::TaskOp>(
-          op.getLoc(), dhir::TaskRefType::get(rewriter.getContext()),
-          deviceVec[i], ValueRange(subViewIns), ValueRange(subViewOuts),
-          outRanges, ValueRange{outsVec}, ValueRange(shardRangeStorage));
-      taskOp->setAttr("name", rewriter.getStringAttr(std::to_string(i)));
-      // Saved explicit forceBroadcast requests remain a visibility floor.
-      taskOp->setAttr("needBroadcast",
-                      rewriter.getBoolAttr(op->hasAttr("forceBroadcast")));
-
-      mlir::IntegerAttr repIdAttr;
-      if (auto attr = op->getAttrOfType<mlir::IntegerAttr>("replicateID"))
-        repIdAttr = attr;
+      if (dynamicBounds)
+        spec.rangeOperands = {startVal, endVal};
       else {
-        llvm::errs() << "Error: ReplicateOp is missing replicateID\n";
+        spec.outStart = start;
+        spec.outEnd = end;
+      }
+      auto taskOr = createTaskShell(rewriter, op.getLoc(), spec);
+      if (failed(taskOr))
         return failure();
-      }
-      taskOp->setAttr("repId", repIdAttr);
-      taskOp->setAttr("shardGroup", repIdAttr);
-
-      if (!partialReduceIdx.empty()) {
-        taskOp->setAttr("partialReduce",
-                        rewriter.getDenseI64ArrayAttr(partialReduceIdx));
-        SmallVector<Attribute> kinds;
-        for (int64_t output : partialReduceIdx)
-          kinds.push_back(rewriter.getStringAttr(
-              mlir::dhir::reductionName(*reductionKinds[output])));
-        taskOp->setAttr("partialReduceKinds", rewriter.getArrayAttr(kinds));
-      }
-      taskOp->setAttr("outputPartitionDims",
-                      rewriter.getDenseI64ArrayAttr(outputPartitionDims));
-      if (isStencil && stencilPartitionDim >= 0) {
-        taskOp->setAttr("stencil", rewriter.getUnitAttr());
-        taskOp->setAttr("stencilPartitionDim",
-                        rewriter.getI64IntegerAttr(stencilPartitionDim));
-        taskOp->setAttr("haloLeft",
-                        rewriter.getI64IntegerAttr(stencilHaloLeft));
-        taskOp->setAttr("haloRight",
-                        rewriter.getI64IntegerAttr(stencilHaloRight));
-      }
-
-      if (taskOp.getRegion().empty())
-        rewriter.createBlock(&taskOp.getRegion());
-
-      rewriter.setInsertionPointToStart(&taskOp.getRegion().front());
+      auto taskOp = *taskOr;
+      rewriter.setInsertionPoint(taskOp.getRegion().front().getTerminator());
 
       // Seed shard 0 with the prior output; other shards start from the
       // combiner identity.
-      for (int64_t reduceIdx : partialReduceIdx) {
+      for (auto [reduceIdx, kind] : spec.partials) {
         Value priv = privateOutBuffers[reduceIdx];
         if (i == 0)
           rewriter.create<memref::CopyOp>(op.getLoc(), outsVec[reduceIdx],
                                           priv);
         else
           mlir::dhir::fillReductionIdentity(rewriter, op.getLoc(), priv,
-                                            *reductionKinds[reduceIdx]);
+                                            kind);
       }
-      // All initializations must precede the cloned computation.
-      rewriter.setInsertionPointToEnd(&taskOp.getRegion().front());
-
       //   rebased  -> [0,chunk)
       //   otherwise -> [start,end), global
       // The second case covers any replicate who uses NO_PARTITION.
@@ -971,12 +905,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           parallelizeLocalHistogramScatters(
               rewriter, &taskOp.getRegion().front(), histBufs);
       }
-
-      rewriter.setInsertionPointToEnd(&taskOp.getRegion().front());
-      rewriter.create<dhir::YieldOp>(rewriter.getUnknownLoc());
-
-      subViewIns.clear();
-      subViewOuts.clear();
     }
 
     rewriter.setInsertionPoint(op);

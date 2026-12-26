@@ -10,6 +10,10 @@ struct ShardRegion {
   Value logical, written;
   int64_t axis;
   OpFoldResult start, end;
+  // A whole binding has no owner interval, even if it is a clamped view.
+  static constexpr int64_t Whole = -2;
+  bool whole() const { return axis == Whole; }
+  bool reduction() const { return axis == -1; }
   bool sliced() const { return axis >= 0 && logical != written; }
 };
 
@@ -44,6 +48,11 @@ using ShardAccesses = DenseMap<Operation *, SmallVector<BufferAccess>>;
 LogicalResult
 verifyShardWriters(TaskOp task, ArrayRef<ShardRegion> regions,
                    SmallVectorImpl<BufferAccess> *inventory = nullptr);
+
+// Normalize the existing four operand segments without changing the IR.
+// Never take a direct task's logical destination from actualBuffer.
+LogicalResult importTaskRegions(TaskOp task, ShardRegions &regions,
+                                ShardAccesses &accesses);
 
 // Requires the task's operand segments and partition axes to be well formed.
 FailureOr<ShardRegion> getShardRegion(TaskOp task, unsigned output);

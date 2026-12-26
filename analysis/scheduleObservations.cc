@@ -49,6 +49,7 @@ static TaskOpInfo makeTaskInfo(dhir::TaskOp task) {
   for (mlir::Value value : collectBodyWrites(task->getRegion(0)))
     if (!llvm::is_contained(info.writes, value))
       info.capturedWrites.push_back(value);
+  collectTaskReads(task, info);
   return info;
 }
 
@@ -97,67 +98,53 @@ void ScheduleObservations::add(Operation *op, Value view,
     record(bases.size() == 1 ? view : base, base);
 }
 
-void ScheduleObservations::collectTask(TaskOp task, unsigned stage) {
+LogicalResult ScheduleObservations::collectTask(TaskOp task, unsigned stage) {
   stages[task] = stage;
+  if (failed(importTaskRegions(task, regions, accesses)))
+    return failure();
   auto &info = tasks.try_emplace(task, makeTaskInfo(task)).first->second;
-  llvm::SetVector<Value> views;
-  for (Value value :
-       llvm::concat<Value>(info.reads, info.capturedReads, info.reduceTargets))
-    if (isa<BaseMemRefType>(value.getType()))
-      views.insert(value);
-  // An unnamed read or a global fetched inside the task need not appear in
-  // the captures. Keep the task atomic even when its body contains regions.
-  bool opaque = false;
-  task.getBody().walk([&](Operation *op) {
-    auto memory = dyn_cast<MemoryEffectOpInterface>(op);
-    if (!memory) {
-      opaque |= !op->hasTrait<OpTrait::HasRecursiveMemoryEffects>();
-      return;
-    }
-    SmallVector<MemoryEffects::EffectInstance> effects;
-    memory.getEffects(effects);
-    for (auto &effect : effects) {
-      if (!isa<MemoryEffects::Read>(effect.getEffect()))
-        continue;
-      Value value = effect.getValue();
-      if (!value || !isa<BaseMemRefType>(value.getType())) {
-        opaque = true;
-        continue;
-      }
-      value = resolveTaskOperand(task, value);
-      auto bases = readBases(value);
-      if (bases.empty())
-        opaque = true;
-      else if (llvm::any_of(bases, [&](Value base) {
-                 return !isFreshAllocation(base) ||
-                        !task->isAncestor(base.getDefiningOp());
-               }))
-        views.insert(value);
-    }
-  });
-  if (opaque) {
-    info.touchesUnknownMemory = true;
-    add(task, {}, BufferObservation::Task);
+  auto devices = scope->getParentOfType<ModuleOp>()->getAttrOfType<ArrayAttr>(
+      kTargetDevicesAttrName);
+  auto node = llvm::find(devices, task.getTarget());
+  if (node == devices.end())
+    return task.emitError(
+        "task target device not found in dhir.target_devices");
+  info.node = node - devices.begin();
+  if (devices.size() > 1 && !info.capturedWrites.empty())
+    return task.emitError("task writes a buffer of type ")
+           << info.capturedWrites.front().getType()
+           << " that is not one of its outputs, so the other nodes would not "
+              "receive it";
+  info.actualBuffer.clear();
+  for (auto [i, r] : llvm::enumerate(regions[task])) {
+    info.actualBuffer.push_back(r.logical);
+    info.floors.push_back(requestedDelivery(task, i));
   }
-  info.memoryReads.append(views.begin(), views.end());
-  // Until a complete overwrite is proved, the outgoing slab also observes
-  // every untouched cell. It is already a write for dependency purposes.
-  views.insert(info.writes.begin(), info.writes.end());
+  if (info.touchesUnknownMemory)
+    add(task, {}, BufferObservation::Task);
+  llvm::SetVector<Value> views;
+  views.insert(info.memoryReads.begin(), info.memoryReads.end());
+  for (Value out : info.writes)
+    if (!llvm::is_contained(info.fullyWritten, out))
+      views.insert(out);
   for (Value view : views)
     add(task, view, BufferObservation::Task);
+  return success();
 }
 
-ScheduleObservations::ScheduleObservations(ScheduleOp schedule,
-                                           ArrayRef<ScheduleStage> parts,
-                                           const ScalarDeliveryPlan &scalars)
+ScheduleObservations::ScheduleObservations(ScheduleOp schedule)
     : scope(schedule), aliases(schedule) {
   aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
+}
+LogicalResult ScheduleObservations::import(ArrayRef<ScheduleStage> parts,
+                                           const ScalarDeliveryPlan &scalars) {
   // Stage roots partition the selected arm. The ordered entry fallback is
   // mutually exclusive with every producer in this inventory.
   for (auto [index, part] : llvm::enumerate(parts)) {
     auto visit = [&](Operation *op) {
       if (auto task = dyn_cast<TaskOp>(op)) {
-        collectTask(task, index);
+        if (failed(collectTask(task, index)))
+          return WalkResult::interrupt();
         return WalkResult::skip();
       }
       if (isa<dhir::YieldOp, AllDisjointOp>(op))
@@ -193,10 +180,13 @@ ScheduleObservations::ScheduleObservations(ScheduleOp schedule,
       return WalkResult::advance();
     };
     if (auto loop = part.taskLoop)
-      loop->walk<WalkOrder::PreOrder>(visit);
+      if (loop->walk<WalkOrder::PreOrder>(visit).wasInterrupted())
+        return failure();
     for (auto *op : part.ops)
-      op->walk<WalkOrder::PreOrder>(visit);
+      if (op->walk<WalkOrder::PreOrder>(visit).wasInterrupted())
+        return failure();
   }
+  return success();
 }
 
 void ScheduleObservations::forPotentialUses(
@@ -337,45 +327,16 @@ ScheduleObservations::entryInputs(const TaskOpInfo &info,
           arg && arg.getOwner() == &scope.getBody().front())
         inputs[arg].push_back(view);
   };
-  DenseSet<Value> covered;
-  // An output operand or a captured descriptor need not read any bytes.
-  // Use the effects of the actual body, including implicit captures.
-  task.getBody().walk([&](MemoryEffectOpInterface op) {
-    if (auto store = dyn_cast<memref::StoreOp>(op.getOperation())) {
-      Operation *domain = fullStoreDomain(store);
-      if (domain && domain->getParentOp() == task)
-        covered.insert(resolveTaskOperand(task, store.getMemRef()));
-    } else if (auto copy = dyn_cast<memref::CopyOp>(op.getOperation());
-               copy && copy->getParentOp() == task)
-      covered.insert(resolveTaskOperand(task, copy.getTarget()));
-    // A dominating store to the same coordinates supplies a later load
-    // even inside a nested reduction. It needs no entry value.
-    if (auto load = dyn_cast<memref::LoadOp>(op.getOperation())) {
-      for (Operation *at = load; at != task; at = at->getParentOp())
-        for (Operation *p = at->getPrevNode(); p; p = p->getPrevNode())
-          if (auto store = dyn_cast<memref::StoreOp>(p);
-              store && store.getMemRef() == load.getMemRef() &&
-              llvm::equal(store.getIndices(), load.getIndices()))
-            return;
-    }
-    SmallVector<MemoryEffects::EffectInstance> effects;
-    op.getEffects(effects);
-    for (auto &effect : effects) {
-      if (!isa<MemoryEffects::Read>(effect.getEffect()) || !effect.getValue())
-        continue;
-      observe(resolveTaskOperand(task, effect.getValue()));
-    }
-  });
+  for (Value read : info.entryReads)
+    observe(read);
   // Transport observes the old bytes of any hole, including an untaken
   // store with no explicit load. A declared output alone is not a kill.
   for (auto [i, output] : llvm::enumerate(info.writes)) {
-    if (covered.contains(output))
+    if (llvm::is_contained(info.fullyWritten, output))
       continue;
     if (task.getOutputPartitionDimsAttr() &&
         cast<MemRefType>(output.getType()).getRank() == 1) {
-      auto region = getShardRegion(task, i);
-      if (failed(region))
-        return failure();
+      auto *region = &regions.find(task)->second[i];
       if (region->axis == 0 &&
           task.getBody()
               .walk([&](memref::StoreOp store) {
@@ -504,7 +465,7 @@ LogicalResult ScheduleObservations::planDirect(const DependencyGraph &graph,
     auto &outputs = plan[task];
     for (auto [i, output] : llvm::enumerate(info.writes)) {
       auto need = demand(task, output, graph);
-      auto delivery = requestedDelivery(task, i);
+      auto delivery = info.floors[i];
       if (delivery == OutputDelivery::Local &&
           (need.rootReader || need.directReader == OutputDelivery::NodeZero))
         delivery = OutputDelivery::NodeZero;

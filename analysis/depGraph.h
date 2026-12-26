@@ -3,6 +3,8 @@
 
 #include "includes/dhirOps.h"
 #include "analysis/scheduleControl.h"
+#include "includes/outputDelivery.h"
+#include "mlir/Analysis/AliasAnalysis.h"
 
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "llvm/ADT/DenseSet.h"
@@ -33,14 +35,17 @@ struct TaskOpInfo {
   llvm::SmallVector<mlir::Value> capturedWrites;
   // Boundary reads include nested memory effects, even for values defined
   // in the task. Unlike captures, these need no argument or device staging.
-  llvm::SmallVector<Value> memoryReads;
+  llvm::SmallVector<Value> memoryReads, entryReads, fullyWritten;
+  SmallVector<OutputDelivery> floors;
+  unsigned node = 0;
 
   // The tasks this one depends on, as indices into DependencyGraph::tasks.
   llvm::SmallVector<size_t> deps;
   llvm::SmallVector<Value> actualBuffer, reduceTargets;
   std::optional<int64_t> shardGroup;
   size_t emissionGroup = 0;
-  llvm::DenseMap<Value, StringRef> refresh;
+  size_t group = 0; // Index of the first member, independent of serialized IDs.
+  SmallVector<size_t> strictDeps;
   TargetType target = TargetType::CPU;
 
   int64_t repId = -1; // Which replicate this task came from, or -1
@@ -92,6 +97,12 @@ struct ScheduleStage {
 llvm::SmallVector<ScheduleStage>
 getScheduleStages(mlir::dhir::ScheduleOp schedule);
 
+struct ScheduleEvent {
+  enum Kind { Serial, Control, Level, Guarded } kind;
+  Operation *op;
+  size_t index = 0;
+};
+
 struct EmissionGroupPlan {
   std::vector<size_t> optimisticLevels;
   std::vector<std::vector<size_t>> conservativeLevels;
@@ -104,8 +115,13 @@ Value uniqueBufferBase(Value value);
 // The dependences between the tasks of one stage of a schedule.
 struct DependencyGraph {
   std::vector<TaskOpInfo> tasks;
+  DenseMap<Block *, SmallVector<ScheduleEvent>> blocks;
+  DenseMap<Operation *, size_t> position;
+  // Strict order is also the order on the false arm of an alias check.
+  LogicalResult indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
+                              const ScheduleObservations &inventory);
   // Advanced CPU groups are contiguous in tasks. A group is scoped to this
-  // graph, one block and one emission region. Valid only after planShards.
+  // graph, one block and one emission region. Valid only after indexSchedule.
   ArrayRef<TaskOpInfo> shards(const TaskOpInfo &member) const;
   const TaskOpInfo *owner(const TaskOpInfo &member, Attribute device) const;
   // Exactly one interval per logical node, in order, with no internal gaps.
@@ -113,8 +129,7 @@ struct DependencyGraph {
   bool hasContiguousOwners(const TaskOpInfo &member, ArrayAttr devices) const;
   llvm::DenseMap<size_t, EmissionGroupPlan> guardedGroups;
   ScheduleGuards guards;
-  LogicalResult planShards(ScheduleOp schedule, const ScheduleStage &stage,
-                           const ScheduleObservations &inventory);
+
   // The levels schedule() makes, each the indices into `tasks` of the tasks
   // that run in it, in program order.
   std::vector<std::vector<size_t>> levels;
@@ -156,8 +171,9 @@ private:
     size_t first;
     DenseMap<Attribute, size_t> placements;
   };
-  DenseMap<int64_t, ShardGroup> shardGroups;
-  LogicalResult indexShards();
+  DenseMap<size_t, ShardGroup> shardGroups;
+  LogicalResult indexGroups(const ScheduleObservations &inventory,
+                            AliasAnalysis &aliases);
 
   // The tasks in the body of a task loop. The other ops of the body are cloned
   // ahead of all tasks, except those after the last task from the first one

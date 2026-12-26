@@ -62,14 +62,11 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
                            "memref, which cannot be sent to the other nodes");
 
   int64_t dp = distribution.parallelDim(op);
-  SmallVector<int64_t> overwrittenOutputs;
-  for (auto [i, init] : llvm::enumerate(op.getDpsInitsMutable()))
-    if (overwritesInit(op, init, dp))
-      overwrittenOutputs.push_back(i);
+  const auto &tiles = distribution.tiles(op);
   auto markOutputs = [&](TaskOp task) {
-    if (!overwrittenOutputs.empty())
+    if (!tiles.overwrites.empty())
       task->setAttr("overwrittenOutputs",
-                    rw.getDenseI64ArrayAttr(overwrittenOutputs));
+                    rw.getDenseI64ArrayAttr(tiles.overwrites));
   };
 
   IntegerAttr repIdAttr = rw.getI64IntegerAttr(repId);
@@ -86,23 +83,20 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     spec.outStart = 0;
     spec.outEnd = 0;
     spec.repId = repIdAttr;
-    spec.delivery = distribution.needs(op);
+    spec.delivery.assign(distribution.needs(op));
     spec.name = "unpartitioned";
     spec.partitioned = false;
 
-    auto task = createTaskShell(rw, loc, spec);
+    auto built = createTaskShell(rw, loc, spec);
+    if (failed(built))
+      return failure();
+    auto task = *built;
     markOutputs(task);
     rw.moveOpBefore(raw, task.getRegion().front().getTerminator());
     return success();
   }
 
-  // The shares that LinalgDistribution took the nodes to have, too.
-  int64_t extent = op.getStaticLoopRanges()[dp];
-  auto chunksOr = computeCostBasedChunks(raw, devices, 0, extent);
-  if (failed(chunksOr))
-    return failure();
-
-  for (const DeviceChunk &c : *chunksOr) {
+  for (const DeviceChunk &c : tiles.chunks) {
     rw.setInsertionPoint(raw);
     int64_t size = c.end - c.start;
 
@@ -111,7 +105,7 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     SmallVector<Value> views;
     for (OpOperand &opd : raw->getOpOperands()) {
       Value view = opd.get();
-      int64_t sd = getOperandSliceDim(op, opd, dp);
+      int64_t sd = tiles.sliceDims[opd.getOperandNumber()];
       if (sd >= 0 && isa<MemRefType>(view.getType())) {
         FailureOr<Value> slice =
             makeSliceAlongDim(rw, loc, view, sd, c.start, size);
@@ -126,11 +120,14 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     spec.outStart = c.start;
     spec.outEnd = c.end;
     spec.repId = repIdAttr;
-    spec.delivery = distribution.needs(op);
+    spec.delivery.assign(distribution.needs(op));
     spec.name = std::to_string(c.deviceIndex);
     spec.partitioned = true;
 
-    auto task = createTaskShell(rw, loc, spec);
+    auto built = createTaskShell(rw, loc, spec);
+    if (failed(built))
+      return failure();
+    auto task = *built;
     markOutputs(task);
     rw.setInsertionPoint(task.getRegion().front().getTerminator());
 

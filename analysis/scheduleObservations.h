@@ -2,6 +2,7 @@
 
 #include "includes/outputDelivery.h"
 #include "analysis/depGraph.h"
+#include "analysis/shardRegion.h"
 #include "mlir/Analysis/AliasAnalysis.h"
 
 namespace mlir::dhir {
@@ -43,10 +44,13 @@ class ScheduleObservations {
   SmallVector<unsigned> external, unknown;
 
   void add(Operation *op, Value view, BufferObservation::Kind kind);
-  void collectTask(TaskOp task, unsigned stage);
+  LogicalResult collectTask(TaskOp task, unsigned stage);
 
 public:
-  ScheduleObservations(ScheduleOp schedule, ArrayRef<ScheduleStage> stages,
+  ShardRegions regions;
+  ShardAccesses accesses;
+  explicit ScheduleObservations(ScheduleOp schedule);
+  LogicalResult import(ArrayRef<ScheduleStage> stages,
                        const ScalarDeliveryPlan &scalars);
   const TaskOpInfo &taskInfo(TaskOp task) const {
     return tasks.find(task)->second;

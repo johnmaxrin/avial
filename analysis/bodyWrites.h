@@ -10,6 +10,17 @@
 namespace mlir {
 namespace dhir {
 
+class TaskOp;
+struct TaskOpInfo;
+
+// Recompute the actual task boundary effects from the current SSA revision.
+// A full write discharges holes only. Reads before it still need a seed.
+void collectTaskReads(TaskOp task, TaskOpInfo &info);
+
+// Only reads through this particular operand need its initial contents on a
+// separately staged device binding. Views built in the body inherit it.
+bool needsInitialContents(const TaskOpInfo &info, Value binding);
+
 // Freshness concerns the origin of the storage. Privacy additionally requires
 // that every descriptor derived from it stays inside the given boundary.
 bool isFreshAllocation(Value base);

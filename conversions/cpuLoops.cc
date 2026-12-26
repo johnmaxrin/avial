@@ -8,7 +8,7 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "analysis/depGraph.h"
-#include "analysis/insoutAnalysis.h"
+#include "analysis/kernelDescription.h"
 #include "analysis/polyhedralAnalysis.h"
 #include "analysis/sccDistribution.h"
 #include "mlir/Analysis/SliceAnalysis.h"
@@ -35,16 +35,15 @@ struct CpuLoops {
     return plan;
   }
 
-  bool
-  isStencilLoop(Operation *loop, Value iv,
-                const llvm::SmallVector<llvm::SmallVector<Value>> &insouts) {
+  bool isStencilLoop(Operation *loop, Value iv,
+                     const KernelDescription &insouts) {
     mlir::dhir::ArrayPartitioningAnalysis analysis(loop, iv);
-    for (Value in : insouts[0]) {
+    for (Value in : insouts.inputs) {
       auto info = analysis.analyzeArray(in);
       if (info.haloLeft > 0 || info.haloRight > 0)
         return true;
     }
-    for (Value out : insouts[1]) {
+    for (Value out : insouts.outputs) {
       auto info = analysis.analyzeArray(out);
       if (info.haloLeft > 0 || info.haloRight > 0)
         return true;
@@ -54,12 +53,12 @@ struct CpuLoops {
 
   void wrapScfLoop(mlir::scf::ForOp loop, mlir::OpBuilder &builder,
                    int64_t &repId) {
-    auto insouts = InsOutsAnalysis::getInsandOut(loop);
+    auto insouts = describeKernel(loop);
     bool isStencil = isStencilLoop(loop, loop.getInductionVar(), insouts);
 
     builder.setInsertionPoint(loop);
     auto replicateOp = builder.create<mlir::dhir::ReplicateOp>(
-        loop.getLoc(), insouts[0], insouts[1]);
+        loop.getLoc(), insouts.inputs, insouts.outputs);
     replicateOp->setAttr("dhir.cpu_shard", builder.getUnitAttr());
     replicateOp->setAttr("replicateID", builder.getI64IntegerAttr(repId));
     replicateOp->setAttr(
@@ -475,10 +474,10 @@ struct CpuLoops {
                                          ValueRange{mapLoop.getInductionVar()});
       }
 
-      auto io = InsOutsAnalysis::getInsandOut(mapLoop);
+      auto io = describeKernel(mapLoop);
       rewriter.setInsertionPoint(mapLoop);
       auto replicate =
-          rewriter.create<mlir::dhir::ReplicateOp>(loc, io[0], io[1]);
+          rewriter.create<mlir::dhir::ReplicateOp>(loc, io.inputs, io.outputs);
       replicate->setAttr("dhir.cpu_shard", rewriter.getUnitAttr());
       replicate->setAttr("replicateID", rewriter.getI64IntegerAttr(repId++));
       replicate->setAttr("pattern", rewriter.getStringAttr("default"));
@@ -689,8 +688,8 @@ struct CpuLoops {
       for (auto &candidate : scfCandidates) {
         if (!root->isProperAncestor(candidate.loop))
           continue;
-        auto io = InsOutsAnalysis::getInsandOut(candidate.loop);
-        writes.insert(io[1].begin(), io[1].end());
+        auto io = describeKernel(candidate.loop);
+        writes.insert(io.outputs.begin(), io.outputs.end());
       }
       auto available = [&](Value v) {
         auto arg = dyn_cast<BlockArgument>(v);

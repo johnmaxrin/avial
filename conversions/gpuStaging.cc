@@ -1,5 +1,6 @@
 #include "conversions/gpuStaging.h"
 
+#include "analysis/bodyWrites.h"
 #include "includes/memrefLayout.h"
 #include "includes/mpiExchange.h"
 
@@ -37,23 +38,6 @@ static Value getIdentityLayoutView(OpBuilder &b, Location loc, Value buffer) {
       .getResult(0);
 }
 
-// Whether `task` writes every element of its output `value` without reading any
-// first, so that the device copy need not start with the buffer's contents.
-static bool overwritesOutput(const TaskOpInfo &task, Value value) {
-  if (llvm::is_contained(task.reads, value) ||
-      llvm::is_contained(task.capturedReads, value) ||
-      !llvm::is_contained(task.writes, value))
-    return false;
-  auto attr = task.op->getAttrOfType<DenseI64ArrayAttr>("overwrittenOutputs");
-  if (!attr)
-    return false;
-  for (auto [index, write] : llvm::enumerate(task.writes))
-    if (write == value &&
-        !llvm::is_contained(attr.asArrayRef(), static_cast<int64_t>(index)))
-      return false;
-  return true;
-}
-
 SmallVector<StagedBuffer> stageGpuBuffers(OpBuilder &b, Location loc,
                                           const TaskOpInfo &task,
                                           IRMapping &rankMapping) {
@@ -85,7 +69,7 @@ SmallVector<StagedBuffer> stageGpuBuffers(OpBuilder &b, Location loc,
         MemRefType::get(type.getShape(), type.getElementType(),
                         MemRefLayoutAttrInterface{}, type.getMemorySpace());
 
-    bool copyIn = !overwritesOutput(task, original);
+    bool copyIn = needsInitialContents(task, original);
     s.host = getIdentityLayoutView(b, loc, s.buffer);
     if (!s.host) {
       s.isTemporary = true;

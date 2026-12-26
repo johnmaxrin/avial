@@ -235,13 +235,9 @@ struct ConvertReplicateOp : public OpConversionPattern<ReplicateOp> {
                             "buffer it writes than the ones its index picks");
     }
 
-    // Becomes the tasks' repId, which dhir.task verifies the same way.
-    // checkReplicateIds has given every replicate an ID.
-    Attribute id = op->getAttr("replicateID");
-    if (!id || !getSignlessIntValue(id))
-      return op.emitError()
-             << "needs a signless integer or index 'replicateID', not " << id;
-    auto repIdAttr = cast<IntegerAttr>(id);
+    auto prototype = TaskSpec::forReplicate(op, /*axisGroup=*/false);
+    if (failed(prototype))
+      return failure();
 
     rewriter.setInsertionPoint(op);
     if (!rows) {
@@ -256,19 +252,13 @@ struct ConvertReplicateOp : public OpConversionPattern<ReplicateOp> {
             {(*cuts)[i], (*cuts)[i + 1], device, static_cast<int>(i)});
     }
 
-    // Only explicit requests are a visibility floor. The schedule planner
-    // sees the actual slices, captures and serial readers after lowering.
-    SmallVector<OutputDelivery> delivery(outsVec.size(),
-                                         op->hasAttr("forceBroadcast")
-                                             ? OutputDelivery::EveryNode
-                                             : OutputDelivery::NodeZero);
     DenseMap<std::pair<Value, Value>, Value> cuts;
     for (const NodeShare &share : shares) {
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPoint(op);
 
       IRMapping mapping;
-      TaskSpec spec;
+      TaskSpec spec = *prototype;
       spec.device = share.device;
       if (rows) {
         spec.outStart = *getConstantIntValue(share.start);
@@ -278,8 +268,6 @@ struct ConvertReplicateOp : public OpConversionPattern<ReplicateOp> {
         // rows to send.
         spec.partitioned = false;
       }
-      spec.repId = repIdAttr;
-      spec.delivery = delivery;
       spec.name = std::to_string(share.deviceIndex);
 
       // The slices, as the body names them, and the row each starts at.
@@ -310,9 +298,11 @@ struct ConvertReplicateOp : public OpConversionPattern<ReplicateOp> {
       if (failed(addOperands(insVec, spec.reads)) ||
           failed(addOperands(outsVec, spec.writes)))
         return failure();
-      spec.bases = outsVec;
 
-      auto task = createTaskShell(rewriter, loc, spec);
+      auto taskOr = createTaskShell(rewriter, loc, spec);
+      if (failed(taskOr))
+        return failure();
+      TaskOp task = *taskOr;
       rewriter.setInsertionPoint(task.getRegion().front().getTerminator());
 
       for (Operation &inner : body.without_terminator()) {

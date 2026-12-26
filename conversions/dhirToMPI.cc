@@ -551,7 +551,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     if (failed(scalars))
       return failure();
     auto stages = getScheduleStages(op);
-    ScheduleObservations observations(op, stages, *scalars);
+    ScheduleObservations observations(op);
+    if (failed(observations.import(stages, *scalars)))
+      return failure();
     DirectTransfers transfers;
     std::vector<DependencyGraph> graphs(stages.size());
     for (auto [stage, graph] : llvm::zip_equal(stages, graphs)) {
