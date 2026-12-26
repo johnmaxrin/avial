@@ -495,7 +495,8 @@ DependencyGraph::indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
                                const ScheduleObservations &inventory) {
   DHIR_DEPGRAPH_LOG(llvm::errs() << "-- Building task dependency graph\n");
   AliasAnalysis aliases(schedule);
-  aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
+  aliases.addAnalysisImplementation(
+      ScheduleAllocationAliasAnalysis(schedule, &inventory.unescapedGlobals));
   DenseSet<Operation *> controls;
   DenseMap<size_t, Operation *> last;
   size_t run = 0;
@@ -505,7 +506,7 @@ DependencyGraph::indexSchedule(ScheduleOp schedule, ArrayRef<Operation *> roots,
   guards.index(entry->getParentOp());
   for (Operation *root : roots)
     root->walk<WalkOrder::PreOrder>([&](Operation *op) {
-      if (!isa<TaskOp>(op))
+      if (!isa<TaskOp, ObserveOp>(op))
         return WalkResult::advance();
       for (auto *p = op->getParentOp(); p != entry->getParentOp();
            p = p->getParentOp())

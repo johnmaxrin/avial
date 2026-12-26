@@ -152,7 +152,7 @@ add_llvm_executable(dhir-opt
   analysis/costModel.cc
   analysis/depGraph.cc
   analysis/kernelDescription.cc
-  analysis/linalgPartition.cc
+  analysis/kernelPlacement.cc
   analysis/polyhedralAnalysis.cc
   analysis/shardRegion.cc
   analysis/collectiveControl.cc

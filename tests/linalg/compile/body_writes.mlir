@@ -13,7 +13,7 @@ func.func private @scalar(f32) -> f32
 // CHECK-LABEL: func.func @store(
 // CHECK-SAME:    %[[A:[^:]*]]: memref<8xf32>, %[[O:[^:]*]]: memref<8xf32>, %[[SIDE:[^:]*]]: memref<8xf32>
 // CHECK:         "dhir.task"(%[[A]], %[[O]], %[[SIDE]], %[[O]], %[[SIDE]])
-// CHECK-SAME:      <{broadcastOutputs = array<i64: 1>, name = "unpartitioned", needBroadcast = false, operandSegmentSizes = array<i32: 1, 2, 2, 0>
+// CHECK-SAME:      <{localOutputs = array<i64: 0, 1>, name = "unpartitioned", needBroadcast = false, operandSegmentSizes = array<i32: 1, 2, 2, 0>
 // CHECK-SAME:      partitioned = false
 // CHECK:           memref.store
 // CHECK-COUNT-4: partitioned = true

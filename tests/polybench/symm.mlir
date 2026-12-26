@@ -7,7 +7,7 @@
 
 // CHECK: "dhir.converge"
 // CHECK: "dhir.replicate"
-// CHECK: dhir.cpu_shard
+// CHECK: dhir.partition_axes
 // CHECK-NOT: "dhir.replicate"
 #map = affine_map<(d0) -> (d0 - 1)>
 module {

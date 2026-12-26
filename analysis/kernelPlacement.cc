@@ -1,0 +1,1041 @@
+#include "analysis/kernelPlacement.h"
+
+#include "analysis/accessDependence.h"
+#include "analysis/arrayPartitionAnalysis.h"
+#include "analysis/bodyWrites.h"
+#include "analysis/bufferAvailability.h"
+#include "analysis/collectiveControl.h"
+#include "analysis/depGraph.h"
+#include "analysis/opCost.h"
+#include "analysis/placementDemand.h"
+#include "analysis/polyhedralAnalysis.h"
+#include "analysis/reduction.h"
+#include "analysis/shardRegion.h"
+#include "includes/clusterConfig.h"
+#include "includes/dhirOps.h"
+#include "includes/memrefLayout.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/ADT/EquivalenceClasses.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/Support/MathExtras.h"
+#include <map>
+
+namespace mlir::dhir {
+
+bool hasHalo(Operation *loop) {
+  auto kernel = describeKernel(loop);
+  ArrayPartitioningAnalysis analysis(loop, kernel.domain.front().iv);
+  return llvm::any_of(kernel.accesses, [&](const auto &access) {
+    auto info = analysis.analyzeArray(access.value);
+    return info.haloLeft || info.haloRight;
+  });
+}
+// Histogram loops often use affine reads and data-dependent memref stores.
+// The lowered SCF form must also pass the exact scatter check.
+bool isIntegerScatter(affine::AffineForOp loop) {
+  if (loop.getStepAsInt() != 1 || loop.getNumRegionIterArgs() ||
+      loop.getInductionVar().use_empty())
+    return false;
+  AliasAnalysis aliases(loop->getParentOp());
+  bool seen = false;
+  auto check = loop.walk([&](Operation *op) {
+    if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      seen = true;
+      if (!supportsPartitionTransfer(store.getMemRefType()) ||
+          !matchIntegerReduction(store, &aliases))
+        return WalkResult::interrupt();
+    } else if (!isa<affine::AffineForOp, affine::AffineLoadOp, memref::LoadOp,
+                    scf::IfOp, scf::WhileOp>(op) &&
+               !isMemoryEffectFree(op))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return seen && !check.wasInterrupted();
+}
+
+// A loop can be split if its iterations are independent and each writes only
+// the row its index picks, of every buffer it writes: then the rows between
+// a node's first and last iteration are all it has to send, and no other
+// node writes them.
+SplitCheck checkSplit(affine::AffineForOp loop, bool singleCPU) {
+  SplitCheck check;
+  auto cannot = [&](const Twine &reason) {
+    check.reason = reason.str();
+    return check;
+  };
+  if (loop.getNumResults() != 0)
+    return cannot("it carries values (iter_args)");
+
+  SmallVector<BufferAccess> accesses;
+  if (Operation *unknown = collectBufferAccesses(loop, accesses)) {
+    check.carriesDependence = true;
+    return cannot("what '" + unknown->getName().getStringRef() +
+                  "' reads and writes cannot be analysed");
+  }
+  if (const BufferAccess *access = findCarriedDependence(loop, accesses)) {
+    check.carriesDependence = true;
+    return cannot("its iterations may depend on each other through what '" +
+                  access->op->getName().getStringRef() + "' writes");
+  }
+
+  if (loop.getStepAsInt() <= 0)
+    return cannot("its step is not positive");
+  bool constantBounds = loop.hasConstantBounds();
+  if (constantBounds &&
+      loop.getConstantUpperBound() <= loop.getConstantLowerBound())
+    return cannot("it has no iterations");
+
+  Value iv = loop.getInductionVar();
+  bool writes = false;
+  for (const BufferAccess &access : accesses) {
+    if (!access.isWrite)
+      continue;
+    writes = true;
+    if (!access.usesRow(iv))
+      return cannot("it writes a buffer whose first subscript is not the "
+                    "loop's index alone");
+    if (constantBounds && !coversPartitionInterval(iv, access.memref, 0))
+      return cannot("its index may leave the bounds of a buffer it writes");
+    Contiguity contiguity =
+        getContiguity(cast<MemRefType>(access.memref.getType()));
+    if (contiguity == Contiguity::NonContiguous)
+      return cannot("it writes a buffer that is not contiguous in memory, "
+                    "whose rows MPI cannot send");
+    // Such a loop often runs over a view of the first %n rows and %m columns
+    // of a buffer, which has gaps unless %m is all of them. The program would
+    // stop when it sends the rows.
+    if (!constantBounds && contiguity == Contiguity::Unknown) {
+      // One CPU needs no MPI transfer. The entry span test still has
+      // to prove a non-overlapping layout before we can thread stores.
+      auto arg = dyn_cast<BlockArgument>(access.memref);
+      if (!singleCPU || !arg || arg.getOwner() != loop->getBlock())
+        return cannot("its bounds are not constant and it writes a buffer that "
+                      "may not be contiguous in memory");
+      check.needsLayoutGuard = true;
+    }
+    // Such a buffer cannot be sliced, and dhir-to-mpi takes a subview for
+    // the slice a task writes.
+    if (access.memref.getDefiningOp<memref::SubViewOp>() &&
+        !usesOnlyRow(loop, access.memref, iv))
+      return cannot("it uses more than its own rows of a memref.subview it "
+                    "writes");
+    // The rows of a node are then known only at run time as well, which
+    // dhir-lower-replicate can express only as a slice.
+    if (!constantBounds && !usesOnlyRow(loop, access.memref, iv))
+      return cannot("its bounds are not constant and it uses more than its "
+                    "own rows of a buffer it writes");
+  }
+  if (!writes)
+    return cannot("it writes no buffer");
+  check.canSplit = true;
+  return check;
+}
+
+// The runtime alternative to proving coverage from an unconditional
+// access. Hoist one test around the entire time loop, never across a
+// definition of a bound or descriptor. RankAgreement has checked the
+// original domain and descriptors. Only speculate pure affine maps.
+bool canCheckExtent(affine::AffineForOp loop, Value out) {
+  auto root = loop->getParentOfType<affine::AffineForOp>();
+  if (!root)
+    root = loop;
+  auto map = loop.getUpperBoundMap();
+  return !root.getNumResults() && loop.hasConstantLowerBound() &&
+         loop.getConstantLowerBound() >= 0 && !loop.hasConstantUpperBound() &&
+         map.getNumResults() == 1 && map.getResult(0).isPureAffine() &&
+         definedOutsideScope(out, root) &&
+         llvm::all_of(loop.getUpperBoundOperands(),
+                      [&](Value v) { return definedOutsideScope(v, root); });
+}
+
+// A column or a triangular pivot may be transferable even when a
+// row-only view would change the meaning of reads in the same body.
+bool canShardAxis(affine::AffineForOp loop) {
+  if (loop.getNumResults() || loop.getStepAsInt() != 1 ||
+      (loop.hasConstantLowerBound() && loop.getConstantLowerBound() < 0))
+    return false;
+  SmallVector<BufferAccess> accesses;
+  if (collectBufferAccesses(loop, accesses) ||
+      findCarriedDependence(loop, accesses))
+    return false;
+  Value iv = loop.getInductionVar();
+  DenseMap<Value, int> axes;
+  bool column = false;
+  for (auto &access : accesses) {
+    if (!access.isWrite)
+      continue;
+    auto type = cast<MemRefType>(access.memref.getType());
+    auto addr = ArrayPartitioningAnalysis::getUnitStrideDimensionAndOffset(
+        access.op, iv);
+    if (!addr || addr->second != 0 || addr->first > 1 ||
+        !supportsPartitionTransfer(type) || !type.getLayout().isIdentity() ||
+        access.memref.getDefiningOp<memref::SubViewOp>())
+      return false;
+    for (Operation *p = access.op->getParentOp(); p != loop;
+         p = p->getParentOp())
+      if (!isa<affine::AffineForOp>(p))
+        return false;
+    auto [it, fresh] = axes.try_emplace(access.memref, addr->first);
+    if (!fresh && it->second != addr->first)
+      return false;
+    column |= addr->first == 1;
+  }
+  if (axes.empty() || llvm::any_of(axes, [&](const auto &it) {
+        return !coversPartitionInterval(iv, it.first, it.second) &&
+               !canCheckExtent(loop, it.first);
+      }))
+    return false;
+  // For a nested update, retain the existing row candidate for
+  // write-only inner loops. A whole-buffer read needs the global IV.
+  if (loop->getParentOfType<affine::AffineForOp>() &&
+      llvm::none_of(accesses, [&](auto &a) {
+        return !a.isWrite && axes.count(a.memref);
+      }))
+    return false;
+  return column || !loop.hasConstantLowerBound();
+}
+
+std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards) {
+  if (!hasUniformDistributionDomain(loop) || !hasSupportedScalarSources(loop))
+    return std::nullopt;
+  auto plan = analyzeScfShard(loop);
+  if (!plan || (!allowGuards &&
+                (!plan->runtimeDisjoint.empty() || !plan->extents.empty())))
+    return std::nullopt;
+  for (auto [a, b] : plan->runtimeDisjoint)
+    if (!supportsRuntimeDisjointMemRef(a, loop) ||
+        !supportsRuntimeDisjointMemRef(b, loop))
+      return std::nullopt;
+  if (plan->hasReduction)
+    llvm::errs() << "Exact integer reduction loop is independent\n";
+  return plan;
+}
+
+bool canBuildRows(scf::ForOp loop, const ScfShardPlan &proof) {
+  if (proof.hasReduction || !proof.extents.empty())
+    return false;
+  SmallVector<BufferAccess> accesses;
+  if (collectBufferAccesses(loop, accesses))
+    return false;
+  return llvm::all_of(accesses, [&](const BufferAccess &access) {
+    return !access.isWrite ||
+           (access.usesRow(loop.getInductionVar()) &&
+            usesOnlyRow(loop, access.memref, loop.getInductionVar()) &&
+            coversPartitionInterval(loop.getInductionVar(), access.memref, 0));
+  });
+}
+
+namespace {
+// A transportable projected band has a common outermost non-singleton
+// output axis. Prove every operand occurrence can be realized independently.
+static int64_t projectedAxis(const KernelDescription &kernel) {
+  if (kernel.sideWrites || kernel.outputs.empty())
+    return -1;
+  auto outermost = [](Value value) -> int64_t {
+    auto type = dyn_cast<MemRefType>(value.getType());
+    if (!type)
+      return -1;
+    auto shape = type.getShape();
+    return llvm::find_if(shape, [](int64_t extent) { return extent != 1; }) -
+           shape.begin();
+  };
+  auto first = llvm::find_if(kernel.operands(),
+                             [](const KernelAccess &op) { return op.writes; });
+  if (first == kernel.operands().end() || !first->map)
+    return -1;
+  int64_t axis = outermost(first->value);
+  if (axis < 0 || axis >= first->map.getNumResults())
+    return -1;
+  auto projected = dyn_cast<AffineDimExpr>(first->map.getResult(axis));
+  if (!projected)
+    return -1;
+  unsigned dim = projected.getPosition();
+  if (dim >= kernel.domain.size() ||
+      kernel.domain[dim].order != KernelAxis::Parallel ||
+      kernel.domain[dim].trips < 2)
+    return -1;
+  for (const KernelAccess &operand : kernel.operands()) {
+    Type type = operand.value.getType();
+    auto slice = operand.projection(dim);
+    if (!slice || isa<TensorType>(type))
+      return -1;
+    if (auto memref = dyn_cast<MemRefType>(type);
+        memref && *slice >= 0 && !memref.isStrided())
+      return -1;
+    if (operand.writes && *slice != outermost(operand.value))
+      return -1;
+  }
+  return dim;
+}
+
+// Ignoring an old scalar does not prove that the writes cover the view.
+// Match dynamic bounds to the actual descriptor used to drive the loop.
+static bool overwritesInit(const KernelDescription &kernel,
+                           const KernelAccess &init) {
+  auto type = dyn_cast<MemRefType>(init.value.getType());
+  AffineMap map = init.map;
+  if (!type || !init.writes || init.reads || !map ||
+      !map.isProjectedPermutation() ||
+      llvm::is_contained(kernel.captured, init.value) ||
+      kernel.unknownEffects || map.getNumResults() != type.getRank())
+    return false;
+  for (auto [i, result] : llvm::enumerate(map.getResults())) {
+    auto &axis = kernel.domain[cast<AffineDimExpr>(result).getPosition()];
+    if (type.isDynamicDim(i)) {
+      if (axis.extentOf != init.value ||
+          axis.dimension != static_cast<int64_t>(i))
+        return false;
+    } else if (type.getDimSize(i) != axis.trips)
+      return false;
+  }
+  for (auto [dim, axis] : llvm::enumerate(kernel.domain))
+    if (!map.isFunctionOfDim(dim) && axis.trips <= 0)
+      return false;
+  return true;
+}
+
+using Place = KernelPlacement;
+using Assignment = Place::Execution;
+struct Footprint {
+  Value view;
+  int64_t axis = -1;
+};
+struct Use {
+  unsigned consumer;
+  Footprint part;
+  Operation *backedge = nullptr;
+};
+struct Version {
+  unsigned owner;
+  Footprint part;
+  SmallVector<Use, 2> uses;
+  bool serial = false, observable = false;
+};
+struct Trial {
+  Place *plan;
+  SmallVector<Footprint, 4> reads;
+  SmallVector<unsigned, 2> produced;
+  llvm::SmallSetVector<unsigned, 4> sources;
+  bool duplicate = false, root = true;
+  int64_t work = 0;
+  double splitCost = 0, splitStaging = 0, rootStaging = 0;
+  double multiplicity = 1;
+  bool known = true;
+};
+
+bool inLoop(Operation *op) {
+  return op->getParentOfType<LoopLikeOpInterface>() != nullptr;
+}
+
+// Keep a uniform, independent initialization on all hosts. A mapped payload
+// with constant inputs is also an initializer only for private storage outside
+// a loop. Scalar captures must agree even for an otherwise pure fill.
+bool commonInitializer(const KernelDescription &kernel) {
+  if (!kernel.purePayload || kernel.sideWrites ||
+      !hasSupportedScalarSources(kernel.source, PayloadPlacement::EveryNode))
+    return false;
+  for (const auto &operand : kernel.operands()) {
+    if (operand.writes && operand.reads)
+      return false;
+    if (operand.writes || !isa<BaseMemRefType>(operand.value.getType()))
+      continue;
+    SmallVector<Value> bases;
+    if (inLoop(kernel.source) ||
+        !collectUnderlyingMemRefs(operand.value, bases, nullptr, nullptr,
+                                  ViewTraversal::Contained) ||
+        !llvm::all_of(bases, isDefinedConstantGlobal) ||
+        !llvm::all_of(kernel.outputs, [](Value out) {
+          SmallVector<Value> outputs;
+          return collectUnderlyingMemRefs(out, outputs, nullptr, nullptr,
+                                          ViewTraversal::Contained) &&
+                 llvm::all_of(outputs, isFreshAllocation);
+        }))
+      return false;
+  }
+  return true;
+}
+
+// A source trial changes placement but never mutates the IR. Index reaching
+// versions in source order. Each use is connected to its possible suppliers
+// once, so a chain reusing two buffers has the same search cost as fresh SSA
+// buffers. At region joins retain every possible supplier. A partial write
+// cannot remove an earlier version without a coverage proof.
+class PlacementSearch {
+  Operation *scope;
+  ArrayRef<TargetDeviceSpecAttr> devices;
+  const LoopRecipes &loops;
+  KernelPolicy policy;
+  KernelPlacements plans;
+  std::vector<Trial> trials;
+  std::vector<Version> versions;
+  BufferWriters writers;
+  DenseSet<Value> local;
+  DenseMap<Value, AllocationEscape> escapes;
+  DenseMap<Operation *, unsigned> index;
+  SmallVector<double> slowness;
+  bool hasGpu = false;
+  using Live = DenseMap<Value, SmallVector<unsigned, 2>>;
+  using Domain = std::tuple<int64_t, int64_t, int64_t>;
+  std::map<Domain, SmallVector<DeviceChunk>> cuts;
+
+  AllocationEscape escape(Value base) {
+    auto [it, inserted] = escapes.try_emplace(base);
+    if (inserted) {
+      it->second = classifyAllocationEscape(base, scope);
+      if (it->second != AllocationEscape::Unknown)
+        local.insert(base);
+    }
+    return it->second;
+  }
+
+  LogicalResult describe(Operation *op, const LoopRecipe *recipe) {
+    auto &p = plans[op];
+    auto &k = p.kernel = describeKernel(op);
+    bool supported = hasSupportedScalarSources(op);
+    bool uniform = hasUniformDistributionDomain(op);
+    bool root = devices.empty() || !deviceHasGpus(devices.front()) ||
+                supported ||
+                hasSupportedScalarSources(op, PayloadPlacement::RootGPU);
+    if (!uniform || !root)
+      return success();
+    p.execution = Place::NodeZero;
+    if (recipe) {
+      p.dim = 0;
+      p.axes = recipe->axes;
+      p.stencil = recipe->stencil;
+      k.domain.front().order =
+          recipe->reduction ? KernelAxis::Reduction : KernelAxis::Parallel;
+    } else if (commonInitializer(k)) {
+      p.execution = Place::EveryNode;
+    } else if (supported) {
+      p.dim = projectedAxis(k);
+    }
+    if (p.dim >= 0)
+      p.execution = Place::Split;
+    if (p.execution == Place::Split && !devices.empty()) {
+      auto &axis = k.domain[p.dim];
+      auto constant = [](OpFoldResult x) {
+        return x ? getConstantIntValue(x) : std::nullopt;
+      };
+      auto lo = constant(axis.lower), hi = constant(axis.upper),
+           step = constant(axis.step);
+      if (lo && hi && step && *lo < *hi) {
+        auto [it, first] = cuts.try_emplace({*lo, *hi, *step});
+        if (first) {
+          auto chunks = computeCostBasedChunks(op, devices, *lo, *hi, *step);
+          if (failed(chunks))
+            return failure();
+          it->second = std::move(*chunks);
+        }
+        p.chunks = it->second;
+      }
+    }
+    unsigned id = trials.size();
+    index[op] = id;
+    trials.emplace_back();
+    auto &t = trials.back();
+    t.plan = &p;
+    t.root = !recipe || recipe->rows;
+    auto read = [&](Value view, int64_t axis) {
+      if (isa<BaseMemRefType>(view.getType()))
+        t.reads.push_back({view, axis});
+    };
+    auto write = [&](Value view, int64_t axis) {
+      t.produced.push_back(versions.size());
+      versions.push_back({id, {view, axis}, {}});
+    };
+    if (!recipe) {
+      unsigned slot = 0;
+      for (const auto &operand : k.operands()) {
+        int64_t axis = p.dim >= 0 ? *operand.projection(p.dim) : -1;
+        p.sliceDims.push_back(axis);
+        if (operand.writes) {
+          write(operand.value, axis);
+          if (overwritesInit(k, operand)) {
+            p.overwrites.push_back(slot++);
+            continue;
+          }
+          ++slot;
+        }
+        read(operand.value, axis);
+      }
+      for (Value extra : ArrayRef(k.outputs).drop_front(slot))
+        write(extra, -1);
+      for (Value capture : k.captured)
+        read(capture, -1);
+      auto mapped = cast<linalg::LinalgOp>(op);
+      t.work = getWork(mapped.getStaticLoopRanges(), getBodyCost(mapped));
+    } else {
+      ArrayPartitioningAnalysis analysis(op, k.domain.front().iv);
+      for (const auto &access : k.accesses)
+        if (access.reads && definedOutsideScope(access.value, op))
+          read(access.value, access.projection(0).value_or(-1));
+      for (auto [slot, output] : llvm::enumerate(k.outputs)) {
+        Value out = output;
+        auto axis = analysis.analyzeArray(out).writes.axis.value_or(-1);
+        write(out, axis);
+        if (llvm::any_of(k.accesses, [&](const KernelAccess &a) {
+              if (!a.writes || a.value != out)
+                return false;
+              if (fullStoreDomain(a.site) == op)
+                return true;
+              if (!a.map || !a.map.isPermutation() ||
+                  a.map.getNumDims() != k.domain.size())
+                return false;
+              auto type = cast<MemRefType>(out.getType());
+              Operation *enclosing = a.site;
+              for (auto &dim : llvm::reverse(k.domain)) {
+                enclosing = enclosing->getParentOp();
+                if (dim.iv.getParentRegion()->getParentOp() != enclosing ||
+                    !dim.lower || getConstantIntValue(dim.lower) != 0 ||
+                    getConstantIntValue(dim.step) != 1 || dim.trips < 0)
+                  return false;
+              }
+              for (auto [i, expr] : llvm::enumerate(a.map.getResults()))
+                if (type.getDimSize(i) !=
+                    k.domain[cast<AffineDimExpr>(expr).getPosition()].trips)
+                  return false;
+              return true;
+            }))
+          p.overwrites.push_back(slot);
+        else
+          read(out, axis);
+      }
+      t.work = getLoopWork(op);
+    }
+    auto &writer = writers[op];
+    for (auto use : t.reads) {
+      writer.reads.push_back(use.view);
+      escape(uniqueBufferBase(use.view));
+    }
+    writer.replicated = p.execution == Place::EveryNode;
+    writer.outputs = k.outputs;
+    for (Value out : k.outputs)
+      escape(uniqueBufferBase(out));
+    if (k.unknownEffects || k.sideWrites || (!recipe && !k.purePayload) ||
+        (writer.replicated && p.overwrites.size() != k.outputs.size()))
+      writers.erase(op);
+    return success();
+  }
+  // Record possible source edges only. A serial observer requires the union on
+  // all hosts. Unknown aliases widen the estimate, never a legality proof.
+  void observe(Live &live, Footprint use, std::optional<unsigned> reader,
+               Operation *backedge = nullptr) {
+    SmallVector<Value> bases;
+    if (!use.view || !isa<BaseMemRefType>(use.view.getType()) ||
+        !collectUnderlyingMemRefs(use.view, bases, nullptr, nullptr,
+                                  ViewTraversal::Contained)) {
+      for (auto &[base, defs] : live)
+        if (use.view || escape(base) == AllocationEscape::Unknown)
+          for (unsigned v : defs)
+            versions[v].serial = true;
+      return;
+    }
+    for (Value base : bases) {
+      auto it = live.find(base);
+      if (it == live.end())
+        continue;
+      for (unsigned v : it->second) {
+        auto &version = versions[v];
+        if (!reader) {
+          version.serial = true;
+          continue;
+        }
+        trials[*reader].sources.insert(version.owner);
+        version.uses.push_back({*reader, use, backedge});
+      }
+    }
+  }
+
+  void indexBlock(Block &block, Live &live, Operation *backedge = nullptr) {
+    for (Operation &op : block) {
+      if (auto it = index.find(&op); it != index.end()) {
+        unsigned id = it->second;
+        Trial &t = trials[id];
+        for (auto part : t.reads)
+          observe(live, part, id, backedge);
+        auto &p = *t.plan;
+        if (p.kernel.unknownEffects)
+          observe(live, {}, id, backedge);
+        for (auto [slot, v] : llvm::enumerate(t.produced)) {
+          auto &version = versions[v];
+          Value view = version.part.view;
+          Value base = uniqueBufferBase(view);
+          if (!base) {
+            version.serial = true;
+            continue;
+          }
+          auto &defs = live[base];
+          if (view == base && llvm::is_contained(p.overwrites, slot))
+            defs.clear();
+          if (!llvm::is_contained(defs, v))
+            defs.push_back(v);
+        }
+        continue;
+      }
+      if (auto guard = dyn_cast<DisjointOp>(&op)) {
+        indexBlock(guard.getDistributed().front(), live, backedge);
+        continue;
+      }
+      if (auto task = dyn_cast<TaskOp>(&op)) {
+        for (Value value : task.getInputs())
+          observe(live, {value}, std::nullopt);
+      }
+      if (isa<CallOpInterface>(&op) ||
+          (!isa<MemoryEffectOpInterface>(&op) &&
+           !op.hasTrait<OpTrait::HasRecursiveMemoryEffects>() &&
+           !op.hasTrait<OpTrait::IsTerminator>()))
+        observe(live, {}, std::nullopt);
+      if (auto effects = dyn_cast<MemoryEffectOpInterface>(&op)) {
+        SmallVector<MemoryEffects::EffectInstance> all;
+        effects.getEffects(all);
+        for (auto &effect : all)
+          if (isa<MemoryEffects::Read>(effect.getEffect()))
+            observe(live, {effect.getValue()}, std::nullopt);
+      }
+
+      for (auto &region : op.getRegions())
+        for (auto &nested : region) {
+          Live outgoing = live;
+          indexBlock(nested, outgoing, backedge);
+          // The exit versions can reach reads before their first replacement
+          // at the next header. One extra pass closes those edges without
+          // expanding trip counts. Nested loops share the outer re-entry.
+          if (!backedge && isa<LoopLikeOpInterface>(&op))
+            indexBlock(nested, outgoing, &op);
+          for (auto &[base, defs] : outgoing)
+            for (unsigned v : defs)
+              if (!llvm::is_contained(live[base], v))
+                live[base].push_back(v);
+        }
+    }
+  }
+
+  // Estimate the rank-local launch and its staged copies from the same
+  // footprints used in communication scoring. A duplicated view with a
+  // different map occupies a separate staging buffer. Equal bindings share
+  // one allocation and at most one copy in each direction.
+  double staging(const Trial &t, unsigned node,
+                 const DeviceChunk *chunk) const {
+    if (!deviceHasGpus(devices[node]))
+      return 0;
+    struct Copies {
+      bool upload = false, download = false;
+    };
+    DenseMap<std::pair<Value, int64_t>, Copies> copies;
+    for (auto f : t.reads)
+      copies[{f.view, chunk ? f.axis : -1}].upload = true;
+    for (unsigned output : t.produced) {
+      auto f = versions[output].part;
+      copies[{f.view, chunk ? f.axis : -1}].download = true;
+    }
+    // One launch and wait, one allocation per binding. Use the existing
+    // message model as a sensitivity bound when GPU calibration is absent.
+    double cost = 2 + copies.size();
+    for (auto &[key, directions] : copies) {
+      auto type = dyn_cast<MemRefType>(key.first.getType());
+      if (!type || !type.getElementType().isIntOrFloat())
+        continue;
+      double bytes = llvm::divideCeil(type.getElementTypeBitWidth(), 8);
+      for (int64_t d = 0; d < type.getRank(); ++d) {
+        auto n = (key.second == d && chunk) ? chunk->end - chunk->start
+                                            : type.getDimSize(d);
+        if (n < 0) {
+          bytes = 0;
+          break;
+        }
+        bytes *= n;
+      }
+      unsigned moves = directions.upload + directions.download;
+      if (getContiguity(type) == Contiguity::NonContiguous)
+        moves *= 2;
+      cost += moves * (1 + bytes / 32768.0);
+    }
+    return policy.messageWork * cost;
+  }
+
+  void constrain(Trial &t, const BufferAvailability &available) {
+    Place &p = *t.plan;
+    Operation *op = p.kernel.source;
+    if (p.execution == Place::EveryNode)
+      return;
+    auto supplied = [&](Footprint use) {
+      SmallVector<Value> bases;
+      return collectUnderlyingMemRefs(use.view, bases, nullptr, nullptr,
+                                      ViewTraversal::Contained) &&
+             llvm::all_of(bases, [&](Value base) {
+               if (!isFreshAllocation(base) ||
+                   available.canSupply(op, use.view, base))
+                 return true;
+               // Loop entry publication can supply a private copy of the
+               // root version. The fixed schedule checks every co-input,
+               // serial observer, bypass and backedge before publishing.
+               auto *parent = op->getParentOp();
+               return p.axes && isa<LoopLikeOpInterface>(parent) &&
+                      !inLoop(parent) &&
+                      available.before(parent, base) ==
+                          Availability::NodeZero &&
+                      escape(base) == AllocationEscape::Private &&
+                      isSameOrSafeViewOf(use.view, base) &&
+                      cast<MemRefType>(base.getType())
+                          .getLayout()
+                          .isIdentity() &&
+                      supportsRuntimeDisjointLayout(base);
+             });
+    };
+    if (p.execution == Place::Split && !llvm::all_of(t.reads, supplied)) {
+      p.execution = t.root ? Place::NodeZero : Place::Ordered;
+      p.dim = -1;
+    }
+    if (p.execution == Place::Ordered)
+      return;
+    t.duplicate =
+        !inLoop(op) && !p.kernel.unknownEffects && !p.kernel.sideWrites &&
+        (!p.kernel.operandCount || p.kernel.purePayload) && !p.stencil &&
+        (!hasGpu || t.work < policy.messageWork) &&
+        hasSupportedScalarSources(op, PayloadPlacement::EveryNode) &&
+        llvm::all_of(t.reads, [&](Footprint use) {
+          auto base = uniqueBufferBase(use.view);
+          return base && isSameOrSafeViewOf(use.view, base) &&
+                 available.before(op, base) == Availability::Replicated;
+        });
+    for (auto *parent = op->getParentOp(); parent != scope && parent;
+         parent = parent->getParentOp())
+      if (auto loop = dyn_cast<LoopLikeOpInterface>(parent)) {
+        auto trips = loop.getStaticTripCount();
+        if (!trips || trips->getActiveBits() > 63)
+          t.known = false;
+        else
+          t.multiplicity *= trips->getZExtValue();
+      }
+    t.known &= t.work != kLargeWork;
+    if (hasGpu)
+      t.rootStaging = staging(t, 0, nullptr);
+    if (p.dim >= 0 && !p.chunks.empty()) {
+      auto &axis = p.kernel.domain[p.dim];
+      auto step = getConstantIntValue(axis.step).value();
+      for (auto &c : p.chunks) {
+        if (hasGpu)
+          t.splitStaging =
+              std::max(t.splitStaging, staging(t, c.deviceIndex, &c));
+        double count = llvm::divideCeilSigned(c.end - c.start, step);
+        t.splitCost = std::max(t.splitCost, t.work * (count / axis.trips) *
+                                                slowness[c.deviceIndex]);
+      }
+    }
+  }
+
+  template <class F> void eachPart(const Place &p, Footprint f, F visit) const {
+    if (p.execution == Place::NodeZero) {
+      visit(PlacedRegion{f.view});
+      return;
+    }
+    if (p.execution != Place::Split || p.chunks.empty()) {
+      for (unsigned node = 0; node < devices.size(); ++node)
+        visit(PlacedRegion{f.view, -1, {}, {}, node});
+      return;
+    }
+    Builder b(scope->getContext());
+    for (auto &c : p.chunks)
+      visit(PlacedRegion{f.view, f.axis, b.getIndexAttr(c.start),
+                         b.getIndexAttr(c.end),
+                         static_cast<unsigned>(c.deviceIndex)});
+  }
+
+  // Use the schedule importer's view comparison, including projected row
+  // origins, strided views, reshape spans and omitted zero-work owners.
+  OutputDelivery estimate(const Version &v) const {
+    auto &p = *trials[v.owner].plan;
+    OutputDelivery joined = OutputDelivery::Local;
+    if (!p.becomesTasks())
+      return joined;
+    if (v.serial)
+      return OutputDelivery::EveryNode;
+    eachPart(p, v.part, [&](const PlacedRegion &owned) {
+      if (v.observable && owned.node != 0)
+        joined = std::max(joined, OutputDelivery::NodeZero);
+      for (auto &use : v.uses) {
+        if (joined == OutputDelivery::EveryNode)
+          break;
+        eachPart(*trials[use.consumer].plan, use.part, [&](const auto &read) {
+          joined = std::max(joined, delivery(owned, read, use.backedge));
+        });
+      }
+    });
+    return joined;
+  }
+
+  // A gapped descriptor may still have dense, transferable tiles. Reject a
+  // move if it would first require an unavailable transport for any supplier.
+  bool transferable(const Place &p, Footprint f) const {
+    auto type = dyn_cast<MemRefType>(f.view.getType());
+    if (!type || type.getRank() == 0 || p.axes)
+      return true;
+    if (p.execution != Place::Split || f.axis < 0 || p.chunks.empty())
+      return getContiguity(type) != Contiguity::NonContiguous;
+    SmallVector<int64_t> shape(type.getShape());
+    int64_t size = 0;
+    for (auto &c : p.chunks)
+      size = std::max(size, c.end - c.start);
+    shape[f.axis] = size;
+    return getContiguity(MemRefType::get(
+               shape, type.getElementType(), type.getLayout(),
+               type.getMemorySpace())) != Contiguity::NonContiguous;
+  }
+  struct Score {
+    unsigned impossible = 0;
+    double work = 0, staged = 0;
+    void add(Score s) {
+      impossible += s.impossible;
+      work += s.work;
+      staged += s.staged;
+    }
+    bool operator<(Score s) const {
+      if (impossible != s.impossible)
+        return impossible < s.impossible;
+      // Keep the incumbent if the move depends on an uncalibrated GPU
+      // transfer rate. It must improve both estimates.
+      return work < s.work && work + staged < s.work + s.staged;
+    }
+  };
+  Score transfers(unsigned i) const {
+    Score cost;
+    auto &t = trials[i];
+    auto &p = *t.plan;
+    for (unsigned slot : t.produced) {
+      auto &v = versions[slot];
+      if (estimate(v) == OutputDelivery::Local)
+        continue;
+      if (!transferable(p, v.part)) {
+        ++cost.impossible;
+        continue;
+      }
+      auto type = dyn_cast<MemRefType>(v.part.view.getType());
+      double bytes = 0;
+      if (type && type.hasStaticShape() &&
+          type.getElementType().isIntOrFloat()) {
+        bytes = llvm::divideCeil(type.getElementTypeBitWidth(), 8);
+        for (auto n : type.getShape())
+          bytes *= n;
+      }
+      if (p.execution == Place::Split)
+        bytes -= bytes / devices.size();
+      cost.work += t.multiplicity * policy.messageWork * (1 + bytes / 32768.0);
+    }
+    return cost;
+  }
+
+  Score compute(unsigned i) const {
+    if (!policy.messageWork)
+      return {};
+    auto &t = trials[i];
+    if (t.plan->execution == Place::NodeZero)
+      return {0, t.multiplicity * t.work * slowness.front(),
+              t.multiplicity * t.rootStaging};
+    if (t.plan->execution == Place::Split)
+      return {0, t.multiplicity * t.splitCost, t.multiplicity * t.splitStaging};
+    return {0, t.multiplicity * t.work * *llvm::max_element(slowness)};
+  }
+
+  bool improve(ArrayRef<unsigned> group, ArrayRef<Assignment> choices,
+               std::vector<Score> &messages) {
+    llvm::SetVector<unsigned> affected(group.begin(), group.end());
+    for (unsigned i : group)
+      affected.insert(trials[i].sources.begin(), trials[i].sources.end());
+    SmallVector<Assignment> best;
+    SmallVector<Score> bestMessages;
+    Score least;
+    for (unsigned i : group) {
+      best.push_back(trials[i].plan->execution);
+      least.add(compute(i));
+    }
+    for (unsigned i : affected) {
+      bestMessages.push_back(messages[i]);
+      least.add(messages[i]);
+    }
+    if (!least.impossible &&
+        llvm::any_of(group, [&](unsigned i) { return !trials[i].known; }))
+      return false;
+    bool changed = false;
+    for (auto choice : choices) {
+      Score cost;
+      for (unsigned i : group) {
+        trials[i].plan->execution = choice;
+        cost.add(compute(i));
+      }
+      SmallVector<Score> pending;
+      for (unsigned i : affected) {
+        pending.push_back(transfers(i));
+        cost.add(pending.back());
+      }
+      if (!(cost < least))
+        continue;
+      changed = true;
+      least = cost;
+      best.assign(group.size(), choice);
+      bestMessages = std::move(pending);
+    }
+    for (auto [i, place] : llvm::zip_equal(group, best))
+      trials[i].plan->execution = place;
+    for (auto [i, cost] : llvm::zip_equal(affected, bestMessages))
+      messages[i] = cost;
+    return changed;
+  }
+
+  void rank() {
+    std::vector<Score> messages;
+    for (unsigned i = 0; i < trials.size(); ++i)
+      messages.push_back(transfers(i));
+    // An opt-in fallback can duplicate only an independent payload with
+    // common inputs. A serial reader alone does not establish that proof.
+    auto canDuplicate = [&](unsigned i) {
+      auto &t = trials[i];
+      return t.duplicate &&
+             (policy.messageWork ||
+              (policy.profitability && !t.reads.size() && !t.produced.empty() &&
+               llvm::all_of(t.produced,
+                            [&](unsigned v) { return versions[v].serial; })));
+    };
+    for (unsigned pass = 0; pass < 4; ++pass) {
+      bool changed = false;
+      for (unsigned n = 0; n < trials.size(); ++n) {
+        unsigned i = pass % 2 ? trials.size() - 1 - n : n;
+        auto &t = trials[i];
+        auto &p = *t.plan;
+        if (!p.becomesTasks())
+          continue;
+        if (!policy.messageWork && canDuplicate(i)) {
+          p.execution = Place::EveryNode;
+          messages[i] = transfers(i);
+          continue;
+        }
+        if (!policy.messageWork && !messages[i].impossible)
+          continue;
+        SmallVector<Assignment, 2> moves;
+        if (p.execution == Place::Split && t.root)
+          moves.push_back(Place::NodeZero);
+        if (p.execution == Place::NodeZero && p.dim >= 0)
+          moves.push_back(Place::Split);
+        if (canDuplicate(i))
+          moves.push_back(Place::EveryNode);
+        if (!moves.empty())
+          changed |= improve(i, moves, messages);
+      }
+      llvm::EquivalenceClasses<unsigned> chains;
+      std::map<unsigned, SmallVector<unsigned>> groups;
+      for (auto [i, t] : llvm::enumerate(trials)) {
+        if (t.plan->execution != Place::Split || !t.root)
+          continue;
+        chains.insert(i);
+        for (unsigned prev : t.sources)
+          if (trials[prev].plan->execution == Place::Split &&
+              trials[prev].root &&
+              (!messages[prev].work || messages[prev].impossible))
+            chains.unionSets(i, prev);
+      }
+      for (auto [i, t] : llvm::enumerate(trials))
+        if (t.plan->execution == Place::Split && t.root)
+          groups[chains.getLeaderValue(i)].push_back(i);
+      for (auto &[leader, group] : groups) {
+        if (group.size() < 2)
+          continue;
+        SmallVector<Assignment, 2> moves{Place::NodeZero};
+        if (llvm::all_of(group, canDuplicate))
+          moves.push_back(Place::EveryNode);
+        changed |= improve(group, moves, messages);
+      }
+      if (!changed)
+        break;
+    }
+  }
+
+public:
+  PlacementSearch(Operation *scope, ArrayRef<TargetDeviceSpecAttr> devices,
+                  const LoopRecipes &loops, KernelPolicy policy)
+      : scope(scope), devices(devices), loops(loops), policy(policy) {}
+  FailureOr<KernelPlacements> run() {
+    for (auto device : devices) {
+      auto cost =
+          dyn_cast_or_null<FloatAttr>(getDeviceAttribute(device, "cost"));
+      slowness.push_back(cost ? cost.getValueAsDouble() : 1.0);
+      hasGpu |= deviceHasGpus(device);
+    }
+    auto result = scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (op == scope)
+        return WalkResult::advance();
+      if (isa<TaskOp, ReplicateOp>(op) || op->hasAttr("dhir.serialReplicated"))
+        return WalkResult::skip();
+      if (auto guard = op->getParentOfType<DisjointOp>())
+        if (guard.getOrdered().isAncestor(op->getParentRegion()))
+          return WalkResult::skip();
+      auto loop = loops.find(op);
+      if (loop == loops.end() && !isa<linalg::LinalgOp>(op))
+        return WalkResult::advance();
+      if (loop == loops.end() && !policy.mapped)
+        return WalkResult::skip();
+      if (failed(describe(op, loop == loops.end() ? nullptr : &loop->second)))
+        return WalkResult::interrupt();
+      return WalkResult::skip();
+    });
+    if (result.wasInterrupted())
+      return failure();
+    for (auto &[op, p] : plans)
+      if (auto it = index.find(op); it != index.end())
+        trials[it->second].plan = &p;
+    if (devices.size() > 1 && !trials.empty()) {
+      double fastest = *llvm::min_element(slowness);
+      for (double &s : slowness)
+        s /= fastest;
+      BufferAvailability availability(scope, writers, local);
+      for (auto &t : trials)
+        constrain(t, availability);
+      Live live;
+      for (auto &block : scope->getRegion(0))
+        indexBlock(block, live);
+      for (auto &[base, defs] : live)
+        if (escape(base) != AllocationEscape::Private)
+          for (unsigned v : defs)
+            versions[v].observable = true;
+      rank();
+    }
+    for (auto &[op, p] : plans) {
+      if (policy.print) {
+        auto it = index.find(op);
+        auto *t = it == index.end() ? nullptr : &trials[it->second];
+        llvm::errs() << "[distribute] P=" << devices.size() << " -> "
+                     << (p.execution == Place::Split       ? "DISTRIBUTE"
+                         : p.execution == Place::NodeZero  ? "ROOT"
+                         : p.execution == Place::EveryNode ? "DECLINE"
+                                                           : "ORDERED")
+                     << " axis=" << p.dim << " chunks=" << p.chunks.size()
+                     << " work=" << (t ? t->work : 0)
+                     << " cost-known=" << (t && t->known)
+                     << " message-work=" << policy.messageWork;
+        if (t && devices.size() > 1) {
+          auto computeCost = compute(it->second);
+          llvm::errs() << " compute=" << computeCost.work
+                       << " gpu-staging-bound=" << computeCost.staged
+                       << " transfers=" << transfers(it->second).work;
+        }
+        llvm::errs() << " at " << op->getLoc() << "\n";
+      }
+      if (p.execution != Place::Split) {
+        p.dim = -1;
+        p.axes = false;
+        p.stencil = false;
+      }
+    }
+    return std::move(plans);
+  }
+};
+} // namespace
+
+FailureOr<KernelPlacements> placeKernels(Operation *scope,
+                                         ArrayRef<TargetDeviceSpecAttr> devices,
+                                         const LoopRecipes &loops,
+                                         const KernelPolicy &policy) {
+  return PlacementSearch(scope, devices, loops, policy).run();
+}
+} // namespace mlir::dhir

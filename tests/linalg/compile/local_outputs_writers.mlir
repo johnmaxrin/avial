@@ -1,11 +1,12 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: linalg-partitioning (outputs that are written again; nodes without rows)
 // Once a later op writes the same memref, passing on its rows is up to that op.
-// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
+// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s
 
 // CHECK-LABEL: func.func @overwritten(
-// CHECK-COUNT-4: localOutputs = array<i64: 0>
-// CHECK-NOT:     localOutputs
+// CHECK:         call @dhir_comm_gather(
+// CHECK-NOT:     call @dhir_comm_gather(
+// CHECK-NOT:     call @dhir_comm_allgather(
 // CHECK:         return
 func.func @overwritten(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
   linalg.add ins(%a, %a : memref<8x4xf32>, memref<8x4xf32>) outs(%out : memref<8x4xf32>)
@@ -15,8 +16,8 @@ func.func @overwritten(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
 
 // The matmul between the two reads all rows of the first one's.
 // CHECK-LABEL: func.func @read_before_overwritten(
-// CHECK-COUNT-4: needBroadcast = true
-// CHECK-NOT:     needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
+// CHECK-NOT:     call @dhir_comm_allgather(
 // CHECK:         return
 func.func @read_before_overwritten(%a: memref<8x4xf32>, %m: memref<8x8xf32>, %o2: memref<8x4xf32>, %out: memref<8x4xf32>) {
   linalg.add ins(%a, %a : memref<8x4xf32>, memref<8x4xf32>) outs(%out : memref<8x4xf32>)
@@ -27,8 +28,8 @@ func.func @read_before_overwritten(%a: memref<8x4xf32>, %m: memref<8x8xf32>, %o2
 
 // The second op writes only 2 of the rows: the caller gets the others from the first.
 // CHECK-LABEL: func.func @partly_overwritten(
-// CHECK-COUNT-4: needBroadcast = false
-// CHECK-NOT:     localOutputs
+// CHECK-COUNT-2: call @dhir_comm_gather(
+// CHECK-NOT:     call @dhir_comm_allgather(
 // CHECK:         return
 func.func @partly_overwritten(%a: memref<8x4xf32>, %b: memref<2x4xf32>, %out: memref<8x4xf32>) {
   linalg.add ins(%a, %a : memref<8x4xf32>, memref<8x4xf32>) outs(%out : memref<8x4xf32>)
@@ -39,7 +40,8 @@ func.func @partly_overwritten(%a: memref<8x4xf32>, %b: memref<2x4xf32>, %out: me
 
 // Every node runs the fill.
 // CHECK-LABEL: func.func @filled(
-// CHECK-COUNT-4: localOutputs = array<i64: 0>
+// CHECK-NOT:     call @dhir_comm_gather(
+// CHECK-NOT:     call @dhir_comm_allgather(
 // CHECK:         memref.store %cst, %arg1
 // CHECK:         return
 func.func @filled(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
@@ -51,7 +53,7 @@ func.func @filled(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
 
 // 3 rows on 4 nodes: the fourth has none, of either op.
 // CHECK-LABEL: func.func @idle_node(
-// CHECK-COUNT-3: localOutputs = array<i64: 0>
+// CHECK:         call @dhir_comm_gather(
 // CHECK:         return
 func.func @idle_node(%a: memref<3x4xf32>, %out: memref<3x4xf32>) {
   %t = memref.alloc() : memref<3x4xf32>
@@ -62,8 +64,8 @@ func.func @idle_node(%a: memref<3x4xf32>, %out: memref<3x4xf32>) {
 
 // The first node wrote rows 0 and 1 of 8, but the second one reads row 1 of the first 3.
 // CHECK-LABEL: func.func @idle_reader(
-// CHECK-COUNT-4: needBroadcast = true
-// CHECK-NOT:     needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
+// CHECK-NOT:     call @dhir_comm_allgather(
 // CHECK:         return
 func.func @idle_reader(%a: memref<8x4xf32>, %out: memref<3x4xf32>) {
   %t = memref.alloc() : memref<8x4xf32>

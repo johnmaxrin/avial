@@ -4,6 +4,7 @@
 #include "analysis/bodyWrites.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -153,6 +154,10 @@ KernelDescription describeKernel(Operation *source) {
   // local temporaries and global lookups inside the payload.
   llvm::SetVector<Value> inputs, outputs;
   body.walk([&](Operation *op) {
+    // An assertion can trap, but it does not observe or update a destination
+    // buffer. It still prevents pure-payload duplication and motion.
+    if (isa<cf::AssertOp>(op))
+      return;
     auto memory = dyn_cast<MemoryEffectOpInterface>(op);
     if (!memory) {
       kernel.unknownEffects |=

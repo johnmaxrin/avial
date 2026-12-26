@@ -13,13 +13,13 @@
 #col = affine_map<(d0, d1) -> (d1)>
 
 // TASKS-LABEL: func.func @dead_indices(
-// TASKS-COUNT-4: localOutputs = array<i64: 1>
+// TASKS-COUNT-4: localOutputs = array<i64: 0, 1>
 // TASKS-LABEL: func.func @read_later(
-// TASKS-NOT:     localOutputs
+// TASKS-COUNT-4: localOutputs = array<i64: 0, 1>
+// TASKS-NOT:     needBroadcast = true
 // TASKS-LABEL: func.func @dead_indices_bcast(
-// TASKS-COUNT-4: localOutputs = array<i64: 1>
-// TASKS-NOT:     localOutputs
-
+// TASKS-COUNT-4: localOutputs = array<i64: 0, 1>
+// TASKS-NOT:     needBroadcast = true
 // Only the values' rows go to rank 0.
 // CHECK-LABEL: func.func @dead_indices(
 // CHECK-NOT:     call @dhir_comm

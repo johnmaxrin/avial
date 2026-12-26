@@ -2,11 +2,11 @@
 // DHIR-CATEGORY: linalg-partitioning (rows read through copies)
 // Serial copies read the whole source on every rank. Downstream row ownership
 // cannot remove that observation, even through views or a chain of copies.
-// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
+// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s
 
 // A merged view with matching owner rows still has a serial reader.
 // CHECK-LABEL: func.func @through_merged_view(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.copy
 // CHECK:         return
 func.func @through_merged_view(%a: memref<8x4xf32>, %out: memref<32xf32>) {
@@ -21,7 +21,7 @@ func.func @through_merged_view(%a: memref<8x4xf32>, %out: memref<32xf32>) {
 
 // The copy is of rows 4 to 7, which two nodes wrote; all four read a row of it.
 // CHECK-LABEL: func.func @of_some_rows(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.copy
 // CHECK:         return
 func.func @of_some_rows(%a: memref<8x4xf32>, %out: memref<4x4xf32>) {
@@ -36,8 +36,8 @@ func.func @of_some_rows(%a: memref<8x4xf32>, %out: memref<4x4xf32>) {
 
 // An unsplit consumer needs only node 0, but the copy runs everywhere.
 // CHECK-LABEL: func.func @read_on_node_zero(
-// CHECK-COUNT-4: needBroadcast = true
-// CHECK-NOT:     localOutputs
+// CHECK:         call @dhir_comm_allgather(
+// CHECK-NOT:     call @dhir_comm_allgather(
 // CHECK:         memref.copy
 // CHECK:         return
 func.func @read_on_node_zero(%a: memref<8x4xf32>, %sum: memref<f32>) {
@@ -51,7 +51,7 @@ func.func @read_on_node_zero(%a: memref<8x4xf32>, %sum: memref<f32>) {
 
 // Copies into an argument must be right on every node.
 // CHECK-LABEL: func.func @into_argument(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.copy
 // CHECK:         return
 func.func @into_argument(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
@@ -63,7 +63,7 @@ func.func @into_argument(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
 
 // The first copy determines the demand independently of chain length.
 // CHECK-LABEL: func.func @eight_copies(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.copy
 // CHECK:         return
 func.func @eight_copies(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
@@ -91,7 +91,7 @@ func.func @eight_copies(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
 
 // Extending the chain does not change demand.
 // CHECK-LABEL: func.func @nine_copies(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.copy
 // CHECK:         return
 func.func @nine_copies(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
@@ -121,7 +121,7 @@ func.func @nine_copies(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
 
 // Two buffers that are copied into each other: the search ends.
 // CHECK-LABEL: func.func @copied_in_a_circle(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
 // CHECK:         scf.for
 // CHECK:         return
 func.func @copied_in_a_circle(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {

@@ -87,9 +87,13 @@ FailureOr<TaskSpec> TaskSpec::forReplicate(dhir::ReplicateOp op,
     spec.group = *id;
   }
   llvm::append_range(spec.bases, op.getWrites());
-  spec.delivery.assign(spec.bases.size(), op->hasAttr("forceBroadcast")
-                                              ? dhir::OutputDelivery::EveryNode
-                                              : dhir::OutputDelivery::NodeZero);
+  // Only source-selected placements waive immediate publication. The
+  // schedule still has to satisfy all actual reads and caller-visible exits.
+  auto floor = op->hasAttr("forceBroadcast") ? dhir::OutputDelivery::EveryNode
+               : op->hasAttr("dhir.infer_delivery")
+                   ? dhir::OutputDelivery::Local
+                   : dhir::OutputDelivery::NodeZero;
+  spec.delivery.assign(spec.bases.size(), floor);
   return spec;
 }
 

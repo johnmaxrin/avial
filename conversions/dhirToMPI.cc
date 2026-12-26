@@ -414,10 +414,12 @@ static Value agreeOnDisjointness(ConversionPatternRewriter &rewriter,
 
 struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
   bool emitMpiInit, printOwnership;
+  const DenseSet<Value> &unescapedGlobals;
 
-  ConvertScheduleOp(MLIRContext *ctx, bool emitMpiInit, bool printOwnership)
+  ConvertScheduleOp(MLIRContext *ctx, bool emitMpiInit, bool printOwnership,
+                    const DenseSet<Value> &unescapedGlobals)
       : OpConversionPattern(ctx), emitMpiInit(emitMpiInit),
-        printOwnership(printOwnership) {}
+        printOwnership(printOwnership), unescapedGlobals(unescapedGlobals) {}
 
   LogicalResult
   matchAndRewrite(mlir::dhir::ScheduleOp op, OpAdaptor adaptor,
@@ -426,7 +428,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     auto scalars = verifyCollectiveControl(op);
     if (failed(scalars))
       return failure();
-    ScheduleObservations observations(op);
+    ScheduleObservations observations(op, unescapedGlobals);
     Block *body = &op.getBody().front();
     if (auto guard =
             dyn_cast_or_null<DisjointOp>(body->getTerminator()->getPrevNode()))
@@ -713,7 +715,23 @@ struct ConvertDhirToMPIPass
       return signalPassFailure();
 
     RewritePatternSet patterns(context);
-    patterns.add<ConvertScheduleOp>(context, emitMpiInit, printOwnership);
+    // Analyze source escapes once. Address extraction for MPI in a previously
+    // emitted function must not change the facts for another schedule.
+    DenseSet<Value> unescapedGlobals;
+    DenseMap<Operation *, bool> privateStorage;
+    module.walk([&](memref::GetGlobalOp get) {
+      auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
+          get, get.getNameAttr());
+      if (!global || global.getConstant() || !global.isPrivate())
+        return;
+      auto [it, first] = privateStorage.try_emplace(global, false);
+      if (first)
+        it->second = isUnescapedGlobal(get);
+      if (it->second)
+        unescapedGlobals.insert(get);
+    });
+    patterns.add<ConvertScheduleOp>(context, emitMpiInit, printOwnership,
+                                    unescapedGlobals);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
       return signalPassFailure();

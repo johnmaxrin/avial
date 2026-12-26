@@ -1,17 +1,18 @@
 #include "conversions/cpuLoops.h"
 #include "analysis/opCost.h"
-#include "conversions/linalgToDhir.h"
+#include "analysis/scheduleControl.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 
 #include "analysis/accessDependence.h"
 #include "analysis/collectiveControl.h"
-#include "analysis/shardPartition.h"
-#include "mlir/Dialect/Affine/IR/AffineOps.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "analysis/depGraph.h"
 #include "analysis/kernelDescription.h"
 #include "analysis/polyhedralAnalysis.h"
 #include "analysis/sccDistribution.h"
+#include "analysis/shardPartition.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
@@ -19,50 +20,23 @@
 namespace mlir::dhir {
 namespace {
 struct CpuLoops {
-  std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards) {
-    if (!hasUniformDistributionDomain(loop) || !hasSupportedScalarSources(loop))
-      return std::nullopt;
-    auto plan = analyzeScfShard(loop);
-    if (!plan || (!allowGuards &&
-                  (!plan->runtimeDisjoint.empty() || !plan->extents.empty())))
-      return std::nullopt;
-    for (auto [a, b] : plan->runtimeDisjoint)
-      if (!supportsRuntimeDisjointMemRef(a, loop) ||
-          !supportsRuntimeDisjointMemRef(b, loop))
-        return std::nullopt;
-    if (plan->hasReduction)
-      llvm::errs() << "Exact integer reduction loop is independent\n";
-    return plan;
-  }
-
-  bool isStencilLoop(Operation *loop, Value iv,
-                     const KernelDescription &insouts) {
-    mlir::dhir::ArrayPartitioningAnalysis analysis(loop, iv);
-    for (Value in : insouts.inputs) {
-      auto info = analysis.analyzeArray(in);
-      if (info.haloLeft > 0 || info.haloRight > 0)
-        return true;
-    }
-    for (Value out : insouts.outputs) {
-      auto info = analysis.analyzeArray(out);
-      if (info.haloLeft > 0 || info.haloRight > 0)
-        return true;
-    }
-    return false;
-  }
-
+  int64_t messageWork = 0;
   void wrapScfLoop(mlir::scf::ForOp loop, mlir::OpBuilder &builder,
-                   int64_t &repId) {
-    auto insouts = describeKernel(loop);
-    bool isStencil = isStencilLoop(loop, loop.getInductionVar(), insouts);
+                   int64_t &repId, const KernelPlacement &placement) {
+    const auto &insouts = placement.kernel;
 
     builder.setInsertionPoint(loop);
     auto replicateOp = builder.create<mlir::dhir::ReplicateOp>(
         loop.getLoc(), insouts.inputs, insouts.outputs);
-    replicateOp->setAttr("dhir.cpu_shard", builder.getUnitAttr());
+    replicateOp->setAttr("dhir.infer_delivery", builder.getUnitAttr());
+    if (placement.axes)
+      replicateOp->setAttr("dhir.partition_axes", builder.getUnitAttr());
+    if (placement.execution == KernelPlacement::NodeZero)
+      replicateOp->setAttr("dhir.node_zero", builder.getUnitAttr());
     replicateOp->setAttr("replicateID", builder.getI64IntegerAttr(repId));
     replicateOp->setAttr(
-        "pattern", builder.getStringAttr(isStencil ? "stencil" : "default"));
+        "pattern",
+        builder.getStringAttr(placement.stencil ? "stencil" : "default"));
 
     mlir::Block *newBlock = builder.createBlock(&replicateOp.getBodyRegion());
     loop->moveBefore(newBlock, newBlock->end());
@@ -365,7 +339,14 @@ struct CpuLoops {
           [&](affine::AffineForOp loop) { loops.push_back(loop); });
       bool changed = false;
       for (auto loop : loops) {
-        if (!enclosingTopLevelAffineFor(loop))
+        auto top = enclosingTopLevelAffineFor(loop);
+        // Fission would separate the stores that participate in the same
+        // carried face exchange. Limit this check to the affected nest.
+        if (!top || top.walk([](affine::AffineForOp band) {
+                         return hasHalo(band) ? WalkResult::interrupt()
+                                              : WalkResult::advance();
+                       })
+                        .wasInterrupted())
           continue;
         SmallVector<std::pair<Value, Value>> pairs;
         if (!tryDistributeOutputOwnedNest(loop, true, nullptr, &pairs))
@@ -393,12 +374,18 @@ struct CpuLoops {
                        bool canEmitMpiGuard) {
     for (Operation *p = loop; p; p = p->getParentOp())
       if (p->hasAttr("dhir.serialReplicated") ||
-          isa<mlir::dhir::ReplicateOp, mlir::dhir::ConvergeOp>(p))
+          isa<TaskOp, ReplicateOp, ConvergeOp, linalg::LinalgOp>(p) ||
+          (isa<DisjointOp>(p) && cast<DisjointOp>(p).getOrdered().isAncestor(
+                                     loop->getParentRegion())))
         return false;
 
     // Never split a serial parent around a previously selected
     // replicate. Cloning it duplicates both its tasks and its ID.
-    if (loop.walk([](ReplicateOp) { return WalkResult::interrupt(); })
+    if (loop.walk([](Operation *op) {
+              return isa<ReplicateOp, TaskOp, ConvergeOp, linalg::LinalgOp>(op)
+                         ? WalkResult::interrupt()
+                         : WalkResult::advance();
+            })
             .wasInterrupted())
       return false;
     if (!hasUniformDistributionDomain(loop) || !hasSupportedScalarSources(loop))
@@ -410,8 +397,7 @@ struct CpuLoops {
     // Fission creates a new distributed map, temporary buffers and a
     // serial consumer on every invocation. Only the independent work
     // amortizes communication, even inside a large enclosing loop.
-    if (getLoopWork(loop, plan.independentOps) <
-        ConvertLinalgToDhirPassOptions().minWork)
+    if (getLoopWork(loop, plan.independentOps) < messageWork)
       return false;
 
     for (auto [a, b] : plan.runtimeDisjoint)
@@ -478,7 +464,8 @@ struct CpuLoops {
       rewriter.setInsertionPoint(mapLoop);
       auto replicate =
           rewriter.create<mlir::dhir::ReplicateOp>(loc, io.inputs, io.outputs);
-      replicate->setAttr("dhir.cpu_shard", rewriter.getUnitAttr());
+      replicate->setAttr("dhir.partition_axes", rewriter.getUnitAttr());
+      replicate->setAttr("dhir.infer_delivery", rewriter.getUnitAttr());
       replicate->setAttr("replicateID", rewriter.getI64IntegerAttr(repId++));
       replicate->setAttr("pattern", rewriter.getStringAttr("default"));
       Block *repBlock = rewriter.createBlock(&replicate.getBodyRegion());
@@ -582,48 +569,22 @@ struct CpuLoops {
     }
   }
 
-  void select(Operation *module, int64_t &repId) {
+  void materialize(Operation *module, int64_t &repId,
+                   ArrayRef<ScfCandidate> candidates,
+                   const KernelPlacements &placements) {
     OpBuilder builder(module->getContext());
-    // Extracted Rodinia kernels predominantly use scf.for.  Select
-    // the outermost conservatively independent loops, including
-    // loops nested in serial SCF control flow.  Do not create a
-    // nested replicate when an already-selected affine/SCF loop
-    // owns the same computation.  A task nested under a
-    // loop-carried scf.for is deliberately left serial: the
-    // carried values define iteration state (including ping-pong
-    // buffers), and DHIR has no contract for cloning or swapping
-    // that state across shards.
-    auto devicesAttr =
-        module->getParentOfType<ModuleOp>()->getAttrOfType<ArrayAttr>(
-            "dhir.target_devices");
-    bool canGuardScf = devicesAttr && !devicesAttr.empty();
-    struct ScfCandidate {
-      mlir::scf::ForOp loop;
-      ScfShardPlan plan;
-    };
-    llvm::SmallVector<ScfCandidate> scfCandidates;
-    module->walk<mlir::WalkOrder::PreOrder>([&](mlir::scf::ForOp loop) {
-      for (Operation *p = loop; p; p = p->getParentOp())
-        if (p->hasAttr("dhir.serialReplicated") ||
-            isa<mlir::dhir::ReplicateOp>(p))
-          return;
-      for (Operation *parent = loop->getParentOp(); parent;
-           parent = parent->getParentOp()) {
-        if (auto carried = dyn_cast<mlir::scf::ForOp>(parent);
-            carried && !carried.getInitArgs().empty()) {
-          llvm::errs() << "Leaving SCF loop under loop-carried ancestor "
-                       << "unpartitioned\n";
-          return;
-        }
-      }
-
-      for (const auto &selected : scfCandidates)
-        if (selected.loop->isProperAncestor(loop))
-          return;
-
-      if (auto plan = planScfLoop(loop, canGuardScf))
-        scfCandidates.push_back({loop, std::move(*plan)});
-    });
+    ScfCandidates scfCandidates;
+    for (auto &candidate : candidates) {
+      auto it = placements.find(candidate.loop);
+      if (it == placements.end() || !it->second.becomesTasks())
+        continue;
+      auto &selected = scfCandidates.emplace_back(candidate);
+      ScheduleGuards guards;
+      guards.indexAncestors(selected.loop);
+      llvm::erase_if(selected.proof.runtimeDisjoint, [&](auto pair) {
+        return guards.provesDisjoint(selected.loop, pair.first, pair.second);
+      });
+    }
 
     // Both storage and extent checks must dominate the entire selected arm.
     struct GuardSet {
@@ -633,7 +594,7 @@ struct CpuLoops {
     llvm::MapVector<Operation *, GuardSet> hoistedGuards;
     llvm::DenseMap<Operation *, Operation *> savedFallbacks;
     for (auto &cand : scfCandidates) {
-      if (cand.plan.runtimeDisjoint.empty() && cand.plan.extents.empty())
+      if (cand.proof.runtimeDisjoint.empty() && cand.proof.extents.empty())
         continue;
       Operation *hoistRoot = nullptr;
       for (Operation *parent = cand.loop->getParentOp(); parent;
@@ -645,7 +606,7 @@ struct CpuLoops {
           break;
         bool hasPriorTransform = false;
         parent->walk([&](Operation *nested) {
-          if (isa<ReplicateOp, ConvergeOp, AllDisjointOp>(nested)) {
+          if (isa<TaskOp, ReplicateOp, ConvergeOp, AllDisjointOp>(nested)) {
             hasPriorTransform = true;
             return WalkResult::interrupt();
           }
@@ -654,13 +615,13 @@ struct CpuLoops {
         if (hasPriorTransform)
           break;
         bool allOutside =
-            llvm::all_of(cand.plan.runtimeDisjoint, [&](auto pair) {
+            llvm::all_of(cand.proof.runtimeDisjoint, [&](auto pair) {
               return mlir::dhir::supportsRuntimeDisjointMemRef(pair.first,
                                                                parent) &&
                      mlir::dhir::supportsRuntimeDisjointMemRef(pair.second,
                                                                parent);
             });
-        if (!allOutside || !llvm::all_of(cand.plan.extents, [&](auto check) {
+        if (!allOutside || !llvm::all_of(cand.proof.extents, [&](auto check) {
               return (!check.lower ||
                       definedOutsideScope(check.lower, parent)) &&
                      definedOutsideScope(check.upper, parent) &&
@@ -671,10 +632,10 @@ struct CpuLoops {
       }
       Operation *guardTarget = hoistRoot ? hoistRoot : cand.loop.getOperation();
       auto &[list, extents] = hoistedGuards[guardTarget];
-      for (auto check : cand.plan.extents)
+      for (auto check : cand.proof.extents)
         if (!llvm::is_contained(extents, check))
           extents.push_back(check);
-      for (auto pair : cand.plan.runtimeDisjoint) {
+      for (auto pair : cand.proof.runtimeDisjoint) {
         auto rev = std::make_pair(pair.second, pair.first);
         if (!llvm::is_contained(list, pair) && !llvm::is_contained(list, rev))
           list.push_back(pair);
@@ -707,7 +668,8 @@ struct CpuLoops {
     for (auto &kv : hoistedGuards)
       savedFallbacks[kv.first] = kv.first->clone();
     for (auto &cand : scfCandidates)
-      wrapScfLoop(cand.loop, builder, repId);
+      wrapScfLoop(cand.loop, builder, repId,
+                  placements.find(cand.loop)->second);
     for (auto &kv : hoistedGuards) {
       Operation *root = kv.first;
       Operation *fallback = savedFallbacks[root];
@@ -775,45 +737,45 @@ struct CpuLoops {
                    << (thenOp == root ? " outside enclosing loop\n"
                                       : " around SCF replicate\n");
     }
-
-    // Split remaining mixed loops without perturbing affine Replicate/Converge
-    // candidates.
-
-    sccDistributeLoops(module, repId, {});
   }
 };
 } // namespace
 
-void selectCpuLoops(func::FuncOp func, int64_t &repId) {
-  CpuLoops{}.select(func, repId);
+ScfCandidates describeScfLoops(func::FuncOp func, LoopRecipes &recipes,
+                               bool hostOnly) {
+  ScfCandidates candidates;
+  func.walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (recipes.contains(op) || op->hasAttr("dhir.serialReplicated") ||
+        isa<TaskOp, ReplicateOp, ConvergeOp, linalg::LinalgOp>(op))
+      return WalkResult::skip();
+    if (auto guard = op->getParentOfType<DisjointOp>())
+      if (guard.getOrdered().isAncestor(op->getParentRegion()))
+        return WalkResult::skip();
+    auto loop = dyn_cast<scf::ForOp>(op);
+    if (!loop)
+      return WalkResult::advance();
+    // A loop carrying a descriptor may change its storage generation.
+    if (!loop.getInitArgs().empty())
+      return WalkResult::skip();
+    auto proof = planScfLoop(loop, /*allowGuards=*/true);
+    if (!proof)
+      return WalkResult::advance();
+    bool rows = canBuildRows(loop, *proof);
+    if (!hostOnly && !rows)
+      return WalkResult::advance();
+    recipes[loop] = {rows, hostOnly, proof->hasReduction,
+                     hostOnly && hasHalo(loop)};
+    candidates.push_back({loop, std::move(*proof)});
+    return WalkResult::skip();
+  });
+  return candidates;
 }
-
-// These are original, independent siblings of affine candidates. Only
-// accept predicates discharged by the common entry check, never a guard
-// that would clone a partially transformed sibling.
-SmallVector<scf::ForOp> collectScfSiblings(func::FuncOp func) {
-  CpuLoops analysis;
-  SmallVector<scf::ForOp> result;
-  for (auto loop : func.front().getOps<scf::ForOp>()) {
-    if (loop->hasAttr("dhir.serialReplicated"))
-      continue;
-    auto plan = analysis.planScfLoop(loop, true);
-    if (!plan || !plan->extents.empty())
-      continue;
-    auto entry = [&](Value v) {
-      auto arg = dyn_cast<BlockArgument>(v);
-      return arg && arg.getOwner() == &func.front();
-    };
-    if (llvm::all_of(plan->runtimeDisjoint, [&](auto pair) {
-          return entry(pair.first) && entry(pair.second);
-        }))
-      result.push_back(loop);
-  }
-  return result;
+void materializeScf(func::FuncOp func, ArrayRef<ScfCandidate> candidates,
+                    const KernelPlacements &placements, int64_t &repId) {
+  CpuLoops{}.materialize(func, repId, candidates, placements);
 }
-void wrapScfSibling(scf::ForOp loop, int64_t &repId) {
-  OpBuilder builder(loop);
-  CpuLoops{}.wrapScfLoop(loop, builder, repId);
+void distributeSCCs(func::FuncOp func, int64_t &repId, int64_t messageWork) {
+  CpuLoops{messageWork}.sccDistributeLoops(func, repId, {});
 }
 bool splitCpuOutputs(func::FuncOp func) {
   return CpuLoops{}.distributeOutputOwnedNests(func);

@@ -139,7 +139,8 @@ struct ConvertReplicateOp : public OpConversionPattern<ReplicateOp> {
   LogicalResult
   matchAndRewrite(mlir::dhir::ReplicateOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (op->hasAttr("dhir.cpu_shard"))
+    auto recipe = getPartitionRecipe(op);
+    if (recipe == PartitionRecipe::Axes)
       return failure();
     if (!op->getParentOfType<mlir::dhir::ScheduleOp>())
       return op.emitError(
@@ -148,6 +149,8 @@ struct ConvertReplicateOp : public OpConversionPattern<ReplicateOp> {
     auto devicesOr = getTargetDevices(op);
     if (failed(devicesOr))
       return failure();
+    if (recipe == PartitionRecipe::NodeZero)
+      devicesOr->resize(1);
 
     Block &body = op.getRegion().front();
     Operation *outerLoop = findOuterLoop(body);
@@ -509,8 +512,7 @@ struct LowerReplicateOpPass
     target.addLegalDialect<mlir::math::MathDialect>();
 
     RewritePatternSet patterns(context);
-    addShardLowering(patterns, localHistogram, profitability,
-                     printDistribution);
+    addShardLowering(patterns, localHistogram);
     patterns.add<ConvertReplicateOp>(context);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))

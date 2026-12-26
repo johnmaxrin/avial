@@ -1,10 +1,7 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: multi-output
-// linalg-to-dhir marks an output local only when no node reads more of it after
-// the op that writes it than it wrote itself. These outputs are sent on: the
-// buffer is read through a view afterwards, or its address escapes before the
-// producer. An unpartitioned task's dead output is marked like a partitioned
-// one's.
+// Generated slots have no publication floor even if an address escapes
+// or a view is used later. A function returning a scalar stays outside DHIR.
 // RUN: %dhir_opt %s %config_4_cpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
 
 #in = affine_map<(d0, d1) -> (d0, d1)>
@@ -15,8 +12,8 @@ func.func private @sink(index)
 // The next iteration's producer reads the indices the last one wrote, but each
 // node only those of its own rows.
 // CHECK-LABEL: func.func @in_loop(
-// CHECK-COUNT-4: localOutputs = array<i64: 1>
-// CHECK-NOT:     localOutputs
+// CHECK-COUNT-4: localOutputs = array<i64: 0, 1>
+// CHECK-NOT:     needBroadcast = true
 // CHECK-LABEL: func.func @read_through_view(
 func.func @in_loop(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
   %c0 = arith.constant 0 : index
@@ -42,7 +39,7 @@ func.func @in_loop(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
 }
 
 // A view taken before the producer is read after it.
-// CHECK-NOT:     localOutputs
+// CHECK-NOT:     "dhir.task"
 // CHECK-LABEL: func.func @escapes_before(
 func.func @read_through_view(%x: memref<6x8xf32>, %vals: memref<6xf32>) -> i64 {
   %c0 = arith.constant 0 : index
@@ -66,7 +63,8 @@ func.func @read_through_view(%x: memref<6x8xf32>, %vals: memref<6xf32>) -> i64 {
 }
 
 // The buffer's address is taken before the producer and used after it.
-// CHECK-NOT:     localOutputs
+// CHECK-COUNT-4: localOutputs = array<i64: 0, 1>
+// CHECK-NOT:     needBroadcast = true
 // CHECK-LABEL: func.func @unpartitioned(
 func.func @escapes_before(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
   %idx = memref.alloc() : memref<6xi64>
@@ -89,7 +87,7 @@ func.func @escapes_before(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
 }
 
 // One row: a single unpartitioned task, whose indices are dead.
-// CHECK:         localOutputs = array<i64: 1>
+// CHECK:         localOutputs = array<i64: 0, 1>
 // CHECK-SAME:      name = "unpartitioned"
 // CHECK-NOT:     "dhir.task"
 // CHECK:         return

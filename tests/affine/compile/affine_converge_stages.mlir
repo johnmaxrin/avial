@@ -11,28 +11,31 @@
 // RUN: diff %t.inlined.mlir %t.inlined.pipeline.mlir
 // RUN: FileCheck %s --check-prefix=INLINED --input-file=%t.inlined.mlir
 
-// KEPT: "dhir.converge"
-// KEPT-NOT: needBroadcast = true
+// RUN: sed 's/repId = 1 : i64/repId = 19 : i64/g' %t.kept.mlir > %t.renumbered
+// RUN: %dhir_opt %t.renumbered %config_4_cpu --lower-converge -o %t.resumed
+// RUN: %dhir_opt %t.resumed --canonicalize | FileCheck %s --check-prefix=EXIT --implicit-check-not='needBroadcast = true'
+// RUN: %dhir_opt %t.resumed %config_4_cpu --dhir-to-mpi | FileCheck %s --check-prefix=MPI --implicit-check-not='"dhir.observe"'
 
-// The converge body is inlined, and the last replicate's tasks broadcast.
+// KEPT: "dhir.converge"(%arg0)
+// KEPT-NOT: needBroadcast = true
+// KEPT: dhir.observe_exit
+
+// The deadline follows both loops. Reversing the numerical ordering cannot
+// make the first loop's outputs the convergence result.
 // INLINED-NOT: "dhir.converge"
-// INLINED: needBroadcast = false
-// INLINED: }) {repId = 1 : i64}
-// INLINED: needBroadcast = false
-// INLINED: }) {repId = 1 : i64}
-// INLINED: needBroadcast = false
-// INLINED: }) {repId = 1 : i64}
-// INLINED: needBroadcast = false
-// INLINED: }) {repId = 1 : i64}
-// INLINED: needBroadcast = true
-// INLINED: }) {repId = 2 : i64}
-// INLINED: needBroadcast = true
-// INLINED: }) {repId = 2 : i64}
-// INLINED: needBroadcast = true
-// INLINED: }) {repId = 2 : i64}
-// INLINED: needBroadcast = true
-// INLINED: }) {repId = 2 : i64}
+// INLINED: scf.for
+// INLINED: localOutputs = array<i64: 0>
+// INLINED-SAME: needBroadcast = false
+// INLINED: repId = 1 : i64
+// INLINED: repId = 2 : i64
+// INLINED-NOT: needBroadcast = true
+// INLINED: "dhir.observe"(%arg0) : (memref<8xf32>) -> ()
 // INLINED-NOT: "dhir.converge"
+// EXIT: "dhir.observe"(%arg0)
+// MPI: func.func @twice(
+// MPI: call @dhir_comm_{{(allgather|bcast)}}(
+// MPI-NOT: call @dhir_comm_
+// MPI: mpi.barrier
 
 func.func @twice(%a: memref<8xf32>) {
   %one = arith.constant 1.0 : f32

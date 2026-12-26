@@ -42,8 +42,7 @@ struct OutputTransfer {
   OutputDelivery inlineDelivery() const {
     return exitLoop ? OutputDelivery::Local : delivery;
   }
-  // Later writer whose gather materializes an observable version; null for
-  // private storage.
+  // Completion of a later unconditional full write discharging this version.
   Operation *materializeAt = nullptr;
 };
 

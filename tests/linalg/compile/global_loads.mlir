@@ -15,17 +15,16 @@ memref.global "private" @other : memref<8xf32> = dense<0.0>
 // The second op's tasks run in a level of their own, after the broadcast of
 // what the first's wrote.
 // TASKS-LABEL: func.func @same(
-// TASKS-COUNT-2: needBroadcast = true
-// TASKS-COUNT-2: needBroadcast = false
+// TASKS-COUNT-4: localOutputs = array<i64: 0>,{{.*}} needBroadcast = false
 // CHECK-LABEL: func.func @same(
 // CHECK:         arith.addf
 // CHECK-NOT:     memref.load {{.*}} : memref<8xf32>
-// The entry descriptor may alias the global. Complete both contributions
-// in order before any task consumes the reverse-indexed global.
-// CHECK:         call @dhir_comm_bcast(
+// The private global never escapes. Finish both writers, then deliver
+// their joint value before the first reverse-indexed read.
+// CHECK-NOT:     call @dhir_comm_
 // CHECK:         arith.addf
 // CHECK-NOT:     memref.load {{.*}} : memref<8xf32>
-// CHECK:         call @dhir_comm_bcast(
+// CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.load {{.*}} : memref<8xf32>
 // CHECK:         mpi.barrier
 // CHECK:         return

@@ -131,7 +131,7 @@ StringRef getTaskParallelMinWorkDesc() {
 /// The description of distribute-min-work, with its default.
 StringRef getDistributeMinWorkDesc() {
   static const std::string desc =
-      "With linalg-to-dhir, the work (as for task-parallel-min-work) that "
+      "During kernel selection, the work (as for task-parallel-min-work) that "
       "takes as long as one message between the nodes: an op is split over the "
       "nodes if that saves more than its messages cost (0: split every op that "
       "can be; default: " +
@@ -192,8 +192,9 @@ struct DhirPipelineOptions : public PassPipelineOptions<DhirPipelineOptions> {
   Option<bool> profitability{
       *this, "profitability-fallback", cli,
       llvm::cl::desc("Decline unprofitable CPU partitioning")};
-  Option<bool> printDistribution{*this, "print-distribution-decisions", cli,
-                                 llvm::cl::desc("Explain CPU partitioning")};
+  Option<bool> printDistribution{
+      *this, "print-distribution-decisions", cli,
+      llvm::cl::desc("Explain kernel placement and communication estimates")};
   Option<bool> commReport{
       *this, "dhir-comm-report", cli,
       llvm::cl::desc("Report communication sites before LLVM lowering")};
@@ -342,12 +343,12 @@ void warnAboutIgnoredOptions(const DhirPipelineOptions &options) {
              options.commReport.hasValue(), "dhir-to-mpi");
   warnUnless(options.dhirToMpi, options.printOwnership,
              options.printOwnership.hasValue(), "dhir-to-mpi");
-  warnUnless(options.lowerReplicate, options.printDistribution,
-             options.printDistribution.hasValue(), "lower-replicate");
+  warnUnless(selectsLoops || options.linalgToDhir, options.printDistribution,
+             options.printDistribution.hasValue(), "kernel selection");
   warnUnless(options.lowerReplicate, options.localHistogram,
              options.localHistogram.hasValue(), "lower-replicate");
-  warnUnless(options.lowerReplicate, options.profitability,
-             options.profitability.hasValue(), "lower-replicate");
+  warnUnless(selectsLoops || options.linalgToDhir, options.profitability,
+             options.profitability.hasValue(), "kernel selection");
   bool canWorkshare = options.dhirToMpi || (options.lowerReplicate &&
                                             options.localWorkshare.hasValue());
   warnUnless(canWorkshare, options.localWorkshare,
@@ -371,8 +372,9 @@ void warnAboutIgnoredOptions(const DhirPipelineOptions &options) {
       makesLoops && options.taskParallelLoops, options.taskParallelMinWork,
       options.taskParallelMinWork.hasValue(),
       makesLoops ? "task-parallel-loops" : "linalg-to-dhir or lower-replicate");
-  warnUnless(options.linalgToDhir, options.distributeMinWork,
-             options.distributeMinWork.hasValue(), "linalg-to-dhir");
+  warnUnless(selectsLoops || options.linalgToDhir, options.distributeMinWork,
+             options.distributeMinWork.hasValue(),
+             "linalg-to-dhir or affine-to-dhir");
   warnUnless(options.dhirToMpi, options.emitMpiInit,
              options.emitMpiInit.hasValue(), "dhir-to-mpi");
   warnUnless(options.lowerToLlvm, options.gpuBinaryFormat,
@@ -394,6 +396,15 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
     }
     dhir::ConvertAffineToDhirPassOptions affineOptions;
     affineOptions.printBands = options.printBands;
+    // Keep both loop bands and indexing maps until the joint assignment is
+    // fixed. Loop-only invocations retain their opt-in profitability policy.
+    affineOptions.includeMapped = options.linalgToDhir;
+    affineOptions.minWork =
+        (options.linalgToDhir || options.distributeMinWork.hasValue())
+            ? static_cast<int64_t>(options.distributeMinWork)
+            : 0;
+    affineOptions.profitability = options.profitability;
+    affineOptions.printDistribution = options.printDistribution;
     pm.addPass(dhir::createConvertAffineToDhirPass(affineOptions));
   }
   if (options.ompCostReport) {
@@ -407,9 +418,13 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
     pm.addPass(createLowerAffinePass());
 
   if (options.linalgToDhir) {
-    dhir::ConvertLinalgToDhirPassOptions linalgOptions;
-    linalgOptions.minWork = options.distributeMinWork;
-    pm.addPass(dhir::createConvertLinalgToDhirPass(linalgOptions));
+    if (!options.affineToDhir && !options.ompCostReport) {
+      dhir::ConvertLinalgToDhirPassOptions linalgOptions;
+      linalgOptions.minWork = options.distributeMinWork;
+      linalgOptions.printDistribution = options.printDistribution;
+      linalgOptions.profitability = options.profitability;
+      pm.addPass(dhir::createConvertLinalgToDhirPass(linalgOptions));
+    }
     if (options.taskParallelLoops) {
       pm.addPass(dhir::createParallelizeTasksPass(parallelOptions));
     }
@@ -430,8 +445,6 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
     dhir::LowerReplicateOpPassOptions replicate;
     replicate.localHistogram =
         options.localHistogram && options.taskParallelLoops;
-    replicate.profitability = options.profitability;
-    replicate.printDistribution = options.printDistribution;
     pm.addPass(dhir::createLowerReplicateOpPass(replicate));
     // Keep the default checkpoint resumable. An explicit request on
     // the replicate stage alone permits inspection before OpenMP lowering.

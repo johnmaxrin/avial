@@ -6,13 +6,13 @@
 # CHECK: memref.store {{.*}}, %arg1[
 # CHECK: "dhir.replicate"(%arg0, %arg2)
 # CHECK: memref.store {{.*}}, %arg2[
-# CHECK: dhir.cpu_shard
+# CHECK: dhir.partition_axes
 # CHECK: }, {
 # CHECK-LABEL: func.func @blend_reversed(
 # CHECK: "dhir.if_disjoint"
 # CHECK: "dhir.replicate"(%arg0, %arg2)
 # CHECK: memref.store {{.*}}, %arg2[
-# CHECK: dhir.cpu_shard
+# CHECK: dhir.partition_axes
 # CHECK: "dhir.replicate"(%arg0, %arg1)
 # CHECK: memref.store {{.*}}, %arg1[
 # CHECK: }, {
@@ -20,7 +20,7 @@
 # CHECK: "dhir.if_disjoint"
 # CHECK: "dhir.replicate"(%arg0, %arg2)
 # CHECK: memref.store {{.*}}, %arg2[
-# CHECK: dhir.cpu_shard
+# CHECK: dhir.partition_axes
 # CHECK: "dhir.replicate"(%arg2, %arg1)
 # CHECK: memref.load %arg2[
 # CHECK: memref.store {{.*}}, %arg1[

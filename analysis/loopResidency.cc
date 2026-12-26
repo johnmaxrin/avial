@@ -505,10 +505,10 @@ public:
           if (inside && access && !access->writes &&
               llvm::all_of(use.op->getUsers(), update))
             return;
-          // A post-loop copy of a scheduled output is an explicit consumer
+          // A post-loop copy or convergence observation is an explicit consumer
           // of the assembled result. A read-only input has no such producer.
           if (!inside && outputs.contains(field) && use.base == field &&
-              isa<memref::CopyOp>(use.op))
+              isa<memref::CopyOp, ObserveOp>(use.op))
             return;
         } else if (inside && use.kind == BufferObservation::Write &&
                    update(use.op))

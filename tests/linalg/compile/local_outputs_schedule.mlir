@@ -3,13 +3,13 @@
 // The readers of what an op writes are searched in all of its schedule, as in all of a function. Before, only its parent
 // was searched, here the loop: node 0 did not get the rows that it sums after the loop, nor the nodes those that the next
 // iteration reads.
-// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
+// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s
 
-// CHECK:         scheduleName = "sum_after_loop"
+// CHECK-LABEL: func.func @sum_after_loop(
 // CHECK:         scf.for
-// CHECK-COUNT-4: needBroadcast = false
-// CHECK-NOT:     localOutputs
-// CHECK:         name = "unpartitioned"
+// CHECK:         call @dhir_comm_gather(
+// CHECK-NOT:     call @dhir_comm_allgather(
+// CHECK:         return
 "dhir.schedule"() <{scheduleName = "sum_after_loop", inputs = [{name = "a", type = memref<8x4xf32>}, {name = "sum", type = memref<f32>}]}> ({
 ^bb0(%a: memref<8x4xf32>, %sum: memref<f32>):
   %c0 = arith.constant 0 : index
@@ -26,10 +26,9 @@
   "dhir.yield"() : () -> ()
 }) : () -> ()
 
-// CHECK:         scheduleName = "next_iteration"
+// CHECK-LABEL: func.func @next_iteration(
 // CHECK:         scf.for
-// CHECK-COUNT-4: localOutputs = array<i64: 0>
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
 "dhir.schedule"() <{scheduleName = "next_iteration", inputs = [{name = "a", type = memref<8x4xf32>}, {name = "m", type = memref<8x8xf32>}]}> ({
 ^bb0(%a: memref<8x4xf32>, %m: memref<8x8xf32>):
   %c0 = arith.constant 0 : index

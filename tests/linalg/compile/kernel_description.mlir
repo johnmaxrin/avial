@@ -40,3 +40,30 @@ func.func @other_width(%a: memref<5x?xi32>, %out: memref<5x?xi32>) {
   }
   return
 }
+
+// A bounds assertion may trap, but it reads no bytes from the fresh output.
+// Keep its side effect in each task and prove coverage from the identity map.
+// CHECK-LABEL: func.func @checked_lookup(
+// CHECK: "dhir.task"{{.*}}overwrittenOutputs = array<i64: 0>, partitioned = true
+// CHECK: cf.assert
+// CHECK: "dhir.task"{{.*}}overwrittenOutputs = array<i64: 0>, partitioned = true
+// CHECK: cf.assert
+#vector = affine_map<(i) -> (i)>
+memref.global "private" constant @weights : memref<4xi32> = dense<[1, 3, 5, 7]>
+func.func @checked_lookup(%indices: memref<5xi32>, %out: memref<5xi32>) {
+  %weights = memref.get_global @weights : memref<4xi32>
+  %limit = arith.constant 4 : i32
+  %tmp = memref.alloc() : memref<5xi32>
+  linalg.generic {indexing_maps = [#vector, #vector], iterator_types = ["parallel"]}
+      ins(%indices : memref<5xi32>) outs(%tmp : memref<5xi32>) {
+  ^bb0(%i: i32, %unused: i32):
+    %ok = arith.cmpi ult, %i, %limit : i32
+    cf.assert %ok, "index exceeds table"
+    %j = arith.index_cast %i : i32 to index
+    %v = memref.load %weights[%j] : memref<4xi32>
+    linalg.yield %v : i32
+  }
+  memref.copy %tmp, %out : memref<5xi32> to memref<5xi32>
+  memref.dealloc %tmp : memref<5xi32>
+  return
+}

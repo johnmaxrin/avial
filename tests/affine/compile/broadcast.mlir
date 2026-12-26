@@ -60,7 +60,10 @@
 // OWN-LABEL: func.func @own_rows
 // OWN-NOT: call @dhir_comm_allgather(
 // OWN-NOT: call @dhir_comm_bcast(
-// OWN-COUNT-3: call @dhir_comm_gather(
+// The first version of b is entirely replaced by its owners. Only final
+// b and c need gathering.
+// OWN-COUNT-2: call @dhir_comm_gather(
+// OWN-NOT: call @dhir_comm_gather(
 // OWN-NOT: call @dhir_comm_allgather(
 // OWN-NOT: call @dhir_comm_bcast(
 // Both later loops use only rows their own node computed, so nothing is broadcast.

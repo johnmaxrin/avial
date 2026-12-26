@@ -87,7 +87,7 @@ func.func @chain_before_large(%a: memref<128x8xf32>, %b: memref<8x1024xf32>, %ou
 // Every node computes the 8 values itself, as they come from constants, rather than receive them.
 // CHECK-LABEL:   func.func @everywhere(
 // DEFAULT-NOT:     needBroadcast = true
-// ZERO-COUNT-4:    needBroadcast = true
+// ZERO-COUNT-4:    needBroadcast = false
 // CHECK:           return
 func.func @everywhere(%x: memref<64x8xf32>, %y: memref<64x8xf32>) {
   %one = arith.constant 1.0 : f32
@@ -106,7 +106,7 @@ func.func @everywhere(%x: memref<64x8xf32>, %y: memref<64x8xf32>) {
 // that update, and its result must reach the subsequent load on every node.
 // CHECK-LABEL:   func.func @after_task(
 // CHECK:           name = "given"
-// CHECK:           name = "unpartitioned", needBroadcast = true
+// CHECK:           name = "unpartitioned", needBroadcast = false
 // CHECK-SAME:      partitioned = false
 // CHECK-SAME:      "node_id" = "node0"
 // CHECK-NOT:       "dhir.task"

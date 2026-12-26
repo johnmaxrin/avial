@@ -11,10 +11,16 @@ namespace mlir::dhir {
 // independent storage. Two entry descriptors still require an alias proof.
 class ScheduleAllocationAliasAnalysis {
   Operation *scope;
+  const DenseSet<Value> *unescaped;
 
 public:
-  explicit ScheduleAllocationAliasAnalysis(Operation *scope) : scope(scope) {}
+  explicit ScheduleAllocationAliasAnalysis(
+      Operation *scope, const DenseSet<Value> *unescaped = nullptr)
+      : scope(scope), unescaped(unescaped) {}
   AliasResult alias(Value a, Value b) {
+    if (unescaped && ((isa<BlockArgument>(a) && unescaped->contains(b)) ||
+                      (isa<BlockArgument>(b) && unescaped->contains(a))))
+      return AliasResult::NoAlias;
     auto privateGlobal = [](Value value) -> memref::GlobalOp {
       auto get = value.getDefiningOp<memref::GetGlobalOp>();
       if (!get)

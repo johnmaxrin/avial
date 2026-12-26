@@ -302,6 +302,7 @@ public:
         return failure();
       entries.try_emplace(task.op, std::move(*needed));
     }
+    inventory.indexReplacements(graph);
     if (failed(plan.residency.build(scope, graph, regions, accesses, inventory,
                                     entries, print)))
       return failure();
@@ -393,25 +394,25 @@ public:
                            ? entry.reader->getName().getStringRef().str()
                        : entry.local() ? "private owner-local version"
                                        : "output contract";
+        // A hard delivery at completion survives even a later full write.
+        // A generated local floor leaves only real consumers and escapes.
+        if (!entry.reduction && entry.refreshReason.empty() &&
+            !graph.guardedGroups.contains(task.emissionGroup) &&
+            !demand.rootReader && !demand.serialReader &&
+            demand.readers == OutputDelivery::Local &&
+            !demand.unresolvedAlias &&
+            llvm::all_of(members, [&](const TaskOpInfo &member) {
+              return member.floors[i] == OutputDelivery::Local;
+            })) {
+          if (auto *kill = inventory.replacement(members.back().op, base)) {
+            entry.materializeAt = kill;
+            entry.delivery = OutputDelivery::Local;
+            entry.reason = "replaced by unconditional full write";
+            continue;
+          }
+        }
         if (!loop)
           continue;
-        // A subsequent unconditional fill in the same block replaces the
-        // entire version. Only its exact buffer can discharge an exit.
-        if (task.floors[i] == OutputDelivery::Local && !demand.rootReader &&
-            !demand.serialReader && demand.readers == OutputDelivery::Local &&
-            !demand.unresolvedAlias && !task.shardGroup && base) {
-          inventory.forPotentialUses(base, [&](const BufferObservation &use) {
-            if (use.kind != BufferObservation::Write || use.view != base)
-              return;
-            auto *domain = fullStoreDomain(use.op);
-            if (domain && domain->getBlock() == task.op->getBlock() &&
-                members.back().op->isBeforeInBlock(domain)) {
-              entry.materializeAt = domain;
-              entry.delivery = OutputDelivery::Local;
-              entry.reason = "replaced by unconditional full write";
-            }
-          });
-        }
         // Without a fixed-owner proof a whole-field completion must cover a
         // possible backedge, including owners with a conditional write.
         if (task.shardGroup)
@@ -855,7 +856,8 @@ public:
       for (unsigned i = 0; i < task.writes.size(); ++i) {
         const auto &entry = plan.lookup(task, i);
         auto *loop = task.op->getParentOp();
-        if (plan.residency.contains(loop, task.actualBuffer[i])) {
+        if (!entry.materializeAt &&
+            plan.residency.contains(loop, task.actualBuffer[i])) {
           auto key = std::make_pair(loop, task.actualBuffer[i]);
           auto [it, inserted] = placements.try_emplace(key, entry.exitLoop);
           if (!inserted && it->second != entry.exitLoop)
@@ -881,34 +883,12 @@ public:
           return task.op->emitError(
               "retained output has no materialization obligation");
         }
-        if (entry.materializeAt->getBlock() == task.op->getBlock() &&
-            task.op->isBeforeInBlock(entry.materializeAt) &&
-            entry.materializeAt
-                ->walk([&](memref::StoreOp store) {
-                  return store.getMemRef() == baseOf(task.actualBuffer[i]) &&
-                                 fullStoreDomain(store) == entry.materializeAt
-                             ? WalkResult::interrupt()
-                             : WalkResult::advance();
-                })
-                .wasInterrupted())
-          continue;
-        // A materialization must move forward to an actual gather.
-        bool found = false;
-        for (const auto &later : graph.tasks) {
-          if (later.op != entry.materializeAt ||
-              later.op->getBlock() != task.op->getBlock() ||
-              !task.op->isBeforeInBlock(later.op))
-            continue;
-          for (unsigned j = 0;
-               j < later.actualBuffer.size() && j < later.writes.size(); ++j)
-            if (baseOf(later.actualBuffer[j]) == baseOf(task.actualBuffer[i])) {
-              const auto &next = plan.lookup(later, j);
-              found |= !next.local();
-            }
-        }
-        if (!found)
+        if (task.floors[i] != OutputDelivery::Local ||
+            inventory.replacement(graph.shards(task).back().op,
+                                  baseOf(task.actualBuffer[i])) !=
+                entry.materializeAt)
           return task.op->emitError(
-              "retained output has no later materialization");
+              "retained output has no complete replacement");
       }
     return success();
   }

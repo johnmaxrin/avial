@@ -1,0 +1,65 @@
+#pragma once
+
+#include "analysis/kernelDescription.h"
+#include "analysis/shardPartition.h"
+#include "includes/workSplit.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+
+#include "llvm/ADT/MapVector.h"
+
+namespace mlir::dhir {
+
+struct KernelPolicy {
+  bool mapped = false;
+  bool profitability = false;
+  bool print = false;
+  int64_t messageWork = 0;
+};
+
+// These describe *proved* alternatives. A row builder can also run a whole
+// kernel on node zero. Axis-only recipes use host storage and CPU completion.
+struct LoopRecipe {
+  bool rows = false;
+  bool axes = false;
+  bool reduction = false;
+  bool stencil = false;
+};
+using LoopRecipes = DenseMap<Operation *, LoopRecipe>;
+
+struct SplitCheck {
+  bool canSplit = false;
+  bool needsLayoutGuard = false;
+  bool carriesDependence = false;
+  std::string reason;
+};
+SplitCheck checkSplit(affine::AffineForOp loop, bool singleCPU = false);
+bool canCheckExtent(affine::AffineForOp loop, Value out);
+bool canShardAxis(affine::AffineForOp loop);
+bool isIntegerScatter(affine::AffineForOp loop);
+bool hasHalo(Operation *loop);
+std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards);
+bool canBuildRows(scf::ForOp loop, const ScfShardPlan &proof);
+
+struct KernelPlacement {
+  enum Execution { Ordered, Split, NodeZero, EveryNode } execution = Ordered;
+  KernelDescription kernel;
+  int64_t dim = -1;
+  // One entry per operand position, including duplicates with different maps.
+  SmallVector<int64_t> sliceDims, overwrites;
+  SmallVector<DeviceChunk> chunks;
+  bool axes = false, stencil = false;
+  bool becomesTasks() const {
+    return execution == Split || execution == NodeZero;
+  }
+};
+using KernelPlacements = llvm::MapVector<Operation *, KernelPlacement>;
+
+// Plan one immutable scope before any selected operation is wrapped. Delivery
+// estimates are private to the search and are never part of the task contract.
+FailureOr<KernelPlacements> placeKernels(Operation *scope,
+                                         ArrayRef<TargetDeviceSpecAttr> devices,
+                                         const LoopRecipes &loops,
+                                         const KernelPolicy &policy);
+
+} // namespace mlir::dhir

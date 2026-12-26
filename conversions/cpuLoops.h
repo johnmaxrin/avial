@@ -1,16 +1,21 @@
 #pragma once
 
+#include "analysis/kernelPlacement.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
-#include "llvm/ADT/SmallVector.h"
-
-#include <cstdint>
 
 namespace mlir::dhir {
 
-void selectCpuLoops(func::FuncOp func, int64_t &repId);
-SmallVector<scf::ForOp> collectScfSiblings(func::FuncOp func);
-void wrapScfSibling(scf::ForOp loop, int64_t &repId);
+struct ScfCandidate {
+  scf::ForOp loop;
+  ScfShardPlan proof;
+};
+using ScfCandidates = SmallVector<ScfCandidate, 2>;
+
+ScfCandidates describeScfLoops(func::FuncOp func, LoopRecipes &recipes,
+                               bool hostOnly);
+void materializeScf(func::FuncOp func, ArrayRef<ScfCandidate> candidates,
+                    const KernelPlacements &placements, int64_t &repId);
+void distributeSCCs(func::FuncOp func, int64_t &repId, int64_t messageWork);
 bool splitCpuOutputs(func::FuncOp func);
 
 } // namespace mlir::dhir

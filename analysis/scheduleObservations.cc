@@ -132,8 +132,9 @@ LogicalResult ScheduleObservations::collectTask(TaskOp task) {
   return success();
 }
 
-ScheduleObservations::ScheduleObservations(ScheduleOp schedule)
-    : scope(schedule), aliases(schedule) {
+ScheduleObservations::ScheduleObservations(
+    ScheduleOp schedule, const DenseSet<Value> &unescapedGlobals)
+    : scope(schedule), aliases(schedule), unescapedGlobals(unescapedGlobals) {
   // Sparse constant propagation may materialize constants. Finish this before
   // indexing any operation or recording SSA bindings for the schedule.
   if (schedule
@@ -143,7 +144,8 @@ ScheduleObservations::ScheduleObservations(ScheduleOp schedule)
           })
           .wasInterrupted())
     available.emplace(schedule);
-  aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
+  aliases.addAnalysisImplementation(
+      ScheduleAllocationAliasAnalysis(schedule, &unescapedGlobals));
 }
 LogicalResult ScheduleObservations::import(ArrayRef<Operation *> roots,
                                            const ScalarDeliveryPlan &scalars) {
@@ -155,6 +157,11 @@ LogicalResult ScheduleObservations::import(ArrayRef<Operation *> roots,
     }
     if (isa<dhir::YieldOp, AllDisjointOp>(op))
       return WalkResult::advance();
+    if (auto observation = dyn_cast<ObserveOp>(op)) {
+      for (Value buffer : observation.getBuffers())
+        add(op, buffer, BufferObservation::Read);
+      return WalkResult::skip();
+    }
     if (scalars.rootLoads.contains(op)) {
       // Still a real demand at the snapshot point, including for the
       // backward elision analysis. Peers only receive the loaded scalar.
@@ -211,6 +218,64 @@ void ScheduleObservations::forPotentialUses(
   }
 }
 
+// Only the completion of a rectangular write can end a reaching version.
+// Use the last owner as the deadline so reads in the replacing computation
+// itself still see the old version. No write in a conditional arm qualifies
+// as an unconditional replacement in its enclosing block.
+void ScheduleObservations::indexReplacements(const DependencyGraph &graph) {
+  for (const auto &use : observations)
+    if (use.kind == BufferObservation::Write && use.base &&
+        use.view == use.base)
+      if (Operation *domain = fullStoreDomain(use.op))
+        replacements[use.base].push_back(domain);
+  for (const auto &leader : graph.tasks) {
+    auto group = graph.shards(leader);
+    if (&leader != &group.front())
+      continue;
+    for (auto [i, base] : llvm::enumerate(leader.actualBuffer)) {
+      auto &first = regions.find(leader.op)->second[i];
+      if (first.reduction() || uniqueBufferBase(base) != base)
+        continue;
+      OpFoldResult end;
+      bool complete = true;
+      for (const auto &member : group) {
+        auto &r = regions.find(member.op)->second[i];
+        if (r.logical != base || r.axis != first.axis ||
+            !llvm::is_contained(member.fullyWritten, r.written) ||
+            (r.whole() ? group.size() != 1
+                       : (end ? !equalIndexExpressions(end, r.start).isProven()
+                              : getConstantIntValue(r.start) != 0))) {
+          complete = false;
+          break;
+        }
+        end = r.end;
+      }
+      if (complete &&
+          (first.whole() || matchesDimension(end, base, first.axis)))
+        replacements[base].push_back(group.back().op);
+    }
+  }
+}
+
+Operation *ScheduleObservations::replacement(Operation *producer,
+                                             Value base) const {
+  auto it = replacements.find(base);
+  if (it == replacements.end())
+    return nullptr;
+  // A fill following a loop discharges the exit even for zero trips. Never
+  // move a replacement inside a nested control region up to its parent.
+  for (Operation *at = producer; at; at = nearestEnclosingSerialLoop(at)) {
+    Operation *next = nullptr;
+    for (Operation *end : it->second)
+      if (end->getBlock() == at->getBlock() && at->isBeforeInBlock(end) &&
+          (!next || end->isBeforeInBlock(next)))
+        next = end;
+    if (next)
+      return next;
+  }
+  return nullptr;
+}
+
 OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
                                           const DependencyGraph &graph) {
   OutputDemand result;
@@ -230,7 +295,21 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     if (region.written == output && region.axis >= 0 && !region.sliced())
       owned = {region.logical, region.axis, region.start, region.end,
                writer.node};
+  Operation *kill = nullptr;
+  bool freshInLoop = false;
   auto inspect = [&](const BufferObservation &use) {
+    if (kill) {
+      Operation *at = kill->getBlock()->findAncestorOpInBlock(*use.op);
+      if (at && kill->isBeforeInBlock(at))
+        return;
+      if (kill->getBlock() == producer->getBlock() &&
+          (!at || at->isBeforeInBlock(producer)))
+        return;
+    }
+    if (!use.view && base && isPrivateAllocation(base, scope) &&
+        (use.kind == BufferObservation::Opaque ||
+         use.kind == BufferObservation::Read))
+      return;
     bool task = use.kind == BufferObservation::Task;
     if (task && !loop &&
         graph.tasks[graph.position.find(use.op)->second].group == writer.group)
@@ -240,9 +319,6 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
                                             graph.guards))
       return;
     if (disjointStorage(aliases, base, use.base).isProven() ||
-        (base && use.base &&
-         ((isa<BlockArgument>(use.base) && isUnescapedGlobal(base)) ||
-          (isa<BlockArgument>(base) && isUnescapedGlobal(use.base)))) ||
         (base && use.base && base != use.base &&
          graph.guards.provesDisjoint(producer, output, use.view)))
       return;
@@ -269,13 +345,19 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
       result.rootReader = true;
       return;
     }
-    if (hasPeers && use.kind != BufferObservation::Escape &&
-        (!base || base != use.base))
+    // An unnamed effect observes the completed value on all ranks. A
+    // concrete read of a second descriptor additionally needs alias proof.
+    if (hasPeers && use.kind != BufferObservation::Escape && use.view &&
+        use.kind != BufferObservation::Opaque && (!base || base != use.base)) {
+      if (depGraphDebugEnabled())
+        llvm::errs() << "[alias] unresolved output " << base << " read through "
+                     << use.view << " at " << use.op->getLoc() << "\n";
       result.unresolvedAlias = true;
+    }
     if (task) {
       const auto &reader = graph.tasks[graph.position.find(use.op)->second];
       auto required = delivery(owned, {use.view, -1, {}, {}, reader.node},
-                               inside ? loop : nullptr);
+                               inside && !freshInLoop ? loop : nullptr);
       if (required > result.readers) {
         result.witness = use.op;
         result.readers = required;
@@ -283,10 +365,19 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     }
     if (!task && use.kind != BufferObservation::Escape && !result.serialReader)
       result.serialReader = use.op;
-    result.afterLoop |= loop && !inside;
+    if (loop && !inside && use.kind != BufferObservation::Escape) {
+      bool root =
+          task && !graph.tasks[graph.position.find(use.op)->second].node;
+      result.rootReader |= root;
+      result.afterLoop |= !root;
+    }
   };
   for (Value alternative : bases) {
     base = alternative;
+    kill = replacement(graph.shards(writer).back().op, base);
+    freshInLoop = loop && isFreshAllocation(base) &&
+                  loop->isAncestor(base.getDefiningOp()) &&
+                  isPrivateAllocation(base, loop);
     forPotentialUses(base, inspect);
   }
   return result;

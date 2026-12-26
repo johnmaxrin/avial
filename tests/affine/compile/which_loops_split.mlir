@@ -45,10 +45,10 @@
 
 // UNSPLIT-LABEL: func.func @one_row
 // UNSPLIT: "dhir.replicate"
-// UNSPLIT: dhir.cpu_shard
+// UNSPLIT: dhir.partition_axes
 // UNSPLIT-LABEL: func.func @by_columns
 // UNSPLIT: "dhir.replicate"
-// UNSPLIT: dhir.cpu_shard
+// UNSPLIT: dhir.partition_axes
 // UNSPLIT-LABEL: func.func @last_writer
 // UNSPLIT-NOT: "dhir.
 // UNSPLIT-LABEL: func.func @columns_between
@@ -173,11 +173,11 @@ func.func @one_inner_loop(%a: memref<8xf32>, %b: memref<4x8xf32>) {
   return
 }
 
-// A store comes between the loops that could be split, so only the larger group of them is: the tasks of one iteration
-// run together.
+// A serial store stays between the first split and the next two splits.
 // CHECK-LABEL: func.func @store_between
 // CHECK: "dhir.converge"
 // CHECK: scf.for
+// CHECK: "dhir.replicate"
 // CHECK: memref.store %{{.*}}, %arg0
 // CHECK: memref.store %{{.*}}, %arg1[]
 // CHECK-COUNT-2: "dhir.replicate"
@@ -185,7 +185,6 @@ func.func @one_inner_loop(%a: memref<8xf32>, %b: memref<4x8xf32>) {
 func.func @store_between(%a: memref<8xf32>, %s: memref<f32>) {
   %one = arith.constant 1.0 : f32
   affine.for %t = 0 to 4 {
-    // expected-remark @below {{other ops come between it and the loops or linalg ops beside it that become tasks}}
     affine.for %i = 0 to 8 {
       affine.store %one, %a[%i] : memref<8xf32>
     }
@@ -368,7 +367,7 @@ func.func @only_reads(%a: memref<8xf32>) {
 // CHECK: "dhir.replicate"(%arg0)
 // CHECK: scf.for
 // CHECK: memref.store {{.*}}, %arg0[
-// CHECK: dhir.cpu_shard
+// CHECK: dhir.partition_axes
 // CHECK-NOT: "dhir.
 // CHECK: "dhir.converge"
 // CHECK-COUNT-2: "dhir.replicate"
@@ -417,20 +416,20 @@ func.func @beside_linalg(%a: memref<8xf32>, %b: memref<8xf32>) {
   return
 }
 
-// linalg-to-dhir makes tasks of the linalg.add. The loop after it runs whole, between it and the last loop, so the last
-// loop cannot become tasks as well.
+// A carried recurrence stays ordered between two independently selected operations.
 // CHECK-LABEL: func.func @linalg_in_time_loop
-// CHECK-NOT: "dhir.
+// CHECK: "dhir.converge"
+// CHECK: linalg.add
+// CHECK: scf.for
+// CHECK: "dhir.replicate"
 func.func @linalg_in_time_loop(%a: memref<8xf32>, %b: memref<8xf32>) {
-  // expected-remark @below {{its iterations may depend on each other through what 'linalg.add' writes}}
   affine.for %t = 0 to 3 {
     linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%b : memref<8xf32>)
-    // expected-note @below {{this loop inside it is not split either: its iterations may depend on each other}}
+    // expected-remark @below {{its iterations may depend on each other}}
     affine.for %i = 1 to 8 {
       %x = affine.load %b[%i - 1] : memref<8xf32>
       affine.store %x, %b[%i] : memref<8xf32>
     }
-    // expected-note @below {{other ops come between it and the loops or linalg ops beside it that become tasks}}
     affine.for %i = 0 to 8 {
       %x = affine.load %b[7 - %i] : memref<8xf32>
       affine.store %x, %a[%i] : memref<8xf32>
@@ -439,12 +438,13 @@ func.func @linalg_in_time_loop(%a: memref<8xf32>, %b: memref<8xf32>) {
   return
 }
 
-// Here the loop next to the linalg.add is split, not the larger group after the store.
+// Both groups remain eligible on opposite sides of a serial store.
 // CHECK-LABEL: func.func @linalg_beside_smaller_group
 // CHECK: "dhir.converge"
 // CHECK: "dhir.replicate"
 // CHECK: linalg.add
-// CHECK-NOT: "dhir.replicate"
+// CHECK: memref.store {{.*}}, %arg2[]
+// CHECK-COUNT-2: "dhir.replicate"
 func.func @linalg_beside_smaller_group(%a: memref<8xf32>, %b: memref<8xf32>, %s: memref<f32>) {
   %one = arith.constant 1.0 : f32
   affine.for %t = 0 to 3 {
@@ -454,11 +454,9 @@ func.func @linalg_beside_smaller_group(%a: memref<8xf32>, %b: memref<8xf32>, %s:
     }
     linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%b : memref<8xf32>)
     affine.store %one, %s[] : memref<f32>
-    // expected-remark @below {{other ops come between it and the loops or linalg ops beside it that become tasks}}
     affine.for %i = 0 to 8 {
       affine.store %one, %a[%i] : memref<8xf32>
     }
-    // expected-remark @below {{other ops come between it and the loops or linalg ops beside it that become tasks}}
     affine.for %i = 0 to 8 {
       %x = affine.load %a[7 - %i] : memref<8xf32>
       affine.store %x, %b[%i] : memref<8xf32>

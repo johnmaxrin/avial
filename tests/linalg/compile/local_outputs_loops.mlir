@@ -2,7 +2,7 @@
 // DHIR-CATEGORY: linalg-partitioning (reads in the next iteration of a loop)
 // An op's rows are also read in the next iteration, by any op of the loop, itself included. There, a view that is made in
 // the loop may be of other rows, though it is the same value in the IR.
-// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
+// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s
 
 !window = memref<8x4xf32, strided<[4, 1], offset: ?>>
 !fixed = memref<8x4xf32, strided<[4, 1], offset: 16>>
@@ -10,9 +10,8 @@
 // The first op reads the next window, whose last row on each node is another node's.
 // CHECK-LABEL: func.func @moving_view(
 // CHECK:         memref.subview
-// CHECK-COUNT-4: localOutputs = array<i64: 0>, name
-// CHECK-COUNT-4: needBroadcast = true
-// CHECK-NOT:     localOutputs
+// CHECK:         call @dhir_comm_allgather(
+// CHECK-NOT:     call @dhir_comm_allgather(
 // CHECK:         return
 func.func @moving_view(%a: memref<8x4xf32>) {
   %c0 = arith.constant 0 : index
@@ -33,7 +32,7 @@ func.func @moving_view(%a: memref<8x4xf32>) {
 // The same through a copy of the window.
 // CHECK-LABEL: func.func @moving_view_copied(
 // CHECK:         memref.copy
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
 // CHECK:         return
 func.func @moving_view_copied(%a: memref<8x4xf32>) {
   %c0 = arith.constant 0 : index
@@ -54,7 +53,8 @@ func.func @moving_view_copied(%a: memref<8x4xf32>) {
 // In the same iteration, the window is the same: nothing is sent for the op that reads it after the one that writes it.
 // CHECK-LABEL: func.func @moving_view_same_iteration(
 // CHECK:         memref.subview
-// CHECK-COUNT-4: localOutputs = array<i64: 0>
+// CHECK-NOT:     call @dhir_comm_allgather(
+// CHECK-NOT:     call @dhir_comm_gather(
 // CHECK:         return
 func.func @moving_view_same_iteration(%a: memref<8x4xf32>) {
   %c0 = arith.constant 0 : index
@@ -75,8 +75,8 @@ func.func @moving_view_same_iteration(%a: memref<8x4xf32>) {
 // A view made in the loop that always has the same rows needs no messages.
 // CHECK-LABEL: func.func @fixed_view(
 // CHECK:         memref.subview
-// CHECK-COUNT-4: localOutputs = array<i64: 0>
-// CHECK-NOT:     needBroadcast = true
+// CHECK-NOT:     call @dhir_comm_gather(
+// CHECK-NOT:     call @dhir_comm_allgather(
 // CHECK:         return
 func.func @fixed_view(%a: memref<8x4xf32>) {
   %c0 = arith.constant 0 : index
@@ -95,7 +95,7 @@ func.func @fixed_view(%a: memref<8x4xf32>) {
 // The loop's only op reads what it wrote in the last iteration: the buffers are swapped.
 // CHECK-LABEL: func.func @swapped(
 // CHECK:         arith.select
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK:         call @dhir_comm_bcast(
 // CHECK:         return
 func.func @swapped(%m: memref<8x8xf32>) {
   %c0 = arith.constant 0 : index
@@ -117,9 +117,8 @@ func.func @swapped(%m: memref<8x8xf32>) {
 
 // The reader is in the outer loop, the writer in an inner one.
 // CHECK-LABEL: func.func @nested_loops(
-// CHECK-COUNT-4: localOutputs = array<i64: 0>, name
 // CHECK:         scf.for
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK:         call @dhir_comm_allgather(
 // CHECK:         return
 func.func @nested_loops(%m: memref<8x8xf32>, %a: memref<8x4xf32>) {
   %c0 = arith.constant 0 : index

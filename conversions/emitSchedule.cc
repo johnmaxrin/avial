@@ -446,6 +446,7 @@ LogicalResult mlir::dhir::emitSchedule(
       auto *op = event.op;
       auto loc = op->getLoc();
       if (event.kind == ScheduleEvent::Serial) {
+        if (isa<ObserveOp>(op)) continue; // Its readers are already supplied.
         if (failed(bindings.cloneSerial(rewriter, *op, mapping)))
           return failure();
         continue;

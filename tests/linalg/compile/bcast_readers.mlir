@@ -1,36 +1,39 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: broadcast-analysis (which readers make a partitioned output need a broadcast)
-// A partitioned output is broadcast when something reads more of it than each node computed. Readers hidden in the
-// body of an earlier op of the loop, behind an arith.select, in a loop with unknown effects, in a dhir.task's body, in a
-// called function or behind a pointer count; each case has a twin whose reader does not touch the output, which must stay
-// without broadcast.
+// Hidden readers do not impose a completion-time publication contract.
+// Schedule import recovers their actual demands, including loop backedges.
 // tests/linalg/handwritten/bcast_missed_readers.mlir runs @loop_reader, @rows_in_loop, @select_reader, @with_call,
 // @global_in_call and @pointer_reader end to end.
-// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
+// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 -o %t.tasks
+// RUN: FileCheck %s --input-file=%t.tasks
+// RUN: %dhir_opt %t.tasks %configs/system_config_4_cpu.json --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=ACTUAL
 
 #id = affine_map<(d0) -> (d0)>
-#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32>
+#node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
 
 func.func private @tick()
 
 // On the next iteration the first op reads all of %buf in its body, where each node has computed only its own rows,
 // so the second op's output is broadcast.
+// ACTUAL-LABEL: func.func @loop_reader(
+// ACTUAL: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @loop_reader(
-// CHECK:         needBroadcast = false,{{.*}} partitioned = true
+// CHECK:         localOutputs = array<i64: 0>,{{.*}} needBroadcast = false,{{.*}} partitioned = true
 // CHECK:           }) {repId = 1 : i64}
-// CHECK:         needBroadcast = false,{{.*}} partitioned = true
+// CHECK:         localOutputs = array<i64: 0>,{{.*}} needBroadcast = false,{{.*}} partitioned = true
 // CHECK:           }) {repId = 1 : i64}
-// CHECK:         needBroadcast = false,{{.*}} partitioned = true
+// CHECK:         localOutputs = array<i64: 0>,{{.*}} needBroadcast = false,{{.*}} partitioned = true
 // CHECK:           }) {repId = 1 : i64}
-// CHECK:         needBroadcast = false,{{.*}} partitioned = true
+// CHECK:         localOutputs = array<i64: 0>,{{.*}} needBroadcast = false,{{.*}} partitioned = true
 // CHECK:           }) {repId = 1 : i64}
-// CHECK:         needBroadcast = true,{{.*}} partitioned = true
+// CHECK:         localOutputs = array<i64: 0>,{{.*}} needBroadcast = false,{{.*}} partitioned = true
 // CHECK:           }) {repId = 2 : i64}
-// CHECK:         needBroadcast = true,{{.*}} partitioned = true
+// CHECK:         localOutputs = array<i64: 0>,{{.*}} needBroadcast = false,{{.*}} partitioned = true
 // CHECK:           }) {repId = 2 : i64}
-// CHECK:         needBroadcast = true,{{.*}} partitioned = true
+// CHECK:         localOutputs = array<i64: 0>,{{.*}} needBroadcast = false,{{.*}} partitioned = true
 // CHECK:           }) {repId = 2 : i64}
-// CHECK:         needBroadcast = true,{{.*}} partitioned = true
+// CHECK:         localOutputs = array<i64: 0>,{{.*}} needBroadcast = false,{{.*}} partitioned = true
 // CHECK:           }) {repId = 2 : i64}
 func.func @loop_reader(%buf: memref<16xf32>, %out: memref<16xf32>) {
   %c0 = arith.constant 0 : index
@@ -57,6 +60,9 @@ func.func @loop_reader(%buf: memref<16xf32>, %out: memref<16xf32>) {
 }
 
 // The same, but the first op's body reads another buffer.
+// ACTUAL-LABEL: func.func @loop_other(
+// ACTUAL-NOT: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @loop_other(
 // CHECK-COUNT-8: needBroadcast = false
 // CHECK-NOT:     needBroadcast = true
@@ -85,6 +91,9 @@ func.func @loop_other(%buf: memref<16xf32>, %out: memref<16xf32>, %side: memref<
 }
 
 // The first op reads %a, which the second writes, by the rows each node computes itself: no broadcast.
+// ACTUAL-LABEL: func.func @rows_in_loop(
+// ACTUAL-NOT: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @rows_in_loop(
 // CHECK-COUNT-8: needBroadcast = false
 // CHECK-NOT:     needBroadcast = true
@@ -102,8 +111,11 @@ func.func @rows_in_loop(%a: memref<16x16xf32>, %b: memref<16x16xf32>) {
 }
 
 // A load through a select that may pick %a.
+// ACTUAL-LABEL: func.func @select_reader(
+// ACTUAL: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @select_reader(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
 func.func @select_reader(%x: memref<16xf32>, %a: memref<16xf32>, %other: memref<16xf32>,
                          %res: memref<1xf32>, %c: i1) {
   %c0 = arith.constant 0 : index
@@ -116,6 +128,9 @@ func.func @select_reader(%x: memref<16xf32>, %a: memref<16xf32>, %other: memref<
 }
 
 // A select of two other buffers.
+// ACTUAL-LABEL: func.func @select_other(
+// ACTUAL-NOT: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @select_other(
 // CHECK-COUNT-4: needBroadcast = false
 // CHECK-NOT:     needBroadcast = true
@@ -131,8 +146,11 @@ func.func @select_other(%x: memref<16xf32>, %a: memref<16xf32>, %o1: memref<16xf
 }
 
 // A load in a loop that also calls a function, so that the loop's effects are unknown.
+// ACTUAL-LABEL: func.func @with_call(
+// ACTUAL: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @with_call(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
 func.func @with_call(%x: memref<16xf32>, %a: memref<16xf32>, %res: memref<2xf32>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
@@ -148,6 +166,9 @@ func.func @with_call(%x: memref<16xf32>, %a: memref<16xf32>, %res: memref<2xf32>
 }
 
 // The same loop, using only another buffer. The function called cannot know of %a, which is allocated here.
+// ACTUAL-LABEL: func.func @call_other(
+// ACTUAL-NOT: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @call_other(
 // CHECK-COUNT-8: needBroadcast = false
 // CHECK-NOT:     needBroadcast = true
@@ -170,16 +191,16 @@ func.func @call_other(%x: memref<16xf32>, %out: memref<16xf32>, %b: memref<16xf3
 
 // A hand-written task (as an earlier pass may leave) whose body, not its operands, reads %a.
 // CHECK-LABEL: func.func @task_reader(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
 func.func @task_reader(%x: memref<16xf32>, %a: memref<16xf32>, %res: memref<1xf32>) {
   %c0 = arith.constant 0 : index
   %c5 = arith.constant 5 : index
   linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
-  %t = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+  %t = "dhir.task"(%res) <{operandSegmentSizes = array<i32: 0, 1, 0, 0>, partitioned = false, outRanges = array<i64: 0, 1>, target = #node0}> ({
     %v = memref.load %a[%c5] : memref<16xf32>
     memref.store %v, %res[%c0] : memref<1xf32>
     "dhir.yield"() : () -> ()
-  }) : () -> !dhir.taskref
+  }) : (memref<1xf32>) -> !dhir.taskref
   return
 }
 
@@ -191,11 +212,11 @@ func.func @task_other(%x: memref<16xf32>, %a: memref<16xf32>, %b: memref<16xf32>
   %c0 = arith.constant 0 : index
   %c5 = arith.constant 5 : index
   linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
-  %t = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+  %t = "dhir.task"(%res) <{operandSegmentSizes = array<i32: 0, 1, 0, 0>, partitioned = false, outRanges = array<i64: 0, 1>, target = #node0}> ({
     %v = memref.load %b[%c5] : memref<16xf32>
     memref.store %v, %res[%c0] : memref<1xf32>
     "dhir.yield"() : () -> ()
-  }) : () -> !dhir.taskref
+  }) : (memref<1xf32>) -> !dhir.taskref
   return
 }
 
@@ -205,8 +226,11 @@ func.func private @keep(memref<16xf32>)
 func.func private @next() -> f32
 
 // The function called may read the global, though the call does not name it.
+// ACTUAL-LABEL: func.func @global_in_call(
+// ACTUAL: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @global_in_call(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
 func.func @global_in_call(%x: memref<16xf32>, %res: memref<1xf32>) {
   %g = memref.get_global @state : memref<16xf32>
   linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%g : memref<16xf32>)
@@ -215,8 +239,11 @@ func.func @global_in_call(%x: memref<16xf32>, %res: memref<1xf32>) {
 }
 
 // The caller may have made %a from memory that the function called knows.
+// ACTUAL-LABEL: func.func @argument_in_call(
+// ACTUAL: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @argument_in_call(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
 func.func @argument_in_call(%x: memref<16xf32>, %a: memref<16xf32>, %res: memref<1xf32>) {
   linalg.add ins(%x, %x : memref<16xf32>, memref<16xf32>) outs(%a : memref<16xf32>)
   func.call @peek(%res) : (memref<1xf32>) -> ()
@@ -224,8 +251,11 @@ func.func @argument_in_call(%x: memref<16xf32>, %a: memref<16xf32>, %res: memref
 }
 
 // @keep may have stored the address of %a (of a view of it) for @peek.
+// ACTUAL-LABEL: func.func @address_kept(
+// ACTUAL: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @address_kept(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
 func.func @address_kept(%x: memref<16xf32>, %res: memref<1xf32>) {
   %a = memref.alloc() : memref<16xf32>
   %v = memref.subview %a[0] [16] [1] : memref<16xf32> to memref<16xf32, strided<[1]>>
@@ -239,8 +269,11 @@ func.func @address_kept(%x: memref<16xf32>, %res: memref<1xf32>) {
 
 // The call can read the global and return a rank-local scalar. The whole
 // consumer runs on node zero, so only that node needs the assembled result.
+// ACTUAL-LABEL: func.func @call_in_body(
+// ACTUAL-NOT: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @call_in_body(
-// CHECK-COUNT-4: needBroadcast = false,{{.*}} partitioned = true
+// CHECK-COUNT-4: localOutputs = array<i64: 0>,{{.*}} needBroadcast = false,{{.*}} partitioned = true
 // CHECK: name = "unpartitioned", needBroadcast = false,{{.*}} partitioned = false
 // CHECK: call @next
 // CHECK-NOT: "dhir.task"
@@ -258,8 +291,11 @@ func.func @call_in_body(%x: memref<16xf32>, %out: memref<16xf32>) {
 }
 
 // In a loop, the call before the op reads what the op wrote in the iteration before.
+// ACTUAL-LABEL: func.func @call_before_in_loop(
+// ACTUAL: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @call_before_in_loop(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
 func.func @call_before_in_loop(%x: memref<16xf32>, %res: memref<1xf32>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
@@ -273,6 +309,9 @@ func.func @call_before_in_loop(%x: memref<16xf32>, %res: memref<1xf32>) {
 }
 
 // Without a loop, that call runs before the op.
+// ACTUAL-LABEL: func.func @call_before(
+// ACTUAL-NOT: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @call_before(
 // CHECK-COUNT-4: needBroadcast = false
 // CHECK-NOT:     needBroadcast = true
@@ -284,8 +323,11 @@ func.func @call_before(%x: memref<16xf32>, %res: memref<1xf32>) {
 }
 
 // The load goes through a pointer to %a.
+// ACTUAL-LABEL: func.func @pointer_reader(
+// ACTUAL: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @pointer_reader(
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: needBroadcast = false
 func.func @pointer_reader(%x: memref<16xf32>, %res: memref<1xf32>) {
   %c0 = arith.constant 0 : index
   %a = memref.alloc() : memref<16xf32>
@@ -300,6 +342,9 @@ func.func @pointer_reader(%x: memref<16xf32>, %res: memref<1xf32>) {
 }
 
 // The load goes through a pointer to another buffer, and nothing takes the address of %a.
+// ACTUAL-LABEL: func.func @pointer_other(
+// ACTUAL-NOT: call @dhir_comm_allgather(
+// ACTUAL: mpi.barrier
 // CHECK-LABEL: func.func @pointer_other(
 // CHECK-COUNT-8: needBroadcast = false
 // CHECK-NOT:     needBroadcast = true

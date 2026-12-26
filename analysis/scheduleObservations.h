@@ -39,6 +39,7 @@ class ScheduleObservations {
   SmallVector<BufferObservation> observations;
 
   DenseMap<Operation *, TaskOpInfo> tasks;
+  DenseMap<Value, SmallVector<Operation *>> replacements;
   DenseMap<Value, SmallVector<unsigned>> byBase;
   SmallVector<unsigned> external, unknown;
 
@@ -46,10 +47,12 @@ class ScheduleObservations {
   LogicalResult collectTask(TaskOp task);
 
 public:
+  const DenseSet<Value> &unescapedGlobals;
   std::optional<BufferAvailability> available;
   ShardRegions regions;
   ShardAccesses accesses;
-  explicit ScheduleObservations(ScheduleOp schedule);
+  ScheduleObservations(ScheduleOp schedule,
+                       const DenseSet<Value> &unescapedGlobals);
   LogicalResult import(ArrayRef<Operation *> roots,
                        const ScalarDeliveryPlan &scalars);
   const TaskOpInfo &taskInfo(TaskOp task) const {
@@ -61,6 +64,9 @@ public:
   void
   forPotentialUses(Value base,
                    function_ref<void(const BufferObservation &)> visit) const;
+  // Index definite full definitions after group membership is checked.
+  void indexReplacements(const DependencyGraph &graph);
+  Operation *replacement(Operation *producer, Value base) const;
   // Compute demand for this producer's version, including loop backedges.
   // The same footprint and placement test applies at every control depth.
   OutputDemand demand(Operation *producer, Value output,

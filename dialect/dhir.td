@@ -119,9 +119,8 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
       output is in both.
     - `broadcastOutputs`: outputs that every node needs whatever
       `needBroadcast` says, each once, as indices into `outputs`.
-    - `localOutputs`: the outputs that are not communicated, whatever
-      `needBroadcast` says, each once, as indices into `outputs`: nothing reads
-      them after the task, or each node reads only what it wrote itself.
+    - `localOutputs`: indices into `outputs` with no immediate publication
+      requirement. Actual reads and observable exits still require delivery.
     - `partitioned`: false if the other nodes receive all of each output, and
       `outRanges` is not read; true, the default, if they receive only the
       region `outRanges` gives.
@@ -225,10 +224,18 @@ def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, Single
     device, by the devices' costs. `reads` and `writes` are the buffers the
     loop reads and writes, in the order it first accesses them.
 
-    The loop's iterations must be independent, and each may write only the row
-    of a buffer that the loop's index picks: a store's first subscript is that
-    index alone, and the buffer has that row in every iteration, whether or not
-    the iteration writes it. Each device then sends the rows of its own
+    A unit `dhir.partition_axes` selects per-output partition axes and floor
+    rounding for runtime cuts. The legacy unit `dhir.cpu_shard` has the same
+    interpretation. Each output needs an independently checked store axis or
+    a verified private reduction. The unit `dhir.node_zero` restricts a row
+    partition to logical node zero. These three markers are mutually exclusive.
+    A unit `dhir.infer_delivery` waives immediate root publication. In all
+    cases `forceBroadcast` requires publication on every node.
+
+    For row partitions the loop's iterations must be independent. Each may
+    write only the row its loop index picks. The first subscript must be that
+    index alone, and the buffer must have the corresponding row on every
+    iteration, whether or not that iteration writes it. Each device then sends the rows of its own
     iterations. dhir-lower-replicate rejects a loop that surely breaks these
     rules, but it cannot always tell that iterations are independent.
 
@@ -252,9 +259,12 @@ def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBl
 {
   let summary = "Stages whose final results every node needs";
   let description = [{
-    dhir-lower-converge inlines the body. Direct tasks of the last
-    replication (the highest repId) request a broadcast. For advanced
-    loop shards, the ownership plan determines delivery and placement.
+    dhir-lower-converge inlines the body. Generated convergence regions
+    carry the unit `dhir.observe_exit` and require the reaching writes to the
+    declared destinations to be available on all ranks at exit. Inlining
+    preserves this deadline with dhir.observe. Legacy regions without this
+    marker retain their highest-repId direct-task broadcast convention and
+    the ownership plan determines delivery for axis partitions inside loops.
     `reads` and `writes` are as in `dhir.replicate`.
   }];
   let arguments = (ins
@@ -265,6 +275,19 @@ def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBl
   let regions = (region SizedRegion<1> : $body); 
 }
 
+
+// Intentionally effectful. A result-free memory read alone could be deleted
+// by canonicalization before the planner imported its observation deadline.
+def ObserveOp : Op<DhirDialect, "observe"> {
+  let summary = "Require all ranks to see the reaching writes at this point";
+  let description = [{
+    Each operand imposes a serial read on every rank at this location. The
+    schedule planner satisfies the observation and consumes the marker. It
+    never implies a load of an unwritten element or a new write to storage.
+  }];
+  let arguments = (ins Variadic<AnyMemRef>:$buffers);
+  let hasVerifier = 1;
+}
 
 def YieldOp : Op<DhirDialect, "yield", [Pure, ReturnLike, Terminator,
     ParentOneOf<["TaskOp", "ScheduleOp", "ReplicateOp", "ConvergeOp", "DisjointOp"]>]>

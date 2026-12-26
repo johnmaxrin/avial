@@ -23,8 +23,12 @@ computeCostBasedChunks(mlir::Operation *anchor,
                        llvm::ArrayRef<mlir::TargetDeviceSpecAttr> devices,
                        int64_t lb, int64_t ub, int64_t step = 1);
 
-/// Direct rows round each cumulative iteration count to nearest. CPU shards
-/// use floor. The policy matters even for identical dynamic bounds and costs.
+/// Decode the verified representation, including the legacy axis marker.
+enum class PartitionRecipe { Rows, Axes, NodeZero };
+PartitionRecipe getPartitionRecipe(mlir::Operation *replicate);
+
+/// Direct rows round each cumulative iteration count to nearest. Axis
+/// partitions use floor. The choice affects actual runtime owner boundaries.
 enum class PartitionRounding { Nearest, Floor };
 PartitionRounding getPartitionRounding(mlir::Operation *replicate);
 

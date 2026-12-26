@@ -1,33 +1,35 @@
-#include "mlir/Dialect/MPI/IR/MPI.h"
 #include "conversions/affineToDhir.h"
 #include "conversions/cpuLoops.h"
 #include "conversions/entryGuard.h"
+#include "mlir/Dialect/MPI/IR/MPI.h"
 
-#include "analysis/arrayPartitionAnalysis.h"
 #include "analysis/affineBandAnalysis.h"
+#include "analysis/arrayPartitionAnalysis.h"
 #include "analysis/bodyWrites.h"
-#include "includes/clusterConfig.h"
-#include "analysis/depGraph.h"
-#include "analysis/scheduleObservations.h"
 #include "analysis/collectiveControl.h"
-#include "analysis/shardPartition.h"
-#include "analysis/reduction.h"
+#include "analysis/depGraph.h"
 #include "analysis/kernelDescription.h"
-#include "analysis/linalgPartition.h"
+#include "analysis/kernelPlacement.h"
 #include "analysis/polyhedralAnalysis.h"
+#include "analysis/reduction.h"
+#include "analysis/scheduleObservations.h"
+#include "analysis/shardPartition.h"
+#include "conversions/linalgToDhir.h"
+#include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
 #include "includes/memrefLayout.h"
 #include "includes/taskBuilder.h"
+#include "mlir/IR/Verifier.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/Transforms/Passes.h"
-#include "mlir/Pass/PassManager.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Pass/PassManager.h"
 
 #include <optional>
 #include <string>
@@ -39,172 +41,11 @@ namespace dhir {
 #include "dialect/Passes.h.inc"
 
 namespace {
-static bool cpuTarget(func::FuncOp func) {
-  auto devices = func->getParentOfType<ModuleOp>()->getAttrOfType<ArrayAttr>(
-      kTargetDevicesAttrName);
-  return !devices || llvm::none_of(devices, [](Attribute device) {
-    return deviceHasGpus(cast<TargetDeviceSpecAttr>(device));
-  });
-}
-
-static bool eligibleCpuEntry(func::FuncOp func) {
-  return !func.isDeclaration() && func.getBody().hasOneBlock() &&
-         func.getNumResults() == 0 &&
-         !func.walk([](Operation *op) {
-                return isa<linalg::LinalgOp>(op) ||
-                               isa_and_nonnull<DhirDialect>(op->getDialect())
-                           ? WalkResult::interrupt()
-                           : WalkResult::advance();
-              })
-              .wasInterrupted();
-}
-
-static bool hasHalo(affine::AffineForOp loop) {
-  ArrayPartitioningAnalysis analysis(loop, loop.getInductionVar());
-  auto operands = describeKernel(loop);
-  for (auto v : operands.inputs) {
-    auto a = analysis.analyzeArray(v);
-    if (a.haloLeft || a.haloRight)
-      return true;
-  }
-  return false;
-}
-
-// Histogram loops often use affine reads and data-dependent memref stores.
-// The lowered SCF form must also pass the exact scatter check.
-static bool isIntegerScatter(affine::AffineForOp loop) {
-  if (loop.getStepAsInt() != 1 || loop.getNumRegionIterArgs() ||
-      loop.getInductionVar().use_empty())
-    return false;
-  AliasAnalysis aliases(loop->getParentOp());
-  bool seen = false;
-  auto check = loop.walk([&](Operation *op) {
-    if (auto store = dyn_cast<memref::StoreOp>(op)) {
-      seen = true;
-      if (!supportsPartitionTransfer(store.getMemRefType()) ||
-          !matchIntegerReduction(store, &aliases))
-        return WalkResult::interrupt();
-    } else if (!isa<affine::AffineForOp, affine::AffineLoadOp, memref::LoadOp,
-                    scf::IfOp, scf::WhileOp>(op) &&
-               !isMemoryEffectFree(op))
-      return WalkResult::interrupt();
-    return WalkResult::advance();
-  });
-  return seen && !check.wasInterrupted();
-}
-
-struct ConvertAffineToDhirPass
-    : public mlir::dhir::impl::ConvertAffineToDhirPassBase<
-          ConvertAffineToDhirPass> {
-  using ConvertAffineToDhirPassBase::ConvertAffineToDhirPassBase;
-
-  // Why a loop cannot be split over the nodes, if it cannot.
-  struct SplitCheck {
-    bool canSplit = false;
-    bool needsLayoutGuard = false;
-    // Whether iterations of the loop may depend on each other through memory.
-    // If so, it may still be worth splitting the loops inside it. Not set for a
-    // loop with iter_args, which is rejected first.
-    bool carriesDependence = false;
-    std::string reason;
-  };
-
-  // A loop can be split if its iterations are independent and each writes only
-  // the row its index picks, of every buffer it writes: then the rows between
-  // a node's first and last iteration are all it has to send, and no other
-  // node writes them.
-  static SplitCheck checkSplit(affine::AffineForOp loop,
-                               bool singleCPU = false) {
-    SplitCheck check;
-    auto cannot = [&](const Twine &reason) {
-      check.reason = reason.str();
-      return check;
-    };
-    if (loop.getNumResults() != 0)
-      return cannot("it carries values (iter_args)");
-
-    SmallVector<BufferAccess> accesses;
-    if (Operation *unknown = collectBufferAccesses(loop, accesses)) {
-      check.carriesDependence = true;
-      return cannot("what '" + unknown->getName().getStringRef() +
-                    "' reads and writes cannot be analysed");
-    }
-    if (const BufferAccess *access = findCarriedDependence(loop, accesses)) {
-      check.carriesDependence = true;
-      return cannot("its iterations may depend on each other through what '" +
-                    access->op->getName().getStringRef() + "' writes");
-    }
-
-    if (loop.getStepAsInt() <= 0)
-      return cannot("its step is not positive");
-    bool constantBounds = loop.hasConstantBounds();
-    if (constantBounds &&
-        loop.getConstantUpperBound() <= loop.getConstantLowerBound())
-      return cannot("it has no iterations");
-
-    Value iv = loop.getInductionVar();
-    bool writes = false;
-    for (const BufferAccess &access : accesses) {
-      if (!access.isWrite)
-        continue;
-      writes = true;
-      if (!access.usesRow(iv))
-        return cannot("it writes a buffer whose first subscript is not the "
-                      "loop's index alone");
-      if (constantBounds && !coversPartitionInterval(iv, access.memref, 0))
-        return cannot("its index may leave the bounds of a buffer it writes");
-      Contiguity contiguity =
-          getContiguity(cast<MemRefType>(access.memref.getType()));
-      if (contiguity == Contiguity::NonContiguous)
-        return cannot("it writes a buffer that is not contiguous in memory, "
-                      "whose rows MPI cannot send");
-      // Such a loop often runs over a view of the first %n rows and %m columns
-      // of a buffer, which has gaps unless %m is all of them. The program would
-      // stop when it sends the rows.
-      if (!constantBounds && contiguity == Contiguity::Unknown) {
-        // One CPU needs no MPI transfer. The entry span test still has
-        // to prove a non-overlapping layout before we can thread stores.
-        auto arg = dyn_cast<BlockArgument>(access.memref);
-        if (!singleCPU || !arg || arg.getOwner() != loop->getBlock())
-          return cannot(
-              "its bounds are not constant and it writes a buffer that "
-              "may not be contiguous in memory");
-        check.needsLayoutGuard = true;
-      }
-      // Such a buffer cannot be sliced, and dhir-to-mpi takes a subview for
-      // the slice a task writes.
-      if (access.memref.getDefiningOp<memref::SubViewOp>() &&
-          !usesOnlyRow(loop, access.memref, iv))
-        return cannot("it uses more than its own rows of a memref.subview it "
-                      "writes");
-      // The rows of a node are then known only at run time as well, which
-      // dhir-lower-replicate can express only as a slice.
-      if (!constantBounds && !usesOnlyRow(loop, access.memref, iv))
-        return cannot("its bounds are not constant and it uses more than its "
-                      "own rows of a buffer it writes");
-    }
-    if (!writes)
-      return cannot("it writes no buffer");
-    check.canSplit = true;
-    return check;
-  }
-
-  // The runtime alternative to proving coverage from an unconditional
-  // access. Hoist one test around the entire time loop, never across a
-  // definition of a bound or descriptor. RankAgreement has checked the
-  // original domain and descriptors. Only speculate pure affine maps.
-  static bool canCheckExtent(affine::AffineForOp loop, Value out) {
-    auto root = loop->getParentOfType<affine::AffineForOp>();
-    if (!root)
-      root = loop;
-    auto map = loop.getUpperBoundMap();
-    return !root.getNumResults() && loop.hasConstantLowerBound() &&
-           loop.getConstantLowerBound() >= 0 && !loop.hasConstantUpperBound() &&
-           map.getNumResults() == 1 && map.getResult(0).isPureAffine() &&
-           definedOutsideScope(out, root) &&
-           llvm::all_of(loop.getUpperBoundOperands(),
-                        [&](Value v) { return definedOutsideScope(v, root); });
-  }
+struct Selection {
+  ArrayRef<TargetDeviceSpecAttr> devices;
+  const KernelPolicy &policy;
+  bool printBands, hostOnly;
+  int64_t repId, convergeId = 1;
 
   static void guardExtents(affine::AffineForOp root,
                            ArrayRef<affine::AffineForOp> loops,
@@ -246,136 +87,42 @@ struct ConvertAffineToDhirPass
     root->moveBefore(branch.thenYield());
   }
 
-  // A column or a triangular pivot may be transferable even when a
-  // row-only view would change the meaning of reads in the same body.
-  static bool canShardAxis(affine::AffineForOp loop) {
-    if (loop.getNumResults() || loop.getStepAsInt() != 1 ||
-        (loop.hasConstantLowerBound() && loop.getConstantLowerBound() < 0))
-      return false;
-    SmallVector<BufferAccess> accesses;
-    if (collectBufferAccesses(loop, accesses) ||
-        findCarriedDependence(loop, accesses))
-      return false;
-    Value iv = loop.getInductionVar();
-    DenseMap<Value, int> axes;
-    bool column = false;
-    for (auto &access : accesses) {
-      if (!access.isWrite)
-        continue;
-      auto type = cast<MemRefType>(access.memref.getType());
-      auto addr = ArrayPartitioningAnalysis::getUnitStrideDimensionAndOffset(
-          access.op, iv);
-      if (!addr || addr->second != 0 || addr->first > 1 ||
-          !supportsPartitionTransfer(type) || !type.getLayout().isIdentity() ||
-          access.memref.getDefiningOp<memref::SubViewOp>())
-        return false;
-      for (Operation *p = access.op->getParentOp(); p != loop;
-           p = p->getParentOp())
-        if (!isa<affine::AffineForOp>(p))
-          return false;
-      auto [it, fresh] = axes.try_emplace(access.memref, addr->first);
-      if (!fresh && it->second != addr->first)
-        return false;
-      column |= addr->first == 1;
-    }
-    if (axes.empty() || llvm::any_of(axes, [&](const auto &it) {
-          return !coversPartitionInterval(iv, it.first, it.second) &&
-                 !canCheckExtent(loop, it.first);
-        }))
-      return false;
-    // For a nested update, retain the existing row candidate for
-    // write-only inner loops. A whole-buffer read needs the global IV.
-    if (loop->getParentOfType<affine::AffineForOp>() &&
-        llvm::none_of(accesses, [&](auto &a) {
-          return !a.isWrite && axes.count(a.memref);
-        }))
-      return false;
-    return column || !loop.hasConstantLowerBound();
-  }
-
   struct UnsplitLoop {
     Operation *loop;
     std::string reason;
   };
 
-  // The loops directly inside `loop`, a loop whose iterations run one after
-  // another, to split in each of its iterations. dhir-to-mpi emits a loop's
-  // tasks together, so no other op with memory effects may come between them,
-  // nor between them and the linalg ops that linalg-to-dhir makes tasks of: of
-  // several such groups of loops, this is the largest. The others, and the
-  // loops inside other ops, go to `unsplit`.
+  // Dependence and extent proofs belong to each candidate. A serial sibling
+  // stays at its source position and is visible to the version planner.
   static SmallVector<affine::AffineForOp>
   getInnerLoopsToSplit(affine::AffineForOp loop,
-                       SmallVectorImpl<UnsplitLoop> &unsplit, bool cpu,
-                       DenseSet<Operation *> &advanced) {
-    // The ops of the body with memory effects, in program order.
-    SmallVector<Operation *> ops;
-    llvm::DenseSet<Operation *> splittable;
-    std::optional<size_t> firstLinalg, lastLinalg;
+                       SmallVectorImpl<UnsplitLoop> &unsplit, bool hostOnly,
+                       DenseSet<Operation *> &axes) {
+    SmallVector<affine::AffineForOp> selected;
     for (Operation &op : loop.getBody()->without_terminator()) {
-      if (auto inner = dyn_cast<affine::AffineForOp>(op)) {
-        if (!hasUniformDistributionDomain(inner) ||
-            !hasSupportedScalarSources(inner)) {
-          unsplit.push_back(
-              {inner, "its domain or scalar sources may differ between ranks"});
-        } else {
-          SplitCheck check = checkSplit(inner);
-          if (check.canSplit)
-            splittable.insert(inner);
-          else if (cpu && !check.carriesDependence && canShardAxis(inner)) {
-            splittable.insert(inner);
-            advanced.insert(inner);
-          } else
-            unsplit.push_back({inner, std::move(check.reason)});
-        }
-      } else {
+      auto inner = dyn_cast<affine::AffineForOp>(op);
+      if (!inner) {
         collectNestedLoops(&op, unsplit);
-      }
-      SmallVector<Value> reads, writes;
-      bool touchesUnknown = false;
-      if (!collectMemoryEffects(&op, reads, writes, touchesUnknown))
         continue;
-      if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op);
-          linalgOp && becomesLinalgTasks(linalgOp)) {
-        lastLinalg = ops.size();
-        if (!firstLinalg)
-          firstLinalg = lastLinalg;
       }
-      ops.push_back(&op);
-    }
-
-    // The largest range of `ops` that are all splittable, such that only linalg
-    // tasks come between it and the linalg tasks.
-    size_t bestBegin = 0, bestEnd = 0;
-    for (size_t begin = 0; begin < ops.size(); ++begin) {
-      size_t end = begin;
-      while (end < ops.size() && splittable.contains(ops[end]))
-        ++end;
-      if (end - begin <= bestEnd - bestBegin)
+      if (!hasUniformDistributionDomain(inner) ||
+          !hasSupportedScalarSources(inner)) {
+        unsplit.push_back(
+            {inner, "its domain or scalar sources may differ between ranks"});
         continue;
-      bool nextToLinalg = true;
-      if (firstLinalg)
-        for (size_t i = std::min(begin, *firstLinalg);
-             i < std::max(end, *lastLinalg + 1); ++i) {
-          auto linalgOp = dyn_cast<linalg::LinalgOp>(ops[i]);
-          nextToLinalg &= (i >= begin && i < end) ||
-                          (linalgOp && becomesLinalgTasks(linalgOp));
+      }
+      auto check = checkSplit(inner);
+      if (!check.canSplit) {
+        if (!hostOnly || check.carriesDependence || !canShardAxis(inner)) {
+          unsplit.push_back({inner, std::move(check.reason)});
+          continue;
         }
-      if (nextToLinalg)
-        std::tie(bestBegin, bestEnd) = std::pair(begin, end);
+        axes.insert(inner);
+      }
+      selected.push_back(inner);
     }
-
-    SmallVector<affine::AffineForOp> best;
-    for (auto [index, op] : llvm::enumerate(ops)) {
-      if (index >= bestBegin && index < bestEnd)
-        best.push_back(cast<affine::AffineForOp>(op));
-      else if (splittable.contains(op))
-        unsplit.push_back({op, "other ops come between it and the loops or "
-                               "linalg ops beside it that become tasks"});
-    }
-    return best;
+    return selected;
   }
-
   // Moves `loop` into a new op of type OpTy (dhir.replicate or dhir.converge)
   // that lists the buffers it reads and writes, and sets its attribute `idName`
   // to `id`.
@@ -474,11 +221,26 @@ struct ConvertAffineToDhirPass
     }
   }
 
-  // Splits what it can of the function's loops. A loop that is not split runs
-  // as it is on every node, which leaves all of them with the same data.
-  void convertFunction(func::FuncOp func, int64_t &repId, int64_t &convergeId,
-                       const IRMapping &scratch, bool cpu,
-                       func::FuncOp original) {
+  LogicalResult mappedOnly(Operation *scope) {
+    auto placements = placeKernels(scope, devices, LoopRecipes{}, policy);
+    if (failed(placements))
+      return failure();
+    SmallVector<Value> writes;
+    for (auto &[op, p] : *placements)
+      if (p.becomesTasks() && (p.dim >= 0 || p.kernel.sideWrites))
+        llvm::append_range(writes, p.kernel.outputs);
+    if (devices.size() > 1 && !writes.empty() && isa<func::FuncOp>(scope))
+      guardArgumentAliases(scope, false, {}, writes);
+    IRRewriter rw(scope->getContext());
+    for (auto &[op, p] : *placements)
+      if (p.becomesTasks() &&
+          failed(materializeMapped(p, devices, repId++, rw)))
+        return failure();
+    return success();
+  }
+
+  LogicalResult convertFunction(func::FuncOp func, const IRMapping &scratch,
+                                func::FuncOp original) {
     struct TimeLoop {
       affine::AffineForOp loop;
       SmallVector<affine::AffineForOp> inner;
@@ -496,31 +258,9 @@ struct ConvertAffineToDhirPass
       bool guarded;
     };
     SmallVector<Band> bands;
-    auto devices = func->getParentOfType<ModuleOp>()->getAttrOfType<ArrayAttr>(
-        kTargetDevicesAttrName);
-    bool singleCPU = devices && devices.size() == 1 &&
-                     !deviceHasGpus(cast<TargetDeviceSpecAttr>(devices[0]));
+    bool singleCPU = devices.size() == 1 && hostOnly;
     bool needsLayoutGuard = false;
-    DenseSet<Operation *> advanced;
-    SmallVector<scf::ForOp> siblings;
-    if (cpu && !func.front().getOps<affine::AffineForOp>().empty())
-      siblings = collectScfSiblings(func);
-    // Promoting direct rows to an advanced group removes runtime clamping.
-    // Recheck that each ordinary output admits the entire unclamped slab.
-    auto canPromoteRows = [&](affine::AffineForOp loop) {
-      auto io = describeKernel(loop);
-      return loop.getStepAsInt() == 1 &&
-             llvm::all_of(io.outputs, [&](Value out) {
-               auto type = dyn_cast<MemRefType>(out.getType());
-               return supportsPartitionTransfer(type) &&
-                      type.getLayout().isIdentity() &&
-                      (advanced.contains(loop) ||
-                       coversPartitionInterval(loop.getInductionVar(), out,
-                                               0) ||
-                       (loop->getParentOfType<affine::AffineForOp>() &&
-                        canCheckExtent(loop, out)));
-             });
-    };
+    DenseSet<Operation *> axes;
     for (auto loop : func.getBody().front().getOps<affine::AffineForOp>()) {
       if (!hasUniformDistributionDomain(loop)) {
         reportUnsplit(loop, "its domain may differ between ranks");
@@ -536,10 +276,10 @@ struct ConvertAffineToDhirPass
         reportUnsplit(loop, "its scalar sources may differ between ranks");
         continue;
       }
-      if (supported && cpu && !check.canSplit &&
+      if (supported && hostOnly && !check.canSplit &&
           (isIntegerScatter(loop) ||
            (!check.carriesDependence && canShardAxis(loop)))) {
-        advanced.insert(loop);
+        axes.insert(loop);
         toReplicate.push_back(loop);
         continue;
       }
@@ -585,7 +325,7 @@ struct ConvertAffineToDhirPass
       SmallVector<affine::AffineForOp> inner;
       SmallVector<UnsplitLoop> unsplit;
       if (check.carriesDependence)
-        inner = getInnerLoopsToSplit(loop, unsplit, cpu, advanced);
+        inner = getInnerLoopsToSplit(loop, unsplit, hostOnly, axes);
       if (inner.empty()) {
         InFlightDiagnostic remark = reportUnsplit(loop, check.reason);
         for (const UnsplitLoop &innerLoop : unsplit)
@@ -596,69 +336,15 @@ struct ConvertAffineToDhirPass
       }
       for (const UnsplitLoop &innerLoop : unsplit)
         reportUnsplit(innerLoop.loop, innerLoop.reason);
-      // A carried time loop has one recursive owner. If it also contains
-      // a non-unit direct share, retain the direct loops and run the
-      // incompatible column in source order on every rank.
-      if (cpu && llvm::any_of(inner, [&](auto l) {
-            return advanced.contains(l) || hasHalo(l);
-          })) {
-        if (llvm::all_of(inner, canPromoteRows))
-          for (auto l : inner)
-            advanced.insert(l);
-        else
-          llvm::erase_if(inner, [&](auto l) { return advanced.contains(l); });
-      }
-      if (!inner.empty())
-        timeLoops.push_back({loop, std::move(inner)});
+      timeLoops.push_back({loop, std::move(inner)});
     }
 
-    // Keep consecutive in-place rows together (MVT, product chains).
-    // A scatter also cooperates with its immediately adjacent initializers.
-    // A non-unit step or effectful separator always ends the group.
-    if (cpu) {
-      SmallVector<affine::AffineForOp> run;
-      bool inPlace = true, scatter = false;
-      auto finish = [&] {
-        if (run.size() > 1 && (inPlace || scatter))
-          for (auto l : run)
-            advanced.insert(l);
-        run.clear();
-        inPlace = true;
-        scatter = false;
-      };
-      for (Operation &op : func.front().without_terminator()) {
-        auto l = dyn_cast<affine::AffineForOp>(op);
-        if (!l || l.getStepAsInt() != 1 ||
-            !llvm::is_contained(toReplicate, l)) {
-          if (l || !isMemoryEffectFree(&op))
-            finish();
-          continue;
-        }
-        auto io = describeKernel(l);
-        if (!canPromoteRows(l)) {
-          finish();
-          continue;
-        }
-        run.push_back(l);
-        scatter |= advanced.contains(l) && isIntegerScatter(l);
-        inPlace &=
-            io.outputs.size() == 1 && l.walk([&](affine::AffineLoadOp ld) {
-                                         return ld.getMemRef() == io.outputs[0]
-                                                    ? WalkResult::interrupt()
-                                                    : WalkResult::advance();
-                                       }).wasInterrupted();
-      }
-      finish();
-    }
-    // A serial reader without a known storage identity cannot justify
-    // publishing an earlier direct output. Keep the source loop while it is
-    // still available. Later candidates remain independent of this decision.
-    if (!toReplicate.empty() && (!devices || devices.size() > 1)) {
+    if (!toReplicate.empty() && devices.size() != 1) {
       for (Operation &op : llvm::reverse(func.front().without_terminator())) {
         if (!hasUnresolvedRead(&op))
           continue;
         llvm::erase_if(toReplicate, [&](affine::AffineForOp loop) {
-          if (advanced.contains(loop) || !loop->isBeforeInBlock(&op))
+          if (axes.contains(loop) || !loop->isBeforeInBlock(&op))
             return false;
           reportUnsplit(loop, "a later read has unknown storage");
           return true;
@@ -666,21 +352,13 @@ struct ConvertAffineToDhirPass
         break;
       }
     }
-    if ((original || !siblings.empty() || !toReplicate.empty() ||
-         !timeLoops.empty() || !bands.empty()) &&
-        guardArgumentAliases(func, needsLayoutGuard || original, original) ==
-            AliasDecision::Unsupported) {
-      for (auto &band : bands)
-        reportUnsplit(band.loops.front(),
-                      "argument disjointness cannot be checked safely");
-      for (auto loop : toReplicate)
-        reportUnsplit(loop, "argument disjointness cannot be checked safely");
-      for (auto &time : timeLoops)
-        reportUnsplit(time.loop,
-                      "argument disjointness cannot be checked safely");
-      if (original)
-        func.getBody().takeBody(original.getBody());
-      return;
+    // Preserve the source before applying the first transformed band. All
+    // subsequent facts, including maps of unchanged siblings, are read from
+    // this same tentative revision.
+    OwningOpRef<func::FuncOp> saved;
+    if (!original && needsLayoutGuard && !bands.empty()) {
+      saved = func.clone();
+      original = *saved;
     }
     for (auto &band : bands) {
       unsigned root = affine::permuteLoops(band.loops, band.permutation);
@@ -691,109 +369,248 @@ struct ConvertAffineToDhirPass
                      << "\n";
       toReplicate.push_back(band.loops[root]);
     }
-    auto replicate = [&](affine::AffineForOp loop) {
-      bool shard = advanced.contains(loop);
-      bool stencil = shard && hasHalo(loop);
-      wrapLoop<ReplicateOp>(loop, "replicateID", repId++);
-      if (shard) {
-        auto *rep = loop->getParentOp();
-        rep->setAttr("dhir.cpu_shard", UnitAttr::get(loop.getContext()));
-        if (stencil)
-          rep->setAttr("pattern",
-                       StringAttr::get(loop.getContext(), "stencil"));
-      }
-    };
-    for (affine::AffineForOp loop : toReplicate) {
-      guardExtents(loop, {loop}, advanced);
-      replicate(loop);
-    }
-
-    for (auto sibling : siblings)
-      wrapScfSibling(sibling, repId);
-
-    for (TimeLoop &timeLoop : timeLoops) {
-      guardExtents(timeLoop.loop, timeLoop.inner, advanced);
-      for (affine::AffineForOp loop : timeLoop.inner)
-        replicate(loop);
-      wrapLoop<ConvergeOp>(timeLoop.loop, "ConvergeID", convergeId++);
-    }
-  }
-
-  void runOnOperation() override {
-    ModuleOp module = getOperation();
-    // The input may hold DHIR ops with IDs of their own.
-    int64_t repId = nextRepId(module);
-    int64_t convergeId = 1;
-    SymbolTableCollection symbolTables;
-    SymbolUserMap users(symbolTables, module);
-    IRMapping scratch, noBands;
-    OwningOpRef<ModuleOp> copy;
-    auto devices = module->getAttrOfType<ArrayAttr>(kTargetDevicesAttrName);
-    bool cpu = devices && llvm::none_of(devices, [](Attribute attr) {
-                 return deviceHasGpus(cast<TargetDeviceSpecAttr>(attr));
-               });
-    DenseMap<Operation *, OwningOpRef<func::FuncOp>> originals;
-    if (cpu)
-      for (auto func : module.getOps<func::FuncOp>()) {
-        if (!eligibleCpuEntry(func) || !users.useEmpty(func))
-          continue;
-        if (func.front().getOps<affine::AffineForOp>().empty())
-          selectCpuLoops(func, repId);
-        else if (!func.walk([](affine::AffineForOp loop) {
-                        return hasHalo(loop) ? WalkResult::interrupt()
-                                             : WalkResult::advance();
-                      })
-                      .wasInterrupted()) {
-          OwningOpRef<func::FuncOp> original(func.clone());
-          if (splitCpuOutputs(func))
-            originals.try_emplace(func, std::move(original));
+    LoopRecipes recipes;
+    // Multi-step reuse also applies to a copy that feeds a neighboring
+    // window on the next iteration. Select it by the shared field, never
+    // by adjacency to an operation with a different payload.
+    DenseSet<Value> windowInputs;
+    for (auto &time : timeLoops)
+      for (auto loop : time.inner) {
+        ArrayPartitioningAnalysis access(loop, loop.getInductionVar());
+        for (Value input : describeKernel(loop).inputs) {
+          auto info = access.analyzeArray(input);
+          if (info.haloLeft || info.haloRight)
+            windowInputs.insert(input);
         }
       }
-    if (cpu && module
-                   .walk([](affine::AffineForOp op) {
-                     return isa<func::FuncOp>(op->getParentOp())
-                                ? WalkResult::interrupt()
-                                : WalkResult::advance();
-                   })
-                   .wasInterrupted()) {
+    auto consider = [&](affine::AffineForOp loop) {
+      bool rows = !axes.contains(loop);
+      bool stencil = hostOnly && loop->getParentOfType<affine::AffineForOp>() &&
+                     hasHalo(loop);
+      // A stencil needs explicit axes only if its own slab, including the
+      // tail, is proved. Independent siblings keep their own rounding mode.
+      bool feedsWindow =
+          llvm::any_of(describeKernel(loop).outputs,
+                       [&](Value v) { return windowInputs.contains(v); });
+      if (rows && hostOnly && (stencil || feedsWindow) &&
+          loop.getStepAsInt() == 1 &&
+          llvm::all_of(describeKernel(loop).outputs, [&](Value v) {
+            auto type = dyn_cast<MemRefType>(v.getType());
+            return supportsPartitionTransfer(type) &&
+                   type.getLayout().isIdentity() &&
+                   (coversPartitionInterval(loop.getInductionVar(), v, 0) ||
+                    canCheckExtent(loop, v));
+          }))
+        axes.insert(loop);
+      recipes[loop] = {rows, axes.contains(loop),
+                       !rows && isIntegerScatter(loop),
+                       axes.contains(loop) && stencil};
+    };
+    for (auto loop : toReplicate)
+      consider(loop);
+    for (auto &time : timeLoops)
+      for (auto loop : time.inner)
+        consider(loop);
+    ScfCandidates candidates;
+    if (!devices.empty())
+      candidates = describeScfLoops(func, recipes, hostOnly);
+    auto result = placeKernels(func, devices, recipes, policy);
+    if (failed(result))
+      return failure();
+    auto &placements = *result;
+    auto selected = [&](Operation *op) {
+      auto it = placements.find(op);
+      return it != placements.end() && it->second.becomesTasks();
+    };
+    llvm::erase_if(toReplicate, [&](auto loop) { return !selected(loop); });
+    for (auto &time : timeLoops)
+      llvm::erase_if(time.inner, [&](auto loop) { return !selected(loop); });
+    llvm::erase_if(timeLoops, [](auto &time) { return time.inner.empty(); });
+
+    SmallVector<Value> writes;
+    bool entry = original || !toReplicate.empty() || !timeLoops.empty();
+    for (auto &[op, p] : placements) {
+      if (!p.becomesTasks())
+        continue;
+      if (isa<linalg::LinalgOp>(op) && devices.size() > 1 &&
+          (p.dim >= 0 || p.kernel.sideWrites))
+        entry = true;
+      llvm::append_range(writes, p.kernel.outputs);
+    }
+    if (entry &&
+        guardArgumentAliases(func, needsLayoutGuard || bool(original), original,
+                             writes) == AliasDecision::Unsupported) {
+      // Keep previously supplied task payloads intact. Without a source
+      // guard a guarded transformation must restore its original body.
+      if (original) {
+        func.getBody().takeBody(original.getBody());
+        return policy.mapped ? mappedOnly(func) : success();
+      }
+      for (auto loop : toReplicate)
+        reportUnsplit(loop, "argument disjointness cannot be checked safely");
+      toReplicate.clear();
+      timeLoops.clear();
+    }
+    // Save all ordered arms before rewriting any sibling inside them.
+    for (auto &time : timeLoops)
+      guardExtents(time.loop, time.inner, axes);
+    for (auto loop : toReplicate)
+      guardExtents(loop, {loop}, axes);
+    materializeScf(func, candidates, placements, repId);
+    auto replicate = [&](affine::AffineForOp loop) {
+      const auto &p = placements.find(loop)->second;
+      wrapLoop<ReplicateOp>(loop, "replicateID", repId++);
+      auto *rep = loop->getParentOp();
+      auto unit = UnitAttr::get(loop.getContext());
+      rep->setAttr("dhir.infer_delivery", unit);
+      if (p.axes)
+        rep->setAttr("dhir.partition_axes", unit);
+      if (p.execution == KernelPlacement::NodeZero)
+        rep->setAttr("dhir.node_zero", unit);
+      if (p.stencil)
+        rep->setAttr("pattern", StringAttr::get(loop.getContext(), "stencil"));
+    };
+    for (auto loop : toReplicate)
+      replicate(loop);
+    for (auto &time : timeLoops) {
+      for (auto loop : time.inner)
+        replicate(loop);
+      wrapLoop<ConvergeOp>(time.loop, "ConvergeID", convergeId++);
+      time.loop->getParentOp()->setAttr("dhir.observe_exit",
+                                        UnitAttr::get(func.getContext()));
+    }
+    IRRewriter rw(func.getContext());
+    for (auto &[op, p] : placements)
+      if (isa<linalg::LinalgOp>(op) && p.becomesTasks() &&
+          failed(materializeMapped(p, devices, repId++, rw)))
+        return failure();
+    if (hostOnly)
+      distributeSCCs(func, repId,
+                     policy.messageWork
+                         ? policy.messageWork
+                         : ConvertLinalgToDhirPassOptions().minWork);
+    return success();
+  }
+
+  LogicalResult run(ModuleOp module, PrepareBands prepare) {
+    SymbolTableCollection symbolTables;
+    SymbolUserMap users(symbolTables, module);
+    IRMapping scratch;
+    OwningOpRef<ModuleOp> copy;
+    DenseMap<Operation *, OwningOpRef<func::FuncOp>> originals;
+    auto entry = [&](func::FuncOp f) {
+      return !f.isDeclaration() && f.getBody().hasOneBlock() &&
+             !f.getNumResults() && users.useEmpty(f);
+    };
+    bool raise = false;
+    if (prepare && hostOnly) {
+      for (auto func : module.getOps<func::FuncOp>()) {
+        if (!entry(func) || func.front().getOps<affine::AffineForOp>().empty())
+          continue;
+        raise = true;
+        OwningOpRef<func::FuncOp> original(func.clone());
+        if (splitCpuOutputs(func))
+          originals.try_emplace(func, std::move(original));
+      }
+    }
+    if (raise) {
       copy = cast<ModuleOp>(module->clone(scratch));
-      OpBuilder::atBlockEnd(module.getBody()).insert(copy->getOperation());
+      if (failed(prepare(*copy)))
+        return failure();
+    }
+    for (auto func : module.getOps<func::FuncOp>()) {
+      if (func.isDeclaration())
+        continue;
+      if (entry(func)) {
+        if (prepare) {
+          if (failed(convertFunction(func, scratch,
+                                     originals.count(func) ? *originals[func]
+                                                           : func::FuncOp())))
+            return failure();
+        } else if (failed(mappedOnly(func)))
+          return failure();
+      } else if (prepare) {
+        SmallVector<UnsplitLoop> loops;
+        collectNestedLoops(func, loops);
+        for (const UnsplitLoop &loop : loops) {
+          if (!users.useEmpty(func))
+            reportUnsplit(loop.loop,
+                          "the module itself uses '" + func.getName() +
+                              "', and only a function that is called from "
+                              "outside it can be split into tasks");
+          else
+            reportUnsplit(loop.loop, loop.reason);
+        }
+      }
+    }
+    if (policy.mapped)
+      for (auto scope : module.getOps<ScheduleOp>())
+        if (failed(mappedOnly(scope)))
+          return failure();
+    return success();
+  }
+};
+} // namespace
+
+LogicalResult selectSourceKernels(ModuleOp module, const KernelPolicy &policy,
+                                  PrepareBands prepare, bool printBands) {
+  if (policy.messageWork < 0)
+    return module.emitError()
+           << "convert-linalg-to-dhir: min-work (distribute-min-work of the "
+              "pipeline) must not be negative, but is "
+           << policy.messageWork;
+  SmallVector<TargetDeviceSpecAttr> devices;
+  if (policy.mapped || module->hasAttr(kTargetDevicesAttrName)) {
+    auto found = getTargetDevices(module);
+    if (failed(found))
+      return failure();
+    devices = std::move(*found);
+  }
+  if (policy.mapped &&
+      module
+          .walk([](linalg::LinalgOp op) {
+            if (llvm::any_of(op->getOperandTypes(),
+                             llvm::IsaPred<TensorType>)) {
+              op->emitError(
+                  "linalg-to-dhir requires bufferized (memref) linalg ops");
+              return WalkResult::interrupt();
+            }
+            return WalkResult::advance();
+          })
+          .wasInterrupted())
+    return failure();
+  bool hostOnly = !devices.empty() && llvm::none_of(devices, deviceHasGpus);
+  Selection selection{devices, policy, printBands, hostOnly, nextRepId(module)};
+  OwningOpRef<ModuleOp> trial(cast<ModuleOp>(module->clone()));
+  if (failed(selection.run(*trial, prepare)) || failed(verify(*trial)))
+    return failure();
+  module.getBodyRegion().takeBody(trial->getBodyRegion());
+  return success();
+}
+
+namespace {
+struct ConvertAffineToDhirPass
+    : public mlir::dhir::impl::ConvertAffineToDhirPassBase<
+          ConvertAffineToDhirPass> {
+  using ConvertAffineToDhirPassBase::ConvertAffineToDhirPassBase;
+  void runOnOperation() override {
+    auto prepare = [&](ModuleOp copy) {
+      OpBuilder::atBlockEnd(getOperation().getBody())
+          .insert(copy.getOperation());
       OpPassManager preparation(ModuleOp::getOperationName());
       preparation.addNestedPass<func::FuncOp>(
           affine::createRaiseMemrefToAffine());
-      if (failed(runPipeline(preparation, copy->getOperation())))
-        return signalPassFailure();
-      copy->getOperation()->remove();
-    }
-    module.walk([&](func::FuncOp func) {
-      if (func.isDeclaration())
-        return;
-      if (users.useEmpty(func)) {
-        bool mixed =
-            func.walk([](Operation *op) {
-                  return isa<linalg::LinalgOp>(op) ||
-                                 isa_and_nonnull<DhirDialect>(op->getDialect())
-                             ? WalkResult::interrupt()
-                             : WalkResult::advance();
-                })
-                .wasInterrupted();
-        convertFunction(
-            func, repId, convergeId, mixed ? noBands : scratch, cpu && !mixed,
-            originals.count(func) ? *originals[func] : func::FuncOp());
-        return;
-      }
-      // convert-std-to-dhir would make a dhir.schedule of it, which no op can
-      // call.
-      SmallVector<UnsplitLoop> loops;
-      collectNestedLoops(func, loops);
-      for (const UnsplitLoop &loop : loops)
-        reportUnsplit(loop.loop, "the module itself uses '" + func.getName() +
-                                     "', and only a function that is called "
-                                     "from outside it can be split into tasks");
-    });
+      auto result = runPipeline(preparation, copy);
+      copy->remove();
+      return result;
+    };
+    KernelPolicy policy{includeMapped, profitability, printDistribution,
+                        minWork};
+    if (failed(
+            selectSourceKernels(getOperation(), policy, prepare, printBands)))
+      signalPassFailure();
   }
 };
-
 } // namespace
 } // namespace dhir
 } // namespace mlir

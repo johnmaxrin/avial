@@ -1,7 +1,7 @@
 #include "conversions/linalgToDhir.h"
 
-#include "analysis/linalgPartition.h"
-#include "conversions/entryGuard.h"
+#include "analysis/kernelPlacement.h"
+#include "conversions/affineToDhir.h"
 #include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
@@ -42,10 +42,12 @@ static void rebaseLinalgIndex(Operation *tiled, int64_t dim, int64_t offset,
   }
 }
 
-static LogicalResult
-lowerLinalgOpToTasks(linalg::LinalgOp op,
-                     ArrayRef<TargetDeviceSpecAttr> devices, int64_t repId,
-                     const LinalgDistribution &distribution, RewriterBase &rw) {
+} // namespace
+
+LogicalResult materializeMapped(const KernelPlacement &tiles,
+                                ArrayRef<TargetDeviceSpecAttr> devices,
+                                int64_t repId, RewriterBase &rw) {
+  auto op = cast<linalg::LinalgOp>(tiles.kernel.source);
   Location loc = op.getLoc();
   Operation *raw = op.getOperation();
 
@@ -54,15 +56,14 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
       return op->emitError(
           "linalg-to-dhir requires bufferized (memref) linalg ops");
 
-  ArrayRef<Value> bases = distribution.outputs(op);
+  ArrayRef<Value> bases = tiles.kernel.outputs;
   ArrayRef<Value> bodyWrites = bases.drop_front(op.getNumDpsInits());
   for (Value written : bodyWrites)
     if (!isa<MemRefType>(written.getType()))
       return op->emitError("linalg-to-dhir: the body writes an unranked "
                            "memref, which cannot be sent to the other nodes");
 
-  int64_t dp = distribution.parallelDim(op);
-  const auto &tiles = distribution.tiles(op);
+  int64_t dp = tiles.dim;
   auto markOutputs = [&](TaskOp task) {
     if (!tiles.overwrites.empty())
       task->setAttr("overwrittenOutputs",
@@ -83,7 +84,7 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     spec.outStart = 0;
     spec.outEnd = 0;
     spec.repId = repIdAttr;
-    spec.delivery.assign(distribution.needs(op));
+    spec.delivery.assign(bases.size(), OutputDelivery::Local);
     spec.name = "unpartitioned";
     spec.partitioned = false;
 
@@ -120,7 +121,7 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
     spec.outStart = c.start;
     spec.outEnd = c.end;
     spec.repId = repIdAttr;
-    spec.delivery.assign(distribution.needs(op));
+    spec.delivery.assign(bases.size(), OutputDelivery::Local);
     spec.name = std::to_string(c.deviceIndex);
     spec.partitioned = true;
 
@@ -143,6 +144,7 @@ lowerLinalgOpToTasks(linalg::LinalgOp op,
   return success();
 }
 
+namespace {
 struct ConvertLinalgToDhirPass
     : public mlir::dhir::impl::ConvertLinalgToDhirPassBase<
           ConvertLinalgToDhirPass> {
@@ -154,79 +156,11 @@ struct ConvertLinalgToDhirPass
   }
 
   void runOnOperation() override {
-    Operation *module = getOperation();
-    if (minWork < 0) {
-      emitError(module->getLoc())
-          << "convert-linalg-to-dhir: min-work (distribute-min-work of the "
-             "pipeline) must not be negative, but is "
-          << static_cast<int64_t>(minWork);
-      return signalPassFailure();
-    }
-
-    auto devicesOr = getTargetDevices(module);
-    if (failed(devicesOr))
-      return signalPassFailure();
-
-    SmallVector<linalg::LinalgOp> ops;
-    // Those in the body of another linalg op run as part of its tasks.
-    module->walk<WalkOrder::PreOrder>([&](linalg::LinalgOp op) {
-      if (auto guard = op->getParentOfType<DisjointOp>())
-        if (guard.getOrdered().isAncestor(op->getParentRegion()))
-          return WalkResult::skip(); // converted by linalg-to-loops
-      ops.push_back(op);
-      return WalkResult::skip();
-    });
-
-    // The analyses see each function as it is before any of its ops is
-    // converted.
-    llvm::DenseMap<Operation *, std::unique_ptr<LinalgDistribution>>
-        distributions;
-    for (linalg::LinalgOp op : ops) {
-      Operation *scope = linalgDistributionScope(op);
-      std::unique_ptr<LinalgDistribution> &distribution = distributions[scope];
-      if (distribution)
-        continue;
-      auto distributionOr = LinalgDistribution::get(scope, *devicesOr, minWork);
-      if (failed(distributionOr))
-        return signalPassFailure();
-      distribution = std::move(*distributionOr);
-    }
-
-    // The fallback needs the unsliced operations. Keep the original SSA
-    // definitions and the chosen placements in the distributed arm. The
-    // scheduler can use the guard only for views contained in its operands.
-    // Without an applicable entry guard the scheduler retains unresolved
-    // dependencies, including between tasks from the same linalg operation.
-    if (devicesOr->size() > 1) {
-      llvm::MapVector<Operation *, SmallVector<Value>> outputs;
-      for (linalg::LinalgOp op : ops) {
-        Operation *scope = linalgDistributionScope(op);
-        auto &distribution = *distributions[scope];
-        if (isa<func::FuncOp>(scope) && distribution.becomesTasks(op) &&
-            (distribution.parallelDim(op) >= 0 ||
-             distribution.outputs(op).size() > op.getNumDpsInits()))
-          llvm::append_range(outputs[scope], distribution.outputs(op));
-      }
-      for (auto &[scope, writes] : outputs)
-        guardArgumentAliases(cast<func::FuncOp>(scope),
-                             /*requireLayoutGuard=*/false, {}, writes);
-    }
-
-    IRRewriter rewriter(&getContext());
-    int64_t repId = nextRepId(module);
-    for (linalg::LinalgOp op : ops) {
-      const LinalgDistribution &distribution =
-          *distributions[linalgDistributionScope(op)];
-      if (!distribution.becomesTasks(op))
-        continue;
-
-      if (failed(lowerLinalgOpToTasks(op, *devicesOr, repId++, distribution,
-                                      rewriter)))
-        return signalPassFailure();
-    }
+    KernelPolicy policy{true, profitability, printDistribution, minWork};
+    if (failed(selectSourceKernels(getOperation(), policy)))
+      signalPassFailure();
   }
 };
-
 } // namespace
 } // namespace dhir
 } // namespace mlir

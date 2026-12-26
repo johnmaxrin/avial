@@ -37,7 +37,7 @@ func.func @same_scalars(%s: i32, %first: memref<1xf32>) {
 // CHECK-LABEL: func.func @computed_before_tasks(
 // CHECK:         arith.mulf
 // CHECK:         name = "unpartitioned",{{.*}} partitioned = false
-// CHECK:         needBroadcast = true
+// CHECK:         needBroadcast = false
 // GPU-LABEL:   func.func @computed_before_tasks(
 // GPU:           name = "unpartitioned",{{.*}} partitioned = false
 func.func @computed_before_tasks(%s: f32, %first: memref<1xf32>) {
@@ -78,7 +78,7 @@ func.func @large(%first: memref<1xf32>) {
 
 // Only node 0 is sure to have all of an argument.
 // CHECK-LABEL: func.func @reads_argument(
-// CHECK:         needBroadcast = true
+// CHECK:         needBroadcast = false
 // CHECK:         return
 func.func @reads_argument(%a: memref<8xf32>, %first: memref<1xf32>) {
   %c0 = arith.constant 0 : index
@@ -91,7 +91,7 @@ func.func @reads_argument(%a: memref<8xf32>, %first: memref<1xf32>) {
 }
 
 // CHECK-LABEL: func.func @reads_copy_of_argument(
-// CHECK:         needBroadcast = true
+// CHECK:         needBroadcast = false
 // CHECK:         return
 func.func @reads_copy_of_argument(%a: memref<8xf32>, %first: memref<1xf32>) {
   %c0 = arith.constant 0 : index
@@ -106,7 +106,7 @@ func.func @reads_copy_of_argument(%a: memref<8xf32>, %first: memref<1xf32>) {
 
 // Before, a scalar from an argument did not count, whether the op's body uses it, or a fill before the op.
 // CHECK-LABEL: func.func @captures_loaded_scalar(
-// CHECK:         needBroadcast = true
+// CHECK:         needBroadcast = false
 // CHECK:         return
 #i = affine_map<(i) -> (i)>
 func.func @captures_loaded_scalar(%a: memref<8xf32>, %first: memref<1xf32>) {
@@ -127,7 +127,7 @@ func.func @captures_loaded_scalar(%a: memref<8xf32>, %first: memref<1xf32>) {
 }
 
 // CHECK-LABEL: func.func @filled_with_loaded_scalar(
-// CHECK:         needBroadcast = true
+// CHECK:         needBroadcast = false
 // CHECK:         return
 func.func @filled_with_loaded_scalar(%a: memref<8xf32>, %first: memref<1xf32>) {
   %c0 = arith.constant 0 : index
@@ -143,7 +143,7 @@ func.func @filled_with_loaded_scalar(%a: memref<8xf32>, %first: memref<1xf32>) {
 
 // What a store writes is not traced, nor what a call returns.
 // CHECK-LABEL: func.func @stored_into(
-// CHECK:         needBroadcast = true
+// CHECK:         needBroadcast = false
 // CHECK:         return
 func.func @stored_into(%s: f32, %first: memref<1xf32>) {
   %c0 = arith.constant 0 : index
@@ -159,7 +159,7 @@ func.func @stored_into(%s: f32, %first: memref<1xf32>) {
 }
 
 // CHECK-LABEL: func.func @from_call(
-// CHECK:         needBroadcast = true
+// CHECK:         needBroadcast = false
 // CHECK:         return
 func.func private @rank() -> f32
 func.func @from_call(%first: memref<1xf32>) {
@@ -174,7 +174,7 @@ func.func @from_call(%first: memref<1xf32>) {
   return
 }
 
-// In a loop, dhir-to-mpi takes no other ops between tasks.
+// The loop carries a new value back to the next iteration.
 // CHECK-LABEL: func.func @in_loop(
 // CHECK:         scf.for
 // CHECK:           "dhir.task"
@@ -223,13 +223,13 @@ func.func @captures_buffer(%first: memref<1xf32>) {
 memref.global "private" constant @left : memref<8xf32> = dense<2.0>
 memref.global "private" constant @right : memref<8xf32> = dense<3.0>
 // FREE-LABEL: func.func @divergent_copies(
-// FREE: name = "unpartitioned", needBroadcast = true
+// FREE: name = "unpartitioned", needBroadcast = false
 // FREE-NOT: "dhir.task"
 // FREE: return
 // CHECK-LABEL: func.func @divergent_copies(
 // CHECK: scf.if
 // CHECK: "dhir.task"{{.*}}name = "unpartitioned"
-// CHECK-SAME: needBroadcast = true
+// CHECK-SAME: needBroadcast = false
 // CHECK: return
 func.func @divergent_copies(%first: memref<1xf32>) {
   %c0 = arith.constant 0 : index

@@ -34,7 +34,6 @@ OUTPUTS = {
         "cutcp": "", "lbm": "", "mri_gridding": "", "spmv": "",
     },
 }
-DIRECT = set("add2d atax bicg doitgen gemm gesummv stream6 syrk lavaMD bfs histo mri_q".split())
 WORKSHARE = set("2mm 3mm add2d doitgen gemm gemver jacobi2d syr2k backprop cfd dwt2d "
                 "hotspot hotspot3D leukocyte srad histo sgemm stencil".split())
 STENCILS = {"jacobi", "jacobi2d", "pathfinder", "hotspot", "hotspot3D", "stencil"}
@@ -145,20 +144,27 @@ def check(suite, name, ranks, sel, tasks, mid, log, ll):
                 '@__kmpc_fork_call(' not in ll, 'unexpected distributed work')
         return
     ids = set()
+    expected_axes = {}
     for (header, _, attrs), outputs in zip(selected, expected):
         start, count = map(int, re.search(r'array<i32: (\d+), (\d+)>', header).groups())
         args = header.split('"dhir.replicate"(')[1].split(')')[0].split(', ')
         actual = ['L' if v.startswith('%alloc') else v.removeprefix('%arg') for v in args[start:]]
         require(len(actual) == count and ','.join(actual) == outputs, f'expected {outputs}, saw {actual}')
-        require(('dhir.cpu_shard' in attrs) == (name not in DIRECT), 'wrong CPU route')
-        ids.add(int(re.search(r'replicateID = (\d+)', attrs)[1]))
+        rid = int(re.search(r'replicateID = (\d+)', attrs)[1])
+        require('dhir.infer_delivery' in attrs and 'dhir.cpu_shard' not in attrs,
+                'generated placement lacks the current delivery contract')
+        expected_axes[rid] = 'dhir.partition_axes' in attrs
+        ids.add(rid)
     require(len(ids) == len(expected), 'duplicate replicate ID')
     owners = set()
     for header, body, attrs in placed:
         rid = int(re.search(r'repId = (\d+)', attrs)[1])
         node = int(re.search(r'"node_id" = "node(\d+)"', header)[1])
         owners.add((rid, node))
-        require(('shardGroup =' in header) == (name not in DIRECT), 'wrong task route')
+        require(('shardGroup =' in header) == ('outputPartitionDims =' in header)
+                == expected_axes[rid], 'task geometry differs from the selected recipe')
+        require('localOutputs =' in header and 'needBroadcast = true' not in header,
+                'generated task acquired a premature publication obligation')
         require(('scf.parallel' in body) == (name != 'bicg' or rid != 1), 'local task threshold')
     require(owners == {(rid, node) for rid in ids for node in range(ranks)}, 'missing owner')
     require('mpi.barrier(' in mid and mid.count('dhir.local_cpu_region') >= len(placed)

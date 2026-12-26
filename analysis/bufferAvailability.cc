@@ -203,8 +203,9 @@ public:
       }
     DenseSet<Operation *> checkedFills;
     scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
-      if (op == scope || isa<AllDisjointOp, dhir::YieldOp, scf::ForOp,
-                             scf::IfOp, scf::WhileOp>(op))
+      if (op == scope || (!writers.contains(op) &&
+                          isa<AllDisjointOp, dhir::YieldOp, scf::ForOp,
+                              scf::IfOp, scf::WhileOp>(op)))
         return WalkResult::advance();
       if (auto it = writers.find(op); it != writers.end()) {
         writer(op, it->second);

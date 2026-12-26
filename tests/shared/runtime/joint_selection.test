@@ -1,0 +1,4 @@
+# REQUIRES: tier1, mpi
+# Compare both private chains to the scalar reference on uneven shares.
+# RUN: env OMP_NUM_THREADS=2 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --lower-replicate --task-parallel-min-work=0 --dhir-to-mpi --lower-to-llvm" %run_mpi %S/../compile/joint_selection.mlir --driver %S/joint_selection_driver.c --np 3 --config %configs/system_config_3_cpu.json
+# RUN: env OMP_NUM_THREADS=1 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --dhir-to-mpi --lower-to-llvm" %run_mpi %S/../compile/joint_selection.mlir --driver %S/joint_selection_driver.c --np 2 --config %configs/system_config_2_cpu.json

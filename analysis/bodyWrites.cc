@@ -167,7 +167,7 @@ static AllocationEscape classifyEscape(Value base, Operation *bound) {
           access && access->buffer == value)
         continue;
       if (isa<linalg::LinalgOp, memref::DimOp, memref::RankOp, memref::CopyOp,
-              memref::DeallocOp, AllDisjointOp, DisjointOp>(user))
+              memref::DeallocOp, AllDisjointOp, DisjointOp, ObserveOp>(user))
         continue;
       return AllocationEscape::Unknown;
     }

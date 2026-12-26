@@ -113,9 +113,19 @@ computeCostBasedChunks(Operation *anchor,
   return chunks;
 }
 
+PartitionRecipe getPartitionRecipe(Operation *replicate) {
+  if (replicate->hasAttr("dhir.node_zero"))
+    return PartitionRecipe::NodeZero;
+  if (replicate->hasAttr("dhir.partition_axes") ||
+      replicate->hasAttr("dhir.cpu_shard"))
+    return PartitionRecipe::Axes;
+  return PartitionRecipe::Rows;
+}
+
 PartitionRounding getPartitionRounding(Operation *replicate) {
-  return replicate->hasAttr("dhir.cpu_shard") ? PartitionRounding::Floor
-                                              : PartitionRounding::Nearest;
+  return getPartitionRecipe(replicate) == PartitionRecipe::Axes
+             ? PartitionRounding::Floor
+             : PartitionRounding::Nearest;
 }
 
 FailureOr<SmallVector<Value>>

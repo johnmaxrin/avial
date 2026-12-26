@@ -24,8 +24,27 @@ struct ConvertConvergeOp : public OpConversionPattern<mlir::dhir::ConvergeOp> {
   LogicalResult
   matchAndRewrite(mlir::dhir::ConvergeOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // Preserve the direct convergence contract. Advanced loop outputs have
-    // their own checked per-field delivery and placement in the ownership plan.
+    Block &body = op.getBodyRegion().front();
+    if (op->hasAttr("dhir.observe_exit")) {
+      // Use the declared destinations after the complete body. This keeps
+      // ordered writes, branches, loop exits and repeated writes in program
+      // order even when a checkpoint has renumbered or removed task IDs.
+      if (!adaptor.getWrites().empty()) {
+        rewriter.setInsertionPoint(body.getTerminator());
+        rewriter.create<ObserveOp>(op.getLoc(), adaptor.getWrites());
+      }
+    } else {
+      importLegacyConvergence(op, rewriter);
+    }
+    rewriter.eraseOp(body.getTerminator());
+    rewriter.inlineBlockBefore(&body, op);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+  // Only an explicit legacy checkpoint promises highest-ID publication.
+  static void importLegacyConvergence(ConvergeOp op,
+                                      ConversionPatternRewriter &rewriter) {
     SmallVector<TaskOp> finalTasks;
     int64_t last = -1;
     op.getBodyRegion().walk([&](TaskOp task) {
@@ -43,12 +62,6 @@ struct ConvertConvergeOp : public OpConversionPattern<mlir::dhir::ConvergeOp> {
     for (TaskOp task : finalTasks)
       rewriter.modifyOpInPlace(
           task, [&] { task.setNeedBroadcastAttr(rewriter.getBoolAttr(true)); });
-
-    Block &body = op.getBodyRegion().front();
-    rewriter.eraseOp(body.getTerminator());
-    rewriter.inlineBlockBefore(&body, op);
-    rewriter.eraseOp(op);
-    return success();
   }
 };
 
@@ -64,7 +77,7 @@ struct LowerConvergeOpPass
     targetReplicateOp.addLegalDialect<mlir::arith::ArithDialect>();
     targetReplicateOp.addLegalDialect<mlir::scf::SCFDialect>();
     targetReplicateOp.addLegalDialect<mlir::affine::AffineDialect>();
-    targetReplicateOp.addLegalOp<mlir::dhir::TaskOp>();
+    targetReplicateOp.addLegalOp<mlir::dhir::TaskOp, mlir::dhir::ObserveOp>();
     targetReplicateOp.addLegalOp<mlir::dhir::YieldOp>();
     targetReplicateOp.addLegalOp<mlir::dhir::ScheduleOp>();
     targetReplicateOp.addLegalDialect<mlir::memref::MemRefDialect>();

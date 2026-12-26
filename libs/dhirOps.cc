@@ -320,6 +320,17 @@ LogicalResult mlir::dhir::ScheduleOp::verify() {
   return success();
 }
 
+LogicalResult ObserveOp::verify() {
+  if (getBuffers().empty())
+    return emitOpError("requires at least one ranked buffer");
+  if ((*this)->getParentOfType<TaskOp>() ||
+      (*this)->getParentOfType<ReplicateOp>() ||
+      (!(*this)->getParentOfType<ScheduleOp>() &&
+       !(*this)->getParentOfType<func::FuncOp>()))
+    return emitOpError("requires serial code in a function or schedule");
+  return success();
+}
+
 LogicalResult AllDisjointOp::verify() {
   if (getBuffers().empty() || getBuffers().size() % 2)
     return emitOpError("requires one or more pairs of memrefs");

@@ -23,14 +23,14 @@
 # CHECK-LABEL: func.func @steps(
 # CHECK: "dhir.if_disjoint"
 # CHECK: "dhir.replicate"(%arg0, %arg1)
-# CHECK-NOT: dhir.cpu_shard
+# CHECK-NOT: dhir.partition_axes
 # CHECK: "dhir.replicate"(%arg0, %arg2)
-# CHECK: dhir.cpu_shard
+# CHECK: dhir.partition_axes
 # CHECK: }, {
 # CHECK-LABEL: func.func @steps_reversed(
 # CHECK: "dhir.if_disjoint"
 # CHECK: "dhir.replicate"(%arg0, %arg2)
-# CHECK: dhir.cpu_shard
+# CHECK: dhir.partition_axes
 # CHECK: "dhir.replicate"(%arg0, %arg1)
-# CHECK-NOT: dhir.cpu_shard
+# CHECK-NOT: dhir.partition_axes
 # CHECK: }, {

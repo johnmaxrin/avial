@@ -85,13 +85,22 @@ def ConvertStdToDhirPass : Pass<"convert-std-to-dhir", "::mlir::ModuleOp"> {
 
 
 def ConvertAffineToDhirPass : Pass<"convert-affine-to-dhir", "::mlir::ModuleOp"> {
-  let summary = "Wrap affine loops that can be split over the nodes in "
-                "dhir.replicate, and time loops around them in dhir.converge";
+  let summary = "Select affine and SCF loops for DHIR, optionally with mapped kernels";
+  let description = [{
+    Discover independent bands before lowering affine expressions. When
+    include-mapped is set, rank mapped and explicit loop kernels together.
+    Wrappers preserve the chosen geometry and placement across stage stops.
+  }];
 
   let dependentDialects = ["mlir::dhir::DhirDialect", 
   "mlir::affine::AffineDialect", "mlir::DLTIDialect", "mlir::scf::SCFDialect", "mlir::memref::MemRefDialect", "mlir::mpi::MPIDialect", "mlir::arith::ArithDialect"];
-  let options = [Option<"printBands", "print-band-decisions", "bool", "false",
-                        "Explain affine band permutations">];
+  let options = [
+    Option<"printBands", "print-band-decisions", "bool", "false", "Explain affine band permutations">,
+    Option<"includeMapped", "include-mapped", "bool", "false", "Include Linalg indexing maps in the same search">,
+    Option<"minWork", "min-work", "int64_t", "0", "Work per inter-node message, zero requests legal splits">,
+    Option<"profitability", "profitability-fallback", "bool", "false", "Keep unprofitable CPU shards local">,
+    Option<"printDistribution", "print-distribution-decisions", "bool", "false", "Explain distribution decisions">
+  ];
 
 }
 
@@ -105,8 +114,9 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
     A task on a GPU node gets the GPU's target; dhir-map-gpu-tasks and
     dhir-to-mpi turn its body into a GPU kernel.
 
-    What an op writes is sent on only to the nodes that need more of it than
-    they wrote themselves: to node 0, or to every node.
+    The shared placement search projects candidate slices to estimate
+    communication. Generated tasks have no completion-time publication
+    request. Schedule import independently reconstructs every read and exit.
 
     An op is split over the nodes, or runs on node 0 alone, or, outside loops
     and if it uses only what every node can compute, on every node (large ops
@@ -132,7 +142,9 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
            !strconcat("The work that takes as long as one message between the "
                       "nodes; an op is split if that saves more than its "
                       "messages cost (0: every op that can be split is; "
-                      "default: ", defaultDistributeMinWork, ")")>
+                      "default: ", defaultDistributeMinWork, ")")>,
+    Option<"profitability", "profitability-fallback", "bool", "false", "Keep unprofitable CPU shards local">,
+    Option<"printDistribution", "print-distribution-decisions", "bool", "false", "Explain distribution decisions">
   ];
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::linalg::LinalgDialect"];
 }
@@ -250,9 +262,7 @@ def ParallelizeTasksPass : Pass<"dhir-parallelize-tasks", "::mlir::ModuleOp"> {
 def LowerReplicateOpPass : Pass<"dhir-lower-replicate", "::mlir::ModuleOp">
 {
   let options = [
-    Option<"localHistogram", "local-histogram", "bool", "true", "Privatize exact integer scatters">,
-    Option<"profitability", "profitability-fallback", "bool", "false", "Keep unprofitable CPU shards local">,
-    Option<"printDistribution", "print-distribution-decisions", "bool", "false", "Explain distribution decisions">
+    Option<"localHistogram", "local-histogram", "bool", "true", "Privatize exact integer scatters">
   ];
   let summary = "Lower dhir.replicate to one dhir.task per node, sized by "
                 "cost";
@@ -264,8 +274,8 @@ def LowerReplicateOpPass : Pass<"dhir-lower-replicate", "::mlir::ModuleOp">
 
 def LowerConvergeOpPass : Pass<"dhir-lower-converge", "::mlir::ModuleOp">
 {
-  let summary = "Inline dhir.converge, marking the tasks of its last "
-                "replicate to broadcast their outputs";
+  let summary = "Inline dhir.converge and preserve generated exit observations "
+                "or legacy highest-ID broadcast obligations";
   let dependentDialects = ["mlir::dhir::DhirDialect"];
 }
 

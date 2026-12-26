@@ -50,9 +50,13 @@ func.func @split_then_serial(%a: memref<?xf32>, %b: memref<?xf32>) {
   return
 }
 
-// A load and a store come between the first loop and the others, so only the others are split.
+// The serial observer between distributed loops requires publication at its load.
 // CHECK-LABEL: func.func @store_between
 // CHECK: "dhir.converge"
+// CHECK: "dhir.replicate"
+// CHECK: %[[LAST:.*]] = arith.constant 12 : index
+// CHECK: %[[V:.*]] = memref.load {{.*}}[%[[LAST]]]
+// CHECK: memref.store %[[V]],
 // CHECK-COUNT-2: "dhir.replicate"
 // CHECK-NOT: "dhir.replicate"
 func.func @store_between(%a: memref<?xf32>, %s: memref<?xf32>) {
