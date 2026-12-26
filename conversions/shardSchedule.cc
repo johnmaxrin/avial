@@ -214,7 +214,7 @@ struct AllgathervEntry {
 
 LogicalResult mlir::dhir::emitShardSchedule(
     ScheduleOp op, const ScheduleStage &stage,
-    ScheduleObservations &observations, ConversionPatternRewriter &rewriter,
+    ScheduleObservations &observations, const VerifiedSchedule &plan, const DependencyGraph &order, ConversionPatternRewriter &rewriter,
     IRMapping &mapping, const ClusterValues &cluster, Value rankNode,
     bool printOwnership, ScalarBindings &bindings) {
   auto loc = op.getLoc();
@@ -235,12 +235,9 @@ LogicalResult mlir::dhir::emitShardSchedule(
     return failure();
   dependencyGraph.printDiGraph();
   const auto &regions = observations.regions;
-  const auto &accesses = observations.accesses;
-  auto transferPlan = OwnershipTransferPlan::build(
-      dependencyGraph, op, observations, regions, accesses, printOwnership);
-  if (failed(transferPlan))
-    return failure();
-
+  for(auto &member:dependencyGraph.tasks)
+    member.group=order.tasks[order.position.find(member.op)->second].group;
+  const auto *transferPlan=&plan;
   // Which scheduling level each task belongs to. A level becomes ready
   // when its last source task is reached, then ready levels are emitted
   // in topological order.
@@ -464,7 +461,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
         };
 
         if (planned.reduction) {
-          if (&dependencyGraph.shards(*task).front() != task)
+          if (order.position.find(task->op)->second != task->group)
             continue;
           Value actual = syncValue(task->actualBuffer[writeIndex]);
           if (!actual || failed(emitReductionCompletion(rewriter, loc, cluster,

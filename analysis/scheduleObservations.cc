@@ -1,4 +1,5 @@
 #include "analysis/scheduleObservations.h"
+#include "analysis/placementDemand.h"
 #include "analysis/collectiveControl.h"
 #include "analysis/accessDependence.h"
 
@@ -98,8 +99,7 @@ void ScheduleObservations::add(Operation *op, Value view,
     record(bases.size() == 1 ? view : base, base);
 }
 
-LogicalResult ScheduleObservations::collectTask(TaskOp task, unsigned stage) {
-  stages[task] = stage;
+LogicalResult ScheduleObservations::collectTask(TaskOp task) {
   if (failed(importTaskRegions(task, regions, accesses)))
     return failure();
   auto &info = tasks.try_emplace(task, makeTaskInfo(task)).first->second;
@@ -136,56 +136,49 @@ ScheduleObservations::ScheduleObservations(ScheduleOp schedule)
     : scope(schedule), aliases(schedule) {
   aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
 }
-LogicalResult ScheduleObservations::import(ArrayRef<ScheduleStage> parts,
+LogicalResult ScheduleObservations::import(ArrayRef<Operation *> roots,
                                            const ScalarDeliveryPlan &scalars) {
-  // Stage roots partition the selected arm. The ordered entry fallback is
-  // mutually exclusive with every producer in this inventory.
-  for (auto [index, part] : llvm::enumerate(parts)) {
-    auto visit = [&](Operation *op) {
-      if (auto task = dyn_cast<TaskOp>(op)) {
-        if (failed(collectTask(task, index)))
-          return WalkResult::interrupt();
-        return WalkResult::skip();
-      }
-      if (isa<dhir::YieldOp, AllDisjointOp>(op))
-        return WalkResult::advance();
-      if (scalars.rootLoads.contains(op)) {
-        // Still a real demand at the snapshot point, including for the
-        // backward elision analysis. Peers only receive the loaded scalar.
-        add(op, getAccessOperands(op)->buffer, BufferObservation::RootRead);
-        return WalkResult::skip();
-      }
-      if (op->hasTrait<OpTrait::ReturnLike>())
-        for (Value v : op->getOperands())
-          if (isa<BaseMemRefType>(v.getType()))
-            add(op, v, BufferObservation::Escape);
-      auto memory = dyn_cast<MemoryEffectOpInterface>(op);
-      if (isa<CallOpInterface>(op) ||
-          (!memory && !op->hasTrait<OpTrait::HasRecursiveMemoryEffects>())) {
-        add(op, {}, BufferObservation::Opaque);
-      } else if (memory) {
-        SmallVector<MemoryEffects::EffectInstance> effects;
-        memory.getEffects(effects);
-        for (auto &effect : effects) {
-          auto *kind = effect.getEffect();
-          if (isa<MemoryEffects::Allocate>(kind))
-            continue;
-          add(op, effect.getValue(),
-              isa<MemoryEffects::Read>(kind)    ? BufferObservation::Read
-              : isa<MemoryEffects::Write>(kind) ? BufferObservation::Write
-              : isa<MemoryEffects::Free>(kind)  ? BufferObservation::Release
-                                                : BufferObservation::Opaque);
-        }
-      }
+  auto visit = [&](Operation *op) {
+    if (auto task = dyn_cast<TaskOp>(op)) {
+      if (failed(collectTask(task)))
+        return WalkResult::interrupt();
+      return WalkResult::skip();
+    }
+    if (isa<dhir::YieldOp, AllDisjointOp>(op))
       return WalkResult::advance();
-    };
-    if (auto loop = part.taskLoop)
-      if (loop->walk<WalkOrder::PreOrder>(visit).wasInterrupted())
-        return failure();
-    for (auto *op : part.ops)
-      if (op->walk<WalkOrder::PreOrder>(visit).wasInterrupted())
-        return failure();
-  }
+    if (scalars.rootLoads.contains(op)) {
+      // Still a real demand at the snapshot point, including for the
+      // backward elision analysis. Peers only receive the loaded scalar.
+      add(op, getAccessOperands(op)->buffer, BufferObservation::RootRead);
+      return WalkResult::skip();
+    }
+    if (op->hasTrait<OpTrait::ReturnLike>())
+      for (Value v : op->getOperands())
+        if (isa<BaseMemRefType>(v.getType()))
+          add(op, v, BufferObservation::Escape);
+    auto memory = dyn_cast<MemoryEffectOpInterface>(op);
+    if (isa<CallOpInterface>(op) ||
+        (!memory && !op->hasTrait<OpTrait::HasRecursiveMemoryEffects>())) {
+      add(op, {}, BufferObservation::Opaque);
+    } else if (memory) {
+      SmallVector<MemoryEffects::EffectInstance> effects;
+      memory.getEffects(effects);
+      for (auto &effect : effects) {
+        auto *kind = effect.getEffect();
+        if (isa<MemoryEffects::Allocate>(kind))
+          continue;
+        add(op, effect.getValue(),
+            isa<MemoryEffects::Read>(kind)    ? BufferObservation::Read
+            : isa<MemoryEffects::Write>(kind) ? BufferObservation::Write
+            : isa<MemoryEffects::Free>(kind)  ? BufferObservation::Release
+                                              : BufferObservation::Opaque);
+      }
+    }
+    return WalkResult::advance();
+  };
+  for (auto *op : roots)
+    if (op->walk<WalkOrder::PreOrder>(visit).wasInterrupted())
+      return failure();
   return success();
 }
 
@@ -222,10 +215,16 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     bases.push_back({});
   Value base;
   Operation *loop = nearestEnclosingSerialLoop(producer);
-  unsigned stage = stages.find(producer)->second;
+  const auto &writer = graph.tasks[graph.position.find(producer)->second];
+  PlacedRegion owned{output, -1, {}, {}, writer.node};
+  for (auto &region : regions.find(producer)->second)
+    if (region.written == output && region.axis >= 0 && !region.sliced())
+      owned = {region.logical, region.axis, region.start, region.end,
+               writer.node};
   auto inspect = [&](const BufferObservation &use) {
     bool task = use.kind == BufferObservation::Task;
-    if (task && stages.lookup(use.op) < stage)
+    if (task && !loop &&
+        graph.tasks[graph.position.find(use.op)->second].group == writer.group)
       return;
     if (precedesVersion(producer, use.op) ||
         inMutuallyExclusiveRankAgreedBranch(producer, use.op, scope,
@@ -238,6 +237,8 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
         (base && use.base && base != use.base &&
          graph.guards.provesDisjoint(producer, output, use.view)))
       return;
+    if (task && !writer.node && !graph.tasks[graph.position.find(use.op)->second].node &&
+        graph.shards(writer).size()==1 && !writer.shardGroup) return;
     bool inside = loop && loop->isAncestor(use.op);
     if (!task && inside)
       result.serialConflictInLoop = true;
@@ -249,24 +250,26 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
       result.rootReader = true;
       return;
     }
+    // A peer reading a distinct entry descriptor receives a private root
+    // snapshot. Assemble the root before taking it. A send into that other
+    // descriptor on every rank would clobber rank-local storage.
+    if(task && base && use.base && base!=use.base && !writer.shardGroup && !loop &&
+       isa<BlockArgument>(base) && isa<BlockArgument>(use.base)) {
+      result.rootReader=true;
+      return;
+    }
     if (hasPeers && use.kind != BufferObservation::Escape &&
         (!base || base != use.base))
       result.unresolvedAlias = true;
-    // A root-only scalar use says nothing about independent task reads of
-    // the buffer. Recheck placement on the actual direct task operands,
-    // including old cells observed by a partial writer on another node.
-    if (task && base && base == use.base && stages.lookup(use.op) == stage &&
-        !producer->hasAttr("outputPartitionDims") &&
-        cast<TaskOp>(producer).getTarget() !=
-            cast<TaskOp>(use.op).getTarget() &&
-        !disjointSubviews(output, use.view, inside ? loop : nullptr)) {
-      auto target = cast<TaskOp>(use.op).getTarget();
-      auto delivery = devices && !devices.empty() && devices[0] == target
-                          ? OutputDelivery::NodeZero
-                          : OutputDelivery::EveryNode;
-      result.directReader = std::max(result.directReader, delivery);
+    if (task) {
+      const auto &reader = graph.tasks[graph.position.find(use.op)->second];
+      auto required = delivery(owned, {use.view, -1, {}, {}, reader.node},
+                               inside ? loop : nullptr);
+      if (required > result.readers) {
+        result.witness = use.op;
+        result.readers = required;
+      }
     }
-    result.laterStage |= task && stages.lookup(use.op) > stage;
     if (!task && use.kind != BufferObservation::Escape && !result.serialReader)
       result.serialReader = use.op;
     result.afterLoop |= loop && !inside;
@@ -456,35 +459,4 @@ ScheduleObservations::entryInputs(const TaskOpInfo &info,
   return result;
 }
 
-LogicalResult ScheduleObservations::planDirect(const DependencyGraph &graph,
-                                               DirectTransfers &plan) {
-  for (const TaskOpInfo &info : graph.tasks) {
-    if (info.isMemoryOp)
-      continue;
-    auto task = cast<TaskOp>(info.op);
-    auto &outputs = plan[task];
-    for (auto [i, output] : llvm::enumerate(info.writes)) {
-      auto need = demand(task, output, graph);
-      auto delivery = info.floors[i];
-      if (delivery == OutputDelivery::Local &&
-          (need.rootReader || need.directReader == OutputDelivery::NodeZero))
-        delivery = OutputDelivery::NodeZero;
-      if (delivery != OutputDelivery::EveryNode &&
-          (need.serialReader || need.laterStage ||
-           need.directReader == OutputDelivery::EveryNode ||
-           (need.rootReader && need.unresolvedAlias))) {
-        // A new delivery to a peer can overwrite *another* live input there.
-        // Alias topology can differ across ranks. A may-alias observation
-        // alone cannot authorize adding a broadcast to an explicit schedule.
-        if (need.unresolvedAlias)
-          return task.emitOpError()
-                 << "cannot establish safe delivery of output " << i
-                 << " across possibly aliased descriptors";
-        delivery = OutputDelivery::EveryNode;
-      }
-      outputs.push_back(delivery);
-    }
-  }
-  return success();
-}
 } // namespace mlir::dhir

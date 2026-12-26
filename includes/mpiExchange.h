@@ -3,6 +3,8 @@
 // library, constant tables and pointers.
 #pragma once
 
+#include "analysis/regionTransfer.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
@@ -66,17 +68,11 @@ struct ClusterValues {
   int numNodes;
 };
 
-/// A region of one of its outputs that a task wrote.
-struct TaskOutputRegion {
-  mlir::Value buffer;
-  int node;        // Runs the task
-  bool toAllNodes; // Every node needs the region, not only node 0
-};
+/// Emit an already verified exchange using bindings from this control path.
+mlir::LogicalResult emitPlannedExchange(
+    mlir::OpBuilder &b, mlir::Location loc, const ClusterValues &cluster,
+    llvm::ArrayRef<RegionTransfer> transfers, const mlir::IRMapping &mapping);
 
-/// Emits the communication after a level of tasks: gives node 0, or every
-/// node, the regions the level's tasks wrote. Adjacent regions of one buffer
-/// move together, in one collective call (libs/regionExchange.cc). Every rank
-/// runs the same calls in the same order.
 mlir::LogicalResult
 emitRegionExchange(mlir::OpBuilder &b, mlir::Location loc,
                    const ClusterValues &cluster,

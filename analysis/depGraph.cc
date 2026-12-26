@@ -1,5 +1,6 @@
 #include "analysis/scheduleAlias.h"
 #include "analysis/depGraph.h"
+#include "analysis/placementDemand.h"
 
 #include "analysis/bodyWrites.h"
 #include "analysis/collectiveControl.h"
@@ -422,7 +423,7 @@ DependencyGraph::indexGroups(const ScheduleObservations &inventory,
         return false;
       for (Value out : a.writes)
         for (Value other : llvm::concat<const Value>(b.memoryReads, b.writes))
-          if (!disjointSubviews(out, other) &&
+          if (!disjointRegions({out, -1, {}, {}}, {other, -1, {}, {}}) &&
               !guards.provesSeparated(aliases, a.op, out, other))
             return false;
       return true;

@@ -12,13 +12,13 @@ namespace mlir::dhir {
 // overflowing layouts fall back to the original loop. Callers must check
 // supports() before span().
 struct RuntimeMemoryGuards {
-  RewriterBase &b;
+  OpBuilder &b;
   Location loc;
   Value valid, zero, one;
 
   static bool supports(Value v) { return supportsRuntimeDisjointLayout(v); }
 
-  RuntimeMemoryGuards(RewriterBase &b, Location loc) : b(b), loc(loc) {
+  RuntimeMemoryGuards(OpBuilder &b, Location loc) : b(b), loc(loc) {
     valid = b.create<arith::ConstantIntOp>(loc, 1, 1);
     zero = b.create<arith::ConstantIntOp>(loc, 0, 64);
     one = b.create<arith::ConstantIntOp>(loc, 1, 64);

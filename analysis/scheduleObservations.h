@@ -25,32 +25,30 @@ struct BufferObservation {
 struct OutputDemand {
   Operation *serialReader = nullptr;
   bool rootReader = false;
-  OutputDelivery directReader = OutputDelivery::Local;
-  bool laterStage = false;
+  OutputDelivery readers = OutputDelivery::Local;
+  Operation *witness = nullptr;
   bool unresolvedAlias = false;
   bool afterLoop = false;
   bool serialConflictInLoop = false;
 };
 
-using DirectTransfers = DenseMap<Operation *, SmallVector<OutputDelivery>>;
-
 class ScheduleObservations {
   ScheduleOp scope;
   AliasAnalysis aliases;
   SmallVector<BufferObservation> observations;
-  DenseMap<Operation *, unsigned> stages;
+
   DenseMap<Operation *, TaskOpInfo> tasks;
   DenseMap<Value, SmallVector<unsigned>> byBase;
   SmallVector<unsigned> external, unknown;
 
   void add(Operation *op, Value view, BufferObservation::Kind kind);
-  LogicalResult collectTask(TaskOp task, unsigned stage);
+  LogicalResult collectTask(TaskOp task);
 
 public:
   ShardRegions regions;
   ShardAccesses accesses;
   explicit ScheduleObservations(ScheduleOp schedule);
-  LogicalResult import(ArrayRef<ScheduleStage> stages,
+  LogicalResult import(ArrayRef<Operation *> roots,
                        const ScalarDeliveryPlan &scalars);
   const TaskOpInfo &taskInfo(TaskOp task) const {
     return tasks.find(task)->second;
@@ -62,7 +60,7 @@ public:
   forPotentialUses(Value base,
                    function_ref<void(const BufferObservation &)> visit) const;
   // Compute demand for this producer's version, including loop backedges.
-  // Peer tasks in the same stage need a route-specific footprint proof.
+  // The same footprint and placement test applies at every control depth.
   OutputDemand demand(Operation *producer, Value output,
                       const DependencyGraph &graph);
   // Entry storage actually read on a peer, after applying entry promises
@@ -72,7 +70,6 @@ public:
   bool loopInvariant(Value base, Operation *loop, const ScheduleGuards &guards);
   FailureOr<SmallVector<Value>> entryInputs(const TaskOpInfo &info,
                                             const ScheduleGuards &guards);
-  LogicalResult planDirect(const DependencyGraph &graph, DirectTransfers &plan);
 };
 
 } // namespace mlir::dhir

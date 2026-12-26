@@ -85,7 +85,7 @@ class LoopProof {
       auto group = graph.shards(leader);
       if (&leader != &group.front() || !loop->isAncestor(leader.op))
         continue;
-      if (leader.op->getParentOp() != loop ||
+      if (leader.writes.empty() || leader.op->getParentOp() != loop ||
           leader.op->hasAttr("partialReduce") ||
           graph.guardedGroups.contains(leader.emissionGroup) ||
           !graph.hasContiguousOwners(leader, devices))
@@ -93,11 +93,11 @@ class LoopProof {
       groups.push_back(group);
       for (auto [node, info] : llvm::enumerate(group)) {
         auto task = cast<TaskOp>(info.op);
-        if (!hasStableCuts(task, loop))
+        if (info.touchesUnknownMemory || !hasStableCuts(task, loop))
           return false;
         for (const ShardRegion &region : regions.find(info.op)->second) {
           Value field = region.logical;
-          if (uniqueBufferBase(field) != field ||
+          if (region.axis < 0 || uniqueBufferBase(field) != field ||
               !definedOutsideScope(field, loop) ||
               !cast<MemRefType>(field.getType()).getLayout().isIdentity())
             return false;
@@ -153,6 +153,8 @@ class LoopProof {
           continue;
         }
         auto owner = *owners[base][node];
+        if (shardOwnsView(owner, view))
+          continue;
         const auto &range = cuts(info);
         if (!sameCuts(owner, range) || !matchesOwner(view, owner))
           return false;
@@ -367,6 +369,8 @@ public:
     for (const auto &member : graph.tasks) {
       if (!local)
         break;
+      if (member.touchesUnknownMemory)
+        return {};
       if (!loop->isAncestor(member.op))
         continue;
       auto task = cast<TaskOp>(member.op);
@@ -616,6 +620,8 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
         consider(resolveTaskOperand(cast<TaskOp>(task.op), access.memref));
   }
 
+  if (candidates.empty() && llvm::none_of(graph.tasks, [](const auto &t) {return isa<scf::ForOp>(t.op->getParentOp());}))
+    return success();
   BufferAvailability available(scope);
   for (auto &[candidate, fields] : candidates) {
     if (devices && devices.size() > 1 && !fields.empty() &&

@@ -1,5 +1,6 @@
 #include "analysis/accessProof.h"
 #include "analysis/placementDemand.h"
+#include "analysis/regionTransfer.h"
 #include "analysis/affineBandAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -408,6 +409,79 @@ module {
   });
   expect(!shardRegionContains(dynOuter, dynInner, false).isProven(),
          "unbounded dynamic n-2 may be negative so containment stays unproven");
+  // Exchange replay is independent of the rank permutation. Enumerate
+  // small logical owner cuts, including omitted interior/last owners.
+  auto world = parseSourceString<ModuleOp>(R"mlir(module {
+    func.func @exchange(%a: memref<7x4xf32>, %b: memref<7x?xf32>, %n: index) {
+      return
+    }
+  })mlir", &context);
+  if (!world)
+    return 1;
+  auto exchange = world->lookupSymbol<func::FuncOp>("exchange");
+  OpBuilder b(exchange.front().getTerminator());
+  auto loc = exchange.getLoc();
+  auto slab = [&](Value base, int64_t start, int64_t length, bool full = true) {
+    SmallVector<OpFoldResult> offsets{b.getIndexAttr(start), b.getIndexAttr(0)};
+    SmallVector<OpFoldResult> sizes{b.getIndexAttr(length),
+                                    full ? memref::getMixedSize(b, loc, base, 1)
+                                         : exchange.getArgument(2)};
+    SmallVector<OpFoldResult> strides(2, b.getIndexAttr(1));
+    return memref::SubViewOp::create(b, loc, base, offsets, sizes, strides)
+        .getResult();
+  };
+  auto replay = [&](ArrayRef<TaskOutputRegion> inputs,
+                    ArrayRef<RegionTransfer> actions) {
+    ScopedDiagnosticHandler silence(&context,
+                                    [](Diagnostic &) { return success(); });
+    return succeeded(verifyRegionExchange(loc, inputs, 4, actions));
+  };
+  for (bool dynamic : {false, true}) {
+    Value base = exchange.getArgument(dynamic ? 1 : 0);
+    for (int lo = 1; lo < 7; ++lo)
+      for (int hi = lo; hi < 7; ++hi) {
+        SmallVector<TaskOutputRegion> input{{slab(base, 0, lo), 0, true}};
+        if (lo < hi)
+          input.push_back({slab(base, lo, hi - lo), 1, true});
+        input.push_back({slab(base, hi, 7 - hi), 2, true});
+        auto plan = planRegionExchange(input, 4);
+        auto kind =
+            dynamic ? RegionTransfer::AllgatherRows : RegionTransfer::Allgather;
+        expect(replay(input, plan) && plan.size() == 1 &&
+                   plan[0].protocol == kind,
+               "one collective covers adjacent rows");
+        if (plan.size() != 1 || plan[0].counts.size() != 4)
+          return 1;
+        int64_t factor = dynamic ? 1 : 4;
+        SmallVector<int64_t> expected{factor * lo, factor * (hi - lo),
+                                      factor * (7 - hi), 0};
+        expect(plan[0].counts == expected,
+               "counts retain zero logical node slots");
+        auto wrong = plan;
+        wrong[0].counts[0]--;
+        wrong[0].counts[1]++;
+        expect(!replay(input, wrong), "moved cut rejected");
+        wrong = plan;
+        wrong[0].sources.pop_back();
+        expect(!replay(input, wrong), "missing last contributor rejected");
+        wrong = plan;
+        wrong[0].protocol = RegionTransfer::Gather;
+        expect(!replay(input, wrong), "downgraded publication rejected");
+        wrong = plan;
+        wrong[0].base = exchange.getArgument(dynamic ? 0 : 1);
+        expect(!replay(input, wrong), "wrong base rejected");
+        expect(!replay(input, {}), "absent action rejected");
+      }
+  }
+  Value dyn = exchange.getArgument(1);
+  for (Value last :
+       {slab(dyn, 3, 3), slab(dyn, 4, 3), slab(dyn, 3, 4, false)}) {
+    SmallVector<TaskOutputRegion> input{{slab(dyn, 0, 3), 0, true},
+                                        {last, 2, true}};
+    auto plan = planRegionExchange(input, 4);
+    expect(plan.size() == 2 && replay(input, plan),
+           "a missing tail, gap or unproved width keeps exact broadcasts");
+  }
   llvm::outs() << checks - failures << "/" << checks
                << " access/band checks passed\n";
   return failures ? 1 : 0;

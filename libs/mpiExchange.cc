@@ -15,75 +15,6 @@
 
 using namespace mlir;
 
-static bool isContiguousRegion(ArrayRef<int64_t> offsets,
-                               ArrayRef<int64_t> sizes,
-                               ArrayRef<int64_t> baseShape) {
-  size_t n = sizes.size();
-  size_t k = 0;
-  while (k < n && sizes[k] == 1)
-    ++k;
-  for (size_t d = k + 1; d < n; ++d) {
-    if (ShapedType::isDynamic(baseShape[d]))
-      continue;
-    if (offsets[d] != 0 || sizes[d] != baseShape[d])
-      return false;
-  }
-  return true;
-}
-
-static bool getStaticSubview(Value v, Value &base,
-                             SmallVectorImpl<int64_t> &offsets,
-                             SmallVectorImpl<int64_t> &sizes,
-                             SmallVectorImpl<int64_t> &baseShape,
-                             bool &unitStrides) {
-  auto sv = v.getDefiningOp<memref::SubViewOp>();
-  if (!sv)
-    return false;
-  auto srcType = dyn_cast<MemRefType>(sv.getSource().getType());
-  if (!srcType)
-    return false;
-  auto isDyn = [](int64_t x) { return ShapedType::isDynamic(x); };
-  if (llvm::any_of(sv.getStaticOffsets(), isDyn) ||
-      llvm::any_of(sv.getStaticSizes(), isDyn) ||
-      llvm::any_of(sv.getStaticStrides(), isDyn))
-    return false;
-  base = sv.getSource();
-  offsets.assign(sv.getStaticOffsets().begin(), sv.getStaticOffsets().end());
-  sizes.assign(sv.getStaticSizes().begin(), sv.getStaticSizes().end());
-  baseShape.assign(srcType.getShape().begin(), srcType.getShape().end());
-  unitStrides =
-      llvm::all_of(sv.getStaticStrides(), [](int64_t s) { return s == 1; });
-  return true;
-}
-
-// Errors if `buf` cannot be sent as one contiguous block of at most INT32_MAX
-// elements. What its type does not decide (dynamic strides and sizes) is
-// checked when the program runs.
-static LogicalResult checkContiguousForMPI(OpBuilder &b, Location loc,
-                                           Value buf) {
-  Value base;
-  SmallVector<int64_t> offs, sizes, shape;
-  bool unit = true;
-  if (getStaticSubview(buf, base, offs, sizes, shape, unit) &&
-      (!unit || !isContiguousRegion(offs, sizes, shape)))
-    return emitError(loc)
-           << "MPI transfer of a non-contiguous memref region is not supported "
-              "(partition dimension must be the outermost dimension of the "
-              "output)";
-
-  auto type = cast<MemRefType>(buf.getType());
-  if (getContiguity(type) == Contiguity::NonContiguous)
-    return emitError(loc) << "MPI transfer of a non-contiguous memref is not "
-                             "supported: "
-                          << type;
-  if (type.hasStaticShape() &&
-      type.getNumElements() > std::numeric_limits<int32_t>::max())
-    return emitError(loc) << "MPI transfer of " << type
-                          << ", which has more elements than an MPI count "
-                             "(int32) can hold";
-  return success();
-}
-
 void checkTransferEndpoints(OpBuilder &b, Location loc, Value buffer,
                             int64_t axis, Value first, Value last) {
   auto type = cast<MemRefType>(buffer.getType());
@@ -249,100 +180,6 @@ Value getFirstElementPtr(OpBuilder &b, Location loc, Value buffer,
       loc, LLVM::LLVMPointerType::get(b.getContext()), integer);
 }
 
-namespace {
-
-// One transfer of a level: the region of one task, or the adjacent regions of
-// one buffer that tasks of ascending nodes wrote, merged into one.
-struct RegionTransfer {
-  // The region of the first task.
-  Value buffer;
-  // If `isStaticView`, the region is [offsets, offsets + sizes) of `base`.
-  bool isStaticView = false;
-  Value base;
-  SmallVector<int64_t> offsets, sizes, baseShape;
-  // The nodes that wrote a part of it, ascending, and how many elements; their
-  // parts lie one after another. A region that is not a static view has one
-  // node and no count.
-  SmallVector<std::pair<int, int64_t>> parts;
-  bool toAllNodes = false;
-  bool merged = false;
-
-  explicit RegionTransfer(const TaskOutputRegion &region)
-      : buffer(region.buffer), toAllNodes(region.toAllNodes) {
-    bool unitStrides = true;
-    isStaticView = getStaticSubview(buffer, base, offsets, sizes, baseShape,
-                                    unitStrides) &&
-                   unitStrides;
-    int64_t elements = 0;
-    if (isStaticView)
-      elements = llvm::product_of(sizes);
-    parts.push_back({region.node, elements});
-  }
-
-  // Whether `other` is the same region, so that the later of two tasks that
-  // wrote it decides its contents.
-  bool sameRegion(const RegionTransfer &other) const {
-    if (buffer == other.buffer)
-      return true;
-    return isStaticView && other.isStaticView && base == other.base &&
-           offsets == other.offsets && sizes == other.sizes;
-  }
-
-  // Whether the region [offsets, offsets + regionSizes) of `base` is
-  // contiguous, by its type.
-  Contiguity contiguityOf(ArrayRef<int64_t> regionSizes) const {
-    SmallVector<int64_t> strides(regionSizes.size(), 1);
-    return getContiguity(memref::SubViewOp::inferResultType(
-        cast<MemRefType>(base.getType()), offsets, regionSizes, strides));
-  }
-
-  // Appends the region of one task, `next`, if it follows this one in memory,
-  // its node does not come before the last one here, and the two together can
-  // be sent as each can: they are as contiguous, and few enough elements.
-  bool append(const RegionTransfer &next) {
-    auto [node, elements] = next.parts.front();
-    if (!isStaticView || !next.isStaticView || base != next.base ||
-        toAllNodes != next.toAllNodes || node < parts.back().first)
-      return false;
-    std::optional<size_t> along;
-    for (size_t d = 0; d < sizes.size(); ++d) {
-      if (offsets[d] == next.offsets[d] && sizes[d] == next.sizes[d])
-        continue;
-      if (along || offsets[d] + sizes[d] != next.offsets[d])
-        return false;
-      along = d;
-    }
-    if (!along)
-      return false;
-    // Two half rows of adjacent rows are each contiguous, but together they
-    // are not.
-    SmallVector<int64_t> together = sizes;
-    together[*along] += next.sizes[*along];
-    if (!isContiguousRegion(offsets, together, baseShape))
-      return false;
-    // Nor are adjacent rows if the base is itself a view with gaps between its
-    // rows, which only its layout shows.
-    Contiguity merging = contiguityOf(together);
-    if (merging == Contiguity::NonContiguous ||
-        (merging == Contiguity::Unknown &&
-         contiguityOf(sizes) == Contiguity::Contiguous &&
-         next.contiguityOf(next.sizes) == Contiguity::Contiguous))
-      return false;
-    // Each may fit an MPI count when together they do not.
-    if (llvm::product_of(together) > std::numeric_limits<int32_t>::max())
-      return false;
-    sizes = std::move(together);
-    if (parts.back().first == node)
-      parts.back().second += elements;
-    else
-      parts.push_back({node, elements});
-    merged = true;
-    return true;
-  }
-};
-
-} // namespace
-
 // The rank that runs `node`.
 static Value loadRankOfNode(OpBuilder &b, Location loc,
                             const ClusterValues &cluster, int node) {
@@ -398,9 +235,7 @@ static LogicalResult emitGatherOfParts(OpBuilder &b, Location loc,
                                        const ClusterValues &cluster,
                                        const RegionTransfer &transfer,
                                        Value data, Value elementBytes) {
-  SmallVector<int64_t> counts(cluster.numNodes, 0);
-  for (auto [node, elements] : transfer.parts)
-    counts[node] = elements;
+  ArrayRef<int64_t> counts = transfer.counts;
   std::string name = "__dhir_node_counts";
   for (int64_t count : counts)
     name += "_" + std::to_string(count);
@@ -414,7 +249,8 @@ static LogicalResult emitGatherOfParts(OpBuilder &b, Location loc,
   Value numNodes = b.create<arith::ConstantIntOp>(loc, cluster.numNodes, 32);
   return callRuntime(
       b, loc, cluster,
-      transfer.toAllNodes ? "dhir_comm_allgather" : "dhir_comm_gather",
+      transfer.protocol == RegionTransfer::Allgather ? "dhir_comm_allgather"
+                                                     : "dhir_comm_gather",
       {data, elementBytes, countsPtr, cluster.nodeToRankPtr, numNodes});
 }
 
@@ -455,13 +291,32 @@ static LogicalResult emitBroadcast(OpBuilder &b, Location loc,
   auto type = cast<MemRefType>(buffer.getType());
   Value count;
   if (type.hasStaticShape()) {
-    count = b.create<arith::ConstantIntOp>(loc, type.getNumElements(), 64);
+    count = b.create<arith::ConstantIntOp>(
+        loc, llvm::is_contained(type.getShape(), 0) ? 0 : type.getNumElements(),
+        64);
   } else {
-    Value elements = b.create<arith::ConstantIndexOp>(loc, 1);
-    for (int64_t d = 0; d < type.getRank(); ++d)
-      elements = b.create<arith::MulIOp>(
-          loc, elements, b.create<memref::DimOp>(loc, buffer, d));
-    count = b.create<arith::IndexCastOp>(loc, b.getI64Type(), elements);
+    // The runtime rejects a negative count. Accumulate wide products so
+    // a wrap cannot make an out-of-range count look valid. A zero extent
+    // makes the entire product zero, including after an earlier overflow.
+    Value zero = arith::ConstantIntOp::create(b, loc, 0, 64);
+    Value elements = arith::ConstantIntOp::create(b, loc, 1, 64);
+    Value high = zero;
+    Value empty = arith::ConstantIntOp::create(b, loc, 0, 1);
+    for (int64_t d = 0; d < type.getRank(); ++d) {
+      Value extent = arith::IndexCastUIOp::create(
+          b, loc, b.getI64Type(), memref::DimOp::create(b, loc, buffer, d));
+      Value isZero =
+          arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, extent, zero);
+      empty = arith::OrIOp::create(b, loc, empty, isZero);
+      auto product = arith::MulUIExtendedOp::create(b, loc, elements, extent);
+      elements = product.getLow();
+      high = arith::OrIOp::create(b, loc, high, product.getHigh());
+    }
+    Value fits =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, high, zero);
+    Value invalid = arith::ConstantIntOp::create(b, loc, -1, 64);
+    Value checked = arith::SelectOp::create(b, loc, fits, elements, invalid);
+    count = arith::SelectOp::create(b, loc, empty, zero, checked);
   }
   Value root = loadRankOfNode(b, loc, cluster, node);
   return callRuntime(b, loc, cluster, "dhir_comm_bcast",
@@ -471,64 +326,62 @@ static LogicalResult emitBroadcast(OpBuilder &b, Location loc,
 LogicalResult emitRegionExchange(OpBuilder &b, Location loc,
                                  const ClusterValues &cluster,
                                  ArrayRef<TaskOutputRegion> regions) {
-  if (cluster.numNodes == 1)
-    return success();
-
-  std::vector<RegionTransfer> single;
-  for (const TaskOutputRegion &region : regions) {
-    RegionTransfer transfer(region);
-    // Where several tasks wrote the same region, the last one's contents count.
-    llvm::erase_if(single, [&](const RegionTransfer &earlier) {
-      if (!earlier.sameRegion(transfer))
-        return false;
-      transfer.toAllNodes |= earlier.toAllNodes;
-      return true;
-    });
-    single.push_back(std::move(transfer));
+  auto transfers = planRegionExchange(regions, cluster.numNodes);
+  if (failed(verifyRegionExchange(loc, regions, cluster.numNodes, transfers)))
+    return failure();
+  IRMapping mapping;
+  for (const auto &transfer : transfers) {
+    Value source = transfer.base ? transfer.base : transfer.buffer;
+    mapping.map(source, source);
   }
+  return emitPlannedExchange(b, loc, cluster, transfers, mapping);
+}
 
-  std::vector<RegionTransfer> transfers;
-  for (RegionTransfer &next : single)
-    if (llvm::none_of(transfers, [&](RegionTransfer &transfer) {
-          return transfer.append(next);
-        }))
-      transfers.push_back(std::move(next));
-
-  for (const RegionTransfer &transfer : transfers) {
-    bool oneNode = transfer.parts.size() == 1;
-    int firstNode = transfer.parts.front().first;
-    // Node 0 has what it wrote.
-    if (!transfer.toAllNodes && oneNode && firstNode == 0)
+LogicalResult emitPlannedExchange(OpBuilder &b, Location loc,
+                                  const ClusterValues &cluster,
+                                  ArrayRef<RegionTransfer> transfers,
+                                  const IRMapping &mapping) {
+  for (const auto &transfer : transfers) {
+    Value source = transfer.base ? transfer.base : transfer.buffer;
+    Value buffer = mapping.lookupOrNull(source);
+    if (!buffer)
+      return emitError(loc, "missing binding for planned exchange");
+    if (transfer.protocol == RegionTransfer::AllgatherRows) {
+      SmallVector<Value> starts, sizes;
+      int64_t offset = 0;
+      for (int64_t count : transfer.counts) {
+        starts.push_back(arith::ConstantIndexOp::create(b, loc, offset));
+        sizes.push_back(arith::ConstantIndexOp::create(b, loc, count));
+        offset += count;
+      }
+      if (failed(emitShardAllgather(b, loc, cluster, buffer, starts, sizes)))
+        return failure();
       continue;
-
-    Value buffer = transfer.buffer;
-    if (transfer.merged) {
+    }
+    if (transfer.base) {
       SmallVector<OpFoldResult> strides(transfer.sizes.size(),
                                         b.getIndexAttr(1));
-      buffer = b.create<memref::SubViewOp>(
-          loc, transfer.base,
+      buffer = memref::SubViewOp::create(
+          b, loc, buffer,
           getAsIndexOpFoldResult(b.getContext(), transfer.offsets),
           getAsIndexOpFoldResult(b.getContext(), transfer.sizes), strides);
     }
-    if (failed(checkContiguousForMPI(b, loc, buffer)))
-      return failure();
-
-    if (!transfer.toAllNodes && oneNode) {
-      emitSendToNodeZero(b, loc, cluster, buffer, firstNode);
+    if (transfer.protocol == RegionTransfer::ToRoot) {
+      emitSendToNodeZero(b, loc, cluster, buffer, transfer.node);
       continue;
     }
-
     auto type = cast<MemRefType>(buffer.getType());
-    FailureOr<int64_t> bytes =
-        getElementBytes(cluster.module, loc, type.getElementType());
+    auto bytes = getElementBytes(cluster.module, loc, type.getElementType());
     if (failed(bytes) || failed(emitContiguityCheck(b, loc, cluster, buffer)))
       return failure();
     Value data = getFirstElementPtr(b, loc, buffer, *bytes);
-    Value elementBytes = b.create<arith::ConstantIntOp>(loc, *bytes, 64);
-    if (failed(oneNode ? emitBroadcast(b, loc, cluster, buffer, firstNode, data,
-                                       elementBytes)
-                       : emitGatherOfParts(b, loc, cluster, transfer, data,
-                                           elementBytes)))
+    Value elementBytes = arith::ConstantIntOp::create(b, loc, *bytes, 64);
+    if (transfer.protocol == RegionTransfer::Broadcast) {
+      if (failed(emitBroadcast(b, loc, cluster, buffer, transfer.node, data,
+                               elementBytes)))
+        return failure();
+    } else if (failed(emitGatherOfParts(b, loc, cluster, transfer, data,
+                                        elementBytes)))
       return failure();
   }
   return success();
@@ -543,10 +396,14 @@ LogicalResult emitShardAllgather(OpBuilder &b, Location loc,
   auto bytes = getElementBytes(cluster.module, loc, type.getElementType());
   if (failed(bytes))
     return failure();
-  auto table =
-      MemRefType::get({2 * cluster.numNodes + type.getRank()}, b.getI64Type());
+  if (type.getRank() < 1 || type.getRank() > INT32_MAX ||
+      starts.size() != static_cast<size_t>(cluster.numNodes) ||
+      starts.size() != sizes.size())
+    return emitError(loc, "invalid row gather table dimensions");
+  auto table = MemRefType::get({2 * int64_t(cluster.numNodes) + type.getRank()},
+                               b.getI64Type());
   Value bounds = b.create<memref::AllocOp>(loc, table);
-  int i = 0;
+  int64_t i = 0;
   auto append = [&](Value v) {
     Value idx = b.create<arith::ConstantIndexOp>(loc, i++);
     Value n = b.create<arith::IndexCastOp>(loc, b.getI64Type(), v);

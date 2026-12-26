@@ -42,15 +42,16 @@
 // ONE:         mpi.barrier
 // ONE-NEXT:    return
 
-// Parts whose size is only known at run time are broadcast one by one; a layout
-// that may have gaps is checked first.
+// A full row cover with runtime width uses the checked row collective.
+// A layout with unknown strides still requires a contiguity check.
 // DYN-LABEL:   func.func @dynamic(
 // The peer loop bound comes from %b, not %t. The checkpoint cannot
 // prove a full overwrite of %t, so preserve holes before sending the rows.
 // DYN: memref.copy %arg1, %[[OLD:.*]] :
 // DYN: memref.extract_aligned_pointer_as_index %[[OLD]]
 // DYN: call @dhir_comm_bcast(
-// DYN-COUNT-3: call @dhir_comm_bcast(
+// DYN-NOT: call @dhir_comm_bcast(
+// DYN: call @dhir_comm_allgather_rows(
 // DYN-NOT:     call
 // The matmul's result has a static shape.
 // DYN:         call @dhir_comm_gather(

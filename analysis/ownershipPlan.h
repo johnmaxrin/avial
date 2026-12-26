@@ -1,6 +1,8 @@
 #pragma once
 
 #include "analysis/depGraph.h"
+#include "analysis/regionTransfer.h"
+#include "analysis/devicePlan.h"
 #include "includes/outputDelivery.h"
 #include "analysis/loopResidency.h"
 #include "analysis/reductionCompletion.h"
@@ -13,6 +15,12 @@ struct OutputTransfer {
   // destination. Local means there is no assembly at either point.
   OutputDelivery delivery = OutputDelivery::EveryNode;
   std::string reason;
+  Operation *reader = nullptr;
+  // A complete transfer of a set of checked operand views, or an assembly
+  // from logical-coordinate intervals. Reduction completion is separate.
+  bool exactViews = false;
+  std::vector<RegionTransfer> transfers, strictTransfers;
+  SmallVector<Operation *> rebuild;
   std::optional<ReductionCompletion> reduction;
   StringRef refreshReason;
   unsigned guardDepth = 0;
@@ -41,21 +49,32 @@ struct OutputTransfer {
 
 // Immutable transfer plan computed before schedule mutation; unknowns preserve
 // baseline transfers.
-class OwnershipTransferPlan {
+class VerifiedSchedule {
   class Builder;
   LoopResidencyPlan residency;
   // Private copies, keyed by the loop preheader or consuming task.
   EntryInputs snapshots;
   // One row per validated group, shared by every contributing owner.
-  DenseMap<int64_t, SmallVector<OutputTransfer>> outputs;
-  OwnershipTransferPlan() = default;
+  DenseMap<size_t, SmallVector<OutputTransfer, 1>> outputs;
+  DenseMap<Operation *, DevicePlan> devices;
+  DenseMap<Operation *, SmallVector<std::pair<size_t, unsigned>>> exits;
+  VerifiedSchedule() = default;
 
 public:
-  static FailureOr<OwnershipTransferPlan>
+  static FailureOr<VerifiedSchedule>
   build(const DependencyGraph &graph, Operation *scope,
         ScheduleObservations &observations, const ShardRegions &regions,
         const ShardAccesses &accesses, bool print);
 
+  const DevicePlan *device(Operation *op) const {
+    auto it = devices.find(op);
+    return it == devices.end() ? nullptr : &it->second;
+  }
+  ArrayRef<std::pair<size_t, unsigned>> exitsAt(Operation *loop) const {
+    auto it = exits.find(loop);
+    return it == exits.end() ? ArrayRef<std::pair<size_t, unsigned>>()
+                             : it->second;
+  }
   ArrayRef<Value> snapshotsAt(Operation *op) const {
     auto it = snapshots.find(op);
     return it == snapshots.end() ? ArrayRef<Value>() : it->second;
@@ -70,7 +89,7 @@ public:
   }
 
   const OutputTransfer &lookup(const TaskOpInfo &task, unsigned index) const {
-    return outputs.find(task.repId)->second[index];
+    return outputs.find(task.group)->second[index];
   }
 };
 

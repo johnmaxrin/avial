@@ -2,6 +2,7 @@
 #include "conversions/shardSchedule.h"
 
 #include "analysis/depGraph.h"
+#include "analysis/ownershipPlan.h"
 #include "analysis/accessProof.h"
 #include "analysis/bodyWrites.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
@@ -466,7 +467,7 @@ private:
 static LogicalResult emitLevelCommunication(
     ConversionPatternRewriter &rewriter, Location loc,
     const ClusterValues &cluster, ArrayRef<TaskOpInfo *> level,
-    const IRMapping &mapping, const DirectTransfers &transfers,
+    const IRMapping &mapping, const VerifiedSchedule &plan,const DependencyGraph &order,
     function_ref<FailureOr<int>(dhir::TaskOp)> resolveNodeIndex) {
   SmallVector<TaskOutputRegion> regions;
   for (const TaskOpInfo *task : level) {
@@ -481,9 +482,9 @@ static LogicalResult emitLevelCommunication(
 
     auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
     bool isPartitioned = !partAttr || partAttr.getValue();
-    const auto &outputs = transfers.find(taskOp)->second;
+    const auto &writer = order.tasks[order.position.find(taskOp)->second];
     for (auto [index, write] : llvm::enumerate(task->writes)) {
-      if (outputs[index] == OutputDelivery::Local)
+      if (plan.lookup(writer,index).delivery == OutputDelivery::Local)
         continue;
       Value buffer = mapping.lookupOrNull(write);
       if (!buffer)
@@ -496,7 +497,7 @@ static LogicalResult emitLevelCommunication(
         buffer = *region;
       }
       regions.push_back(
-          {buffer, *node, outputs[index] == OutputDelivery::EveryNode});
+          {buffer, *node, plan.lookup(writer,index).delivery == OutputDelivery::EveryNode});
     }
   }
   return emitRegionExchange(rewriter, loc, cluster, regions);
@@ -552,20 +553,21 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       return failure();
     auto stages = getScheduleStages(op);
     ScheduleObservations observations(op);
-    if (failed(observations.import(stages, *scalars)))
+    Block *body = &op.getBody().front();
+    if (auto guard = dyn_cast_or_null<DisjointOp>(body->getTerminator()->getPrevNode()))
+      body = &guard.getDistributed().front();
+    SmallVector<Operation *> roots;
+    for(Operation &child : body->without_terminator())roots.push_back(&child);
+    DependencyGraph order;
+    if (failed(observations.import(roots, *scalars)) || failed(order.indexSchedule(op,roots,observations)))
       return failure();
-    DirectTransfers transfers;
+    auto plan=VerifiedSchedule::build(order,op,observations,observations.regions,observations.accesses,printOwnership);
+    if(failed(plan))return failure();
     std::vector<DependencyGraph> graphs(stages.size());
     for (auto [stage, graph] : llvm::zip_equal(stages, graphs)) {
-      if (stage.advanced)
-        continue;
-      if (failed(graph.build(stage, observations)))
-        return failure();
-      if (failed(observations.planDirect(graph, transfers)))
-        return failure();
+      if (stage.advanced)continue;
+      if (failed(graph.build(stage, observations)) || failed(graph.schedule(op)))return failure();
       graph.printDiGraph();
-      if (failed(graph.schedule(op)))
-        return failure();
     }
 
     // Now that we have the level vectors. Let's generate code for them!
@@ -739,9 +741,12 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           Value cond = rewriter.create<arith::CmpIOp>(loc, rewriter.getI1Type(),
                                                       arith::CmpIPredicate::eq,
                                                       rankNode, targetNode);
-          if (Value hasWork = makeHasWork(rewriter, loc, *task, mapping))
+          const DevicePlan *device =
+              plan->device(task->op);
+          if (Value hasWork = makeHasWork(rewriter, loc, device, mapping))
             cond = rewriter.create<arith::AndIOp>(loc, cond, hasWork);
 
+          LogicalResult staged = success();
           auto rankIf = rewriter.create<mlir::scf::IfOp>(
               loc, cond, [&](OpBuilder &ifbuilder, Location loc) {
                 IRMapping rankMapping = mapping;
@@ -751,12 +756,17 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                   inputs.bind(ifbuilder, *task, rankMapping);
                 }
                 IRMapping host = rankMapping;
-                SmallVector<StagedBuffer> staged;
-                if (task->isGPU())
-                  staged = stageGpuBuffers(ifbuilder, loc, *task, rankMapping);
-
+                DeviceScope scope;
+                if (device) {
+                  staged = scope.stage(ifbuilder, loc, *device, rankMapping);
+                  if (failed(staged)) {
+                    scf::YieldOp::create(ifbuilder, loc);
+                    return;
+                  }
+                }
                 cloneTaskBody(ifbuilder, taskOp, rankMapping, bindings);
-                unstageGpuBuffers(ifbuilder, loc, *task, staged);
+                if (device)
+                  scope.finish(ifbuilder, loc, *device);
                 for (Value output : task->writes) {
                   Value from = host.lookup(output), to = mapping.lookup(output);
                   if (from == to)
@@ -777,13 +787,15 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
                 ifbuilder.create<mlir::scf::YieldOp>(loc);
               });
+          if (failed(staged))
+            return failure();
           if (!task->isGPU() && taskOp->getParentOfType<DisjointOp>())
             rankIf->setAttr("dhir.local_cpu_region", rewriter.getUnitAttr());
         }
 
         inputs.invalidate(rewriter, loc, level, graph.guards, aliases);
         if (failed(emitLevelCommunication(rewriter, loc, cluster, level,
-                                          mapping, transfers,
+                                          mapping, *plan, order,
                                           resolveNodeIndex)))
           return failure();
       }
@@ -900,7 +912,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         if (stage.advanced) {
           for (Operation *member : stage.ops)
             deferred.emitFor(member, rewriter, mapping);
-          if (failed(emitShardSchedule(op, stage, observations, rewriter,
+          if (failed(emitShardSchedule(op, stage, observations,*plan,order, rewriter,
                                        mapping, cluster, rankNode,
                                        printOwnership, bindings)))
             return failure();

@@ -123,6 +123,7 @@ target_include_directories(MPIToLLVMConversion
 add_library(dhir_access STATIC
   analysis/accessProof.cc
   analysis/placementDemand.cc
+  analysis/regionTransfer.cc
   analysis/accessDependence.cc
   analysis/shardPartition.cc
   analysis/sccDistribution.cc
@@ -156,6 +157,7 @@ add_llvm_executable(dhir-opt
   analysis/shardRegion.cc
   analysis/collectiveControl.cc
   analysis/ownership.cc
+  analysis/devicePlan.cc
   analysis/reductionCompletion.cc
   analysis/scheduleObservations.cc
   analysis/loopResidency.cc

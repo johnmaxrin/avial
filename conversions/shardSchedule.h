@@ -8,6 +8,8 @@ class AliasAnalysis;
 }
 namespace mlir::dhir {
 struct ScheduleStage;
+class VerifiedSchedule;
+struct DependencyGraph;
 struct TaskOpInfo;
 class ScheduleGuards;
 class ScheduleObservations;
@@ -52,7 +54,7 @@ struct ScalarBindings {
 void cloneTaskBody(OpBuilder &builder, TaskOp task, IRMapping &local,
                    ScalarBindings &bindings);
 LogicalResult emitShardSchedule(ScheduleOp op, const ScheduleStage &stage,
-                                ScheduleObservations &observations,
+                                ScheduleObservations &observations, const VerifiedSchedule &plan, const DependencyGraph &order,
                                 ConversionPatternRewriter &rewriter,
                                 IRMapping &mapping,
                                 const ClusterValues &cluster, Value rankNode,

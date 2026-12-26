@@ -7,7 +7,8 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
 #include "analysis/scheduleObservations.h"
-#include "analysis/bufferDemand.h"
+#include "analysis/placementDemand.h"
+#include "includes/memrefLayout.h"
 #include "analysis/scheduleAlias.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
@@ -163,7 +164,7 @@ static LogicalResult verifyShardIndependence(const DependencyGraph &graph,
                                              AliasAnalysis &aliases) {
   for (const auto &leader : graph.tasks) {
     auto group = graph.shards(leader);
-    if (group.size() < 2 || &leader != &group.front())
+    if (!leader.shardGroup || group.size() < 2 || &leader != &group.front())
       continue;
     auto separated = [&](Value a, Value b) {
       return graph.guards.provesSeparated(aliases, leader.op, a, b) ||
@@ -210,128 +211,31 @@ static LogicalResult verifyShardIndependence(const DependencyGraph &graph,
   return success();
 }
 
-// Indexed on one verified schedule revision. The conservative ownership
-// decision and the backward demand analysis consume the same observations.
-class ShardOwnership {
-  const ShardRegions &regions;
-  const DependencyGraph &graph;
-  DenseMap<Operation *, const TaskOpInfo *> tasks;
-  DenseMap<Value, SmallVector<std::pair<const TaskOpInfo *, Value>>> readers;
-
-public:
-  ShardOwnership(const DependencyGraph &graph, const ShardRegions &regions,
-                 const ScheduleObservations &inventory);
-  const TaskOpInfo *taskFor(Operation *op) const { return tasks.lookup(op); }
-  bool covers(const TaskOpInfo &producer, unsigned index,
-              const TaskOpInfo &consumer, Value view) const;
-  void decide(const TaskOpInfo &producer, unsigned index, bool undistributed,
-              OutputTransfer &decision) const;
-};
-
-// Task identities are unique per verified group and logical placement.
-// Writes count as reads until a full overwrite has been proved. Otherwise
-// conditional updates and RMWs can transport stale cells from a new owner.
-ShardOwnership::ShardOwnership(const DependencyGraph &graph,
-                               const ShardRegions &regions,
-                               const ScheduleObservations &inventory)
-    : regions(regions), graph(graph) {
-  for (const auto &task : graph.tasks)
-    tasks[task.op] = &task;
-  for (const auto &use : inventory.all())
-    if (auto *task = taskFor(use.op))
-      readers[use.base].push_back({task, use.view});
-}
-
-// A whole logical operand may itself be a subview. Only the owner's interval
-// within it can establish containment. For a physical output slice we can also
-// prove a consumer's narrower region directly.
-bool ShardOwnership::covers(const TaskOpInfo &producer, unsigned index,
-                            const TaskOpInfo &consumer, Value view) const {
-  auto *owner = graph.owner(producer, cast<TaskOp>(consumer.op).getTarget());
-  if (!owner)
-    return false;
-  const auto &outputs = regions.find(owner->op)->second;
-  if (index >= outputs.size() || outputs[index].axis < 0)
-    return false;
-  return shardOwnsView(outputs[index], view);
-}
-
-void ShardOwnership::decide(const TaskOpInfo &producer, unsigned writeIndex,
-                            bool undistributed,
-                            OutputTransfer &decision) const {
-  auto *producerOp = producer.op;
-  Value base = uniqueBufferBase(producer.actualBuffer[writeIndex]);
-  if (!base) {
-    decision.reason = "unknown output storage";
-    return;
-  }
-
-  // A member of the producing group can observe the previous iteration.
-  // Without a stationary ownership certificate, even identical SSA slices
-  // need not designate the same cells on a backedge.
-  if (nearestEnclosingSerialLoop(producerOp)) {
-    decision.reason = "loop-carried version requires checked residency";
-    return;
-  }
-  bool anySameOwner = false, anyCrossOwner = false;
-  // Alias hazards between distinct bases are accounted for in planShards
-  // (strict schedule refreshes or a checked guard). Unknown bases still count.
-  for (Value key : {base, Value()}) {
-    auto uses = readers.find(key);
-    if (uses == readers.end())
-      continue;
-    for (auto [consumer, view] : uses->second) {
-      if (producer.repId == consumer->repId ||
-          precedesVersion(producerOp, consumer->op))
-        continue;
-      if (!key || !covers(producer, writeIndex, *consumer, view)) {
-        anyCrossOwner = true;
-        break;
-      }
-      anySameOwner = true;
-    }
-  }
-  if (anyCrossOwner || undistributed) {
-    decision.reason =
-        undistributed ? "read by undistributed code; materialize on all ranks"
-                      : "read whole / cross-owner by a later task; materialize "
-                        "on all ranks";
-    return;
-  }
-
-  decision.delivery = OutputDelivery::NodeZero;
-  decision.reason =
-      anySameOwner
-          ? "same-owner shard read outside a serial loop; assemble on root"
-          : "no later reader (terminal/observable output); assemble on root";
-}
-
 } // namespace
 
-class OwnershipTransferPlan::Builder {
+class VerifiedSchedule::Builder {
   const DependencyGraph &graph;
   Operation *scope;
-  OwnershipTransferPlan plan;
+  VerifiedSchedule plan;
   EntryInputs entries;
+  DenseMap<Value, SmallVector<std::pair<const TaskOpInfo *, unsigned>>> writers;
+  bool suppliedByOwner(const TaskOpInfo &task, Value field) const {
+    auto it = writers.find(field);
+    if (it == writers.end())
+      return false;
+    for (auto [producer, slot] : it->second) {
+      auto &transfer = plan.lookup(*producer, slot);
+      if (transfer.exitLoop && transfer.exitLoop->isAncestor(task.op))
+        return true;
+      if (transfer.local() && producer->op->getBlock() == task.op->getBlock() &&
+          producer->op->isBeforeInBlock(task.op))
+        return true;
+    }
+    return false;
+  }
   bool print;
   static Value baseOf(Value value) {
     return value ? uniqueBufferBase(value) : Value();
-  }
-  static int64_t partitionDim(const TaskOpInfo &task, unsigned index) {
-    auto dims =
-        task.op->getAttrOfType<DenseI64ArrayAttr>("outputPartitionDims");
-    return dims && index < dims.size() ? dims[index] : -1;
-  }
-  static bool ordinary(const TaskOpInfo &task) {
-    return task.shardGroup && !task.op->hasAttr("stencil") &&
-           !task.op->hasAttr("partialReduce");
-  }
-  static bool outsideLoops(Operation *op, Operation *scope) {
-    for (Operation *p = op->getParentOp(); p && p != scope;
-         p = p->getParentOp())
-      if (!isa<scf::IfOp, DisjointOp>(p))
-        return false;
-    return scope->isAncestor(op);
   }
   static bool isLoopLocalPrivate(Operation *taskOp, Value base,
                                  Operation *scope) {
@@ -345,23 +249,6 @@ class OwnershipTransferPlan::Builder {
       if (!isa<scf::IfOp, DisjointOp>(p))
         return false;
     return allocParent->isAncestor(taskOp);
-  }
-
-  // A later gather can discharge this obligation only if it covers every
-  // previous owner on that same device. The graph established corresponding
-  // logical outputs and partition axes for every member of each group.
-  bool matchingWriter(const ShardOwnership &ownership,
-                      const TaskOpInfo &producer, unsigned index,
-                      const TaskOpInfo &later, unsigned write) const {
-    auto members = graph.shards(producer);
-    return members.size() == graph.shards(later).size() &&
-           baseOf(later.actualBuffer[write]) ==
-               baseOf(producer.actualBuffer[index]) &&
-           partitionDim(later, write) == partitionDim(producer, index) &&
-           !plan.lookup(later, write).local() &&
-           llvm::all_of(members, [&](const TaskOpInfo &owner) {
-             return ownership.covers(later, write, owner, owner.writes[index]);
-           });
   }
 
   // Every strict level preceding another level can feed a remote reader.
@@ -385,7 +272,7 @@ class OwnershipTransferPlan::Builder {
             continue;
           for (auto [out, buffer] : llvm::enumerate(task.actualBuffer))
             if (bases.contains(baseOf(buffer)))
-              plan.outputs[task.repId][out].broadcastOnAlias = true;
+              plan.outputs[task.group][out].broadcastOnAlias = true;
         }
       }
     }
@@ -398,12 +285,18 @@ public:
   LogicalResult build(ScheduleObservations &inventory,
                       const ShardRegions &regions,
                       const ShardAccesses &accesses) {
-    ShardOwnership ownership(graph, regions, inventory);
+
     AliasAnalysis aliases(scope);
     aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
     if (failed(verifyShardIndependence(graph, regions, accesses, aliases)))
       return failure();
     for (const auto &task : graph.tasks) {
+      if (task.isGPU()) {
+        auto device = planDevice(task);
+        if (failed(device))
+          return failure();
+        plan.devices.try_emplace(task.op, std::move(*device));
+      }
       auto needed = inventory.entryInputs(task, graph.guards);
       if (failed(needed))
         return failure();
@@ -417,14 +310,14 @@ public:
     // while allowing independent fields in the same level to differ.
     struct FieldDemand {
       bool immediate = false, afterLoop = false, rootReader = false;
-      SmallVector<std::pair<int64_t, unsigned>> outputs;
+      SmallVector<std::pair<size_t, unsigned>> outputs;
     };
     DenseMap<std::pair<Operation *, Value>, FieldDemand> fields;
     for (const auto &task : graph.tasks) {
       auto members = graph.shards(task);
       if (&members.front() != &task)
         continue;
-      auto &list = plan.outputs[task.repId];
+      auto &list = plan.outputs[task.group];
       for (unsigned i = 0; i < task.writes.size(); ++i) {
         auto &entry = list.emplace_back();
         for (auto *parent = task.op->getParentOp(); parent && parent != scope;
@@ -432,51 +325,100 @@ public:
           if (graph.guards.contains(parent) &&
               parent->getRegion(0).isAncestor(task.op->getParentRegion()))
             ++entry.guardDepth;
-        if (regions.find(task.op)->second[i].axis < 0) {
+        if (regions.find(task.op)->second[i].reduction()) {
           auto completion =
               planReductionCompletion(graph, task, i, accesses, aliases);
           if (failed(completion))
             return failure();
           entry.reduction = std::move(*completion);
         }
-        // A private partial has no partition axis. Classify reads of its
-        // logical combine destination, which is a whole-buffer result.
-        auto demand = inventory.demand(task.op, task.actualBuffer[i], graph);
-        ownership.decide(task, i, demand.serialReader || demand.laterStage,
-                         entry);
         Value base = baseOf(task.actualBuffer[i]);
-        if (demand.serialReader)
-          entry.reason = demand.serialReader->getName().getStringRef().str();
-        bool explicitBroadcast = false;
+        Operation *loop = nearestEnclosingSerialLoop(task.op);
+        Operation *bound = isLoopLocalPrivate(task.op, base, scope)
+                               ? base.getDefiningOp()->getParentOp()
+                               : scope;
+        bool privateBuffer = base && isPrivateAllocation(base, bound);
+        entry.delivery = privateBuffer && !entry.reduction
+                             ? OutputDelivery::Local
+                             : OutputDelivery::NodeZero;
+        OutputDemand demand;
         for (const auto &member : members) {
-          if (demand.unresolvedAlias && !graph.guardedGroups.contains(task.emissionGroup))
-            entry.refreshReason = "task-alias";
-          explicitBroadcast |= requestedDelivery(cast<TaskOp>(member.op), i) ==
-                               OutputDelivery::EveryNode;
+          const auto &r = regions.find(member.op)->second[i];
+          auto use = inventory.demand(
+              member.op, r.reduction() ? r.logical : r.written, graph);
+          demand.afterLoop |= use.afterLoop;
+          demand.serialConflictInLoop |= use.serialConflictInLoop;
+          demand.rootReader |= use.rootReader;
+          demand.unresolvedAlias |= use.unresolvedAlias;
+          if (use.serialReader)
+            demand.serialReader = use.serialReader;
+          if (use.readers > demand.readers) {
+            demand.readers = use.readers;
+            demand.witness = use.witness;
+          }
+          if (member.floors[i] == OutputDelivery::EveryNode)
+            entry.refreshReason = "explicit-broadcast";
+          if (!member.shardGroup)
+            entry.delivery = std::max(entry.delivery, member.floors[i]);
         }
-        // Top-level column splits replace loops whose complete results
-        // were visible on every rank. Keep that contract per external field,
-        // independently of row outputs and loop-carried residency.
-        if (partitionDim(task, i) > 0 && isa_and_nonnull<BlockArgument>(base) &&
-            !nearestEnclosingSerialLoop(task.op))
+        entry.reader =
+            demand.serialReader ? demand.serialReader : demand.witness;
+        entry.delivery = std::max(entry.delivery, demand.readers);
+        if (demand.rootReader)
+          entry.delivery = std::max(entry.delivery, OutputDelivery::NodeZero);
+        if (demand.serialReader)
+          entry.delivery = OutputDelivery::EveryNode;
+        // The historical column contract observes the entire external field.
+        if (task.shardGroup && regions.find(task.op)->second[i].axis > 0 &&
+            isa_and_nonnull<BlockArgument>(base) && !loop)
           entry.refreshReason = "column-output";
-        if (demand.laterStage)
-          entry.refreshReason = "stage-boundary";
-        if (explicitBroadcast)
-          entry.refreshReason = "explicit-broadcast";
+        if (demand.unresolvedAlias &&
+            !graph.guardedGroups.contains(task.emissionGroup)) {
+          if (loop)
+            return task.op->emitOpError()
+                   << "cannot establish loop-carried visibility of output " << i
+                   << " across possibly aliased descriptors";
+          if (!task.shardGroup && entry.refreshReason.empty() &&
+              (demand.serialReader || demand.rootReader ||
+               demand.readers == OutputDelivery::EveryNode))
+            return task.op->emitOpError()
+                   << "cannot establish safe delivery of output " << i
+                   << " across possibly aliased descriptors";
+          if (task.shardGroup)
+            entry.refreshReason = "task-alias";
+        }
         if (!entry.refreshReason.empty())
           entry.delivery = OutputDelivery::EveryNode;
-        auto *loop = nearestEnclosingSerialLoop(task.op);
+        entry.reason = entry.reader
+                           ? entry.reader->getName().getStringRef().str()
+                       : entry.local() ? "private owner-local version"
+                                       : "output contract";
         if (!loop)
           continue;
-        if (demand.unresolvedAlias)
-          return task.op->emitOpError()
-                 << "cannot establish loop-carried visibility of output " << i
-                 << " across possibly aliased descriptors";
+        // A subsequent unconditional fill in the same block replaces the
+        // entire version. Only its exact buffer can discharge an exit.
+        if (task.floors[i]==OutputDelivery::Local && !demand.rootReader &&
+            !demand.serialReader && demand.readers==OutputDelivery::Local &&
+            !demand.unresolvedAlias && !task.shardGroup && base) {
+          inventory.forPotentialUses(base,[&](const BufferObservation &use){
+            if(use.kind!=BufferObservation::Write || use.view!=base)return;
+            auto *domain=fullStoreDomain(use.op);
+            if(domain && domain->getBlock()==task.op->getBlock() &&
+               members.back().op->isBeforeInBlock(domain)) {
+              entry.materializeAt=domain;
+              entry.delivery=OutputDelivery::Local;
+              entry.reason="replaced by unconditional full write";
+            }
+          });
+        }
+        // Without a fixed-owner proof a whole-field completion must cover a
+        // possible backedge, including owners with a conditional write.
+        if (task.shardGroup)
+          entry.delivery = OutputDelivery::EveryNode;
         if (!plan.residency.contains(loop, base))
           continue;
         auto &field = fields[{loop, base}];
-        field.outputs.emplace_back(task.repId, i);
+        field.outputs.emplace_back(task.group, i);
         field.immediate |=
             demand.serialConflictInLoop || !entry.refreshReason.empty();
         field.afterLoop |= demand.afterLoop;
@@ -499,151 +441,108 @@ public:
         entry.reason = "fixed owners until loop exit";
       }
     }
-    auto observations = inventory.all();
-    if (observations.size() > 4096) {
-      planAllgathers(regions, accesses, aliases);
-      return verify();
-    }
-    DemandEvents events;
-    for (auto [id, use] : llvm::enumerate(observations))
-      events[use.op].push_back(id);
-    // A whole-field broadcast consumes the assembled root version and
-    // replaces even untouched cells on each peer. It is an observation in
-    // its own right, including in the conservative schedule. Index it at
-    // completion so the anchor's body is checked separately from its send.
-    struct Publication {
-      Operation *end;
-      Value base;
-      const OutputTransfer *transfer;
-    };
-    SmallVector<Publication> publications;
-    for (const auto &task : graph.tasks) {
-      if (&graph.shards(task).back() != &task)
-        continue;
-      for (auto [i, value] : llvm::enumerate(task.actualBuffer)) {
-        const auto &entry = plan.lookup(task, i);
-        if (entry.publishes(/*conservative=*/true)) {
-          events[task.op].push_back(observations.size() + publications.size());
-          publications.push_back({task.op, baseOf(value), &entry});
+    // A whole publication consumes earlier retained pieces even when the
+    // publishing task writes a disjoint part. Materialize them first.
+    DenseSet<Value> published;
+    for(const auto &writer : llvm::reverse(graph.tasks)) {
+      if (&graph.shards(writer).front()!=&writer)continue;
+      for(auto [i,out]:llvm::enumerate(writer.actualBuffer)) {
+        auto &action=plan.outputs.find(writer.group)->second[i];
+        Value base=baseOf(out);
+        if (action.local() && !action.exitLoop && published.contains(base)) {
+          action.delivery=OutputDelivery::NodeZero;
+          action.reason="supply complement before publication";
         }
+        if (writer.shardGroup && action.publishes(true))published.insert(base);
       }
     }
-    DataFlowSolver solver(DataFlowConfig().setInterprocedural(false));
-    SymbolTableCollection symbols;
-    solver.load<dataflow::DeadCodeAnalysis>();
-    solver.load<dataflow::SparseConstantPropagation>();
-    solver.load<BufferDemandAnalysis>(symbols, events, scope);
-    if (failed(solver.initializeAndRun(scope)))
-      return failure();
-
-    DominanceInfo dominance(scope);
-    // Visit complete groups backwards. Every prospective anchor has a final
-    // transfer decision before an earlier writer can depend on its gather.
-    for (const auto &task : llvm::reverse(graph.tasks)) {
-      auto members = graph.shards(task);
-      if (&members.front() != &task || !ordinary(task))
-        continue;
-      bool topLevel = outsideLoops(task.op, scope);
-      Operation *end = members.back().op;
-      auto *state = solver.lookupState<BufferDemandState>(
-          solver.getProgramPointAfter(end));
-      if (!state || !state->ready)
-        continue;
-      for (unsigned index = 0; index < task.writes.size(); ++index) {
-        auto &entry = plan.outputs[task.repId][index];
-        if (!entry.refreshReason.empty() || entry.broadcastOnAlias ||
-            entry.exitLoop)
-          continue;
-        Value base = baseOf(task.actualBuffer[index]);
-        if (!base || llvm::any_of(members, [&](const auto &member) {
-              return baseOf(member.writes[index]) != base;
-            }))
-          continue;
-        bool loopLocal = !topLevel && isLoopLocalPrivate(task.op, base, scope);
-        if (!topLevel && !loopLocal)
-          continue;
-        Operation *bound =
-            loopLocal ? base.getDefiningOp()->getParentOp() : scope;
-        bool privateBuffer = isPrivateAllocation(base, bound), ordered = true;
-        // Skip if any task observation has an unresolved alias to another
-        // buffer.
-        for (const auto &use : observations)
-          if (use.kind == BufferObservation::Task && use.base != base &&
-              !disjointStorage(aliases, base, use.base).isProven())
-            ordered = false;
-        if (!ordered)
-          continue;
-
-        auto localUntil = [&](Operation *anchor) {
-          for (unsigned id : state->uses) {
-            if (id >= observations.size()) {
-              const auto &pub = publications[id - observations.size()];
-              if (!pub.transfer->local() && pub.end != anchor &&
-                  !(anchor && dominance.properlyDominates(anchor, pub.end)) &&
-                  !disjointStorage(aliases, base, pub.base).isProven())
-                return false;
-              continue;
-            }
-            const auto &use = observations[id];
-            // Anchor's gather restores the contract; still check the anchor's
-            // own body.
-            if (anchor && anchor != use.op &&
-                dominance.properlyDominates(anchor, use.op))
-              continue;
-            if (disjointStorage(aliases, base, use.base).isProven())
-              continue;
-            auto *reader = ownership.taskFor(use.op);
-            if (use.base != base ||
-                (use.kind == BufferObservation::Release
-                     ? !privateBuffer
-                     : (!reader || !ordinary(*reader) ||
-                        !ownership.covers(task, index, *reader, use.view))))
-              return false;
-          }
-          return true;
-        };
-
-        Operation *anchor = nullptr;
-        // Coalesce observable versions into the latest matching unconditional
-        // writer.
-        if (!privateBuffer && task.op->getParentOp() == scope) {
-          for (const auto &later : graph.tasks) {
-            if (&graph.shards(later).front() != &later || !ordinary(later) ||
-                later.op->getParentOp() != scope ||
-                !end->isBeforeInBlock(later.op))
-              continue;
-            for (unsigned j = 0;
-                 j < later.actualBuffer.size() && j < later.writes.size();
-                 ++j) {
-              if (!matchingWriter(ownership, task, index, later, j))
-                continue;
-              auto *candidate = graph.shards(later).back().op;
-              if (localUntil(candidate) &&
-                  (!anchor || anchor->isBeforeInBlock(candidate)))
-                anchor = candidate;
-            }
-          }
-        }
-        if (privateBuffer ? !localUntil(nullptr) : !anchor)
-          continue;
-        entry.delivery = OutputDelivery::Local;
-        entry.materializeAt = anchor;
-        entry.reason = privateBuffer
-                           ? "dataflow: private version used only by its owners"
-                           : "dataflow: retain version until a later matching "
-                             "writer materializes it";
-      }
-    }
+    planSnapshots(inventory);
     planAllgathers(regions, accesses, aliases);
-    return verify();
+    if (failed(freeze(regions)))
+      return failure();
+    return verify(inventory, regions);
+  }
+
+  SmallVector<TaskOutputRegion> contributions(const TaskOpInfo &task,
+                                              unsigned i, bool strict) const {
+    SmallVector<TaskOutputRegion> result;
+    auto &action = plan.lookup(task, i);
+    for (auto &member : graph.shards(task))
+      result.push_back({member.writes[i], static_cast<int>(member.node),
+                        action.publishes(strict)});
+    return result;
+  }
+
+  int nodes() const {
+    return scope->getParentOfType<ModuleOp>()
+        ->getAttrOfType<ArrayAttr>(kTargetDevicesAttrName)
+        .size();
+  }
+
+  LogicalResult freeze(const ShardRegions &regions) {
+    for (const auto &task : graph.tasks) {
+      if (&graph.shards(task).front() != &task)
+        continue;
+      for (auto [i, field] : llvm::enumerate(task.actualBuffer)) {
+        auto &entry = plan.outputs.find(task.group)->second[i];
+        if (entry.exitLoop) {
+          plan.exits[entry.exitLoop].emplace_back(task.group, i);
+          DenseSet<Operation *> done;
+          std::function<bool(Value)> require = [&](Value v) {
+            if (definedOutsideScope(v, entry.exitLoop))
+              return true;
+            Operation *def = v.getDefiningOp();
+            if (!def || def->getNumRegions() || !isPure(def))
+              return false;
+            if (done.insert(def).second) {
+              if (!llvm::all_of(def->getOperands(), require))
+                return false;
+              entry.rebuild.push_back(def);
+            }
+            return true;
+          };
+          if (!require(field))
+            return task.op->emitOpError("invalid exit field lifetime");
+          for (auto &peer : graph.shards(task))
+            for (auto endpoint : cast<TaskOp>(peer.op).getRangeOperands())
+              if (!require(endpoint))
+                return task.op->emitOpError("unavailable exit endpoint");
+        }
+        if (entry.local() || entry.reduction || entry.allgather)
+          continue;
+        // A declared assembled-field promise also covers the complement.
+        // Exact subviews have already applied their origins.
+        const auto &r = regions.find(task.op)->second[i];
+        if (!task.shardGroup && (r.sliced() || r.whole())) {
+          entry.exactViews = true;
+          if (entry.exitLoop)
+            for (const auto &member : graph.shards(task)) {
+              auto *def = member.writes[i].getDefiningOp();
+              if (def && entry.exitLoop->isAncestor(def)) {
+                if (!isPure(def) ||
+                    llvm::any_of(def->getOperands(), [&](Value v) {
+                      return !definedOutsideScope(v, entry.exitLoop);
+                    }))
+                  return task.op->emitOpError("cannot rematerialize exit view");
+                entry.rebuild.push_back(def);
+              }
+            }
+          entry.transfers =
+              planRegionExchange(contributions(task, i, false), nodes());
+          if (entry.broadcastOnAlias)
+            entry.strictTransfers =
+                planRegionExchange(contributions(task, i, true), nodes());
+        }
+      }
+    }
+    return success();
   }
 
   // Resolve the remaining entry obligations after exit placement and
   // elision are final. A root snapshot would overwrite a retained owner's
   // newer bytes, including when its consumer runs inside another loop.
   void planSnapshots(ScheduleObservations &inventory) {
-    DenseMap<Value, SmallVector<std::pair<const TaskOpInfo *, unsigned>>>
-        writers;
+
     for (const auto &task : graph.tasks)
       if (&graph.shards(task).back() == &task)
         for (auto [i, field] : llvm::enumerate(task.actualBuffer))
@@ -654,19 +553,7 @@ public:
            p = p->getParentOp())
         if (llvm::is_contained(plan.initialPublications(p), field))
           return true;
-      auto found = writers.find(field);
-      if (found == writers.end())
-        return false;
-      for (auto [producer, slot] : found->second) {
-        const auto &transfer = plan.lookup(*producer, slot);
-        if (transfer.exitLoop && transfer.exitLoop->isAncestor(task.op))
-          return true;
-        if (transfer.local() &&
-            producer->op->getBlock() == task.op->getBlock() &&
-            producer->op->isBeforeInBlock(task.op))
-          return true;
-      }
-      return false;
+      return suppliedByOwner(task, field);
     };
 
     // Resolve all candidate scopes first. An outer snapshot also supplies
@@ -759,7 +646,7 @@ public:
           outputs.emplace_back(&task, i);
       }
       for (auto [task, i] : outputs) {
-        auto &entry = plan.outputs.find(task->repId)->second[i];
+        auto &entry = plan.outputs.find(task->group)->second[i];
         if (!entry.publishes() || entry.exitLoop || entry.reduction ||
             !nearestEnclosingSerialLoop(task->op) ||
             graph.guardedGroups.contains(task->emissionGroup) ||
@@ -800,7 +687,79 @@ public:
     }
   }
 
-  LogicalResult verify() const {
+  // Check the final plan after every projection, including strict paths,
+  // snapshots and device bindings. No cost-model predicates are used here.
+  LogicalResult verify(ScheduleObservations &inventory,
+                       const ShardRegions &regions) const {
+    SmallVector<size_t> levelOf(graph.tasks.size(), SIZE_MAX), strict(levelOf);
+    for (auto [li, level] : llvm::enumerate(graph.levels))
+      for (size_t id : level) {
+        if (id >= levelOf.size() || levelOf[id] != SIZE_MAX)
+          return scope->emitError("invalid task schedule");
+        levelOf[id] = strict[id] = li;
+      }
+    for (auto &[group, check] : graph.guardedGroups) {
+      for (auto li : check.optimisticLevels)
+        for (auto id : graph.levels[li])
+          strict[id] = SIZE_MAX;
+      for (auto [li, level] : llvm::enumerate(check.conservativeLevels))
+        for (size_t id : level) {
+          if (id >= strict.size() || strict[id] != SIZE_MAX ||
+              graph.tasks[id].emissionGroup != group)
+            return scope->emitError("invalid strict task schedule");
+          strict[id] = li;
+        }
+    }
+    for (auto [id, task] : llvm::enumerate(graph.tasks)) {
+      if (levelOf[id] == SIZE_MAX || strict[id] == SIZE_MAX ||
+          levelOf[id] != levelOf[task.group] ||
+          strict[id] != strict[task.group] ||
+          llvm::any_of(task.deps,
+                       [&](size_t d) { return levelOf[d] >= levelOf[id]; }) ||
+          llvm::any_of(task.strictDeps,
+                       [&](size_t d) { return strict[d] >= strict[id]; }))
+        return task.op->emitOpError(
+            "unsatisfied dependency or split completion");
+      if (task.isGPU()) {
+        auto *device = plan.device(task.op);
+        if (!device || failed(verifyDevice(task, *device)))
+          return failure();
+        if (print)
+          printDevice(*device, llvm::errs());
+      }
+      for (Value v : entries.find(task.op)->second) {
+        bool found = false;
+        for (auto *p = task.op; p && p != scope; p = p->getParentOp())
+          found |= llvm::is_contained(plan.snapshotsAt(p), v) ||
+                   llvm::is_contained(plan.initialPublications(p), v);
+        if (!found && !suppliedByOwner(task, v))
+          return task.op->emitOpError("missing input snapshot");
+      }
+      for (auto [i, out] : llvm::enumerate(task.writes)) {
+        auto &action = plan.lookup(task, i);
+        auto &r = regions.find(task.op)->second[i];
+        auto need =
+            inventory.demand(task.op, r.reduction() ? r.logical : out, graph);
+        if ((task.floors[i] == OutputDelivery::EveryNode &&
+             (!action.publishes() || action.exitLoop)) ||
+            (need.serialReader && !action.publishes()) ||
+            (!action.exitLoop && !action.reduction &&
+             action.delivery < need.readers) ||
+            (need.rootReader && action.local()) ||
+            r.reduction() != bool(action.reduction))
+          return task.op->emitOpError() << "uncovered demand for output " << i;
+        if (action.exactViews && task.group == id) {
+          if (failed(verifyRegionExchange(task.op->getLoc(),
+                                          contributions(task, i, false),
+                                          nodes(), action.transfers)) ||
+              (action.broadcastOnAlias &&
+               failed(verifyRegionExchange(task.op->getLoc(),
+                                           contributions(task, i, true),
+                                           nodes(), action.strictTransfers))))
+            return failure();
+        }
+      }
+    }
     DenseMap<std::pair<Operation *, Value>, Operation *> placements;
     for (const auto &task : graph.tasks)
       for (unsigned i = 0; i < task.writes.size(); ++i) {
@@ -832,6 +791,10 @@ public:
           return task.op->emitError(
               "retained output has no materialization obligation");
         }
+        if(entry.materializeAt->getBlock()==task.op->getBlock() && task.op->isBeforeInBlock(entry.materializeAt) &&
+           entry.materializeAt->walk([&](memref::StoreOp store){
+             return store.getMemRef()==baseOf(task.actualBuffer[i]) && fullStoreDomain(store)==entry.materializeAt ? WalkResult::interrupt():WalkResult::advance();
+           }).wasInterrupted())continue;
         // A materialization must move forward to an actual gather.
         bool found = false;
         for (const auto &later : graph.tasks) {
@@ -853,18 +816,18 @@ public:
     return success();
   }
 
-  OwnershipTransferPlan finish() { return std::move(plan); }
+  VerifiedSchedule finish() { return std::move(plan); }
 };
 
-FailureOr<OwnershipTransferPlan>
-OwnershipTransferPlan::build(const DependencyGraph &graph, Operation *scope,
-                             ScheduleObservations &inventory,
-                             const ShardRegions &regions,
-                             const ShardAccesses &accesses, bool print) {
+FailureOr<VerifiedSchedule>
+VerifiedSchedule::build(const DependencyGraph &graph, Operation *scope,
+                        ScheduleObservations &inventory,
+                        const ShardRegions &regions,
+                        const ShardAccesses &accesses, bool print) {
   Builder builder(graph, scope, print);
   if (failed(builder.build(inventory, regions, accesses)))
     return failure();
-  builder.planSnapshots(inventory);
+
   return builder.finish();
 }
 } // namespace mlir::dhir
