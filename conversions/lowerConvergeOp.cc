@@ -1,5 +1,6 @@
 #include "conversions/lowerConvergeOp.h"
 
+#include "analysis/scheduleControl.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
 
@@ -8,8 +9,6 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Transforms/DialectConversion.h"
-
-#include <algorithm>
 
 namespace mlir {
 namespace dhir {
@@ -25,49 +24,30 @@ struct ConvertConvergeOp : public OpConversionPattern<mlir::dhir::ConvergeOp> {
   LogicalResult
   matchAndRewrite(mlir::dhir::ConvergeOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // Collect all TaskOps in the ConvergeOp's body
-    llvm::SmallVector<mlir::dhir::TaskOp> allTasks;
-
-    op.getBodyRegion().walk(
-        [&](mlir::dhir::TaskOp taskOp) { allTasks.push_back(taskOp); });
-
-    // Find the highest repId among all tasks
-    int64_t maxRepId = -1;
-    for (auto taskOp : allTasks)
-      if (auto repIdAttr = taskOp->getAttrOfType<mlir::IntegerAttr>("repId"))
-        maxRepId = std::max(maxRepId, repIdAttr.getInt());
-
-    // Set needBroadcast to true on all tasks with the highest repId
-    if (maxRepId >= 0) {
-      for (auto taskOp : allTasks) {
-        auto repIdAttr = taskOp->getAttrOfType<mlir::IntegerAttr>("repId");
-        if (repIdAttr && repIdAttr.getInt() == maxRepId) {
-          if (taskOp->hasAttr("outputPartitionDims"))
-            taskOp->setAttr("dhir.refreshHint", rewriter.getUnitAttr());
-          else
-            taskOp->setAttr("needBroadcast", rewriter.getBoolAttr(true));
-        }
+    // Preserve the direct convergence contract. Advanced loop outputs have
+    // their own checked per-field delivery and placement in the ownership plan.
+    SmallVector<TaskOp> finalTasks;
+    int64_t last = -1;
+    op.getBodyRegion().walk([&](TaskOp task) {
+      auto id = task->getAttrOfType<IntegerAttr>("repId");
+      if (!id || id.getInt() < 0 || id.getInt() < last)
+        return;
+      if (id.getInt() > last) {
+        last = id.getInt();
+        finalTasks.clear();
       }
-    }
+      if (!task.getOutputPartitionDimsAttr() ||
+          !nearestEnclosingSerialLoop(task))
+        finalTasks.push_back(task);
+    });
+    for (TaskOp task : finalTasks)
+      rewriter.modifyOpInPlace(
+          task, [&] { task.setNeedBroadcastAttr(rewriter.getBoolAttr(true)); });
 
-    // Inline the ConvergeOp's body operations into the parent block
-    Block *convergeBlock = &op.getBodyRegion().front();
-    Block *parentBlock = op->getBlock();
-
-    // Get the terminator (YieldOp) from the ConvergeOp's block
-    Operation *terminator = convergeBlock->getTerminator();
-
-    // Move all operations except the terminator before the ConvergeOp
-    rewriter.setInsertionPoint(op);
-    auto &operations = convergeBlock->getOperations();
-    while (!operations.empty() && &operations.front() != terminator) {
-      Operation *opToMove = &operations.front();
-      opToMove->moveBefore(op);
-    }
-
-    // Erase the ConvergeOp
+    Block &body = op.getBodyRegion().front();
+    rewriter.eraseOp(body.getTerminator());
+    rewriter.inlineBlockBefore(&body, op);
     rewriter.eraseOp(op);
-
     return success();
   }
 };

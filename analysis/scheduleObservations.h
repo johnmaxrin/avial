@@ -8,6 +8,10 @@ namespace mlir::dhir {
 
 struct ScalarDeliveryPlan;
 
+// A serial read whose possible storage cannot be enumerated would prevent
+// safe inference of a new peer delivery after direct task formation.
+bool hasUnresolvedRead(Operation *op);
+
 // One immutable schedule revision. A task observes its operands at the task
 // boundary, including old cells that a conditional write can leave in a slab.
 // A null view denotes an unnamed effect, never an empty set of locations.
@@ -57,6 +61,13 @@ public:
   // Peer tasks in the same stage need a route-specific footprint proof.
   OutputDemand demand(Operation *producer, Value output,
                       const DependencyGraph &graph);
+  // Entry storage actually read on a peer, after applying entry promises
+  // and checking potential clobbers, including loop backedges.
+  // Every write, release or unknown effect within the loop must be
+  // separated under a guard that dominates the preheader.
+  bool loopInvariant(Value base, Operation *loop, const ScheduleGuards &guards);
+  FailureOr<SmallVector<Value>> entryInputs(const TaskOpInfo &info,
+                                            const ScheduleGuards &guards);
   LogicalResult planDirect(const DependencyGraph &graph, DirectTransfers &plan);
 };
 

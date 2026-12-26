@@ -1,8 +1,11 @@
 #pragma once
 
-#include "analysis/broadcastAnalysis.h"
+#include "includes/dhirOps.h"
+#include "includes/workSplit.h"
 
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+
+#include <optional>
 
 // Which rows of its buffers each iteration of a loop accesses. A row is one
 // index of a buffer's first dimension. When a loop is split over the nodes, a
@@ -11,6 +14,23 @@
 
 namespace mlir {
 namespace dhir {
+
+struct ReplicatedLoop {
+  Value iv;
+  // Index attributes if they are constant.
+  OpFoldResult lb, ub;
+  int64_t step;
+  PartitionRounding rounding;
+
+  bool hasConstantBounds() const {
+    return isa<Attribute>(lb) && isa<Attribute>(ub);
+  }
+};
+
+// Requires signed index iteration. Returns nothing if the step is not
+// constant, or if a bound is neither constant nor an index value (as in
+// an affine.for, where it is a map).
+std::optional<ReplicatedLoop> getReplicatedLoop(ReplicateOp op);
 
 // A read or write of a buffer from outside the loop (or other op) analysed.
 struct BufferAccess {

@@ -29,7 +29,7 @@
 // CHECK-NOT:     {{call|mpi\.(send|recv)}}
 // CHECK:         memref.dealloc
 // CHECK:         return
-func.func @dead_indices(%x: memref<6x8xf32>, %vals: memref<6xf32>) {
+func.func @dead_indices(%x: memref<6x8xf32> {dhir.replicated}, %vals: memref<6xf32> {dhir.replicated}) {
   %zero = arith.constant 0 : i64
   %idx = memref.alloc() : memref<6xi64>
   linalg.fill ins(%zero : i64) outs(%idx : memref<6xi64>)
@@ -81,7 +81,7 @@ func.func @read_later(%x: memref<6x8xf32>, %vals: memref<6xf32>, %out: memref<6x
 // CHECK:         call @dhir_comm_allgather(
 // CHECK-NOT:     {{(extract_aligned_pointer_as_index|mpi\.(send|recv)).*xi64}}
 // CHECK:         return
-func.func @dead_indices_bcast(%x: memref<6x8xf32>, %vals: memref<6xf32>, %out: memref<4x6xf32>) {
+func.func @dead_indices_bcast(%x: memref<6x8xf32> {dhir.replicated}, %vals: memref<6xf32> {dhir.replicated}, %out: memref<4x6xf32> {dhir.replicated}) {
   %idx = memref.alloc() : memref<6xi64>
   %zero = arith.constant 0 : i64
   linalg.fill ins(%zero : i64) outs(%idx : memref<6xi64>)

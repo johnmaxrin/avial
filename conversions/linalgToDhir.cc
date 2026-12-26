@@ -206,7 +206,8 @@ struct ConvertLinalgToDhirPass
         Operation *scope = linalgDistributionScope(op);
         auto &distribution = *distributions[scope];
         if (isa<func::FuncOp>(scope) && distribution.becomesTasks(op) &&
-            distribution.parallelDim(op) >= 0)
+            (distribution.parallelDim(op) >= 0 ||
+             distribution.outputs(op).size() > op.getNumDpsInits()))
           llvm::append_range(outputs[scope], distribution.outputs(op));
       }
       for (auto &[scope, writes] : outputs)

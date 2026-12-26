@@ -34,65 +34,6 @@ static bool onGpuNode(TaskOp task) {
   return target && deviceHasGpus(target);
 }
 
-/// How often the body of `loop` runs, or ShapedType::kDynamic.
-static int64_t getTripCount(Operation *loop) {
-  auto trips = [](OpFoldResult lb, OpFoldResult ub, OpFoldResult step) {
-    std::optional<int64_t> first = getConstantIntValue(lb);
-    std::optional<int64_t> end = getConstantIntValue(ub);
-    std::optional<int64_t> by = getConstantIntValue(step);
-    if (!first || !end || !by || *by <= 0)
-      return ShapedType::kDynamic;
-    return std::max<int64_t>(0, llvm::divideCeilSigned(*end - *first, *by));
-  };
-  if (auto loopOp = dyn_cast<scf::ForOp>(loop))
-    return trips(loopOp.getLowerBound(), loopOp.getUpperBound(),
-                 loopOp.getStep());
-  if (auto loopOp = dyn_cast<affine::AffineForOp>(loop))
-    return affine::getConstantTripCount(loopOp).value_or(ShapedType::kDynamic);
-  auto loopOp = dyn_cast<scf::ParallelOp>(loop);
-  if (!loopOp)
-    return ShapedType::kDynamic;
-  int64_t product = 1;
-  for (auto [lb, ub, step] : llvm::zip_equal(
-           loopOp.getLowerBound(), loopOp.getUpperBound(), loopOp.getStep())) {
-    int64_t count = trips(lb, ub, step);
-    if (ShapedType::isDynamic(count) ||
-        llvm::MulOverflow(product, count, product))
-      return ShapedType::kDynamic;
-  }
-  return product;
-}
-
-/// The work of a loop nest, in the units of getBodyCost: a store counts, but no
-/// load or constant, and nothing that only computes indices. A memref.copy
-/// counts as a store of each element.
-static int64_t getLoopWork(Operation *loop) {
-  int64_t work = 0;
-  for (Region &region : loop->getRegions())
-    for (Operation &op : region.getOps()) {
-      int64_t cost = 0;
-      if (op.getNumRegions() > 0)
-        cost = isa<LoopLikeOpInterface, scf::IfOp, affine::AffineIfOp>(op)
-                   ? getLoopWork(&op)
-                   : kLargeWork;
-      else if (isa<CallOpInterface>(op))
-        cost = kLargeWork;
-      else if (auto copy = dyn_cast<memref::CopyOp>(op)) {
-        auto type = dyn_cast<MemRefType>(copy.getSource().getType());
-        cost = type ? getWork(type.getShape(), 1) : kLargeWork;
-      } else if (!op.hasTrait<OpTrait::IsTerminator>() &&
-                 !isa<memref::LoadOp, affine::AffineLoadOp, arith::ConstantOp>(
-                     op) &&
-                 (op.getNumResults() == 0 ||
-                  !llvm::all_of(op.getResultTypes(), llvm::IsaPred<IndexType>)))
-        cost = getOpCost(&op);
-      if (cost == kLargeWork || llvm::AddOverflow(work, cost, work))
-        return kLargeWork;
-    }
-  return isa<LoopLikeOpInterface>(loop) ? getWork(getTripCount(loop), work)
-                                        : work;
-}
-
 /// Keeps the outermost `numParallel` dimensions of `op` parallel and turns the
 /// others into scf.for loops inside them.
 static void splitParallelLoop(RewriterBase &rewriter, scf::ParallelOp op,

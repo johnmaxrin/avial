@@ -22,7 +22,7 @@
 // CHECK:         memref.dealloc %[[T1]]
 // CHECK-COUNT-2: scf.if
 // CHECK:         memref.dealloc %[[T2]]
-func.func @chain(%a: memref<64x64xf32>, %out: memref<64x64xf32>) {
+func.func @chain(%a: memref<64x64xf32> {dhir.replicated}, %out: memref<64x64xf32> {dhir.replicated}) {
   %t1 = memref.alloc() : memref<64x64xf32>
   linalg.add ins(%a, %a : memref<64x64xf32>, memref<64x64xf32>) outs(%t1 : memref<64x64xf32>)
   %t2 = memref.alloc() : memref<64x64xf32>
@@ -49,7 +49,7 @@ func.func @chain(%a: memref<64x64xf32>, %out: memref<64x64xf32>) {
 // CHECK:         scf.if
 // CHECK:         memref.dealloc %[[T2]]
 // CHECK:         memref.dealloc %[[T3]]
-func.func @copy_and_view(%a: memref<6x4xf32>, %out: memref<6x4xf32>) {
+func.func @copy_and_view(%a: memref<6x4xf32> {dhir.replicated}, %out: memref<6x4xf32> {dhir.replicated}) {
   %t1 = memref.alloc() : memref<6x4xf32>
   linalg.add ins(%a, %a : memref<6x4xf32>, memref<6x4xf32>) outs(%t1 : memref<6x4xf32>)
   %t2 = memref.alloc() : memref<6x4xf32>
@@ -82,13 +82,18 @@ func.func @stack(%a: memref<8xf32>, %out: memref<8xf32>) {
   return
 }
 
-// Tasks in a loop share one allocation, made before the loop.
+// The intermediate outlives the task loop. A separate snapshot seeds
+// the read of the loop-carried output and is freed inside the loop.
 // CHECK-LABEL: func.func @loop(
 // CHECK:         %[[T:.*]] = memref.alloc() : memref<8xf32>
 // CHECK:         scf.for
+// CHECK:         %[[IN:.*]] = memref.alloc() : memref<8xf32>
+// CHECK:         memref.copy %arg1, %[[IN]]
+// CHECK-NOT:     memref.alloc()
+// CHECK:         memref.dealloc %[[IN]]
 // CHECK-NOT:     memref.alloc()
 // CHECK:         memref.dealloc %[[T]]
-func.func @loop(%a: memref<8xf32>, %out: memref<8xf32>) {
+func.func @loop(%a: memref<8xf32> {dhir.replicated}, %out: memref<8xf32> {dhir.replicated}) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index

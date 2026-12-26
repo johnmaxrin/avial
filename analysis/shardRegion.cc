@@ -21,20 +21,73 @@ Operation *fullStoreDomain(Operation *op) {
   Value buffer = store.getMemRef();
   auto type = cast<MemRefType>(buffer.getType());
   Operation *domain = op;
+  // Two parallel bands can enumerate a rectangle in complete tiles.
+  // Require the exact Cartesian product, including the last tile. A
+  // predicated edge or a zero-trip extra dimension cannot certify a fill.
+  auto inner = dyn_cast<scf::ParallelOp>(op->getParentOp());
+  if (inner && inner.getNumLoops() == type.getRank() && type.hasStaticShape()) {
+    auto outer = dyn_cast<scf::ParallelOp>(inner->getParentOp());
+    if (outer && outer.getNumLoops() == inner.getNumLoops()) {
+      bool full = true;
+      for (unsigned i = 0; i < inner.getNumLoops(); ++i) {
+        auto add = store.getIndices()[i].getDefiningOp<arith::AddIOp>();
+        Value x = outer.getInductionVars()[i], y = inner.getInductionVars()[i];
+        auto tile = getConstantIntValue(outer.getStep()[i]);
+        full &=
+            add &&
+            ((add.getLhs() == x && add.getRhs() == y) ||
+             (add.getLhs() == y && add.getRhs() == x)) &&
+            getConstantIntValue(outer.getLowerBound()[i]) == 0 &&
+            getConstantIntValue(inner.getLowerBound()[i]) == 0 &&
+            getConstantIntValue(inner.getStep()[i]) == 1 && tile && *tile > 0 &&
+            type.getDimSize(i) % *tile == 0 &&
+            getConstantIntValue(inner.getUpperBound()[i]) == tile &&
+            getConstantIntValue(outer.getUpperBound()[i]) == type.getDimSize(i);
+      }
+      if (full)
+        return outer;
+    }
+  }
   // Peel a rectangular, unconditionally executed nest from the inside.
   // A singleton coordinate can also be covered by a single scalar store.
-  for (int64_t dim = type.getRank(); dim-- > 0;) {
+  int64_t remaining = type.getRank();
+  auto covers = [&](Value iv, Value lower, Value upper, Value step) {
+    if (!remaining || getConstantIntValue(step) != 1)
+      return false;
+    int64_t dim = --remaining;
     Value index = store.getIndices()[dim];
-    if (type.getDimSize(dim) == 1 && getConstantIntValue(index) == 0)
+    auto lo = getConstantIntValue(lower);
+    if (index == iv && lo == 0)
+      return matchesDimension(upper, buffer, dim);
+    // Direct tasks retain the global IV and subtract the slice origin.
+    auto hi = getConstantIntValue(upper);
+    auto sub = index.getDefiningOp<arith::SubIOp>();
+    return sub && sub.getLhs() == iv && lo && *lo >= 0 && hi && *hi >= *lo &&
+           getConstantIntValue(sub.getRhs()) == lo &&
+           type.getDimSize(dim) == *hi - *lo;
+  };
+  while (remaining) {
+    if (type.getDimSize(remaining - 1) == 1 &&
+        getConstantIntValue(store.getIndices()[remaining - 1]) == 0) {
+      --remaining;
       continue;
-    auto loop = dyn_cast<scf::ForOp>(domain->getParentOp());
-    if (!loop || loop.getUnsignedCmp() || !loop.getInitArgs().empty() ||
-        index != loop.getInductionVar() ||
-        getConstantIntValue(loop.getLowerBound()) != 0 ||
-        getConstantIntValue(loop.getStep()) != 1 ||
-        !matchesDimension(loop.getUpperBound(), buffer, dim))
+    }
+    Operation *parent = domain->getParentOp();
+    if (auto loop = dyn_cast<scf::ForOp>(parent)) {
+      if (loop.getUnsignedCmp() || !loop.getInitArgs().empty() ||
+          !covers(loop.getInductionVar(), loop.getLowerBound(),
+                  loop.getUpperBound(), loop.getStep()))
+        return nullptr;
+    } else if (auto band = dyn_cast<scf::ParallelOp>(parent)) {
+      if (!band.getNumLoops())
+        return nullptr;
+      for (int64_t i = band.getNumLoops(); i-- > 0;)
+        if (!covers(band.getInductionVars()[i], band.getLowerBound()[i],
+                    band.getUpperBound()[i], band.getStep()[i]))
+          return nullptr;
+    } else
       return nullptr;
-    domain = loop;
+    domain = parent;
   }
   return domain;
 }

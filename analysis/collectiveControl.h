@@ -22,7 +22,7 @@ bool isDefinedConstantGlobal(Value base);
 // Check explicit scalar operands and implicit captures for the same logical
 // iteration. Only task bodies can receive entry scalars from logical node zero.
 // Nested buffer accesses still require their own memory and ownership proof.
-enum class PayloadPlacement { Task, EveryNode };
+enum class PayloadPlacement { Task, EveryNode, RootGPU };
 bool hasSupportedScalarSources(
     Operation *op, PayloadPlacement placement = PayloadPlacement::Task);
 

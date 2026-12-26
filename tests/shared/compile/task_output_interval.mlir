@@ -6,6 +6,9 @@
 module attributes {dhir.target_devices = [#n0, #n1]} {
   // A one-element store does not establish that the transfer fits the buffer.
   // CHECK-LABEL: func.func @checked_interval
+  // CHECK: memref.copy %arg0, %[[OLD:.*]] :
+  // CHECK: call @dhir_comm_bcast(
+  // CHECK: memref.dealloc %[[OLD]]
   // CHECK: %[[END:.*]] = arith.constant 100 : index
   // CHECK: %[[DIM:.*]] = memref.dim %arg0,
   // CHECK: %[[FIT:.*]] = arith.cmpi ule, %[[END]], %[[DIM]]
@@ -36,7 +39,10 @@ module attributes {dhir.target_devices = [#n0, #n1]} {
 
   // A sliced output already denotes the exact region in global coordinates.
   // CHECK-LABEL: func.func @presliced
-  // CHECK: memref.subview %arg0[2] [2] [1]
+  // CHECK: %[[PART:.*]] = memref.subview %arg0[2] [2] [1]
+  // CHECK: memref.copy %arg0, %[[IMAGE:.*]] :
+  // CHECK: %[[SLICE:.*]] = memref.subview %[[IMAGE]][2] [2] [1]
+  // CHECK: memref.copy %[[SLICE]], %[[PART]]
   // CHECK-NOT: memref.subview
   // CHECK-NOT: invalid task transfer endpoints
   // CHECK: mpi.send

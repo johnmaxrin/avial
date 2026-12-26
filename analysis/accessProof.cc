@@ -454,6 +454,62 @@ bool disjointStaticSubviews(Value lhs, Value rhs, Operation *backedge) {
   return x->span().second <= y->offset || y->span().second <= x->offset;
 }
 
+// Prove a signed lower bound on the *actual* index, without expanding
+// modular arithmetic in the operands of a cut. An absent floor denotes 0.
+static bool atLeast(Value value, Value floor = {}) {
+  SmallVector<Value> pending{value};
+  DenseSet<Value> seen;
+  while (!pending.empty() && seen.size() < 128) {
+    Value v = pending.pop_back_val();
+    if (v == floor || (!floor && getConstantIntValue(v).value_or(-1) >= 0))
+      return true;
+    if (!seen.insert(v).second)
+      continue;
+    if (auto max = v.getDefiningOp<arith::MaxSIOp>()) {
+      pending.push_back(max.getRhs());
+      pending.push_back(max.getLhs());
+    }
+  }
+  return false;
+}
+
+bool disjointSubviews(Value lhs, Value rhs, Operation *backedge) {
+  if (disjointStaticSubviews(lhs, rhs, backedge))
+    return true;
+  if (!lhs || !rhs || lhs == rhs)
+    return false;
+  auto a = lhs.getDefiningOp<memref::SubViewOp>();
+  auto b = rhs.getDefiningOp<memref::SubViewOp>();
+  if (!a || !b || a.getSource() != b.getSource() ||
+      !a.getSourceType().getLayout().isIdentity() ||
+      (backedge && (!definedOutsideScope(lhs, backedge) ||
+                    !definedOutsideScope(rhs, backedge))))
+    return false;
+  // Separation on a single axis suffices even when the other extents
+  // are unknown (for example a dynamic row width).
+  for (int64_t i = 0; i < a.getSourceType().getRank(); ++i) {
+    auto left = a.getStaticOffsets()[i], right = b.getStaticOffsets()[i];
+    auto n = a.getStaticSizes()[i], m = b.getStaticSizes()[i];
+    if (left >= 0 && right >= 0 && n >= 0 && m >= 0 &&
+        a.getStaticStrides()[i] == 1 && b.getStaticStrides()[i] == 1 &&
+        (__int128(left) + n <= right || __int128(right) + m <= left))
+      return true;
+  }
+  auto before = [](memref::SubViewOp x, memref::SubViewOp y) {
+    auto start = dyn_cast<Value>(x.getMixedOffsets().front());
+    auto size = dyn_cast<Value>(x.getMixedSizes().front());
+    auto next = dyn_cast<Value>(y.getMixedOffsets().front());
+    if (!start || !size || !next || x.getStaticStrides().front() != 1 ||
+        y.getStaticStrides().front() != 1)
+      return false;
+    auto diff = size.getDefiningOp<arith::SubIOp>();
+    // 0 <= start <= end <= next also proves that end-start cannot wrap.
+    return diff && diff.getRhs() == start && atLeast(start) &&
+           atLeast(diff.getLhs(), start) && atLeast(next, diff.getLhs());
+  };
+  return a.getSourceType().getRank() && (before(a, b) || before(b, a));
+}
+
 AccessProof shardRegionContains(Value owned, Value needed, bool requireEqual) {
   auto a = owned.getDefiningOp<memref::SubViewOp>();
   auto b = needed.getDefiningOp<memref::SubViewOp>();

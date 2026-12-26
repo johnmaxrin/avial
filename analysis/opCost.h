@@ -39,6 +39,11 @@ inline int64_t getWork(ArrayRef<int64_t> tripCounts, int64_t cost) {
   return cost;
 }
 
+// Estimate one invocation, excluding repetitions of enclosing loops. A
+// proposed distribution may move only a subset of the original body.
+int64_t getLoopWork(Operation *loop);
+int64_t getLoopWork(Operation *loop, ArrayRef<Operation *> body);
+
 // What one iteration of the op costs: its body's ops, the terminator included,
 // which stands for the store. The loads of the operands are not counted.
 inline int64_t getBodyCost(linalg::LinalgOp op) {

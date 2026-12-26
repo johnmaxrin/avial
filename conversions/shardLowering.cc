@@ -22,7 +22,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "analysis/insoutAnalysis.h"
-#include "analysis/broadcastAnalysis.h"
+#include "analysis/arrayPartitionAnalysis.h"
 #include "analysis/ownership.h"
 #include "analysis/integerScatterAnalysis.h"
 #include "runtimeMemoryGuards.h"
@@ -252,7 +252,8 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
     auto &deviceVec = *devices;
     auto loop = mlir::dhir::getReplicatedLoop(op);
     if (!loop || loop->step != 1)
-      return op.emitError("CPU sharding requires a signed unit-step index loop");
+      return op.emitError(
+          "CPU sharding requires a signed unit-step index loop");
     Value partitionedIV = loop->iv;
     Operation *outerForOp = partitionedIV.getParentRegion()->getParentOp();
     auto outerScfFor = dyn_cast<scf::ForOp>(outerForOp);
@@ -260,7 +261,8 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
       return op.emitError("cannot partition a loop with iter_args");
     for (Operation &inner : op.getBody().front().without_terminator())
       if (&inner != outerForOp && (inner.getNumRegions() || !isPure(&inner)))
-        return inner.emitOpError("expected one loop and pure scalar setup in CPU replicate");
+        return inner.emitOpError(
+            "expected one loop and pure scalar setup in CPU replicate");
     bool dynamicBounds = !loop->hasConstantBounds();
     int64_t lb = getConstantIntValue(loop->lb).value_or(0);
     int64_t ub = getConstantIntValue(loop->ub).value_or(0);
@@ -307,8 +309,10 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
       auto info = partition.analyzeArray(memref);
       // Inputs without proven full coverage keep their original descriptor.
       // In particular, a conditional read need not make every row valid.
-      if (info.strategy != info.NO_PARTITION && !info.haloLeft && !info.haloRight &&
-          !mlir::dhir::coversPartitionInterval(partitionedIV, memref, info.partitionDimension))
+      if (info.strategy != info.NO_PARTITION && !info.haloLeft &&
+          !info.haloRight &&
+          !mlir::dhir::coversPartitionInterval(partitionedIV, memref,
+                                               info.partitionDimension))
         info.strategy = info.NO_PARTITION;
       arrayPartitionInfoInVec.push_back(info);
     }
@@ -358,8 +362,11 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         return op.emitError("replicate output is never stored to");
       if (info.writes.axis) {
         info.partitionDimension = *info.writes.axis;
-        if (!mlir::dhir::coversPartitionInterval(partitionedIV, out, *info.writes.axis))
-          return op.emitError() << "cannot prove complete transfer interval for output " << outIdx;
+        if (!mlir::dhir::coversPartitionInterval(partitionedIV, out,
+                                                 *info.writes.axis))
+          return op.emitError()
+                 << "cannot prove complete transfer interval for output "
+                 << outIdx;
         // A read at a displacement must retain global coordinates even if
         // all stores use this axis. Slicing would truncate that read.
         if (info.haloLeft || info.haloRight)
@@ -516,18 +523,23 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
           rewriter.clone(inner, setup);
       if (dynamicBounds) {
         auto materialize = [&](OpFoldResult value) {
-          return setup.lookupOrDefault(getValueOrCreateConstantIndexOp(rewriter, op.getLoc(), value));
+          return setup.lookupOrDefault(
+              getValueOrCreateConstantIndexOp(rewriter, op.getLoc(), value));
         };
         Value lower = materialize(loop->lb), upper = materialize(loop->ub);
         // Empty loops provide no evidence about the lower bound. Even an
         // empty subview must start inside its descriptor or at the end.
         if (getConstantIntValue(loop->lb) != 0) {
-          Value runs = arith::CmpIOp::create(rewriter, op.getLoc(), arith::CmpIPredicate::slt, lower, upper);
+          Value runs = arith::CmpIOp::create(
+              rewriter, op.getLoc(), arith::CmpIPredicate::slt, lower, upper);
           Value zero = arith::ConstantIndexOp::create(rewriter, op.getLoc(), 0);
-          lower = arith::SelectOp::create(rewriter, op.getLoc(), runs, lower, zero);
-          upper = arith::SelectOp::create(rewriter, op.getLoc(), runs, upper, zero);
+          lower =
+              arith::SelectOp::create(rewriter, op.getLoc(), runs, lower, zero);
+          upper =
+              arith::SelectOp::create(rewriter, op.getLoc(), runs, upper, zero);
         }
-        auto result = emitPartitionCuts(rewriter, op, deviceVec, lower, upper, loop->step, loop->rounding);
+        auto result = emitPartitionCuts(rewriter, op, deviceVec, lower, upper,
+                                        loop->step, loop->rounding);
         if (failed(result))
           return failure();
         cuts = std::move(*result);
@@ -591,7 +603,6 @@ struct LowerShard : public OpConversionPattern<mlir::dhir::ReplicateOp> {
         end = start + chunk;
         current = end;
       }
-
 
       // Tracks whether any operand was replaced by a subview along the
       // partitioned dimension. If so the task body indexes the slice from

@@ -13,6 +13,7 @@ namespace dhir {
 // Freshness concerns the origin of the storage. Privacy additionally requires
 // that every descriptor derived from it stays inside the given boundary.
 bool isFreshAllocation(Value base);
+bool isUnescapedGlobal(Value base);
 bool isPrivateAllocation(Value base, Operation *bound);
 
 // A returned descriptor makes the final version observable by the caller,

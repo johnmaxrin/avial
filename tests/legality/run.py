@@ -118,20 +118,32 @@ class Context:
         return result
 
     def lower_to_obj(self, out_dir, label, mlir_text, p, *, flags=FULL_FLAGS,
-                     binary=None, extra_flags=(), pre_llvm=None, timeout=180):
+                     binary=None, extra_flags=(), pre_llvm=None, before_openmp=None, timeout=180):
         """Lower MLIR text through dhir-opt, mlir-translate, and llc to an object file."""
         src_path = out_dir / f"{label}.input.mlir"
         src_path.write_text(mlir_text)
-        first_flags = LOCAL_FLAGS if pre_llvm is not None else flags
+        if before_openmp is not None:
+            # These CPU fixtures need the real post-MPI worksharing pass. A worker
+            # probe in a saved task would become an unverified remote side effect.
+            assert pre_llvm is None and flags == FULL_FLAGS and not extra_flags
+            first = [f"--pass-pipeline=builtin.module(dhir-attach-topology{{config={self.config(p)} mpi-impl={self.abi}}},"
+                     "dhir-pipeline{affine-to-dhir std-to-dhir lower-replicate lower-converge},"
+                     "convert-dhir-to-mpi,dhir-local-workshare)"]
+            resume = ["--pass-pipeline=builtin.module(convert-scf-to-openmp,dhir-lower-to-llvm)"]
+            patch = before_openmp
+        else:
+            first = [self.config(p), *extra_flags, *(LOCAL_FLAGS if pre_llvm is not None else flags)]
+            resume = [self.config(p), *flags[len(LOCAL_FLAGS):]]
+            patch = pre_llvm
         lowered = self.run(out_dir, f"{label}_lower",
-                           [binary or self.dhir_opt, src_path, self.config(p), *extra_flags, *first_flags],
+                           [binary or self.dhir_opt, src_path, *first],
                            timeout=timeout)
-        if pre_llvm is not None:
-            patched = pre_llvm(lowered.stdout)
+        if patch is not None:
+            patched = patch(lowered.stdout)
             mid_path = out_dir / f"{label}.patched.mlir"
             mid_path.write_text(patched)
             lowered = self.run(out_dir, f"{label}_lower2",
-                               [binary or self.dhir_opt, mid_path, self.config(p), *flags[len(LOCAL_FLAGS):]],
+                               [binary or self.dhir_opt, mid_path, *resume],
                                timeout=timeout)
         llvm_mlir = out_dir / f"{label}.llvm.mlir"
         llvm_mlir.write_text(lowered.stdout)
@@ -147,7 +159,7 @@ class Context:
         return lowered, obj
 
     def link_exe(self, out_dir, label, driver, obj, *, defines=(), extra_objs=(),
-                 runner_utils=False, fp_contract_off=False, timeout=180):
+                 runner_utils=True, fp_contract_off=False, timeout=180):
         exe = out_dir / label
         cmd = [self.mpicxx, "-O2"]
         if fp_contract_off:
@@ -263,7 +275,10 @@ def stage1(ctx):
             # Neither upper bound proves full coverage of the dynamic
             # descriptor. A prefix allgather would leave a stale tail.
             assert counts == {"allgatherv": 0, "retained": 0}, counts
-            assert r.stdout.count("call @dhir_comm_bcast(") == 2
+            # Both entry fields are seeded in the nonempty preheader.
+            before, loop = r.stdout.split("scf.for", 1)
+            assert before.count("call @dhir_comm_bcast(") == 2
+            assert loop.count("call @dhir_comm_bcast(") == 2
             assert r.stdout.count("mpi.send(") == 2
     print("PASS [stage1]: equivalent shards retain ownership; mismatched shards still communicate", flush=True)
 
@@ -444,7 +459,10 @@ def stage3(ctx):
         # It must be published exactly once, plus the mid-chain snapshot
         # when that scalar feeds a task. Count these separately from fields.
         snapshots = 1 + (name == "middle_reader")
-        broadcasts = snapshots + {"post_reader": 1,
+        entry_copies = result.stdout.count("memref.copy %arg")
+        assert entry_copies >= 1
+        preheader = int(name == "zero_trip_writer")
+        broadcasts = entry_copies + preheader + snapshots + {"post_reader": 1,
                       "different_ranges": 2}.get(name, 0)
         assert after == {"retained": retained, "sends": exchanges, "receives": exchanges,
                          "broadcasts": broadcasts, "allgatherv": 0}, (name, after)
@@ -504,7 +522,7 @@ def stage3(ctx):
         result = counts(res)
         # The hidden whole-buffer read forces a refresh of the first version.
         # The last pair may still coalesce the remaining owner-local updates.
-        assert result["broadcasts"] == 2 and result["retained"] == 2, (name, result)
+        assert result["broadcasts"] == 2 + res.stdout.count("memref.copy %arg") and result["retained"] == 2, (name, result)
         summary["structural"][name] = {"after": result}
         print(f"PASS [stage3]: {name} refuses new elision", flush=True)
 
@@ -1000,7 +1018,7 @@ def _instrument_workers(text):
     assert inserts, "No new worksharing loop to instrument"
     for position in reversed(inserts):
         text = text[:position] + "          func.call @stage6_worker() : () -> ()\n" + text[position:]
-    position = text.index("\n") + 1
+    position = text.index("  func.func ")
     return text[:position] + "  func.func private @stage6_worker()\n" + text[position:]
 
 
@@ -1032,12 +1050,11 @@ def stage6(ctx):
         if ctx.args.skip_native:
             continue
         for enabled in (False, True):
-            flag = "--local-workshare" if enabled else "--local-workshare=false"
             for p in (1, 2, 4):
                 label = f"{name}_on{int(enabled)}_p{p}"
                 _, obj = ctx.lower_to_obj(
-                    out, label, text, p, extra_flags=(flag,),
-                    pre_llvm=_instrument_workers if enabled else None,
+                    out, label, text, p, extra_flags=() if enabled else ("--local-workshare=false",),
+                    before_openmp=_instrument_workers if enabled else None,
                 )
                 exe = ctx.link_exe(
                     out, label, LEGALITY_DIR / "local_workshare_main.cc", obj,
@@ -1055,8 +1072,7 @@ def stage6(ctx):
 
     if not ctx.args.skip_native:
         guards_text = (LEGALITY_DIR / "local_workshare_guards.mlir").read_text()
-        _, obj = ctx.lower_to_obj(out, "guards", guards_text, 1,
-                                  extra_flags=("--local-workshare",), pre_llvm=_instrument_workers)
+        _, obj = ctx.lower_to_obj(out, "guards", guards_text, 1, before_openmp=_instrument_workers)
         exe = ctx.link_exe(out, "guards", LEGALITY_DIR / "local_workshare_guards_main.cc", obj)
         for threads in (1, 2, 4):
             result = ctx.run_mpi(out, f"guards_t{threads}", exe, 1, threads)

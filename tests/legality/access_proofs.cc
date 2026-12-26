@@ -83,6 +83,22 @@ module {
         : memref<16x16xi32> to memref<?x8xi32, strided<[16, 1]>>
     return
   }
+  func.func @cuts(%a: memref<?xi32>, %x: index, %y: index, %z: index) {
+    %zero = arith.constant 0 : index
+    %lo = arith.maxsi %x, %zero : index
+    %mid = arith.maxsi %lo, %y : index
+    %hi = arith.maxsi %z, %mid : index
+    %size = arith.subi %mid, %lo : index
+    %left = memref.subview %a[%lo] [%size] [1] {test.name = "left"}
+        : memref<?xi32> to memref<?xi32, strided<[1], offset: ?>>
+    %right = memref.subview %a[%hi] [%x] [1] {test.name = "right"}
+        : memref<?xi32> to memref<?xi32, strided<[1], offset: ?>>
+    %unknown = memref.subview %a[%y] [%x] [1] {test.name = "unordered"}
+        : memref<?xi32> to memref<?xi32, strided<[1], offset: ?>>
+    %wrong = memref.subview %a[%lo] [%mid] [1] {test.name = "wrong_size"}
+        : memref<?xi32> to memref<?xi32, strided<[1], offset: ?>>
+    return
+  }
   func.func @displacements(%a: memref<?xi32>, %i: index, %origin: index) {
     %c0 = arith.constant {test.name = "delta_zero"} 0 : index
     %c2 = arith.constant 2 : index
@@ -231,6 +247,12 @@ module {
   expect(
       !disjointStaticSubviews(values.lookup("dynamic"), values.lookup("slab")),
       "dynamic size does not prove static separation");
+  expect(disjointSubviews(values.lookup("left"), values.lookup("right")),
+         "ordered dynamic cuts including empty and nonadjacent owners");
+  expect(!disjointSubviews(values.lookup("left"), values.lookup("unordered")),
+         "a possibly overlapping cut must retain its dependency");
+  expect(!disjointSubviews(values.lookup("wrong_size"), values.lookup("right")),
+         "the transfer size must be the exact difference of the cuts");
   expect(contains("owned", "same", true), "equal complete shard regions");
   expect(contains("owned", "inside"), "reader needs a contained rectangle");
   expect(!contains("owned", "inside", true),

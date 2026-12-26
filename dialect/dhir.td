@@ -102,8 +102,9 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
 
     For an advanced shard, outputPartitionDims identifies each output axis.
     The corresponding actualBuffer is the logical destination for assembly
-    or reduction. A saved deferSync is a hint only. Moving a transfer needs
-    a fresh proof on the scheduled tasks.
+    or reduction. Moving a transfer needs a fresh proof on the scheduled
+    tasks. The obsolete deferSync property is accepted only for old
+    checkpoints and has no scheduling effect.
     A pair of index operands gives runtime [start, end) in the base buffer.
     With that pair, outRanges must be [0, 0] and is only a placeholder.
 
@@ -147,6 +148,7 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
                    OptionalAttr<VerifiedAttr<I64Attr>>:$stencilPartitionDim,
                    OptionalAttr<VerifiedAttr<I64Attr>>:$haloLeft,
                    OptionalAttr<VerifiedAttr<I64Attr>>:$haloRight,
+                   // Preserve the positional bytecode slot for old tasks.
                    OptionalAttr<VerifiedAttr<UnitAttr>>:$deferSync,
                    OptionalAttr<VerifiedAttr<StrAttr>>:$name,
                    OptionalAttr<VerifiedAttr<BoolAttr>>:$needBroadcast,
@@ -187,6 +189,11 @@ def ScheduleOp : Op<DhirDialect, "schedule", [AutomaticAllocationScope,
     same integer and index arguments and logical memref extents. Addresses,
     descriptor offsets and strides, and alias relationships are local. A
     load by itself does not prove agreement, including at schedule entry.
+    Distributed reads of entry memrefs use the contents of logical node
+    zero. A ranked memref argument with the unit attribute dhir.replicated
+    in its attrs dictionary promises identical initialized logical elements
+    at entry. A possible write through any alias invalidates that promise.
+    Serial reads continue to use local storage.
     A task may directly capture f32 and f64 arguments. Before remote
     execution, the lowering distributes those inputs from logical node
     zero. Supported scalar loads captured by tasks are delivered at their
@@ -245,8 +252,9 @@ def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBl
 {
   let summary = "Stages whose final results every node needs";
   let description = [{
-    dhir-lower-converge marks the tasks of the last replication in its body
-    (the highest `repId`) to broadcast their outputs, then inlines the body.
+    dhir-lower-converge inlines the body. Direct tasks of the last
+    replication (the highest repId) request a broadcast. For advanced
+    loop shards, the ownership plan determines delivery and placement.
     `reads` and `writes` are as in `dhir.replicate`.
   }];
   let arguments = (ins

@@ -33,6 +33,45 @@ OpFoldResult projectedBound(AffineMap map, ValueRange operands) {
     return operands[map.getNumDims() + s.getPosition()];
   return {};
 }
+// An enclosing iteration witnesses a nonempty inner interval with the
+// same exclusive end and an equal or earlier origin. The successor of a
+// signed IV cannot overflow because the IV is strictly below its end.
+static bool containsOuterIteration(Operation *inner, Operation *outer) {
+  Value origin;
+  if (auto f = dyn_cast<scf::ForOp>(inner)) {
+    auto parent = dyn_cast<scf::ForOp>(outer);
+    if (!parent || f.getUpperBound() != parent.getUpperBound())
+      return false;
+    origin = f.getLowerBound();
+    if (parent.getLowerBound() == origin)
+      return true;
+    if (constantIVOffset(parent.getLowerBound(), origin) != 1)
+      return false;
+  } else if (auto f = dyn_cast<affine::AffineForOp>(inner)) {
+    auto parent = dyn_cast<affine::AffineForOp>(outer);
+    if (!parent || f.getUpperBoundMap() != parent.getUpperBoundMap() ||
+        !llvm::equal(f.getUpperBoundOperands(),
+                     parent.getUpperBoundOperands()) ||
+        parent.getLowerBoundMap().getNumResults() != 1)
+      return false;
+    auto lb = projectedBound(f.getLowerBoundMap(), f.getLowerBoundOperands());
+    origin = lb ? dyn_cast<Value>(lb) : Value();
+    if (!origin ||
+        constantIVOffset(parent.getLowerBoundMap(),
+                         parent.getLowerBoundOperands(), 0, origin) != 1)
+      return false;
+  } else
+    return false;
+  auto arg = dyn_cast<BlockArgument>(origin);
+  if (!arg)
+    return false;
+  auto *owner = arg.getOwner()->getParentOp();
+  if (auto f = dyn_cast<scf::ForOp>(owner))
+    return !f.getUnsignedCmp() && f.getInductionVar() == arg;
+  auto f = dyn_cast<affine::AffineForOp>(owner);
+  return f && f.getInductionVar() == arg;
+}
+
 // A nonempty surrounding loop is an obligation even for an unconditional
 // access in its body. For IV-relative bounds prove the full signed range
 // before using an offset as a mathematical integer (rather than modulo).
@@ -79,7 +118,8 @@ bool executesThroughout(Operation *access, Value iv, std::optional<int64_t> lo,
       lower = extreme(f.getLowerBoundMap(), f.getLowerBoundOperands(), true);
       upper = extreme(f.getUpperBoundMap(), f.getUpperBoundOperands(), false);
     }
-    if (!lower || !upper || *lower >= *upper)
+    if ((!lower || !upper || *lower >= *upper) &&
+        !containsOuterIteration(p, loop))
       return false;
   }
   return true;
@@ -133,7 +173,7 @@ bool coversPartitionInterval(Value iv, Value buffer, unsigned axis) {
       for (Value term : positiveConjuncts(branch.getCondition())) {
         auto cmp = term.getDefiningOp<arith::CmpIOp>();
         if (cmp && cmp.getPredicate() == arith::CmpIPredicate::sle &&
-            cmp.getLhs() == dyn_cast<Value>(upper) &&
+            equalIndexExpressions(cmp.getLhs(), upper).isProven() &&
             matchesDimension(cmp.getRhs(), buffer, axis))
           return true;
       }

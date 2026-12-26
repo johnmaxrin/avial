@@ -61,6 +61,9 @@ std::optional<StaticViewLayout> getStaticViewLayout(Value view);
 bool disjointStaticSubviews(Value lhs, Value rhs,
                             Operation *backedge = nullptr);
 
+// Also recognizes ordered dynamic cuts of the same identity-layout view.
+bool disjointSubviews(Value lhs, Value rhs, Operation *backedge = nullptr);
+
 // Compares direct, rank-preserving, unit-stride subviews of the same SSA
 // source.
 AccessProof shardRegionContains(Value owned, Value needed,

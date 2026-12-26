@@ -6,9 +6,13 @@
 
 // CHECK-LABEL: func.func @nontask_loop_with_task_loop
 // CHECK-NOT: memref.store %cst, %arg1
+// CHECK: memref.copy %arg0, %[[SNAP:.*]] :
+// CHECK: call @dhir_comm_bcast
 // CHECK: scf.for
+// CHECK-NOT: call @dhir_comm_bcast
 // CHECK: func.call @dhir_comm_gather
 // CHECK-NEXT: }
+// CHECK-NEXT: memref.dealloc %[[SNAP]]
 // CHECK-NEXT: scf.for %[[I:.*]] = %c0 to %c8 step %c1 {
 // CHECK-NEXT: memref.store %cst, %arg1[%[[I]]] : memref<8xf32>
 // CHECK-NEXT: }

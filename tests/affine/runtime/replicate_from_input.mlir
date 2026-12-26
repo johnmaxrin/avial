@@ -72,6 +72,9 @@ module {
   // CHECK: memref.dim %arg0
   // CHECK: memref.subview %arg0
   // CHECK-NOT: memref.dim
+  // The ordered fallback computes the original descriptor size too.
+  // CHECK: }, {
+  // CHECK: memref.dim %arg0
   "dhir.schedule"() <{inputs = [{type = memref<?xf32>}, {type = memref<?xf32>}], scheduleName = "size_in_body"}> ({
   ^bb0(%arg0: memref<?xf32>, %arg1: memref<?xf32>):
     %c0 = arith.constant 0 : index

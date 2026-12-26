@@ -2,6 +2,9 @@
 #include "conversions/shardSchedule.h"
 
 #include "analysis/depGraph.h"
+#include "analysis/accessProof.h"
+#include "analysis/bodyWrites.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "analysis/scheduleObservations.h"
 #include "analysis/collectiveControl.h"
 #include "conversions/gpuStaging.h"
@@ -36,6 +39,158 @@ namespace dhir {
 
 #define GEN_PASS_DEF_CONVERTDHIRTOMPIPASS
 #include "dialect/Passes.h.inc"
+
+LogicalResult TaskInputs::prepare(OpBuilder &b, const ClusterValues &cluster,
+                                  Value rankNode, const IRMapping &mapping,
+                                  ScheduleObservations &inventory,
+                                  const ScheduleGuards &guards,
+                                  ArrayRef<TaskOpInfo *> level,
+                                  const DenseSet<Value> &supplied) {
+  if (cluster.numNodes == 1)
+    return success();
+  for (auto *task : level) {
+    if (task->isMemoryOp)
+      continue;
+    Location loc = task->op->getLoc();
+    auto inputs = inventory.entryInputs(*task, guards);
+    if (failed(inputs))
+      return failure();
+    for (Value arg : *inputs) {
+      if (supplied.contains(arg) || copies.contains(arg))
+        continue;
+      if (failed(snapshot(b, loc, cluster, rankNode, mapping, arg)))
+        return failure();
+    }
+  }
+  return success();
+}
+
+LogicalResult TaskInputs::snapshot(OpBuilder &b, Location loc,
+                                   const ClusterValues &cluster, Value rankNode,
+                                   const IRMapping &mapping, Value arg,
+                                   Value nonempty) {
+  Value source = mapping.lookup(arg);
+  auto type = dyn_cast<MemRefType>(arg.getType());
+  if (!type || type.getMemorySpace())
+    return emitError(loc,
+                     "expected a ranked host entry buffer for a peer snapshot");
+  SmallVector<Value> sizes;
+  for (int64_t d = 0; d < type.getRank(); ++d)
+    if (type.isDynamicDim(d))
+      sizes.push_back(memref::DimOp::create(b, loc, source, d));
+  auto packed = MemRefType::get(type.getShape(), type.getElementType());
+  Value copy = memref::AllocOp::create(b, loc, packed, sizes);
+  // A packed transfer must preserve the type expected by every captured
+  // view. A cast may erase stride information, never invent a static stride.
+  Value allocation = copy, view = copy;
+  if (packed != type) {
+    SmallVector<int64_t> strides, packedStrides;
+    int64_t offset, packedOffset;
+    if (succeeded(type.getStridesAndOffset(strides, offset)) &&
+        succeeded(packed.getStridesAndOffset(packedStrides, packedOffset)) &&
+        (ShapedType::isDynamic(offset) || offset == packedOffset) &&
+        llvm::all_of(llvm::zip_equal(strides, packedStrides),
+                     [](auto pair) {
+                       auto [actual, dense] = pair;
+                       return ShapedType::isDynamic(actual) || actual == dense;
+                     }) &&
+        memref::CastOp::areCastCompatible(TypeRange{packed}, TypeRange{type})) {
+      view = memref::CastOp::create(b, loc, type, copy);
+    } else if (auto layout = getStaticViewLayout(arg)) {
+      auto storage =
+          MemRefType::get({layout->span().second}, type.getElementType());
+      allocation = memref::AllocOp::create(b, loc, storage);
+      view = memref::ReinterpretCastOp::create(b, loc, type, allocation,
+                                               layout->offset, layout->shape,
+                                               layout->strides);
+    } else {
+      return emitError(loc, "cannot preserve entry snapshot layout ") << type;
+    }
+  }
+  {
+    OpBuilder::InsertionGuard insertion(b);
+    if (nonempty) {
+      auto active = scf::IfOp::create(b, loc, nonempty, false);
+      b.setInsertionPoint(active.thenYield());
+    }
+    Value zero = arith::ConstantIntOp::create(b, loc, 0, 32);
+    Value root =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, rankNode, zero);
+    auto branch = scf::IfOp::create(b, loc, root, false);
+    {
+      OpBuilder::InsertionGuard insertion(b);
+      b.setInsertionPoint(branch.thenYield());
+      memref::CopyOp::create(b, loc, source, copy);
+    }
+    if (failed(emitRegionExchange(b, loc, cluster, {{copy, 0, true}})))
+      return failure();
+    if (allocation != copy)
+      memref::CopyOp::create(b, loc, copy, view);
+  }
+  if (allocation != copy)
+    memref::DeallocOp::create(b, loc, copy);
+  copies[arg] = {allocation, view};
+  return success();
+}
+
+void TaskInputs::bind(OpBuilder &b, const TaskOpInfo &task,
+                      IRMapping &local) const {
+  if (copies.empty())
+    return;
+  // Rebuild only projections whose source changed, including both arms
+  // of a select. Offsets and predicates keep their original SSA values.
+  DenseMap<Value, bool> rebound;
+  std::function<bool(Value)> bindView = [&](Value v) {
+    if (auto it = rebound.find(v); it != rebound.end())
+      return it->second;
+    if (auto it = copies.find(v); it != copies.end()) {
+      local.map(v, it->second.view);
+      return rebound[v] = true;
+    }
+    bool changed = false;
+    if (auto step = v.getDefiningOp<ViewLikeOpInterface>())
+      changed = isContainedView(step) && bindView(step.getViewSource());
+    else if (auto select = v.getDefiningOp<arith::SelectOp>()) {
+      changed = bindView(select.getTrueValue());
+      changed |= bindView(select.getFalseValue());
+    }
+    if (changed)
+      b.clone(*v.getDefiningOp(), local);
+    return rebound[v] = changed;
+  };
+  for (Value v :
+       llvm::concat<const Value>(task.reads, task.capturedReads, task.writes))
+    if (isa<MemRefType>(v.getType()))
+      bindView(v);
+}
+
+void TaskInputs::invalidate(OpBuilder &b, Location loc,
+                            ArrayRef<TaskOpInfo *> level,
+                            const ScheduleGuards &guards,
+                            AliasAnalysis &aliases) {
+  SmallVector<Value> expired;
+  for (auto &[base, copy] : copies) {
+    for (auto *task : level) {
+      auto conflicts = [&](Value out) {
+        return !guards.provesSeparated(aliases, task->op, base, out);
+      };
+      if (task->touchesUnknownMemory || llvm::any_of(task->writes, conflicts) ||
+          llvm::any_of(task->capturedWrites, conflicts) ||
+          llvm::any_of(task->reduceTargets, conflicts)) {
+        memref::DeallocOp::create(b, loc, copy.allocation);
+        expired.push_back(base);
+        break;
+      }
+    }
+  }
+  for (Value base : expired)
+    copies.erase(base);
+}
+
+void TaskInputs::release(OpBuilder &b, Location loc) const {
+  for (auto &item : copies)
+    memref::DeallocOp::create(b, loc, item.second.allocation);
+}
 
 void cloneTaskBody(OpBuilder &builder, TaskOp task, IRMapping &local,
                    ScalarBindings &bindings) {
@@ -351,7 +506,8 @@ static LogicalResult emitLevelCommunication(
 // descriptor is empty or its span cannot be represented. This is emitted
 // after any requested MPI initialization and before rank-local work.
 static Value agreeOnDisjointness(ConversionPatternRewriter &rewriter,
-                                 Location loc, ValueRange buffers, Value world) {
+                                 Location loc, ValueRange buffers,
+                                 Value world) {
   SmallVector<std::pair<Value, Value>> pairs;
   for (unsigned i = 0; i < buffers.size(); i += 2)
     pairs.emplace_back(buffers[i], buffers[i + 1]);
@@ -525,7 +681,10 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
 
     DeferredAllocations deferred;
     // Lowers the tasks and memory ops of a stage at the insertion point.
-    auto emitLevels = [&](DependencyGraph &graph) -> LogicalResult {
+    auto emitLevels = [&](DependencyGraph &graph, TaskInputs *invariants,
+                          const DenseSet<Value> &supplied) -> LogicalResult {
+      TaskInputs inputs;
+      AliasAnalysis aliases(op);
       DHIR_DEPGRAPH_LOG(llvm::errs()
                         << "Size: " << graph.levels.size() << "\n");
       for (const std::vector<size_t> &levelIndices : graph.levels) {
@@ -544,6 +703,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
             rewriter.clone(*task->op, mapping);
         }
 
+        if (failed(inputs.prepare(rewriter, cluster, rankNode, mapping,
+                                  observations, graph.guards, level, supplied)))
+          return failure();
         for (auto task : level) {
           if (isDealloc(task))
             continue;
@@ -581,12 +743,35 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
           auto rankIf = rewriter.create<mlir::scf::IfOp>(
               loc, cond, [&](OpBuilder &ifbuilder, Location loc) {
                 IRMapping rankMapping = mapping;
+                if (targetNodeIdx) {
+                  if (invariants)
+                    invariants->bind(ifbuilder, *task, rankMapping);
+                  inputs.bind(ifbuilder, *task, rankMapping);
+                }
+                IRMapping host = rankMapping;
                 SmallVector<StagedBuffer> staged;
                 if (task->isGPU())
                   staged = stageGpuBuffers(ifbuilder, loc, *task, rankMapping);
 
                 cloneTaskBody(ifbuilder, taskOp, rankMapping, bindings);
                 unstageGpuBuffers(ifbuilder, loc, *task, staged);
+                for (Value output : task->writes) {
+                  Value from = host.lookup(output), to = mapping.lookup(output);
+                  if (from == to)
+                    continue;
+                  auto part = taskOp->getAttrOfType<BoolAttr>("partitioned");
+                  if (!part || part.getValue()) {
+                    auto source = getTaskOutputRegion(ifbuilder, loc, from,
+                                                      taskOp.getOutRanges());
+                    auto dest = getTaskOutputRegion(ifbuilder, loc, to,
+                                                    taskOp.getOutRanges());
+                    if (failed(source) || failed(dest))
+                      continue; // Diagnosed by emitLevelCommunication.
+                    from = *source;
+                    to = *dest;
+                  }
+                  memref::CopyOp::create(ifbuilder, loc, from, to);
+                }
 
                 ifbuilder.create<mlir::scf::YieldOp>(loc);
               });
@@ -594,10 +779,13 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
             rankIf->setAttr("dhir.local_cpu_region", rewriter.getUnitAttr());
         }
 
+        inputs.invalidate(rewriter, loc, level, graph.guards, aliases);
         if (failed(emitLevelCommunication(rewriter, loc, cluster, level,
-                                          mapping, transfers, resolveNodeIndex)))
+                                          mapping, transfers,
+                                          resolveNodeIndex)))
           return failure();
       }
+      inputs.release(rewriter, loc);
       return success();
     };
 
@@ -623,9 +811,10 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       for (const TaskOpInfo &info : graph.tasks)
         scheduled.insert(info.op);
       for (Operation *o : stage.ops)
-        if (!scheduled.contains(o) && !deferred.take(*o))
-          rewriter.clone(*o, mapping);
-      return emitLevels(graph);
+        if (!scheduled.contains(o) && !deferred.take(*o) &&
+            failed(bindings.cloneSerial(rewriter, *o, mapping)))
+          return failure();
+      return emitLevels(graph, nullptr, {});
     };
 
     // A task loop. In each iteration, the ops of its body (subviews, constants,
@@ -636,11 +825,37 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
                             DependencyGraph &graph) -> LogicalResult {
       // In the loop, a buffer would be another one in each iteration.
       deferred.emitFor(loop, rewriter, mapping);
-      auto newLoop = scf::ForOp::create(
-          rewriter, loop.getLoc(), mapping.lookupOrDefault(loop.getLowerBound()),
-          mapping.lookupOrDefault(loop.getUpperBound()),
-          mapping.lookupOrDefault(loop.getStep()), ValueRange{}, nullptr,
-          loop.getUnsignedCmp());
+      TaskInputs invariants;
+      DenseSet<Value> supplied;
+      Value active;
+      for (auto &task : graph.tasks) {
+        if (task.isMemoryOp)
+          continue;
+        auto needed = observations.entryInputs(task, graph.guards);
+        if (failed(needed))
+          return failure();
+        for (Value field : *needed) {
+          if (!observations.loopInvariant(field, loop, graph.guards) ||
+              !supplied.insert(field).second)
+            continue;
+          if (!active)
+            active = arith::CmpIOp::create(
+                rewriter, loc,
+                loop.getUnsignedCmp() ? arith::CmpIPredicate::ult
+                                      : arith::CmpIPredicate::slt,
+                mapping.lookupOrDefault(loop.getLowerBound()),
+                mapping.lookupOrDefault(loop.getUpperBound()));
+          if (failed(invariants.snapshot(rewriter, loc, cluster, rankNode,
+                                         mapping, field, active)))
+            return failure();
+        }
+      }
+      auto newLoop =
+          scf::ForOp::create(rewriter, loop.getLoc(),
+                             mapping.lookupOrDefault(loop.getLowerBound()),
+                             mapping.lookupOrDefault(loop.getUpperBound()),
+                             mapping.lookupOrDefault(loop.getStep()),
+                             ValueRange{}, nullptr, loop.getUnsignedCmp());
       mapping.map(loop.getInductionVar(), newLoop.getInductionVar());
 
       OpBuilder::InsertionGuard guard(rewriter);
@@ -648,11 +863,13 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       for (Operation &o : loop.getBody()->without_terminator())
         if (!isa<dhir::TaskOp>(o) && !graph.inLoopEpilogue(&o))
           rewriter.clone(o, mapping);
-      if (failed(emitLevels(graph)))
+      if (failed(emitLevels(graph, &invariants, supplied)))
         return failure();
       for (Operation &o : loop.getBody()->without_terminator())
         if (graph.inLoopEpilogue(&o))
           rewriter.clone(o, mapping);
+      rewriter.setInsertionPointAfter(newLoop);
+      invariants.release(rewriter, loc);
       return success();
     };
 

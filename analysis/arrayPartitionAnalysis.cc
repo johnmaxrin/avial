@@ -13,6 +13,36 @@
 namespace mlir {
 namespace dhir {
 
+std::optional<ReplicatedLoop> getReplicatedLoop(ReplicateOp op) {
+  for (Operation &inner : op.getRegion().front().without_terminator()) {
+    if (auto loop = dyn_cast<affine::AffineForOp>(inner)) {
+      if (!loop.hasConstantBounds())
+        return std::nullopt;
+      Builder b(loop.getContext());
+      return ReplicatedLoop{loop.getInductionVar(),
+                            b.getIndexAttr(loop.getConstantLowerBound()),
+                            b.getIndexAttr(loop.getConstantUpperBound()),
+                            loop.getStepAsInt(), getPartitionRounding(op)};
+    }
+    if (auto loop = dyn_cast<scf::ForOp>(inner)) {
+      if (!loop.getInductionVar().getType().isIndex() || loop.getUnsignedCmp())
+        return std::nullopt;
+      auto step = getConstantIntValue(loop.getStep());
+      if (!step)
+        return std::nullopt;
+      auto getBound = [&](Value bound) -> OpFoldResult {
+        if (auto constant = getConstantIntValue(bound))
+          return Builder(loop.getContext()).getIndexAttr(*constant);
+        return bound;
+      };
+      return ReplicatedLoop{
+          loop.getInductionVar(), getBound(loop.getLowerBound()),
+          getBound(loop.getUpperBound()), *step, getPartitionRounding(op)};
+    }
+  }
+  return std::nullopt;
+}
+
 bool BufferAccess::usesRow(Value iv) const {
   return accessIVOffset(op, memref, 0, iv) == 0;
 }

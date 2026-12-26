@@ -1,4 +1,6 @@
 #include "conversions/cpuLoops.h"
+#include "analysis/opCost.h"
+#include "conversions/linalgToDhir.h"
 
 #include "analysis/accessDependence.h"
 #include "analysis/collectiveControl.h"
@@ -21,8 +23,8 @@ struct CpuLoops {
     if (!hasUniformDistributionDomain(loop) || !hasSupportedScalarSources(loop))
       return std::nullopt;
     auto plan = analyzeScfShard(loop);
-    if (!plan || (!allowGuards && (!plan->runtimeDisjoint.empty() ||
-                                   !plan->extents.empty())))
+    if (!plan || (!allowGuards &&
+                  (!plan->runtimeDisjoint.empty() || !plan->extents.empty())))
       return std::nullopt;
     for (auto [a, b] : plan->runtimeDisjoint)
       if (!supportsRuntimeDisjointMemRef(a, loop) ||
@@ -406,6 +408,13 @@ struct CpuLoops {
     if (!plan.proof.isProven())
       return false;
 
+    // Fission creates a new distributed map, temporary buffers and a
+    // serial consumer on every invocation. Only the independent work
+    // amortizes communication, even inside a large enclosing loop.
+    if (getLoopWork(loop, plan.independentOps) <
+        ConvertLinalgToDhirPassOptions().minWork)
+      return false;
+
     for (auto [a, b] : plan.runtimeDisjoint)
       if (!supportsRuntimeDisjointLayout(a) ||
           !supportsRuntimeDisjointLayout(b))
@@ -645,12 +654,13 @@ struct CpuLoops {
         });
         if (hasPriorTransform)
           break;
-        bool allOutside = llvm::all_of(cand.plan.runtimeDisjoint, [&](auto pair) {
-          return mlir::dhir::supportsRuntimeDisjointMemRef(pair.first,
-                                                           parent) &&
-                 mlir::dhir::supportsRuntimeDisjointMemRef(pair.second,
-                                                           parent);
-        });
+        bool allOutside =
+            llvm::all_of(cand.plan.runtimeDisjoint, [&](auto pair) {
+              return mlir::dhir::supportsRuntimeDisjointMemRef(pair.first,
+                                                               parent) &&
+                     mlir::dhir::supportsRuntimeDisjointMemRef(pair.second,
+                                                               parent);
+            });
         if (!allOutside || !llvm::all_of(cand.plan.extents, [&](auto check) {
               return definedOutsideScope(check.upper, parent) &&
                      definedOutsideScope(check.buffer, parent);
@@ -669,33 +679,25 @@ struct CpuLoops {
           list.push_back(pair);
       }
     }
-    // A vote hoisted over cooperating sweeps also has to cover aliases
-    // across sweeps. For example, two writers with a common read-only
-    // input may still overlap one another. Check entry descriptors in the
-    // same vote, before any split. Unsupported pairs stay in the graph.
+    // A hoisted vote must also cover readers in serial code and other
+    // sweeps. A single split may feed either on the next iteration.
     for (auto &[root, guards] : hoistedGuards) {
       auto &pairs = guards.pairs;
-      llvm::SetVector<Value> buffers, writes;
-      unsigned sweeps = 0;
+      llvm::SetVector<Value> writes;
       for (auto &candidate : scfCandidates) {
         if (!root->isProperAncestor(candidate.loop))
           continue;
-        ++sweeps;
         auto io = InsOutsAnalysis::getInsandOut(candidate.loop);
-        buffers.insert(io[0].begin(), io[0].end());
-        buffers.insert(io[1].begin(), io[1].end());
         writes.insert(io[1].begin(), io[1].end());
       }
-      if (sweeps < 2)
-        continue;
       auto available = [&](Value v) {
         auto arg = dyn_cast<BlockArgument>(v);
         return arg && arg.getOwner()->getParentOp() == module &&
                isa<MemRefType>(v.getType()) && supportsRuntimeDisjointLayout(v);
       };
       for (Value a : writes)
-        for (Value b : buffers)
-          if (a != b && available(a) && available(b) &&
+        for (Value b : module->getRegion(0).front().getArguments())
+          if (a != b && !b.use_empty() && available(a) && available(b) &&
               !llvm::is_contained(pairs, std::make_pair(a, b)) &&
               !llvm::is_contained(pairs, std::make_pair(b, a)))
             pairs.emplace_back(a, b);
@@ -721,9 +723,10 @@ struct CpuLoops {
         safe = emitRankAgreedAliasGuard(guardRewriter, loc, kv.second.pairs);
       for (auto [upper, buffer, axis] : kv.second.extents) {
         Value dim = memref::DimOp::create(guardRewriter, loc, buffer, axis);
-        Value fits = arith::CmpIOp::create(guardRewriter, loc,
-                                           arith::CmpIPredicate::sle, upper, dim);
-        safe = safe ? arith::AndIOp::create(guardRewriter, loc, safe, fits).getResult()
+        Value fits = arith::CmpIOp::create(
+            guardRewriter, loc, arith::CmpIPredicate::sle, upper, dim);
+        safe = safe ? arith::AndIOp::create(guardRewriter, loc, safe, fits)
+                          .getResult()
                     : fits;
       }
       auto branch = guardRewriter.create<scf::IfOp>(

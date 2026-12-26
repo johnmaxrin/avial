@@ -306,6 +306,12 @@ LogicalResult mlir::dhir::ScheduleOp::verify() {
     if (Attribute attrs = dict.get("attrs");
         attrs && !isa<DictionaryAttr>(attrs))
       return entryError() << "has 'attrs' that are not a dictionary";
+    if (auto attrs = dyn_cast_or_null<DictionaryAttr>(dict.get("attrs")))
+      if (auto replicated = attrs.get("dhir.replicated");
+          replicated &&
+          (!isa<UnitAttr>(replicated) || !isa<MemRefType>(arg.getType())))
+        return entryError() << "requires dhir.replicated to be a unit "
+                               "attribute on a ranked memref";
     if (type.getValue() != arg.getType())
       return entryError() << "has type " << type.getValue()
                           << " but the body's argument " << index

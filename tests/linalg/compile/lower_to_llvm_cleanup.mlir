@@ -32,7 +32,7 @@
 // KEPT-COUNT-2: llvm.fmul
 // KEPT-NOT:     llvm.call @dhir_comm_
 // KEPT:         llvm.call @MPI_Barrier(
-func.func @chain(%a: memref<4x4xf32>, %b: memref<4x4xf32>, %c: memref<4x4xf32>, %d: memref<4x4xf32>) {
+func.func @chain(%a: memref<4x4xf32> {dhir.replicated}, %b: memref<4x4xf32>, %c: memref<4x4xf32> {dhir.replicated}, %d: memref<4x4xf32> {dhir.replicated}) {
   linalg.add ins(%a, %a : memref<4x4xf32>, memref<4x4xf32>) outs(%b : memref<4x4xf32>)
   linalg.matmul ins(%a, %b : memref<4x4xf32>, memref<4x4xf32>) outs(%c : memref<4x4xf32>)
   linalg.matmul ins(%a, %c : memref<4x4xf32>, memref<4x4xf32>) outs(%d : memref<4x4xf32>)

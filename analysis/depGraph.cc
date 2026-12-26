@@ -2,6 +2,7 @@
 #include "analysis/depGraph.h"
 
 #include "analysis/bodyWrites.h"
+#include "analysis/collectiveControl.h"
 #include "analysis/scheduleControl.h"
 #include "analysis/scheduleObservations.h"
 
@@ -341,6 +342,11 @@ void ScheduleGuards::index(Operation *guard) {
   auto schedule = branch->getParentOfType<ScheduleOp>();
   if (!schedule)
     return;
+  // An extent-only decision may separate a distributed arm from an
+  // ordered fallback without supplying any alias pairs. Check the path
+  // through the branch itself before using such exclusivity.
+  if (hasUniformDistributionDomain(branch.thenYield()))
+    pairs.try_emplace(guard);
   for (Value term : positiveConjuncts(branch.getCondition())) {
     auto vote = term.getDefiningOp<AllDisjointOp>();
     if (vote && vote->getParentOfType<ScheduleOp>() == schedule)
@@ -774,8 +780,7 @@ void DependencyGraph::buildDependencies() {
     if (!ordered(t) && !writesUnknown[t] && !readsUnknown[t])
       continue;
     for (size_t u = 0; u < n; ++u)
-      if (ordered(t) || ordered(u) ||
-          (writesUnknown[t] && touchesMemory[u]) ||
+      if (ordered(t) || ordered(u) || (writesUnknown[t] && touchesMemory[u]) ||
           (readsUnknown[t] && writesMemory[u]))
         addConflict(t, u);
   }
@@ -795,14 +800,15 @@ void DependencyGraph::buildDependencies() {
       if (!w.write)
         continue;
       for (const Use &other : uses)
-        if (other.task != w.task && !disjointStaticSubviews(w.view, other.view))
+        if (other.task != w.task && !disjointSubviews(w.view, other.view))
           addConflict(w.task, other.task);
     }
   }
   if (!writers.empty()) {
     auto schedule = tasks.front().op->getParentOfType<ScheduleOp>();
     AliasAnalysis aliases(schedule);
-    aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(schedule));
+    aliases.addAnalysisImplementation(
+        ScheduleAllocationAliasAnalysis(schedule));
     SmallVector<Value> external(writers);
     external.append(readers);
     for (auto [i, a] : llvm::enumerate(writers)) {

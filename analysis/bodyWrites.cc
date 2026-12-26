@@ -27,11 +27,7 @@ bool isFreshAllocation(Value base) {
                      base.getDefiningOp());
 }
 
-AllocationEscape classifyAllocationEscape(Value base, Operation *bound) {
-  if (!bound || !isFreshAllocation(base) ||
-      !bound->isProperAncestor(base.getDefiningOp()))
-    return AllocationEscape::Unknown;
-
+static AllocationEscape classifyEscape(Value base, Operation *bound) {
   AllocationEscape result = AllocationEscape::Private;
   llvm::SmallSetVector<Value, 8> aliases;
   aliases.insert(base);
@@ -93,6 +89,32 @@ AllocationEscape classifyAllocationEscape(Value base, Operation *bound) {
     }
   }
   return result;
+}
+
+AllocationEscape classifyAllocationEscape(Value base, Operation *bound) {
+  if (!bound || !isFreshAllocation(base) ||
+      !bound->isProperAncestor(base.getDefiningOp()))
+    return AllocationEscape::Unknown;
+  return classifyEscape(base, bound);
+}
+
+// A private symbol alone is insufficient. An entry descriptor could have
+// been obtained through another getter or an escaped pointer.
+bool isUnescapedGlobal(Value base) {
+  auto get = base.getDefiningOp<memref::GetGlobalOp>();
+  if (!get)
+    return false;
+  auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
+      get, get.getNameAttr());
+  if (!global || !global.isPrivate() || global.isExternal())
+    return false;
+  auto *scope = global->getParentOp();
+  auto uses = SymbolTable::getSymbolUses(global, scope);
+  return uses && llvm::all_of(*uses, [&](const SymbolTable::SymbolUse &use) {
+           auto other = dyn_cast<memref::GetGlobalOp>(use.getUser());
+           return other &&
+                  classifyEscape(other, scope) == AllocationEscape::Private;
+         });
 }
 
 bool isPrivateAllocation(Value base, Operation *bound) {

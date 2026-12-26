@@ -8,6 +8,7 @@
 #include "analysis/bodyWrites.h"
 #include "includes/clusterConfig.h"
 #include "analysis/depGraph.h"
+#include "analysis/scheduleObservations.h"
 #include "analysis/collectiveControl.h"
 #include "analysis/shardPartition.h"
 #include "analysis/reduction.h"
@@ -137,7 +138,8 @@ struct ConvertAffineToDhirPass
     if (loop.getStepAsInt() <= 0)
       return cannot("its step is not positive");
     bool constantBounds = loop.hasConstantBounds();
-    if (constantBounds && loop.getConstantUpperBound() <= loop.getConstantLowerBound())
+    if (constantBounds &&
+        loop.getConstantUpperBound() <= loop.getConstantLowerBound())
       return cannot("it has no iterations");
 
     Value iv = loop.getInductionVar();
@@ -187,6 +189,63 @@ struct ConvertAffineToDhirPass
     return check;
   }
 
+  // The runtime alternative to proving coverage from an unconditional
+  // access. Hoist one test around the entire time loop, never across a
+  // definition of a bound or descriptor. RankAgreement has checked the
+  // original domain and descriptors. Only speculate pure affine maps.
+  static bool canCheckExtent(affine::AffineForOp loop, Value out) {
+    auto root = loop->getParentOfType<affine::AffineForOp>();
+    if (!root)
+      root = loop;
+    auto map = loop.getUpperBoundMap();
+    return !root.getNumResults() && loop.hasConstantLowerBound() &&
+           loop.getConstantLowerBound() >= 0 && !loop.hasConstantUpperBound() &&
+           map.getNumResults() == 1 && map.getResult(0).isPureAffine() &&
+           definedOutsideScope(out, root) &&
+           llvm::all_of(loop.getUpperBoundOperands(),
+                        [&](Value v) { return definedOutsideScope(v, root); });
+  }
+
+  static void guardExtents(affine::AffineForOp root,
+                           ArrayRef<affine::AffineForOp> loops,
+                           const DenseSet<Operation *> &advanced) {
+    OpBuilder b(root);
+    auto loc = root.getLoc();
+    Value fits;
+    for (auto loop : loops) {
+      if (!advanced.contains(loop))
+        continue;
+      Value iv = loop.getInductionVar(), upper;
+      ArrayPartitioningAnalysis partition(loop, iv);
+      auto io = InsOutsAnalysis::getInsandOut(loop);
+      for (Value out : io[1]) {
+        auto axis = partition.analyzeArray(out).writes.axis;
+        if (!axis || coversPartitionInterval(iv, out, *axis) ||
+            !canCheckExtent(loop, out))
+          continue;
+        if (!upper) {
+          upper = affine::AffineApplyOp::create(b, loc, loop.getUpperBoundMap(),
+                                                loop.getUpperBoundOperands());
+          // Use the checked SSA result itself after lowering and reload.
+          loop.setUpperBound(
+              {upper},
+              AffineMap::get(0, 1, b.getAffineSymbolExpr(0), b.getContext()));
+        }
+        Value dim = memref::DimOp::create(b, loc, out, *axis);
+        Value test = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sle,
+                                           upper, dim);
+        fits =
+            fits ? arith::AndIOp::create(b, loc, fits, test).getResult() : test;
+      }
+    }
+    if (!fits)
+      return;
+    auto branch = scf::IfOp::create(b, loc, fits, true);
+    b.setInsertionPoint(branch.elseYield());
+    b.clone(*root);
+    root->moveBefore(branch.thenYield());
+  }
+
   // A column or a triangular pivot may be transferable even when a
   // row-only view would change the meaning of reads in the same body.
   static bool canShardAxis(affine::AffineForOp loop) {
@@ -220,7 +279,8 @@ struct ConvertAffineToDhirPass
       column |= addr->first == 1;
     }
     if (axes.empty() || llvm::any_of(axes, [&](const auto &it) {
-          return !coversPartitionInterval(iv, it.first, it.second);
+          return !coversPartitionInterval(iv, it.first, it.second) &&
+                 !canCheckExtent(loop, it.first);
         }))
       return false;
     // For a nested update, retain the existing row candidate for
@@ -449,10 +509,15 @@ struct ConvertAffineToDhirPass
     auto canPromoteRows = [&](affine::AffineForOp loop) {
       auto io = InsOutsAnalysis::getInsandOut(loop);
       return loop.getStepAsInt() == 1 && llvm::all_of(io[1], [&](Value out) {
-        auto type = dyn_cast<MemRefType>(out.getType());
-        return supportsPartitionTransfer(type) && type.getLayout().isIdentity() &&
-          (advanced.contains(loop) || coversPartitionInterval(loop.getInductionVar(), out, 0));
-      });
+               auto type = dyn_cast<MemRefType>(out.getType());
+               return supportsPartitionTransfer(type) &&
+                      type.getLayout().isIdentity() &&
+                      (advanced.contains(loop) ||
+                       coversPartitionInterval(loop.getInductionVar(), out,
+                                               0) ||
+                       (loop->getParentOfType<affine::AffineForOp>() &&
+                        canCheckExtent(loop, out)));
+             });
     };
     for (auto loop : func.getBody().front().getOps<affine::AffineForOp>()) {
       if (!hasUniformDistributionDomain(loop)) {
@@ -582,12 +647,26 @@ struct ConvertAffineToDhirPass
       }
       finish();
     }
+    // A serial reader without a known storage identity cannot justify
+    // publishing an earlier direct output. Keep the source loop while it is
+    // still available. Later candidates remain independent of this decision.
+    if (!toReplicate.empty() && (!devices || devices.size() > 1)) {
+      for (Operation &op : llvm::reverse(func.front().without_terminator())) {
+        if (!hasUnresolvedRead(&op))
+          continue;
+        llvm::erase_if(toReplicate, [&](affine::AffineForOp loop) {
+          if (advanced.contains(loop) || !loop->isBeforeInBlock(&op))
+            return false;
+          reportUnsplit(loop, "a later read has unknown storage");
+          return true;
+        });
+        break;
+      }
+    }
     if ((original || !siblings.empty() || !toReplicate.empty() ||
          !timeLoops.empty() || !bands.empty()) &&
-        (cpuTarget(func)
-             ? guardArgumentAliases(func, needsLayoutGuard || original,
-                                    original) == AliasDecision::Unsupported
-             : needsLayoutGuard)) {
+        guardArgumentAliases(func, needsLayoutGuard || original, original) ==
+            AliasDecision::Unsupported) {
       for (auto &band : bands)
         reportUnsplit(band.loops.front(),
                       "argument disjointness cannot be checked safely");
@@ -621,13 +700,16 @@ struct ConvertAffineToDhirPass
                        StringAttr::get(loop.getContext(), "stencil"));
       }
     };
-    for (affine::AffineForOp loop : toReplicate)
+    for (affine::AffineForOp loop : toReplicate) {
+      guardExtents(loop, {loop}, advanced);
       replicate(loop);
+    }
 
     for (auto sibling : siblings)
       wrapScfSibling(sibling, repId);
 
     for (TimeLoop &timeLoop : timeLoops) {
+      guardExtents(timeLoop.loop, timeLoop.inner, advanced);
       for (affine::AffineForOp loop : timeLoop.inner)
         replicate(loop);
       wrapLoop<ConvergeOp>(timeLoop.loop, "ConvergeID", convergeId++);

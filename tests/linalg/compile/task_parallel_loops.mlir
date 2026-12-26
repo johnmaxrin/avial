@@ -66,6 +66,7 @@
 // The fill: sequential loops outside the guards, on every rank.
 // MPI: scf.for
 // MPI: scf.for
+// MPI: call @dhir_comm_bcast(
 // MPI: scf.if
 // MPI-NOT: }
 // MPI: omp.parallel
@@ -96,12 +97,13 @@
 
 // OFF-NOT: omp.
 // OFF-LABEL: func.func @mm
+// OFF: call @dhir_comm_bcast(
 // OFF: %[[RANK:.*]] = arith.cmpi eq, %{{.*}}, %{{.*}} : i32
 // OFF-NEXT: scf.if %[[RANK]]
 // OFF-NEXT: scf.for
 // OFF-NOT: omp.
 
-func.func @mm(%a: memref<8x4xf32>, %b: memref<4x6xf32>, %c: memref<8x6xf32>) {
+func.func @mm(%a: memref<8x4xf32> {dhir.replicated}, %b: memref<4x6xf32> {dhir.replicated}, %c: memref<8x6xf32>) {
   %zero = arith.constant 0.0 : f32
   linalg.fill ins(%zero : f32) outs(%c : memref<8x6xf32>)
   linalg.matmul ins(%a, %b : memref<8x4xf32>, memref<4x6xf32>) outs(%c : memref<8x6xf32>)
@@ -109,7 +111,7 @@ func.func @mm(%a: memref<8x4xf32>, %b: memref<4x6xf32>, %c: memref<8x6xf32>) {
 }
 
 // out[i, k] = sum_j in[i, j, k]
-func.func @reduce_middle(%in: memref<8x3x5xf32>, %out: memref<8x5xf32>) {
+func.func @reduce_middle(%in: memref<8x3x5xf32> {dhir.replicated}, %out: memref<8x5xf32> {dhir.replicated}) {
   linalg.generic {indexing_maps = [affine_map<(i, j, k) -> (i, j, k)>, affine_map<(i, j, k) -> (i, k)>],
                   iterator_types = ["parallel", "reduction", "parallel"]}
       ins(%in : memref<8x3x5xf32>) outs(%out : memref<8x5xf32>) {
@@ -121,7 +123,7 @@ func.func @reduce_middle(%in: memref<8x3x5xf32>, %out: memref<8x5xf32>) {
 }
 
 // out[j] = sum_i in[i, j]
-func.func @reduce_outer(%in: memref<8x5xf32>, %out: memref<5xf32>) {
+func.func @reduce_outer(%in: memref<8x5xf32> {dhir.replicated}, %out: memref<5xf32> {dhir.replicated}) {
   linalg.generic {indexing_maps = [affine_map<(i, j) -> (i, j)>, affine_map<(i, j) -> (j)>],
                   iterator_types = ["reduction", "parallel"]}
       ins(%in : memref<8x5xf32>) outs(%out : memref<5xf32>) {

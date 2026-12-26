@@ -1,9 +1,9 @@
 #include "conversions/lowerReplicateOp.h"
 
 #include "analysis/accessProof.h"
+#include "conversions/entryGuard.h"
 #include "analysis/shardPartition.h"
 #include "analysis/arrayPartitionAnalysis.h"
-#include "analysis/broadcastAnalysis.h"
 #include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
@@ -82,7 +82,8 @@ checkReplicatedLoop(mlir::dhir::ReplicateOp op,
       if (other.memref == access.memref && !other.isWrite &&
           !independentOfRowWrites(loop, other))
         return other.op->emitOpError(
-            "in a dhir.replicate possibly accesses an element that another iteration "
+            "in a dhir.replicate possibly accesses an element that another "
+            "iteration "
             "of the replicated loop writes; its iterations must be "
             "independent");
   }
@@ -101,19 +102,27 @@ struct NodeShare {
 // as the buffer has them, and the first of them. A loop may run past the end of
 // a buffer (or start before it) under a condition that keeps its body off the
 // buffer there.
-static std::pair<Value, Value> makeRowsAtRunTime(OpBuilder &b, Location loc,
-                                                 Value buffer,
-                                                 const NodeShare &share) {
+static std::pair<Value, Value>
+makeRowsAtRunTime(OpBuilder &b, Location loc, Value buffer,
+                  const NodeShare &share,
+                  DenseMap<std::pair<Value, Value>, Value> &cuts) {
   auto type = cast<MemRefType>(buffer.getType());
-  Value rows = b.create<memref::DimOp>(loc, buffer, 0);
-  auto clamp = [&](OpFoldResult row) -> Value {
+  // Share the actual clamped endpoint between adjacent views. Carry
+  // monotonicity through the SSA graph even for non-adjacent owners.
+  auto cut = [&](OpFoldResult row, Value previous) -> Value {
     Value v = getValueOrCreateConstantIndexOp(b, loc, row);
-    v = b.create<arith::MaxSIOp>(loc, v,
-                                 b.create<arith::ConstantIndexOp>(loc, 0));
-    return b.create<arith::MinSIOp>(loc, v, rows);
+    Value &result = cuts[{buffer, v}];
+    if (!result) {
+      if (!previous)
+        previous = arith::ConstantIndexOp::create(b, loc, 0);
+      Value rows = memref::DimOp::create(b, loc, buffer, 0);
+      Value limit = arith::MinSIOp::create(b, loc, v, rows);
+      result = arith::MaxSIOp::create(b, loc, previous, limit);
+    }
+    return result;
   };
-  Value first = clamp(share.start);
-  Value count = b.create<arith::SubIOp>(loc, clamp(share.end), first);
+  Value first = cut(share.start, {});
+  Value count = arith::SubIOp::create(b, loc, cut(share.end, first), first);
 
   SmallVector<OpFoldResult> offsets(type.getRank(), b.getIndexAttr(0));
   SmallVector<OpFoldResult> strides(type.getRank(), b.getIndexAttr(1));
@@ -124,12 +133,8 @@ static std::pair<Value, Value> makeRowsAtRunTime(OpBuilder &b, Location loc,
           first};
 }
 
-using RowDelivery = DenseMap<Operation *, SmallVector<OutputDelivery>>;
-
-struct ConvertReplicateOp
-    : public OpConversionPattern<mlir::dhir::ReplicateOp> {
-  ConvertReplicateOp(MLIRContext *context, const RowDelivery &delivery)
-      : OpConversionPattern(context), delivery(delivery) {}
+struct ConvertReplicateOp : public OpConversionPattern<ReplicateOp> {
+  using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
   matchAndRewrite(mlir::dhir::ReplicateOp op, OpAdaptor adaptor,
@@ -242,8 +247,8 @@ struct ConvertReplicateOp
     if (!rows) {
       Value lb = getValueOrCreateConstantIndexOp(rewriter, loc, loop->lb);
       Value ub = getValueOrCreateConstantIndexOp(rewriter, loc, loop->ub);
-      auto cuts = emitPartitionCuts(rewriter, op, *devicesOr, lb, ub, loop->step,
-                                    loop->rounding);
+      auto cuts = emitPartitionCuts(rewriter, op, *devicesOr, lb, ub,
+                                    loop->step, loop->rounding);
       if (failed(cuts))
         return failure();
       for (auto [i, device] : llvm::enumerate(*devicesOr))
@@ -251,6 +256,13 @@ struct ConvertReplicateOp
             {(*cuts)[i], (*cuts)[i + 1], device, static_cast<int>(i)});
     }
 
+    // Only explicit requests are a visibility floor. The schedule planner
+    // sees the actual slices, captures and serial readers after lowering.
+    SmallVector<OutputDelivery> delivery(outsVec.size(),
+                                         op->hasAttr("forceBroadcast")
+                                             ? OutputDelivery::EveryNode
+                                             : OutputDelivery::NodeZero);
+    DenseMap<std::pair<Value, Value>, Value> cuts;
     for (const NodeShare &share : shares) {
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPoint(op);
@@ -267,7 +279,7 @@ struct ConvertReplicateOp
         spec.partitioned = false;
       }
       spec.repId = repIdAttr;
-      spec.delivery = delivery.find(op)->second;
+      spec.delivery = delivery;
       spec.name = std::to_string(share.deviceIndex);
 
       // The slices, as the body names them, and the row each starts at.
@@ -287,7 +299,7 @@ struct ConvertReplicateOp
           } else if (sliced.contains(buffer)) {
             Value first;
             std::tie(operand, first) =
-                makeRowsAtRunTime(rewriter, loc, buffer, share);
+                makeRowsAtRunTime(rewriter, loc, buffer, share, cuts);
             slices[operand] = first;
           }
           mapping.map(buffer, operand);
@@ -366,9 +378,6 @@ struct ConvertReplicateOp
     rewriter.eraseOp(op);
     return success();
   }
-
-private:
-  const RowDelivery &delivery;
 };
 
 // Takes the memref.dims of the buffers outside `op` out of it: its tasks may
@@ -491,21 +500,12 @@ struct LowerReplicateOpPass
       dropUnwrittenOutputs(op);
     });
 
-    // Decide this for all of them before lowering any: it depends on what the
-    // other replicates access, including earlier ones in the same loop.
-    RowDelivery delivery;
-    module.walk([&](dhir::ReplicateOp op) {
-      // Advanced groups derive per-output visibility from their verified
-      // tasks. Only the direct row route still uses pre-slicing evidence.
-      if (op->hasAttr("dhir.cpu_shard"))
-        return;
-      auto &outputs = delivery[op];
-      for (Value out : op.getWrites())
-        outputs.push_back(op->hasAttr("forceBroadcast") ||
-                                  doesOutputNeedBroadcast(op, out)
-                              ? OutputDelivery::EveryNode
-                              : OutputDelivery::NodeZero);
-    });
+    // Hand-written schedules can bypass source selection. Preserve an
+    // ordered fallback while the original captured loops still exist.
+    if (hasReplicate && getTargetDevices(module)->size() > 1)
+      for (ScheduleOp schedule : module.getOps<ScheduleOp>())
+        if (!schedule.getBody().front().getOps<ReplicateOp>().empty())
+          guardArgumentAliases(schedule, /*requireLayoutGuard=*/false);
 
     ConversionTarget target(getContext());
 
@@ -521,7 +521,7 @@ struct LowerReplicateOpPass
     RewritePatternSet patterns(context);
     addShardLowering(patterns, localHistogram, profitability,
                      printDistribution);
-    patterns.add<ConvertReplicateOp>(context, delivery);
+    patterns.add<ConvertReplicateOp>(context);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();

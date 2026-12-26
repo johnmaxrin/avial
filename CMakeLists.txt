@@ -148,7 +148,6 @@ add_llvm_executable(dhir-opt
   analysis/arrayPartitionAnalysis.cc
   analysis/bodyWrites.cc
   analysis/costModel.cc
-  analysis/broadcastAnalysis.cc
   analysis/depGraph.cc
   analysis/insoutAnalysis.cc
   analysis/linalgPartition.cc
@@ -179,6 +178,7 @@ add_llvm_executable(dhir-opt
   conversions/mapGpuTasks.cc
   conversions/mathToLibm.cc
   conversions/ompCostModelPass.cc
+  analysis/opCost.cc
   conversions/parallelizeTasks.cc
   conversions/stdToDhir.cc
   conversions/topology.cc

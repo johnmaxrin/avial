@@ -15,7 +15,7 @@
 // CHECK-DAG:   llvm.mlir.global internal constant @__dhir_node_counts_8_8_4(dense<[8, 8, 4]> : tensor<3xi64>)
 // CHECK-DAG:   func.func private @dhir_comm_allgather(!llvm.ptr, i64, !llvm.ptr, !llvm.ptr, i32)
 // CHECK-LABEL: func.func @chain(
-// CHECK-SAME:    %[[A:.*]]: memref<5x5xf32>, %[[B:.*]]: memref<5x4xf32>, %[[T:.*]]: memref<5x4xf32>, %[[O:.*]]: memref<5x4xf32>)
+// CHECK-SAME:    %[[A:.*]]: memref<5x5xf32> {dhir.replicated}, %[[B:.*]]: memref<5x4xf32> {dhir.replicated}, %[[T:.*]]: memref<5x4xf32>, %[[O:.*]]: memref<5x4xf32> {dhir.replicated})
 // CHECK:         call @buildRankNodeMaps(%{{.*}}, %{{.*}}, %[[RANKS:[a-z0-9_]+]])
 // The add on each node, then all of %t everywhere.
 // CHECK-COUNT-3: scf.if
@@ -45,6 +45,11 @@
 // Parts whose size is only known at run time are broadcast one by one; a layout
 // that may have gaps is checked first.
 // DYN-LABEL:   func.func @dynamic(
+// The peer loop bound comes from %b, not %t. The checkpoint cannot
+// prove a full overwrite of %t, so preserve holes before sending the rows.
+// DYN: memref.copy %arg1, %[[OLD:.*]] :
+// DYN: memref.extract_aligned_pointer_as_index %[[OLD]]
+// DYN: call @dhir_comm_bcast(
 // DYN-COUNT-3: call @dhir_comm_bcast(
 // DYN-NOT:     call
 // The matmul's result has a static shape.
@@ -60,7 +65,7 @@
 // MANY: error: MPI transfer of 'memref<{{.*}}>', which has more elements than an MPI count (int32) can hold
 
 //--- chain.mlir
-func.func @chain(%a: memref<5x5xf32>, %b: memref<5x4xf32>, %t: memref<5x4xf32>, %o: memref<5x4xf32>) {
+func.func @chain(%a: memref<5x5xf32> {dhir.replicated}, %b: memref<5x4xf32> {dhir.replicated}, %t: memref<5x4xf32>, %o: memref<5x4xf32> {dhir.replicated}) {
   linalg.add ins(%b, %b : memref<5x4xf32>, memref<5x4xf32>) outs(%t : memref<5x4xf32>)
   linalg.matmul ins(%a, %t : memref<5x5xf32>, memref<5x4xf32>) outs(%o : memref<5x4xf32>)
   return
@@ -69,7 +74,7 @@ func.func @chain(%a: memref<5x5xf32>, %b: memref<5x4xf32>, %t: memref<5x4xf32>, 
 //--- dynamic.mlir
 #in = affine_map<(i, j) -> (i, j)>
 #rev = affine_map<(i, j) -> (j, i)>
-func.func @dynamic(%b: memref<5x?xf32>, %t: memref<5x?xf32>, %o: memref<5x5xf32>) {
+func.func @dynamic(%b: memref<5x?xf32> {dhir.replicated}, %t: memref<5x?xf32>, %o: memref<5x5xf32> {dhir.replicated}) {
   linalg.generic {indexing_maps = [#in, #in], iterator_types = ["parallel", "parallel"]}
       ins(%b : memref<5x?xf32>) outs(%t : memref<5x?xf32>) {
   ^bb0(%x: f32, %out: f32):
@@ -80,7 +85,7 @@ func.func @dynamic(%b: memref<5x?xf32>, %t: memref<5x?xf32>, %o: memref<5x5xf32>
   return
 }
 
-func.func @dynamic_layout(%b: memref<5x5xf32>, %t: memref<5x5xf32, strided<[?, ?], offset: ?>>, %o: memref<5x5xf32>) {
+func.func @dynamic_layout(%b: memref<5x5xf32> {dhir.replicated}, %t: memref<5x5xf32, strided<[?, ?], offset: ?>>, %o: memref<5x5xf32> {dhir.replicated}) {
   linalg.add ins(%b, %b : memref<5x5xf32>, memref<5x5xf32>) outs(%t : memref<5x5xf32, strided<[?, ?], offset: ?>>)
   linalg.matmul ins(%b, %t : memref<5x5xf32>, memref<5x5xf32, strided<[?, ?], offset: ?>>) outs(%o : memref<5x5xf32>)
   return
@@ -88,7 +93,7 @@ func.func @dynamic_layout(%b: memref<5x5xf32>, %t: memref<5x5xf32, strided<[?, ?
 
 //--- symbol.mlir
 func.func private @dhir_comm_allgather(i32)
-func.func @chain(%a: memref<5x5xf32>, %b: memref<5x4xf32>, %t: memref<5x4xf32>, %o: memref<5x4xf32>) {
+func.func @chain(%a: memref<5x5xf32> {dhir.replicated}, %b: memref<5x4xf32> {dhir.replicated}, %t: memref<5x4xf32>, %o: memref<5x4xf32> {dhir.replicated}) {
   linalg.add ins(%b, %b : memref<5x4xf32>, memref<5x4xf32>) outs(%t : memref<5x4xf32>)
   linalg.matmul ins(%a, %t : memref<5x5xf32>, memref<5x4xf32>) outs(%o : memref<5x4xf32>)
   return

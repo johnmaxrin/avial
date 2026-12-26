@@ -692,10 +692,14 @@ private:
     // An operation left ordered because control can diverge still needs all
     // of its inputs on every rank. Retain it as a reader, unlike pure init.
     bool uniform = hasUniformDistributionDomain(op);
-    bool distribute = isTasks && uniform;
-    info.splitDim = distribute && hasSupportedScalarSources(op)
-                        ? chooseParallelDim(op)
-                        : -1;
+    // A host pointer captured by an opaque body cannot be staged on a
+    // GPU, even on logical node zero. Keep such bodies in host code.
+    bool supported = hasSupportedScalarSources(op);
+    bool distribute =
+        isTasks && uniform &&
+        (supported || !deviceHasGpus(devices.front()) ||
+         hasSupportedScalarSources(op, PayloadPlacement::RootGPU));
+    info.splitDim = distribute && supported ? chooseParallelDim(op) : -1;
     info.placement = !distribute          ? Placement::EveryNode
                      : info.splitDim >= 0 ? Placement::Split
                                           : Placement::NodeZero;

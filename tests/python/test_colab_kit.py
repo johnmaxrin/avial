@@ -109,7 +109,7 @@ class MakeBundle(unittest.TestCase):
         git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run([*git, "init", "-q"], check=True)
         subprocess.run([*git, "add", "-A"], check=True)
-        subprocess.run([*git, "commit", "-qm", "init"], check=True)
+        subprocess.run([*git, "commit", "--no-gpg-sign", "-qm", "init"], check=True)
         self.caller.mkdir()
         # mlp: one input and one output, and an input left by an older export with two; transformer_block: no input.
         for model, n_in in (("mlp", 1), ("resnet18", 1), ("transformer_block", 0)):

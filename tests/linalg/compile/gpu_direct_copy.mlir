@@ -17,7 +17,7 @@
 
 // Node 1's 8 rows start at element 128, byte 512.
 // CHECK-LABEL: func.func @rows(
-// CHECK-SAME:    %[[A:.*]]: memref<16x16xf32>, %[[O:.*]]: memref<16x16xf32>)
+// CHECK-SAME:    %[[A:.*]]: memref<16x16xf32> {dhir.replicated}, %[[O:.*]]: memref<16x16xf32>)
 // CHECK-DAG:     %[[IN:.*]] = memref.subview %[[A]][8, 0] [8, 16] [1, 1]
 // CHECK-DAG:     %[[OUT:.*]] = memref.subview %[[O]][8, 0] [8, 16] [1, 1]
 // CHECK:         scf.if
@@ -43,7 +43,7 @@
 // LLVM-COUNT-4: llvm.call @mgpuMemcpy(
 // LLVM-NOT:   llvm.call @mgpuMemcpy(
 // LLVM-LABEL: llvm.func @accumulate(
-func.func @rows(%a: memref<16x16xf32>, %o: memref<16x16xf32>) {
+func.func @rows(%a: memref<16x16xf32> {dhir.replicated}, %o: memref<16x16xf32>) {
   linalg.generic {indexing_maps = [affine_map<(i, j) -> (i, j)>, affine_map<(i, j) -> (i, j)>], iterator_types = ["parallel", "parallel"]}
       ins(%a : memref<16x16xf32>) outs(%o : memref<16x16xf32>) {
   ^bb0(%x: f32, %out: f32):
@@ -56,7 +56,7 @@ func.func @rows(%a: memref<16x16xf32>, %o: memref<16x16xf32>) {
 // The matmul adds to its output, so that is copied in. %b is a whole buffer:
 // it is copied as it is.
 // CHECK-LABEL: func.func @accumulate(
-// CHECK-SAME:    %{{.*}}: memref<4x4xf32>, %[[B:.*]]: memref<4x4xf32>, %{{.*}}: memref<4x4xf32>)
+// CHECK-SAME:    %{{.*}}: memref<4x4xf32> {dhir.replicated}, %[[B:.*]]: memref<4x4xf32> {dhir.replicated}, %{{.*}}: memref<4x4xf32> {dhir.replicated})
 // CHECK:         scf.if
 // CHECK-NOT:       memref.alloc(
 // CHECK-NOT:       memref.copy
@@ -67,7 +67,7 @@ func.func @rows(%a: memref<16x16xf32>, %o: memref<16x16xf32>) {
 // CHECK-NEXT:      gpu.memcpy %[[DB]], %[[B]]
 // CHECK:           gpu.launch_func
 // CHECK-NEXT:      gpu.memcpy %[[HOUT]], %[[DOUT]]
-func.func @accumulate(%a: memref<4x4xf32>, %b: memref<4x4xf32>, %o: memref<4x4xf32>) {
+func.func @accumulate(%a: memref<4x4xf32> {dhir.replicated}, %b: memref<4x4xf32> {dhir.replicated}, %o: memref<4x4xf32> {dhir.replicated}) {
   linalg.matmul ins(%a, %b : memref<4x4xf32>, memref<4x4xf32>) outs(%o : memref<4x4xf32>)
   return
 }

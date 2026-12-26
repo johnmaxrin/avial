@@ -7,10 +7,15 @@ int main(int argc, char **argv) {
   int rank, bad = 0;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   int32_t a[8], b[8] = {0}, c[8] = {0}, s[1] = {0};
-  for (int i = 0; i < 8; ++i)
-    a[i] = 10 * i;
+  // Each route must seed in-place updates from node zero. Serial
+  // increments stay local even when a task captures their result.
+  s[0] = rank;
+  for (int i = 0; i < 8; ++i) {
+    a[i] = 10 * i + rank;
+    b[i] = c[i] = rank;
+  }
   mixed_checkpoint(MR1(a, 8), MR1(b, 8), MR1(c, 8), MR1(s, 1));
-  if (s[0] != 2) {
+  if (s[0] != rank + 2) {
     fprintf(stderr, "rank %d counted %d serial updates\n", rank, s[0]);
     bad = 1;
   }

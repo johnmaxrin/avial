@@ -1,5 +1,6 @@
 #include "conversions/shardSchedule.h"
 #include "analysis/ownershipPlan.h"
+#include "analysis/scheduleObservations.h"
 #include "analysis/shardRegion.h"
 #include "conversions/reductionLowering.h"
 #include "mlir/Dialect/MPI/IR/MPI.h"
@@ -245,7 +246,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
       regions[task.op].push_back(*region);
     }
     if (failed(verifyShardWriters(cast<TaskOp>(task.op), regions[task.op],
-                                 &accesses[task.op])))
+                                  &accesses[task.op])))
       return failure();
   }
   auto transferPlan = OwnershipTransferPlan::build(
@@ -301,6 +302,44 @@ LogicalResult mlir::dhir::emitShardSchedule(
     return false;
   };
 
+  // A retained owner is newer than node zero until its gather. Never
+  // replace it with an entry snapshot. For loop-carried fields seed all
+  // owners once, before the first iteration, alongside private inputs.
+  DenseMap<Operation *, llvm::SetVector<Value>> loopInputs, invariantInputs;
+  DenseMap<Operation *, TaskInputs> invariantCopies;
+  DenseMap<Operation *, DenseSet<Value>> supplied;
+  for (auto &task : dependencyGraph.tasks) {
+    auto loop = dyn_cast<scf::ForOp>(task.op->getParentOp());
+    auto needed = observations.entryInputs(task, dependencyGraph.guards);
+    if (failed(needed))
+      return failure();
+    for (Value field : *needed) {
+      auto demand = observations.demand(task.op, field, dependencyGraph);
+      bool invariant = loop && observations.loopInvariant(
+                                   field, loop, dependencyGraph.guards);
+      for (const auto &producer : dependencyGraph.tasks) {
+
+        if (producer.op->getBlock() != task.op->getBlock())
+          continue;
+        for (auto [i, output] : llvm::enumerate(producer.actualBuffer)) {
+          if (output != field)
+            continue;
+          const auto &transfer = transferPlan->lookup(producer, i);
+          if (loop && !demand.serialConflictInLoop && !demand.unresolvedAlias) {
+            loopInputs[loop].insert(field);
+            supplied[task.op].insert(field);
+          } else if (transfer.local() && producer.repId != task.repId &&
+                     producer.op->isBeforeInBlock(task.op))
+            supplied[task.op].insert(field);
+        }
+      }
+      if (invariant) {
+        invariantInputs[loop].insert(field);
+        supplied[task.op].insert(field);
+      }
+    }
+  }
+
   // The task bodies of one level, each guarded by a rank check. Emitted at
   // whatever the current insertion point is.
   auto emitLevelBodies =
@@ -316,7 +355,8 @@ LogicalResult mlir::dhir::emitShardSchedule(
         if (region.axis < 0)
           continue;
         auto type = cast<MemRefType>(region.logical.getType());
-        if (taskOp.getRangeOperands().empty() && !type.isDynamicDim(region.axis))
+        if (taskOp.getRangeOperands().empty() &&
+            !type.isDynamicDim(region.axis))
           continue;
         Value first = mappedIndex(rewriter, mapping, region.start);
         Value last = mappedIndex(rewriter, mapping, region.end);
@@ -326,6 +366,15 @@ LogicalResult mlir::dhir::emitShardSchedule(
         checkTransferEndpoints(rewriter, loc, base, region.axis, first, last);
       }
     }
+    TaskInputs inputs;
+    DenseSet<Value> current;
+    for (auto *task : level)
+      if (auto it = supplied.find(task->op); it != supplied.end())
+        current.insert(it->second.begin(), it->second.end());
+    if (failed(inputs.prepare(rewriter, cluster, rankNode, mapping,
+                              observations, dependencyGraph.guards, level,
+                              current)))
+      return failure();
     for (auto task : level) {
       auto taskOp = cast<TaskOp>(task->op);
       auto node = rewriter.create<arith::ConstantIntOp>(
@@ -335,11 +384,32 @@ LogicalResult mlir::dhir::emitShardSchedule(
       auto rankIf = rewriter.create<scf::IfOp>(
           loc, selected, [&](OpBuilder &b, Location loc) {
             IRMapping local = mapping;
+            if (deviceToIndex[taskOp.getTarget()]) {
+              if (auto it = invariantCopies.find(task->op->getParentOp());
+                  it != invariantCopies.end())
+                it->second.bind(b, *task, local);
+              inputs.bind(b, *task, local);
+            }
             cloneTaskBody(b, taskOp, local, bindings);
+            for (auto &region : regions[task->op]) {
+              Value from = local.lookup(region.written);
+              Value to = mapping.lookup(region.written);
+              if (from == to)
+                continue;
+              if (!region.sliced() && region.axis >= 0) {
+                Value first = mappedIndex(rewriter, mapping, region.start);
+                Value last = mappedIndex(rewriter, mapping, region.end);
+                Value length = arith::SubIOp::create(b, loc, last, first);
+                from = axisSlab(b, loc, from, region.axis, first, length);
+                to = axisSlab(b, loc, to, region.axis, first, length);
+              }
+              memref::CopyOp::create(b, loc, from, to);
+            }
             b.create<scf::YieldOp>(loc);
           });
       rankIf->setAttr("dhir.local_cpu_region", rewriter.getUnitAttr());
     }
+    inputs.release(rewriter, loc);
     return success();
   };
   auto broadcast = [&](ArrayRef<Value> buffers) {
@@ -430,7 +500,6 @@ LogicalResult mlir::dhir::emitShardSchedule(
                        << " version=" << task->repId << " out=" << writeIndex
                        << " guards=" << planned.guardDepth << " proposed="
                        << ownershipKindName(planned.inlineDelivery())
-                       << " hint=" << taskOp->hasAttr("dhir.refreshHint")
                        << " reason=";
           if (forceAliasSync)
             llvm::errs() << "strict-alias";
@@ -573,7 +642,8 @@ LogicalResult mlir::dhir::emitShardSchedule(
           if (!emitted)
             rewriter.create<mpi::Barrier>(loc, retVal, cluster.comm);
           emitted = true;
-          if (failed(emitInputExchange(rewriter, loc, cluster, mapping, action)))
+          if (failed(
+                  emitInputExchange(rewriter, loc, cluster, mapping, action)))
             return failure();
         }
       if (emitted)
@@ -636,8 +706,8 @@ LogicalResult mlir::dhir::emitShardSchedule(
     SmallVector<Value> buffers;
     for (auto [a, b] : mappedPairs)
       buffers.append({a, b});
-    Value safe = AllDisjointOp::create(rewriter, loc, rewriter.getI1Type(),
-                                       buffers);
+    Value safe =
+        AllDisjointOp::create(rewriter, loc, rewriter.getI1Type(), buffers);
 
     if (printOwnership || depGraphDebugEnabled())
       llvm::errs() << "[depGraph] emitted rank-agreed alias guard around "
@@ -764,7 +834,7 @@ LogicalResult mlir::dhir::emitShardSchedule(
           // Entry and exit transfers share the loop's actual trip predicate.
           // Keep both in the same enclosing control path as the original loop.
           Value nonempty;
-          auto startTransferBlock = [&] {
+          auto tripPredicate = [&] {
             if (!nonempty) {
               auto predicate = forOp.getUnsignedCmp()
                                    ? arith::CmpIPredicate::ult
@@ -772,10 +842,23 @@ LogicalResult mlir::dhir::emitShardSchedule(
               nonempty =
                   arith::CmpIOp::create(rewriter, loc, predicate, lb, ub);
             }
-            auto guard = scf::IfOp::create(rewriter, loc, nonempty, false);
+            return nonempty;
+          };
+          auto startTransferBlock = [&] {
+            auto guard =
+                scf::IfOp::create(rewriter, loc, tripPredicate(), false);
             rewriter.setInsertionPointToStart(guard.thenBlock());
           };
-          auto initial = transferPlan->initialPublications(forOp);
+          if (auto it = invariantInputs.find(forOp);
+              it != invariantInputs.end())
+            for (Value field : it->second)
+              if (failed(invariantCopies[forOp].snapshot(
+                      rewriter, loc, cluster, rankNode, mapping, field,
+                      tripPredicate())))
+                return failure();
+          SmallVector<Value> initial(transferPlan->initialPublications(forOp));
+          if (auto it = loopInputs.find(forOp); it != loopInputs.end())
+            llvm::append_range(initial, it->second);
           if (!initial.empty()) {
             SmallVector<Value> fields;
             for (Value field : initial) {
@@ -841,6 +924,9 @@ LogicalResult mlir::dhir::emitShardSchedule(
             mapping.map(std::get<0>(pair), std::get<1>(pair));
 
           rewriter.setInsertionPointAfter(newForOp.getOperation());
+          if (auto it = invariantCopies.find(forOp);
+              it != invariantCopies.end())
+            it->second.release(rewriter, loc);
 
           if (!frame.levels.empty()) {
             OpBuilder::InsertionGuard materializeGuard(rewriter);

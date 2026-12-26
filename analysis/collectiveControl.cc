@@ -69,6 +69,7 @@ class RankAgreement {
   // Use a fresh instance for payloads. These facts must never enter a
   // control or transfer-domain proof.
   bool checkingPayload = false;
+  bool snapshotSources = false;
   Operation *updateLoop = nullptr;
   const DenseSet<Value> *currentFields = nullptr;
   DenseSet<Value> uniform;
@@ -89,7 +90,9 @@ class RankAgreement {
       op = arg.getOwner()->getParentOp();
       if (isa<ScheduleOp, func::FuncOp>(op))
         return arg.getOwner()->isEntryBlock() &&
-               (type || v.getType().isIntOrIndex());
+               (type || v.getType().isIntOrIndex() ||
+                (snapshotSources &&
+                 (v.getType().isF32() || v.getType().isF64())));
       if (!isa<scf::ForOp, affine::AffineForOp>(op))
         return false;
     }
@@ -136,6 +139,8 @@ class RankAgreement {
       if (auto access = getAccessOperands(op); access && !access->writes) {
         // A captured load snapshots memory at its definition. Do not
         // discharge it from later tasks or a whole-function writer list.
+        if (snapshotSources && canPublishSnapshot(v))
+          return true;
         Value base = uniqueBufferBase(access->buffer);
         bool supplied = currentFields && currentFields->contains(base) &&
                         updateLoop->isAncestor(op) &&
@@ -255,6 +260,35 @@ public:
            RankAgreement().all(op->getOperands());
   }
 
+  // Publish a computed scalar at its definition. Its operands can
+  // include local entry snapshots, but never address-derived values.
+  static bool canPublishExpression(Value v) {
+    Operation *op = v.getDefiningOp();
+    if (!op || !scalarComputation(op) || op->getNumResults() != 1 ||
+        !(v.getType().isF32() || v.getType().isF64() ||
+          v.getType().isSignlessInteger(32) ||
+          v.getType().isSignlessInteger(64)))
+      return false;
+    // Structured branches enclosing a task are rebuilt in place. The
+    // snapshot stays in its defining arm, under identical participation.
+    // Never infer participation from the payload being published.
+    Operation *scope = op->getParentOp();
+    if (isa<scf::IfOp>(scope)) {
+      if (!RankAgreement().path(scope))
+        return false;
+      while (isa<scf::IfOp>(scope))
+        scope = scope->getParentOp();
+    }
+    if (auto guard = dyn_cast<DisjointOp>(scope)) {
+      if (!guard.getDistributed().isAncestor(op->getParentRegion()))
+        return false;
+      scope = guard->getParentOp();
+    }
+    RankAgreement sources;
+    sources.checkingPayload = sources.snapshotSources = true;
+    return isa<ScheduleOp, func::FuncOp>(scope) && sources.prove(v);
+  }
+
   bool payload(Operation *op, DenseSet<Value> *deliveries,
                bool stagedAtRoot = false) {
     checkingPayload = true;
@@ -289,8 +323,11 @@ public:
         deliveries->insert(v);
         continue;
       }
-      if (!prove(v))
-        return false;
+      if (!prove(v)) {
+        if (!deliveries || !canPublishExpression(v))
+          return false;
+        deliveries->insert(v);
+      }
     }
     return true;
   }
@@ -343,7 +380,8 @@ Value getReplicatedUpdateTarget(Operation *op, Operation *loop,
 bool hasSupportedScalarSources(Operation *op, PayloadPlacement placement) {
   DenseSet<Value> deliveries;
   return RankAgreement().payload(
-      op, placement == PayloadPlacement::Task ? &deliveries : nullptr);
+      op, placement == PayloadPlacement::Task ? &deliveries : nullptr,
+      placement == PayloadPlacement::RootGPU);
 }
 
 FailureOr<ScalarDeliveryPlan> verifyCollectiveControl(ScheduleOp schedule) {
@@ -389,7 +427,8 @@ FailureOr<ScalarDeliveryPlan> verifyCollectiveControl(ScheduleOp schedule) {
     if (!v.getDefiningOp())
       return schedule.emitOpError("unmapped entry scalar");
     publish.snapshots.insert(v.getDefiningOp());
-    if (llvm::all_of(v.getUsers(), [](Operation *user) {
+    if (getAccessOperands(v.getDefiningOp()) &&
+        llvm::all_of(v.getUsers(), [](Operation *user) {
           return isa<TaskOp>(user) || user->getParentOfType<TaskOp>();
         }))
       publish.rootLoads.insert(v.getDefiningOp());

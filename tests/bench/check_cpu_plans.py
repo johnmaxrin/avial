@@ -29,7 +29,7 @@ OUTPUTS = {
         "bfs": "", "huffman": "", "mummergpu": "", "nw": "",
     },
     "parboil": {
-        "bfs": "4,5", "histo": "6", "mri_q": "2 8,9", "sad": "L,L 6",
+        "bfs": "4,5", "histo": "6", "mri_q": "2 8,9", "sad": "6",
         "sgemm": "7", "stencil": "5 4", "tpacf": "6,7,8 6 7,8",
         "cutcp": "", "lbm": "", "mri_gridding": "", "spmv": "",
     },
@@ -38,7 +38,7 @@ DIRECT = set("add2d atax bicg doitgen gemm gesummv stream6 syrk lavaMD bfs histo
 WORKSHARE = set("2mm 3mm add2d doitgen gemm gemver jacobi2d syr2k backprop cfd dwt2d "
                 "hotspot hotspot3D leukocyte srad histo sgemm stencil".split())
 STENCILS = {"jacobi", "jacobi2d", "pathfinder", "hotspot", "hotspot3D", "stencil"}
-SCC = {"sad": 1, "heartwall": 1, "kmeans": 2, "myocyte": 1, "streamcluster": 2}
+SCC = {"heartwall": 1, "kmeans": 2, "myocyte": 1, "streamcluster": 2}
 
 
 def require(value, message):
@@ -55,13 +55,32 @@ def regions(text, op):
 
 
 def fast_arm(mid):
-    vote = re.search(r'mpi\.allreduce\(%\w+, (%\w+), MPI_MIN, .*\n'
-                     r' +(%\w+) = memref.load \1\[.*\n(?: +memref.dealloc .*\n)*'
-                     r' +%\w+ = arith.constant 0 : i32\n +(%\w+) = arith.cmpi ne, \2, .*\n'
-                     r'( +)(?:%[\w:]+ = )?scf.if \3 [^\n]*\{\n', mid)
+    # An extent check may be conjoined with the all-rank vote. Follow
+    # only positive conjunctions in the same block up to the branch.
+    vote = re.search(r'^( +)mpi\.allreduce\(%\w+, (%\w+), MPI_MIN, .*\n'
+                     r'\1(%\w+) = memref\.load \2\[.*\n(?:\1memref\.dealloc .*\n)*'
+                     r'\1(%\w+) = arith\.constant 0 : i32\n'
+                     r'\1(%\w+) = arith\.cmpi ne, \3, \4 : i32\n', mid, re.M)
     require(vote, 'missing dominating rank vote')
-    indent = vote[4]
-    arm, sep, rest = mid[vote.end():].partition('\n' + indent + '} else {')
+    indent = vote[1]
+    agreed = {vote[5]}
+    pos = vote.end()
+    for line in mid[pos:].splitlines(keepends=True):
+        require(line.startswith(indent) and not line[len(indent)].isspace(),
+                'rank vote escaped its block')
+        pos += len(line)
+        op = line.strip()
+        branch = re.fullmatch(r'(?:%[\w:]+ = )?scf\.if (%\w+) .*\{', op)
+        if branch:
+            require(branch[1] in agreed, 'branch does not require the rank vote')
+            break
+        conjunction = re.fullmatch(r'(%\w+) = arith\.andi (%\w+), (%\w+) : i1', op)
+        if conjunction and (conjunction[2] in agreed or conjunction[3] in agreed):
+            agreed.add(conjunction[1])
+        require('{' not in op and '}' not in op, 'unexpected region before guard')
+    else:
+        raise ValueError('missing guarded branch')
+    arm, sep, rest = mid[pos:].partition('\n' + indent + '} else {')
     fallback = rest.partition('\n' + indent + '}')[0]
     require(sep and 'memref.store' in fallback and 'omp.parallel' not in fallback
             and 'mpi.send(' not in fallback, 'missing or parallelized ordered fallback')
@@ -89,6 +108,30 @@ def check_time_loop(arm, ranks, static):
     if ranks > 1:
         require(body.index('mpi.send(') < body.index('omp.parallel') and
                 arm[loop.end():].count('mpi.send(') >= 2 * (ranks - 1), 'halo or exit placement')
+
+
+def check_product_chain(arm, log, ranks):
+    # Follow the pointer of each broadcast back to an initialized private
+    # allocation. Counting copies alone could hide a refresh of the product.
+    copies, pointers, sent = {}, {}, []
+    for line in arm.splitlines():
+        if match := re.search(r'memref\.copy (%arg\d+), (%alloc\w*) :', line):
+            copies[match[2]] = match[1]
+        if match := re.search(r'(%\w+) = (?:memref\.extract_aligned_pointer_as_index|'
+                              r'arith\.index_cast|llvm\.inttoptr) (%\w+) ', line):
+            pointers[match[1]] = pointers.get(match[2], match[2])
+        if match := re.search(r'call @dhir_comm_bcast\((%\w+),', line):
+            source = copies.get(pointers.get(match[1]))
+            require(source in {'%arg7', '%arg8', '%arg9', '%arg10'},
+                    'product-chain broadcast is not a private input snapshot')
+            sent.append(source)
+    expected = ['%arg10', '%arg7', '%arg8', '%arg9'] if ranks > 1 else []
+    require(sorted(sent) == expected, 'missing or repeated product-chain input')
+    require(log.count('reason=same-owner shard read') == ranks and
+            all(len(re.findall(rf'version={v} .*placement=inline action=gather', log)) == ranks
+                for v in (1, 2)) and
+            arm.count('mpi.send(') == arm.count('mpi.recv(') == 2 * (ranks - 1) and
+            'dhir_comm_allgather' not in arm, 'product-chain visibility')
 
 
 def check(suite, name, ranks, sel, tasks, mid, log, ll):
@@ -122,7 +165,17 @@ def check(suite, name, ranks, sel, tasks, mid, log, ll):
             and 'omp.parallel' in mid and re.search(r'call .*@__kmpc_fork_call\(', ll), 'worker lowering')
     if ranks > 1:
         require(re.search(r'call .*@(MPI_Send|dhir_comm_)', ll), 'missing LLVM exchange')
-    if name != 'lud':
+    # A single owner reading and writing only its one output has no
+    # descriptor pair to vote on. A supplied guard must still survive.
+    single_buffer = (ranks == 1 and len(selected) == 1 and
+                     'array<i32: 0, 1>' in selected[0][0] and
+                     'array<i32: 0, 1, 1, 2>' in placed[0][0] and
+                     'dhir.if_disjoint' not in tasks and 'dhir.all_disjoint' not in tasks)
+    if single_buffer:
+        arm = mid
+        require('mpi.send(' not in mid and 'mpi.recv(' not in mid,
+                'unexpected single-owner exchange')
+    elif name != 'lud':
         arm = fast_arm(mid)
         require('dhir.local_cpu_region' in arm and 'omp.parallel' in arm, 'inactive fast arm')
     if '"dhir.if_disjoint"' in sel:
@@ -149,8 +202,7 @@ def check(suite, name, ranks, sel, tasks, mid, log, ll):
                 log.count('placement=exit') >= 2 * ranks, 'resident plan')
         check_time_loop(arm, ranks, name.startswith('jacobi'))
     if name == '2mm':
-        require('same-owner shard read' in log and 'call @dhir_comm_bcast(' not in arm
-                and arm.count('mpi.send(') == 2 * (ranks - 1), 'product-chain visibility')
+        check_product_chain(arm, log, ranks)
     if name == 'hotspot':
         require(re.search(r'version=4 .*placement=inline action=gather', log), 'terminal copy')
 
@@ -162,6 +214,7 @@ def main():
     compiler = subprocess.check_output(['bash', '-ec', 'source tests/tools/env.sh; echo "$DHIR_OPT"'],
                                        text=True, cwd=ROOT).strip()
     checked = 0
+    mismatches = []
     for suite, src in verified_corpus():
         for ranks in (1, 2, 4):
             dest = args.translation / f'{suite}_{src.stem}_{ranks}'
@@ -175,10 +228,12 @@ def main():
                 check(suite, src.stem, ranks, *((dest / f).read_text() for f in
                       ('selected.mlir', 'task.mlir', 'mid.mlir', 'mid.log', 'kernel.ll')))
             except Exception as error:
-                raise ValueError(f'{dest.name}: {error}') from error
+                mismatches.append(f"{dest.name}: {error}")
             checked += 1
     require(checked == 162, 'incomplete corpus')
-    print(f'Checked {checked} CPU plans')
+    print(f'Checked {checked} CPU plans, {len(mismatches)} mismatches')
+    if mismatches:
+        raise SystemExit('\n'.join(mismatches))
 
 
 if __name__ == '__main__':

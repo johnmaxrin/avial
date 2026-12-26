@@ -8,8 +8,20 @@
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/run_time_bounds_driver.c --np 4 --config %configs/system_config_4_cpu_with_costs.json
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir 2>/dev/null | FileCheck %s
 
-// Every loop is split.
-// CHECK-COUNT-18: "dhir.replicate"
+// Argument bounds may be split. A load alone cannot prove agreement on
+// the bound of the following loop, even when its producer was split.
+// CHECK-COUNT-8: "dhir.replicate"
+// CHECK-LABEL: func.func @loaded_size
+// CHECK: "dhir.replicate"
+// CHECK: arith.index_cast
+// CHECK-NOT: "dhir.replicate"
+// CHECK-LABEL: func.func @two_sizes
+// CHECK-COUNT-2: "dhir.replicate"
+// CHECK-LABEL: func.func @own_rows_change
+// CHECK-COUNT-2: "dhir.replicate"
+// CHECK-LABEL: func.func @size_from_time_loop
+// CHECK-COUNT-2: "dhir.replicate"
+// CHECK: arith.index_cast
 // CHECK-NOT: "dhir.replicate"
 
 // The first two loops give each node the same rows; the third needs rows of other nodes.

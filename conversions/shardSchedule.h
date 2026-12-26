@@ -2,10 +2,41 @@
 #include "includes/dhirOps.h"
 #include "includes/mpiExchange.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/MapVector.h"
+namespace mlir {
+class AliasAnalysis;
+}
 namespace mlir::dhir {
 struct ScheduleStage;
+struct TaskOpInfo;
+class ScheduleGuards;
 class ScheduleObservations;
 struct ScalarDeliveryPlan;
+// A task sees the root version through a private copy. The original
+// descriptors remain available to serial users and to output exchange.
+class TaskInputs {
+  struct Copy {
+    Value allocation, view;
+  };
+  llvm::MapVector<Value, Copy> copies;
+
+public:
+  LogicalResult prepare(OpBuilder &b, const ClusterValues &cluster,
+                        Value rankNode, const IRMapping &mapping,
+                        ScheduleObservations &inventory,
+                        const ScheduleGuards &guards,
+                        ArrayRef<TaskOpInfo *> level,
+                        const DenseSet<Value> &supplied = {});
+  LogicalResult snapshot(OpBuilder &b, Location loc,
+                         const ClusterValues &cluster, Value rankNode,
+                         const IRMapping &mapping, Value arg,
+                         Value nonempty = {});
+  void bind(OpBuilder &b, const TaskOpInfo &task, IRMapping &local) const;
+  void invalidate(OpBuilder &b, Location loc, ArrayRef<TaskOpInfo *> level,
+                  const ScheduleGuards &guards, AliasAnalysis &aliases);
+  void release(OpBuilder &b, Location loc) const;
+};
+
 struct ScalarBindings {
   const ScalarDeliveryPlan &plan;
   const ClusterValues &cluster;

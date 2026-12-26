@@ -148,9 +148,8 @@ func.func @next_iteration(%a: memref<?xf32>, %c: memref<?xf32>, %d: memref<?xf32
   return
 }
 
-// The next three read b[0], which only the first node computed, through another value: arith.select, an scf.if result
-// and a loop's iter_arg. Every node then uses it in the last loop. Without the broadcast the first two go wrong on 2 or
-// more ranks; the third still came out right in our runs, so for it only compile/broadcast.mlir shows the difference.
+// The next three read b[0] through another value. The select and branch
+// have known alternatives. An untraced iter_arg keeps the producer ordered.
 func.func @through_select(%a: memref<?xf32>, %b: memref<?xf32>, %c: memref<?xf32>, %flag: i32) {
   affine.for %i = 0 to 13 {
     %x = affine.load %a[%i] : memref<?xf32>
@@ -214,8 +213,8 @@ func.func @through_iter_arg(%a: memref<?xf32>, %b: memref<?xf32>, %c: memref<?xf
   return
 }
 
-// The next two read %b[0] without naming %b: a called function reads the global that %b is, and an llvm.load goes
-// through a pointer. The nodes that need the result must have had all of %b before.
+// A called function reads a global, and llvm.load reads through a pointer.
+// Keep the preceding writes ordered when the reader has no known storage.
 memref.global "private" @doubled : memref<13xf32> = uninitialized
 func.func private @first_doubled(%out: memref<?xf32>) {
   %c0 = arith.constant 0 : index

@@ -24,8 +24,11 @@
 // CHECK: %[[DONE:.*]] = arith.cmpi eq, %[[HALF]], %[[COUNT]]
 // CHECK: %[[MIDDLE:.*]] = arith.select %[[DONE]], %[[END]],
 // CHECK: %[[DIM:.*]] = memref.dim %[[A]], %c0
-// CHECK: %[[LOW:.*]] = arith.maxsi %[[M]], %c0
-// CHECK: %[[FIRST:.*]] = arith.minsi %[[LOW]], %[[DIM]]
+// CHECK: %[[LOW:.*]] = arith.minsi %[[M]], %[[DIM]]
+// CHECK: %[[FIRST:.*]] = arith.maxsi %[[LOW]], %c0
+// CHECK: %[[MID:.*]] = arith.minsi %[[MIDDLE]], %[[DIM]]
+// CHECK: %[[CUT:.*]] = arith.maxsi %[[FIRST]], %[[MID]]
+// CHECK: arith.subi %[[CUT]], %[[FIRST]]
 // CHECK: %[[SLICE:.*]] = memref.subview %[[A]][%[[FIRST]], 0]
 // CHECK: "dhir.task"(%[[SLICE]],
 // CHECK-SAME: partitioned = false

@@ -13,23 +13,28 @@
 
 namespace mlir::dhir {
 // Snapshot the ordered computation before introducing any parallelism.
-AliasDecision guardArgumentAliases(func::FuncOp func, bool requireLayoutGuard,
+AliasDecision guardArgumentAliases(Operation *scope, bool requireLayoutGuard,
                                    func::FuncOp original,
                                    ArrayRef<Value> splitOutputs) {
   using D = AliasDecision;
-  if (!func.getBody().hasOneBlock() || func.getNumResults() != 0)
+  auto func = dyn_cast<func::FuncOp>(scope);
+  if ((!func && !isa<ScheduleOp>(scope)) ||
+      !scope->getRegion(0).hasOneBlock() || (func && func.getNumResults() != 0))
     return D::Unsupported;
+  Block &entry = scope->getRegion(0).front();
   // Never copy a supplied task or communication into an ordered arm. A
   // top-level user replicate with a plain captured loop can instead be
   // expanded to its original loop in that arm.
-  if (func.walk([&](Operation *op) {
+  if (entry
+          .walk([&](Operation *op) {
             if (auto rep = dyn_cast<ReplicateOp>(op)) {
-              if (rep->getBlock() != &func.front() ||
+              if (rep->getBlock() != &entry ||
                   rep.getRegion().front().getNumArguments())
                 return WalkResult::interrupt();
               return WalkResult::advance();
             }
-            if (isa<YieldOp>(op) && isa<ReplicateOp>(op->getParentOp()))
+            if (isa<YieldOp>(op) &&
+                isa<ReplicateOp, ScheduleOp>(op->getParentOp()))
               return WalkResult::advance();
             return isa_and_nonnull<DhirDialect>(op->getDialect()) ||
                            op->getName().getDialectNamespace() == "mpi"
@@ -40,7 +45,7 @@ AliasDecision guardArgumentAliases(func::FuncOp func, bool requireLayoutGuard,
     return D::Unsupported;
 
   SmallVector<Value> args;
-  for (auto arg : func.getArguments())
+  for (auto arg : entry.getArguments())
     if (isa<BaseMemRefType>(arg.getType()) && !arg.use_empty())
       args.push_back(arg);
   if (args.size() < 2)
@@ -48,7 +53,7 @@ AliasDecision guardArgumentAliases(func::FuncOp func, bool requireLayoutGuard,
 
   DenseSet<Value> written;
   bool unknown = false;
-  Block &entry = func.front();
+
   auto record = [&](Value value) {
     SmallVector<Value> bases;
     if (!collectUnderlyingMemRefs(value, bases, nullptr, nullptr,
@@ -90,22 +95,23 @@ AliasDecision guardArgumentAliases(func::FuncOp func, bool requireLayoutGuard,
 
   // An arbitrary reinterpretation need not lie inside the descriptor used
   // for the span check. Do not justify a split using that check.
-  if (func.walk(
+  if (entry
+          .walk(
               [](memref::ReinterpretCastOp) { return WalkResult::interrupt(); })
           .wasInterrupted())
     return D::Unsupported;
 
-  IRRewriter builder(func.getContext());
+  IRRewriter builder(scope->getContext());
   builder.setInsertionPointToStart(&entry);
-  auto branch = DisjointOp::create(builder, func.getLoc(), pairs);
+  auto branch = DisjointOp::create(builder, scope->getLoc(), pairs);
   for (Region &region : branch->getRegions()) {
     builder.createBlock(&region);
-    YieldOp::create(builder, func.getLoc());
+    YieldOp::create(builder, scope->getLoc());
   }
   IRMapping fallback;
   builder.setInsertionPoint(branch.getOrdered().front().getTerminator());
   if (original) {
-    fallback.map(original.getArguments(), func.getArguments());
+    fallback.map(original.getArguments(), entry.getArguments());
     for (Operation &op : original.front().without_terminator())
       builder.clone(op, fallback);
   }

@@ -17,7 +17,7 @@ struct DeviceChunk {
 /// Splits the iterations lb, lb + step, ... below ub over the devices, by their
 /// costs. Each chunk starts at an iteration; it ends where the next one starts,
 /// and the last one just after the last iteration. The chunks may depend on
-/// nothing else: see ReplicatedLoop in analysis/broadcastAnalysis.h.
+/// nothing else: see ReplicatedLoop in analysis/arrayPartitionAnalysis.h.
 mlir::FailureOr<llvm::SmallVector<DeviceChunk>>
 computeCostBasedChunks(mlir::Operation *anchor,
                        llvm::ArrayRef<mlir::TargetDeviceSpecAttr> devices,

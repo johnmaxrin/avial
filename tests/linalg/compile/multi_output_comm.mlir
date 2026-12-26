@@ -51,7 +51,7 @@ func.func @argmax_rows(%x: memref<6x8xf32>, %vals: memref<6xf32>, %idx: memref<6
 // CHECK:         call @dhir_comm_gather(
 // CHECK-NOT:     {{call|mpi\.(send|recv)}}
 // CHECK:         mpi.barrier
-func.func @argmax_rows_bcast(%x: memref<6x8xf32>, %vals: memref<6xf32>, %idx: memref<6xi64>,
+func.func @argmax_rows_bcast(%x: memref<6x8xf32> {dhir.replicated}, %vals: memref<6xf32> {dhir.replicated}, %idx: memref<6xi64> {dhir.replicated},
                              %out: memref<4x6xf32>) {
   linalg.generic {indexing_maps = [#in, #row, #row], iterator_types = ["parallel", "reduction"]}
       ins(%x : memref<6x8xf32>) outs(%vals, %idx : memref<6xf32>, memref<6xi64>) {

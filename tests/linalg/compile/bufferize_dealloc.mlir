@@ -8,7 +8,7 @@
 // RUN: %dhir_opt %s --dhir-bufferize --dhir-attach-topology="config=%config_4_cpu mpi-impl=openmpi" --dhir-pipeline="linalg-to-dhir distribute-min-work=0 std-to-dhir dhir-to-mpi emit-mpi-init=false lower-to-llvm" | FileCheck %s --check-prefix=LLVM
 
 // BUF-LABEL: func.func @mm_relu(
-// BUF-SAME:      %{{.*}}: memref<16x16xf32{{.*}}>, %{{.*}}: memref<16x16xf32{{.*}}>, %[[OUT:[^:]*]]: memref<16x16xf32>) {
+// BUF-SAME:      %{{.*}}: memref<16x16xf32{{.*}}> {dhir.replicated}, %{{.*}}: memref<16x16xf32{{.*}}> {dhir.replicated}, %[[OUT:[^:]*]]: memref<16x16xf32>) {
 // BUF:         %[[MM:.*]] = memref.alloc()
 // BUF:         %[[RELU:.*]] = memref.alloc()
 // BUF:         memref.copy %[[RELU]], %[[OUT]]
@@ -39,7 +39,7 @@
 
 #id = affine_map<(i, j) -> (i, j)>
 
-func.func @mm_relu(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>) -> tensor<16x16xf32> {
+func.func @mm_relu(%a: tensor<16x16xf32> {dhir.replicated}, %b: tensor<16x16xf32> {dhir.replicated}) -> tensor<16x16xf32> {
   %zero = arith.constant 0.0 : f32
   %e = tensor.empty() : tensor<16x16xf32>
   %init = linalg.fill ins(%zero : f32) outs(%e : tensor<16x16xf32>) -> tensor<16x16xf32>

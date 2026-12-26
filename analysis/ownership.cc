@@ -96,6 +96,60 @@ static bool independentCoordinates(Value field) {
   return false;
 }
 
+// All cuts are ordered and checked before any member runs. An access
+// below the first cut cannot overlap even a different owner's stores.
+static bool readsBeforeGroup(Operation *read, const ShardRegion &first,
+                             const ShardRegion &last) {
+  auto load = dyn_cast<memref::LoadOp>(read);
+  if (!load)
+    return false;
+  Value index = load.getIndices()[first.axis];
+  auto start = getConstantIntValue(first.start);
+  auto coordinate = getConstantIntValue(index);
+  if (start && coordinate)
+    return *coordinate < *start;
+
+  auto lower = dyn_cast<Value>(first.start);
+  if (!lower)
+    return false;
+  // Dynamic partitioning normalizes an empty domain to [0, 0).
+  // Strip the select only if the opposite arm makes ALL shards empty.
+  if (auto select = lower.getDefiningOp<arith::SelectOp>()) {
+    auto upper = dyn_cast<Value>(last.end);
+    if (!upper)
+      return false;
+    if (auto maximum = upper.getDefiningOp<arith::MaxSIOp>();
+        maximum && maximum.getRhs() == lower)
+      upper = maximum.getLhs();
+    auto end = upper.getDefiningOp<arith::SelectOp>();
+    if (!end || end.getCondition() != select.getCondition() ||
+        !equalIndexExpressions(select.getFalseValue(), end.getFalseValue())
+             .isProven())
+      return false;
+    lower = select.getTrueValue();
+  }
+  auto signedLoop = [](Value iv) -> scf::ForOp {
+    auto arg = dyn_cast<BlockArgument>(iv);
+    if (!arg)
+      return {};
+    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+    return loop && !loop.getUnsignedCmp() && loop.getInductionVar() == iv
+               ? loop
+               : scf::ForOp();
+  };
+  // A signed loop IV is strictly below its upper bound, so IV + 1
+  // cannot wrap even if the add carries no overflow flags.
+  if (auto add = lower.getDefiningOp<arith::AddIOp>();
+      add && getConstantIntValue(add.getRhs()) == 1 &&
+      signedLoop(add.getLhs())) {
+    lower = add.getLhs();
+    if (index == lower)
+      return true;
+  }
+  auto loop = signedLoop(index);
+  return loop && loop.getUpperBound() == lower;
+}
+
 // A group executes without communication between members, even in the strict
 // alias schedule. Check actual loads and captures against all logical outputs
 // before contracting that group for visibility or residency. indexShards
@@ -134,7 +188,10 @@ static LogicalResult verifyShardIndependence(const DependencyGraph &graph,
             continue;
           Value view = resolveTaskOperand(task, access.memref);
           if (separated(field, view) ||
-              shardOwnsRead(region, task, access, view))
+              shardOwnsRead(region, task, access, view) ||
+              (view == field &&
+               readsBeforeGroup(access.op, output,
+                                regions.find(group.back().op)->second[slot])))
             continue;
           // A nonlocal read may still be disjoint in time. Do not use this
           // exception across different, possibly aliased descriptors.
@@ -384,11 +441,15 @@ public:
         for (const auto &member : members) {
           if (auto reason = member.refresh.lookup(base); !reason.empty())
             entry.refreshReason = reason;
-          if (member.op->hasAttr("dhir.refreshHint"))
-            entry.delivery = OutputDelivery::EveryNode;
           explicitBroadcast |= requestedDelivery(cast<TaskOp>(member.op), i) ==
                                OutputDelivery::EveryNode;
         }
+        // Top-level column splits replace loops whose complete results
+        // were visible on every rank. Keep that contract per external field,
+        // independently of row outputs and loop-carried residency.
+        if (partitionDim(task, i) > 0 && isa_and_nonnull<BlockArgument>(base) &&
+            !nearestEnclosingSerialLoop(task.op))
+          entry.refreshReason = "column-output";
         if (demand.laterStage)
           entry.refreshReason = "stage-boundary";
         if (explicitBroadcast)
