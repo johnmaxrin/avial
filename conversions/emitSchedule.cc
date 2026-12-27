@@ -565,6 +565,19 @@ LogicalResult mlir::dhir::emitSchedule(
       if (event.kind == ScheduleEvent::Serial) {
         if (isa<ObserveOp>(op))
           continue; // Its readers are already supplied.
+        if (plan.copyOnRoot(op)) {
+          auto zero = arith::ConstantIntOp::create(rewriter, loc, 0, 32);
+          auto root = arith::CmpIOp::create(
+              rewriter, loc, arith::CmpIPredicate::eq, rankNode, zero);
+          auto branch = scf::IfOp::create(rewriter, loc, root, false);
+          OpBuilder::InsertionGuard guard(rewriter);
+          rewriter.setInsertionPoint(branch.thenYield());
+          rewriter.clone(*op, mapping);
+          if (printOwnership)
+            llvm::errs() << "[ownership] private memref.copy on node 0 at "
+                         << loc << "\n";
+          continue;
+        }
         if (failed(bindings.cloneSerial(rewriter, *op, mapping)))
           return failure();
         continue;

@@ -75,6 +75,38 @@ bool hasUnresolvedRead(Operation *op) {
   });
 }
 
+// Padding can be initialized before a copy into a subview. Check every use
+// of the allocation, including views formed earlier. Later writes might
+// publish inherited bytes. An escaping or indirect use keeps the copy on
+// all nodes, as does a copy in a loop or conditional region.
+bool hasPrivateCopyReaders(memref::CopyOp copy, Operation *scope,
+                           function_ref<bool(Operation *, Value)> readOnly) {
+  auto *parent = copy->getParentOp();
+  if (parent != scope &&
+      !(isa<DisjointOp>(parent) && parent->getParentOp() == scope))
+    return false;
+  Value src = copy.getSource(), dst = copy.getTarget();
+  auto interior = dst.getDefiningOp<memref::SubViewOp>();
+  Value base = interior ? interior.getSource() : dst;
+  if (src == base || (interior && !dst.hasOneUse()) ||
+      !isPrivateAllocation(base, scope) || !isPrivateAllocation(src, scope))
+    return false;
+  bool consumed = false;
+  for (Operation *user : base.getUsers()) {
+    if (user == copy || user == interior || isa<memref::DeallocOp>(user))
+      continue;
+    auto *at = copy->getBlock()->findAncestorOpInBlock(*user);
+    if (!at)
+      return false;
+    if (at->isBeforeInBlock(copy) && !at->getNumResults())
+      continue;
+    if (!readOnly(at, base))
+      return false;
+    consumed = true;
+  }
+  return consumed;
+}
+
 void ScheduleObservations::add(Operation *op, Value view,
                                BufferObservation::Kind kind) {
   if (view && !isa<BaseMemRefType>(view.getType()))
@@ -315,9 +347,9 @@ ScheduleObservations::ownerSuccessor(const TaskOpInfo &producer, unsigned slot,
   return peers.back().op;
 }
 
-OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
-                                          const DependencyGraph &graph,
-                                          const EntryInputs *entries) {
+OutputDemand ScheduleObservations::demand(
+    Operation *producer, Value output, const DependencyGraph &graph,
+    const EntryInputs *entries, const DenseSet<Operation *> *rootCopies) {
   OutputDemand result;
   // Only a delivery to a different node can overwrite storage with a
   // different alias topology. Local conflicts still constrain motion.
@@ -377,7 +409,8 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     if (use.kind == BufferObservation::Release ||
         use.kind == BufferObservation::Write)
       return;
-    if (use.kind == BufferObservation::RootRead) {
+    if (use.kind == BufferObservation::RootRead ||
+        (rootCopies && rootCopies->contains(use.op))) {
       result.rootReader = true;
       return;
     }
@@ -477,11 +510,8 @@ bool ScheduleObservations::replicatedEntry(TaskOp task, Value base,
                                            ArrayRef<Value> reads,
                                            const ScheduleGuards &guards) {
   auto arg = dyn_cast<BlockArgument>(base);
-  if (!arg || arg.getOwner() != &scope.getBody().front() || reads.empty())
-    return false;
-  auto input = cast<DictionaryAttr>(scope.getInputs()[arg.getArgNumber()]);
-  auto attrs = dyn_cast_or_null<DictionaryAttr>(input.get("attrs"));
-  if (!attrs || !isa_and_nonnull<UnitAttr>(attrs.get("dhir.replicated")))
+  if (!arg || arg.getOwner() != &scope.getBody().front() || reads.empty() ||
+      !hasReplicatedEntryPromise(arg))
     return false;
   auto *loop = nearestEnclosingSerialLoop(task);
   auto conflicts = [&](Value other) {

@@ -287,6 +287,33 @@ class VerifiedSchedule::Builder {
   static Value baseOf(Value value) {
     return value ? uniqueBufferBase(value) : Value();
   }
+
+  // Keep the serial host effect at its original point. Only a private
+  // staging copy between single-owner root tasks can omit the peer arms.
+  bool canCopyOnRoot(memref::CopyOp copy) const {
+    auto found = writers.find(copy.getSource());
+    if (found == writers.end())
+      return false;
+    bool produced = false;
+    for (auto [writer, slot] : found->second) {
+      if (writer->node || graph.shards(*writer).size() != 1 ||
+          writer->op->getBlock() != copy->getBlock())
+        return false;
+      produced |= writer->op->isBeforeInBlock(copy);
+    }
+    return produced &&
+           hasPrivateCopyReaders(copy, scope, [&](Operation *op, Value base) {
+             auto pos = graph.position.find(op);
+             if (pos == graph.position.end())
+               return false;
+             const auto &reader = graph.tasks[pos->second];
+             return !reader.node && graph.shards(reader).size() == 1 &&
+                    llvm::is_contained(reader.memoryReads, base) &&
+                    !llvm::is_contained(reader.writes, base) &&
+                    !llvm::is_contained(reader.actualBuffer, base);
+           });
+  }
+
   static bool isLoopLocalPrivate(Operation *taskOp, Value base,
                                  Operation *scope) {
     if (!isFreshAllocation(base))
@@ -372,6 +399,12 @@ public:
           if (Value root = baseOf(field); root && root != field)
             otherViews.insert(root);
         }
+    if (nodes() > 1)
+      for (const auto &use : inventory.all())
+        if (use.kind == BufferObservation::Read)
+          if (auto copy = dyn_cast<memref::CopyOp>(use.op);
+              copy && canCopyOnRoot(copy))
+            plan.rootCopies.insert(copy);
     inventory.indexReplacements(graph);
     if (failed(plan.residency.build(scope, graph, regions, accesses, inventory,
                                     entries, print)))
@@ -415,8 +448,9 @@ public:
         OutputDemand demand;
         for (const auto &member : members) {
           const auto &r = regions.find(member.op)->second[i];
-          auto use = inventory.demand(
-              member.op, r.reduction() ? r.logical : r.written, graph, &entries);
+          auto use =
+              inventory.demand(member.op, r.reduction() ? r.logical : r.written,
+                               graph, &entries, &plan.rootCopies);
           demand.afterLoop |= use.afterLoop;
           demand.serialConflictInLoop |= use.serialConflictInLoop;
           demand.rootReader |= use.rootReader;
@@ -969,6 +1003,9 @@ public:
   // snapshots and device bindings. No cost-model predicates are used here.
   LogicalResult verify(ScheduleObservations &inventory,
                        const ShardRegions &regions) const {
+    for (auto *op : plan.rootCopies)
+      if (!canCopyOnRoot(cast<memref::CopyOp>(op)))
+        return op->emitOpError("unverified node-zero copy");
     SmallVector<size_t> levelOf(graph.tasks.size(), SIZE_MAX), strict(levelOf);
     for (auto [li, level] : llvm::enumerate(graph.levels))
       for (size_t id : level) {
@@ -1073,7 +1110,7 @@ public:
         auto &action = plan.lookup(task, i);
         auto &r = regions.find(task.op)->second[i];
         auto need = inventory.demand(task.op, r.reduction() ? r.logical : out,
-                                     graph, &entries);
+                                     graph, &entries, &plan.rootCopies);
         if (action.windowReader && task.group == id) {
           auto reader = graph.position.find(action.windowReader);
           if (reader == graph.position.end() || !action.local() ||

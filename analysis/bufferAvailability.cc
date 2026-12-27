@@ -12,6 +12,22 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 namespace mlir::dhir {
+bool hasReplicatedEntryPromise(BlockArgument arg) {
+  if (!arg || !arg.getOwner()->isEntryBlock())
+    return false;
+  auto *scope = arg.getOwner()->getParentOp();
+  Attribute promise;
+  unsigned i = arg.getArgNumber();
+  if (auto func = dyn_cast<func::FuncOp>(scope))
+    promise = func.getArgAttr(i, "dhir.replicated");
+  else if (auto schedule = dyn_cast<ScheduleOp>(scope)) {
+    auto input = cast<DictionaryAttr>(schedule.getInputs()[i]);
+    if (auto attrs = dyn_cast_or_null<DictionaryAttr>(input.get("attrs")))
+      promise = attrs.get("dhir.replicated");
+  }
+  return isa_and_nonnull<UnitAttr>(promise);
+}
+
 namespace {
 // A direct copy in the entry block can inherit an explicit input promise
 // before the first possible clobber. Do not look through a view here:
@@ -19,18 +35,7 @@ namespace {
 bool copiesReplicatedEntry(memref::CopyOp copy) {
   auto arg = dyn_cast<BlockArgument>(copy.getSource());
   if (!arg || arg.getOwner() != copy->getBlock() ||
-      !arg.getOwner()->isEntryBlock())
-    return false;
-  Attribute promise;
-  unsigned i = arg.getArgNumber();
-  if (auto func = dyn_cast<func::FuncOp>(copy->getParentOp()))
-    promise = func.getArgAttr(i, "dhir.replicated");
-  else if (auto schedule = dyn_cast<ScheduleOp>(copy->getParentOp())) {
-    auto input = cast<DictionaryAttr>(schedule.getInputs()[i]);
-    if (auto attrs = dyn_cast_or_null<DictionaryAttr>(input.get("attrs")))
-      promise = attrs.get("dhir.replicated");
-  }
-  if (!isa_and_nonnull<UnitAttr>(promise))
+      !hasReplicatedEntryPromise(arg))
     return false;
   for (auto *op = copy->getPrevNode(); op; op = op->getPrevNode()) {
     if (isa<memref::AllocOp, memref::AllocaOp>(op) || isMemoryEffectFree(op))

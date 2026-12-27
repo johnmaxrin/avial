@@ -7,6 +7,10 @@
 
 namespace mlir::dhir {
 
+// A promise about the initial version. Callers check for clobbers on the
+// paths from entry to the read before relying on it.
+bool hasReplicatedEntryPromise(BlockArgument arg);
+
 // Replicated means that all nodes already hold the current contents. Scheduled
 // is a conditional fact, usable only by the planner that supplied the writers
 // and will discharge their obligations against the final reader placements.

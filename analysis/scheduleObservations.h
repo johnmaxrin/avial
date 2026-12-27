@@ -15,6 +15,11 @@ struct ScalarDeliveryPlan;
 // safe inference of a new peer delivery after direct task formation.
 bool hasUnresolvedRead(Operation *op);
 
+// Check the straight-line storage and use boundary of a host staging copy.
+// Placement and schedule import supply their own current reader facts.
+bool hasPrivateCopyReaders(memref::CopyOp copy, Operation *scope,
+                           function_ref<bool(Operation *, Value)> readOnly);
+
 // One immutable schedule revision. A task observes its operands at the task
 // boundary, including old cells that a conditional write can leave in a slab.
 // A null view denotes an unnamed effect, never an empty set of locations.
@@ -77,7 +82,8 @@ public:
   // seed peer snapshots. Loop analysis can query the source effects alone.
   OutputDemand demand(Operation *producer, Value output,
                       const DependencyGraph &graph,
-                      const EntryInputs *entries = nullptr);
+                      const EntryInputs *entries = nullptr,
+                      const DenseSet<Operation *> *rootCopies = nullptr);
   // Recheck the entry promise for these views at the reader, including
   // prior overwrites and clobbers that can reach it on a backedge.
   bool replicatedEntry(TaskOp task, Value base, ArrayRef<Value> reads,

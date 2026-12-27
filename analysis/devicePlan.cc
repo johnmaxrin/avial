@@ -230,8 +230,15 @@ bool discharged(const DependencyGraph &graph, const VerifiedSchedule &plan,
     return false;
   bool replaced = false;
   for (auto &other : next.buffers) {
-    if (other.fromPrevious == index ||
-        (other.readAlias && *other.readAlias < next.buffers.size() &&
+    if (other.fromPrevious == index) {
+      // An in-place update reads the old tile through this very slot. A
+      // complete store then leaves the successor responsible for the new
+      // version. Still check independently staged aliases below.
+      replaced |= sameTile(source, other) &&
+                  llvm::is_contained(consumer.fullyWritten, other.value);
+      continue;
+    }
+    if ((other.readAlias && *other.readAlias < next.buffers.size() &&
          next.buffers[*other.readAlias].fromPrevious == index) ||
         disjointStaticSubviews(source.value, other.value) ||
         graph.guards.provesSeparated(aliases, consumer.op, source.value,

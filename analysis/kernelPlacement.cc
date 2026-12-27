@@ -449,6 +449,7 @@ struct Use {
   unsigned consumer;
   Footprint part;
   Operation *backedge = nullptr;
+  bool viaHostCopy = false;
 };
 struct Version {
   unsigned owner;
@@ -461,12 +462,23 @@ struct Trial {
   SmallVector<Footprint, 4> reads;
   SmallVector<unsigned, 2> produced;
   llvm::SmallSetVector<unsigned, 4> sources;
+  llvm::SmallSetVector<unsigned, 2> snapshots;
   bool duplicate = false, root = true;
   int64_t work = 0;
   double splitCost = 0, splitStaging = 0, rootStaging = 0;
   double multiplicity = 1;
+  double retainedTrips = 1;
   bool known = true;
 };
+
+static double transferBytes(MemRefType type) {
+  if (!type || !type.hasStaticShape() || !type.getElementType().isIntOrFloat())
+    return 0;
+  double bytes = llvm::divideCeil(type.getElementTypeBitWidth(), 8);
+  for (auto n : type.getShape())
+    bytes *= n;
+  return bytes;
+}
 
 bool inLoop(Operation *op) {
   return op->getParentOfType<LoopLikeOpInterface>() != nullptr;
@@ -513,6 +525,29 @@ class PlacementSearch {
   KernelPlacements plans;
   std::vector<Trial> trials;
   std::vector<Version> versions;
+  // Each snapshot belongs to a single entry base, version and lifetime.
+  // Track the number of split consumers so a move only pays for the first
+  // peer (or saves the last one), without rescanning an input's fan-out.
+  struct Snapshot {
+    double work;
+    unsigned readers = 0;
+  };
+  std::vector<Snapshot> snapshots;
+  struct EntryBlock {
+    DenseMap<Value, unsigned> acquired;
+    DenseSet<Value> supplied;
+    void clear() {
+      acquired.clear();
+      supplied.clear();
+    }
+  };
+  struct LoopInputs {
+    DenseMap<Value, unsigned> invariant;
+    DenseSet<Value> writes;
+    bool unknown = false;
+  };
+  DenseMap<Operation *, LoopInputs> loopInputs;
+  DenseSet<Value> replicated;
   BufferWriters writers;
   DenseSet<Value> local;
   DenseMap<Value, AllocationEscape> escapes;
@@ -801,10 +836,98 @@ class PlacementSearch {
       writers.erase(op);
     return success();
   }
+
+  void indexLoopInputs(Operation *loop) {
+    auto &inputs = loopInputs[loop];
+    for (auto &region : loop->getRegions()) {
+      bool unknown = false;
+      auto writes = collectBodyWrites(region, &unknown);
+      inputs.unknown |= unknown;
+      for (Value view : writes) {
+        SmallVector<Value> bases;
+        if (!collectUnderlyingMemRefs(view, bases))
+          inputs.unknown = true;
+        inputs.writes.insert(bases.begin(), bases.end());
+      }
+    }
+    // A write may reach an earlier reader through the next iteration.
+    if (inputs.unknown)
+      replicated.clear();
+    else
+      for (Value base : inputs.writes)
+        replicated.erase(base);
+  }
+
+  // Estimate a preheader seed and one exit assembly for a single update
+  // of fixed slabs. No other operation in the loop can demand an earlier
+  // completion. LoopResidencyPlan checks the realized cuts and guards.
+  bool fixedUpdate(const Trial &t, scf::ForOp loop, Value base) const {
+    auto &p = *t.plan;
+    auto type = dyn_cast<MemRefType>(base.getType());
+    if (loop.getUnsignedCmp() || !loop.getInitArgs().empty() ||
+        p.kernel.source->getParentOp() != loop || p.kernel.unknownEffects ||
+        p.kernel.sideWrites || p.axes || p.chunks.empty() ||
+        t.produced.size() != 1 || !type || !type.getLayout().isIdentity() ||
+        !llvm::hasSingleElement(loop.getBody()->without_terminator()))
+      return false;
+    auto out = versions[t.produced.front()].part;
+    return out.view == base && out.axis >= 0 &&
+           llvm::all_of(t.reads, [&](Footprint read) {
+             return uniqueBufferBase(read.view) != base ||
+                    (read.view == base && read.axis == out.axis && !read.extra);
+           });
+  }
+
+  void readEntry(EntryBlock &entries, Trial &t, Footprint use, Value base) {
+    auto arg = dyn_cast<BlockArgument>(base);
+    auto &p = *t.plan;
+    if (!arg || arg.getOwner() != &scope->getRegion(0).front() ||
+        p.execution != Place::Split || use.rootSeed || !t.multiplicity ||
+        replicated.contains(base) || entries.supplied.contains(base) ||
+        entries.supplied.contains(use.view) ||
+        (!p.chunks.empty() && llvm::none_of(p.chunks, [](auto &c) {
+          return c.deviceIndex != 0 && c.start < c.end;
+        })))
+      return;
+
+    // Match planSnapshots: a private copy covers the entire entry descriptor,
+    // even for a projected read. A stable loop input is acquired once outside
+    // the loop. Crossing a second header requires a nonempty inner loop.
+    auto *acquired = &entries.acquired;
+    double count = t.multiplicity;
+    for (auto *home = p.kernel.source->getParentOp(); isa<scf::ForOp>(home);
+         home = home->getParentOp()) {
+      auto it = loopInputs.find(home);
+      if (it == loopInputs.end() || it->second.unknown)
+        break;
+      auto trips = cast<LoopLikeOpInterface>(home).getStaticTripCount();
+      if (!trips || trips->isZero() || trips->getActiveBits() > 63)
+        break;
+      if (it->second.writes.contains(base)) {
+        if (fixedUpdate(t, cast<scf::ForOp>(home), base)) {
+          t.retainedTrips = trips->getZExtValue();
+          count /= t.retainedTrips;
+        }
+        break;
+      }
+      acquired = &it->second.invariant;
+      count /= trips->getZExtValue();
+    }
+    auto type = dyn_cast<MemRefType>(base.getType());
+    t.known &=
+        type && type.hasStaticShape() && type.getElementType().isIntOrFloat();
+    auto [it, first] = acquired->try_emplace(base, snapshots.size());
+    if (first)
+      snapshots.push_back(
+          {count * policy.messageWork * (1 + transferBytes(type) / 32768.0)});
+    if (t.snapshots.insert(it->second))
+      ++snapshots[it->second].readers;
+  }
+
   // Record possible source edges only. A serial observer requires the union on
   // all hosts. Unknown aliases widen the estimate, never a legality proof.
   void observe(Live &live, Footprint use, std::optional<unsigned> reader,
-               Operation *backedge = nullptr) {
+               Operation *backedge = nullptr, EntryBlock *entries = nullptr) {
     SmallVector<Value> bases;
     if (!use.view || !isa<BaseMemRefType>(use.view.getType()) ||
         !collectUnderlyingMemRefs(use.view, bases, nullptr, nullptr,
@@ -816,6 +939,8 @@ class PlacementSearch {
       return;
     }
     for (Value base : bases) {
+      if (entries && !backedge)
+        readEntry(*entries, trials[*reader], use, base);
       auto it = live.find(base);
       if (it == live.end())
         continue;
@@ -831,23 +956,73 @@ class PlacementSearch {
     }
   }
 
+  // A host copy into private staging storage can run on root if both
+  // endpoints stay there. Record the downstream readers as dependents so
+  // a trial that moves one of them also reconsiders the source broadcast.
+  bool indexPrivateCopy(memref::CopyOp copy, const Live &live) {
+    auto it = live.find(copy.getSource());
+    if (it == live.end() || it->second.empty())
+      return false;
+    SmallVector<unsigned> readers;
+    if (!hasPrivateCopyReaders(copy, scope, [&](Operation *op, Value base) {
+          auto pos = index.find(op);
+          if (pos == index.end())
+            return false;
+          auto &t = trials[pos->second];
+          auto &kernel = t.plan->kernel;
+          if (kernel.unknownEffects || kernel.sideWrites ||
+              llvm::is_contained(kernel.outputs, base) ||
+              !llvm::any_of(t.reads,
+                            [&](Footprint f) { return f.view == base; }))
+            return false;
+          readers.push_back(pos->second);
+          return true;
+        }))
+      return false;
+    for (unsigned id : it->second) {
+      auto &v = versions[id];
+      for (unsigned reader : readers) {
+        trials[reader].sources.insert(v.owner);
+        v.uses.push_back({reader, {copy.getSource()}, nullptr, true});
+      }
+    }
+    return true;
+  }
+
   void indexBlock(Block &block, Live &live, Operation *backedge = nullptr) {
+    EntryBlock entries;
     for (Operation &op : block) {
       if (auto it = index.find(&op); it != index.end()) {
         unsigned id = it->second;
         Trial &t = trials[id];
         for (auto part : t.reads)
-          observe(live, part, id, backedge);
+          observe(live, part, id, backedge, &entries);
         auto &p = *t.plan;
-        if (p.kernel.unknownEffects)
+        if (p.kernel.unknownEffects) {
           observe(live, {}, id, backedge);
+          replicated.clear();
+        }
+        if (p.kernel.unknownEffects || !p.becomesTasks())
+          entries.clear();
         for (auto [slot, v] : llvm::enumerate(t.produced)) {
           auto &version = versions[v];
           Value view = version.part.view;
           Value base = uniqueBufferBase(view);
           if (!base) {
             version.serial = true;
+            entries.clear();
+            replicated.clear();
             continue;
+          }
+          if (isa<BlockArgument>(base)) {
+            entries.acquired.erase(base);
+            replicated.erase(base);
+            // A covering task supplies the next read through its own delivery
+            // cost. A partial view cannot supply the rest of its parent.
+            if (p.becomesTasks() &&
+                (llvm::is_contained(p.overwrites, slot) ||
+                 (p.kernel.operandCount && !p.kernel.sideWrites)))
+              entries.supplied.insert(view);
           }
           auto &defs = live[base];
           if (view == base && llvm::is_contained(p.overwrites, slot))
@@ -858,9 +1033,15 @@ class PlacementSearch {
         continue;
       }
       if (auto guard = dyn_cast<DisjointOp>(&op)) {
+        entries.clear();
         indexBlock(guard.getDistributed().front(), live, backedge);
         continue;
       }
+      if (!backedge && isa<LoopLikeOpInterface>(&op))
+        indexLoopInputs(&op);
+      if (!isa<memref::AllocOp, memref::AllocaOp>(op) &&
+          !isMemoryEffectFree(&op))
+        entries.clear();
       if (auto task = dyn_cast<TaskOp>(&op)) {
         for (Value value : task.getInputs())
           observe(live, {value}, std::nullopt);
@@ -868,14 +1049,30 @@ class PlacementSearch {
       if (isa<CallOpInterface>(&op) ||
           (!isa<MemoryEffectOpInterface>(&op) &&
            !op.hasTrait<OpTrait::HasRecursiveMemoryEffects>() &&
-           !op.hasTrait<OpTrait::IsTerminator>()))
+           !op.hasTrait<OpTrait::IsTerminator>())) {
         observe(live, {}, std::nullopt);
+        replicated.clear();
+      }
       if (auto effects = dyn_cast<MemoryEffectOpInterface>(&op)) {
         SmallVector<MemoryEffects::EffectInstance> all;
         effects.getEffects(all);
-        for (auto &effect : all)
-          if (isa<MemoryEffects::Read>(effect.getEffect()))
-            observe(live, {effect.getValue()}, std::nullopt);
+        for (auto &effect : all) {
+          if (isa<MemoryEffects::Read>(effect.getEffect())) {
+            auto copy = dyn_cast<memref::CopyOp>(&op);
+            if (!copy || !indexPrivateCopy(copy, live))
+              observe(live, {effect.getValue()}, std::nullopt);
+          }
+          if (!replicated.empty() &&
+              isa<MemoryEffects::Write, MemoryEffects::Free>(
+                  effect.getEffect())) {
+            Value view = effect.getValue();
+            SmallVector<Value> bases;
+            if (!view || !collectUnderlyingMemRefs(view, bases))
+              replicated.clear();
+            for (Value base : bases)
+              replicated.erase(base);
+          }
+        }
       }
 
       for (auto &region : op.getRegions())
@@ -1077,7 +1274,13 @@ class PlacementSearch {
       for (auto &use : v.uses) {
         if (joined == OutputDelivery::EveryNode)
           break;
-        eachPart(*trials[use.consumer].plan, use.part, [&](const auto &read) {
+        auto &reader = *trials[use.consumer].plan;
+        if (use.viaHostCopy && (p.execution != Place::NodeZero ||
+                                reader.execution != Place::NodeZero)) {
+          joined = OutputDelivery::EveryNode;
+          break;
+        }
+        eachPart(reader, use.part, [&](const auto &read) {
           joined = std::max(joined, delivery(owned, read, use.backedge));
         });
       }
@@ -1115,11 +1318,13 @@ class PlacementSearch {
       work += s.work;
       staged += s.staged;
     }
-    bool operator<(Score s) const {
+    bool preferredTo(Score s, Assignment choice) const {
       if (impossible != s.impossible)
         return impossible < s.impossible;
-      // Keep the incumbent if the move depends on an uncalibrated GPU
-      // transfer rate. It must improve both estimates.
+      // Giving up a split must win with and without GPU staging. Also
+      // prefer a tied split when revisiting an earlier root placement.
+      if (choice == Place::Split)
+        return work <= s.work && work + staged <= s.work + s.staged;
       return work < s.work && work + staged < s.work + s.staged;
     }
   };
@@ -1177,21 +1382,15 @@ class PlacementSearch {
         ++cost.impossible;
         continue;
       }
-      auto type = dyn_cast<MemRefType>(v.part.view.getType());
-      double bytes = 0;
-      if (type && type.hasStaticShape() &&
-          type.getElementType().isIntOrFloat()) {
-        bytes = llvm::divideCeil(type.getElementTypeBitWidth(), 8);
-        for (auto n : type.getShape())
-          bytes *= n;
-      }
+      double bytes = transferBytes(dyn_cast<MemRefType>(v.part.view.getType()));
       if (auto faces = windowCost(v, bytes)) {
         cost.work += t.multiplicity * policy.messageWork * *faces;
         continue;
       }
       if (p.execution == Place::Split)
         bytes -= bytes / devices.size();
-      cost.work += t.multiplicity * policy.messageWork * (1 + bytes / 32768.0);
+      cost.work += (t.multiplicity / t.retainedTrips) * policy.messageWork *
+                   (1 + bytes / 32768.0);
     }
     return cost;
   }
@@ -1208,14 +1407,50 @@ class PlacementSearch {
     return {0, t.multiplicity * t.work * *llvm::max_element(slowness)};
   }
 
+  void assign(unsigned i, Assignment choice) {
+    auto &t = trials[i];
+    if (t.plan->execution == choice)
+      return;
+    for (unsigned id : t.snapshots) {
+      if (t.plan->execution == Place::Split)
+        --snapshots[id].readers;
+      if (choice == Place::Split)
+        ++snapshots[id].readers;
+    }
+    t.plan->execution = choice;
+  }
+
   bool improve(ArrayRef<unsigned> group, ArrayRef<Assignment> choices,
-               std::vector<Score> &messages) {
+               std::vector<Score> &messages, bool sharedEntryOnly = false) {
     llvm::SetVector<unsigned> affected(group.begin(), group.end());
-    for (unsigned i : group)
-      affected.insert(trials[i].sources.begin(), trials[i].sources.end());
+    llvm::SmallSetVector<unsigned, 4> inputs;
+    double groupWork = 0;
+    for (unsigned i : group) {
+      const Trial &t = trials[i];
+      groupWork += t.multiplicity * t.work;
+      affected.insert(t.sources.begin(), t.sources.end());
+      inputs.insert(t.snapshots.begin(), t.snapshots.end());
+    }
+    // Entry traffic can tip the decision only for a group smaller than
+    // one message startup. Even then, giving up a split must win at half
+    // the uncalibrated entry rate. This also wins at full cost since the
+    // move can only remove snapshots. Shared snapshots still in use cancel.
+    bool tiny = groupWork < policy.messageWork;
+    if (sharedEntryOnly && !tiny)
+      return false;
+    auto discountedEntryWork = [&]() {
+      if (!tiny)
+        return 0.0;
+      double work = 0;
+      for (unsigned id : inputs)
+        if (snapshots[id].readers)
+          work += snapshots[id].work;
+      return work / 2;
+    };
     SmallVector<Assignment> best;
     SmallVector<Score> bestMessages;
     Score least;
+    least.work = discountedEntryWork();
     for (unsigned i : group) {
       best.push_back(trials[i].plan->execution);
       least.add(compute(i));
@@ -1231,15 +1466,16 @@ class PlacementSearch {
     for (auto choice : choices) {
       Score cost;
       for (unsigned i : group) {
-        trials[i].plan->execution = choice;
+        assign(i, choice);
         cost.add(compute(i));
       }
+      cost.work += discountedEntryWork();
       SmallVector<Score> pending;
       for (unsigned i : affected) {
         pending.push_back(transfers(i));
         cost.add(pending.back());
       }
-      if (!(cost < least))
+      if (!cost.preferredTo(least, choice))
         continue;
       changed = true;
       least = cost;
@@ -1247,7 +1483,7 @@ class PlacementSearch {
       bestMessages = std::move(pending);
     }
     for (auto [i, place] : llvm::zip_equal(group, best))
-      trials[i].plan->execution = place;
+      assign(i, place);
     for (auto [i, cost] : llvm::zip_equal(affected, bestMessages))
       messages[i] = cost;
     return changed;
@@ -1276,7 +1512,7 @@ class PlacementSearch {
         if (!p.becomesTasks())
           continue;
         if (!policy.messageWork && canDuplicate(i)) {
-          p.execution = Place::EveryNode;
+          assign(i, Place::EveryNode);
           messages[i] = transfers(i);
           continue;
         }
@@ -1293,7 +1529,6 @@ class PlacementSearch {
           changed |= improve(i, moves, messages);
       }
       llvm::EquivalenceClasses<unsigned> chains;
-      std::map<unsigned, SmallVector<unsigned>> groups;
       for (auto [i, t] : llvm::enumerate(trials)) {
         if (t.plan->execution != Place::Split || !t.root)
           continue;
@@ -1304,17 +1539,38 @@ class PlacementSearch {
               (!messages[prev].work || messages[prev].impossible))
             chains.unionSets(i, prev);
       }
-      for (auto [i, t] : llvm::enumerate(trials))
-        if (t.plan->execution == Place::Split && t.root)
-          groups[chains.getLeaderValue(i)].push_back(i);
-      for (auto &[leader, group] : groups) {
-        if (group.size() < 2)
+      auto tryChains = [&](bool sharedEntryOnly) {
+        std::map<unsigned, SmallVector<unsigned>> groups;
+        for (auto [i, t] : llvm::enumerate(trials))
+          if (t.plan->execution == Place::Split && t.root)
+            groups[chains.getLeaderValue(i)].push_back(i);
+        for (auto &[leader, group] : groups) {
+          if (group.size() < 2)
+            continue;
+          SmallVector<Assignment, 2> moves{Place::NodeZero};
+          if (llvm::all_of(group, canDuplicate))
+            moves.push_back(Place::EveryNode);
+          changed |= improve(group, moves, messages, sharedEntryOnly);
+        }
+      };
+      tryChains(/*sharedEntryOnly=*/false);
+      // Moving one of several readers to root saves no broadcast. Also try
+      // moving the remaining chains that share a snapshot together.
+      DenseMap<unsigned, unsigned> firstReader;
+      bool joined = false;
+      for (auto [i, t] : llvm::enumerate(trials)) {
+        if (!policy.messageWork || t.plan->execution != Place::Split || !t.root)
           continue;
-        SmallVector<Assignment, 2> moves{Place::NodeZero};
-        if (llvm::all_of(group, canDuplicate))
-          moves.push_back(Place::EveryNode);
-        changed |= improve(group, moves, messages);
+        for (unsigned id : t.snapshots) {
+          auto [it, first] = firstReader.try_emplace(id, i);
+          if (!first && !chains.isEquivalent(i, it->second)) {
+            chains.unionSets(i, it->second);
+            joined = true;
+          }
+        }
       }
+      if (joined)
+        tryChains(/*sharedEntryOnly=*/true);
       if (!changed)
         break;
     }
@@ -1365,6 +1621,9 @@ public:
       for (auto &t : trials)
         constrain(t, availability);
       Live live;
+      for (auto arg : scope->getRegion(0).front().getArguments())
+        if (isa<MemRefType>(arg.getType()) && hasReplicatedEntryPromise(arg))
+          replicated.insert(arg);
       for (auto &block : scope->getRegion(0))
         indexBlock(block, live);
       for (auto &[base, defs] : live)
@@ -1373,6 +1632,7 @@ public:
             versions[v].observable = true;
       rank();
     }
+    DenseSet<unsigned> reported;
     for (auto &[op, p] : plans) {
       if (policy.print) {
         auto it = index.find(op);
@@ -1388,9 +1648,20 @@ public:
                      << " message-work=" << policy.messageWork;
         if (t && devices.size() > 1) {
           auto computeCost = compute(it->second);
+          // Attribute shared snapshots once to the first selected peer read.
+          double entryWork = 0;
+          unsigned broadcasts = 0;
+          if (p.execution == Place::Split)
+            for (unsigned id : t->snapshots)
+              if (reported.insert(id).second) {
+                entryWork += snapshots[id].work;
+                ++broadcasts;
+              }
           llvm::errs() << " compute=" << computeCost.work
                        << " gpu-staging-bound=" << computeCost.staged
-                       << " transfers=" << transfers(it->second).work;
+                       << " entry-broadcasts=" << broadcasts
+                       << " entry-work=" << entryWork << " transfers="
+                       << transfers(it->second).work + entryWork;
         }
         llvm::errs() << " at " << op->getLoc() << "\n";
       }

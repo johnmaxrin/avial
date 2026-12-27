@@ -81,6 +81,8 @@ struct InputBindings {
 class VerifiedSchedule {
   class Builder;
   LoopResidencyPlan residency;
+  // Serial host copies into private storage used only by node zero.
+  DenseSet<Operation *> rootCopies;
   // Private copies, keyed by the loop preheader or consuming task.
   EntryInputs snapshots;
   DenseMap<Operation *, InputBindings> bindings;
@@ -98,6 +100,7 @@ public:
         ScheduleObservations &observations, const ShardRegions &regions,
         const ShardAccesses &accesses, bool print);
 
+  bool copyOnRoot(Operation *op) const { return rootCopies.contains(op); }
   const DevicePlan *device(Operation *op) const {
     auto it = devices.find(op);
     return it == devices.end() ? nullptr : &it->second;
