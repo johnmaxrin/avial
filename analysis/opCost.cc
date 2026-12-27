@@ -5,8 +5,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 namespace mlir::dhir {
-/// How often the body of `loop` runs, or ShapedType::kDynamic.
-static int64_t getTripCount(Operation *loop) {
+SmallVector<int64_t, 4> getParallelTrips(scf::ParallelOp loop) {
   auto trips = [](OpFoldResult lb, OpFoldResult ub, OpFoldResult step) {
     std::optional<int64_t> first = getConstantIntValue(lb);
     std::optional<int64_t> end = getConstantIntValue(ub);
@@ -20,6 +19,15 @@ static int64_t getTripCount(Operation *loop) {
       return ShapedType::kDynamic;
     return llvm::divideCeilSigned(distance, *by);
   };
+  SmallVector<int64_t, 4> counts;
+  for (auto [lb, ub, step] : llvm::zip_equal(
+           loop.getLowerBound(), loop.getUpperBound(), loop.getStep()))
+    counts.push_back(trips(lb, ub, step));
+  return counts;
+}
+
+/// How often the body of `loop` runs, or ShapedType::kDynamic.
+static int64_t getTripCount(Operation *loop) {
   if (isa<scf::ForOp, affine::AffineForOp>(loop)) {
     auto count = cast<LoopLikeOpInterface>(loop).getStaticTripCount();
     if (!count || count->getActiveBits() > 63)
@@ -30,9 +38,7 @@ static int64_t getTripCount(Operation *loop) {
   if (!loopOp)
     return ShapedType::kDynamic;
   int64_t product = 1;
-  for (auto [lb, ub, step] : llvm::zip_equal(
-           loopOp.getLowerBound(), loopOp.getUpperBound(), loopOp.getStep())) {
-    int64_t count = trips(lb, ub, step);
+  for (int64_t count : getParallelTrips(loopOp)) {
     if (ShapedType::isDynamic(count) ||
         llvm::MulOverflow(product, count, product))
       return ShapedType::kDynamic;

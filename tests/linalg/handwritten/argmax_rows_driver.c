@@ -38,12 +38,15 @@ int main(int argc, char **argv) {
     bad += dh_compare_exact(idx, want_idx, sizeof(int64_t), R);
   }
 
-  // With one, every rank holds both outputs; out is gathered on rank 0.
+  // A root-only consumer has no peer visibility requirement. Exercise
+  // the stronger contract separately with the split consumer.
   float bvals[R] = {0}, out[M * R] = {0};
   int64_t bidx[R] = {0};
   argmax_rows_bcast(MR2(x, R, C), MR1(bvals, R), MR1(bidx, R), MR2(out, M, R));
-  bad += dh_compare(bvals, want_vals, R, 0.0f, 0.0f);
-  bad += dh_compare_exact(bidx, want_idx, sizeof(int64_t), R);
+  if (rank == 0 || (argc == 2 && !strcmp(argv[1], "--check-peers"))) {
+    bad += dh_compare(bvals, want_vals, R, 0.0f, 0.0f);
+    bad += dh_compare_exact(bidx, want_idx, sizeof(int64_t), R);
+  }
   if (rank == 0)
     bad += dh_compare(out, want_out, M * R, 0.0f, 0.0f);
   return dh_finish(rank, bad);

@@ -42,6 +42,7 @@ static TaskOpInfo makeTaskInfo(dhir::TaskOp task) {
       info.reduceTargets.push_back(info.actualBuffer[index]);
   llvm::SetVector<mlir::Value> captured;
   mlir::getUsedValuesDefinedAbove(task->getRegion(0), captured);
+  llvm::append_range(info.captures, captured);
   for (mlir::Value value : captured)
     if (mlir::isa<mlir::BaseMemRefType>(value.getType()) &&
         !llvm::is_contained(info.reads, value) &&
@@ -315,7 +316,8 @@ ScheduleObservations::ownerSuccessor(const TaskOpInfo &producer, unsigned slot,
 }
 
 OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
-                                          const DependencyGraph &graph) {
+                                          const DependencyGraph &graph,
+                                          const EntryInputs *entries) {
   OutputDemand result;
   // Only a delivery to a different node can overwrite storage with a
   // different alias topology. Local conflicts still constrain motion.
@@ -398,6 +400,12 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     }
     if (task) {
       const auto &reader = graph.tasks[graph.position.find(use.op)->second];
+      // Even a same-node reader can need entry bytes outside its previous
+      // owner's interval. A snapshot copies the entire logical descriptor
+      // from root, so assemble any reaching updates before taking it.
+      if (entries && base && use.base == base && reader.group != writer.group &&
+          llvm::is_contained(entries->find(use.op)->second, base))
+        result.rootReader = true;
       // Ordered, disjoint group intervals were checked at import. A view
       // proved inside the reader's owner cannot read another owner's cells.
       if (slot && !loop && base && base == use.base && use.view &&
@@ -444,22 +452,65 @@ bool ScheduleObservations::loopInvariant(Value base, Operation *loop,
   auto conflicts = [&](Value other) {
     return !other || !guards.provesSeparated(aliases, loop, base, other);
   };
-  for (const auto &use : observations) {
-    if (!loop->isAncestor(use.op))
+  // A task that fully replaces its outputs may have no read observations.
+  // Its writes still prevent hoisting a snapshot past the loop header.
+  for (const auto &[op, info] : tasks) {
+    if (!loop->isAncestor(op))
       continue;
-    if (use.kind == BufferObservation::Task) {
-      const auto &info = tasks.find(use.op)->second;
-      if (info.touchesUnknownMemory || llvm::any_of(info.writes, conflicts) ||
-          llvm::any_of(info.actualBuffer, conflicts) ||
-          llvm::any_of(info.capturedWrites, conflicts) ||
-          llvm::any_of(info.reduceTargets, conflicts))
-        return false;
-    } else if (use.kind == BufferObservation::Opaque ||
-               ((use.kind == BufferObservation::Write ||
-                 use.kind == BufferObservation::Release) &&
-                conflicts(use.view)))
+    if (info.touchesUnknownMemory || llvm::any_of(info.writes, conflicts) ||
+        llvm::any_of(info.actualBuffer, conflicts) ||
+        llvm::any_of(info.capturedWrites, conflicts) ||
+        llvm::any_of(info.reduceTargets, conflicts))
       return false;
   }
+  for (const auto &use : observations) {
+    if (loop->isAncestor(use.op) &&
+        (use.kind == BufferObservation::Opaque ||
+         ((use.kind == BufferObservation::Write ||
+           use.kind == BufferObservation::Release) && conflicts(use.view))))
+      return false;
+  }
+  return true;
+}
+
+bool ScheduleObservations::replicatedEntry(TaskOp task, Value base,
+                                           ArrayRef<Value> reads,
+                                           const ScheduleGuards &guards) {
+  auto arg = dyn_cast<BlockArgument>(base);
+  if (!arg || arg.getOwner() != &scope.getBody().front() || reads.empty())
+    return false;
+  auto input = cast<DictionaryAttr>(scope.getInputs()[arg.getArgNumber()]);
+  auto attrs = dyn_cast_or_null<DictionaryAttr>(input.get("attrs"));
+  if (!attrs || !isa_and_nonnull<UnitAttr>(attrs.get("dhir.replicated")))
+    return false;
+  auto *loop = nearestEnclosingSerialLoop(task);
+  auto conflicts = [&](Value other) {
+    return !other || (!guards.provesSeparated(aliases, task, base, other) &&
+                      !llvm::all_of(reads, [&](Value view) {
+                        return disjointStaticSubviews(view, other, loop);
+                      }));
+  };
+  auto reaches = [&](Operation *op) {
+    return !precedesVersion(op, task) &&
+           !inMutuallyExclusiveRankAgreedBranch(task, op, scope, guards);
+  };
+  // Fully overwriting tasks can have no read observations. Check every
+  // writer, including this task when it can reach itself on a backedge.
+  for (const auto &[op, writer] : tasks) {
+    if ((op == task && !loop) || !reaches(op))
+      continue;
+    if (writer.touchesUnknownMemory || llvm::any_of(writer.writes, conflicts) ||
+        llvm::any_of(writer.capturedWrites, conflicts) ||
+        llvm::any_of(writer.reduceTargets, conflicts))
+      return false;
+  }
+  for (const auto &use : observations)
+    if ((use.kind == BufferObservation::Opaque ||
+         ((use.kind == BufferObservation::Write ||
+           use.kind == BufferObservation::Release) &&
+          conflicts(use.view))) &&
+        reaches(use.op))
+      return false;
   return true;
 }
 
@@ -534,7 +585,7 @@ ScheduleObservations::entryInputs(const TaskOpInfo &info,
           break;
         continue;
       }
-      for (Value out : producer.getOutputs()) {
+      for (auto [i, out] : llvm::enumerate(producer.getOutputs())) {
         if (uniqueBufferBase(out) != base) {
           if (!guards.provesSeparated(aliases, task, out, base))
             return false;
@@ -544,7 +595,20 @@ ScheduleObservations::entryInputs(const TaskOpInfo &info,
         if (!producer.getOutputPartitionDimsAttr() && out == base && part &&
             !part.getValue())
           return true;
+        // An absolute interval and a rebased view can describe the same
+        // cells. Only its own peer may rely on the earlier local binding,
+        // and every read (including transport holes) must be covered.
+        const auto &region = regions.find(producer)->second[i];
+        if (producer.getTarget() == task.getTarget() && region.axis >= 0 &&
+            region.logical == base && llvm::all_of(reads, [&](Value view) {
+              return shardOwnsView(region, view);
+            }))
+          return true;
+        // An axis task may use a subview as its logical field and write
+        // only an interval of that view. Only a verified rebased slice
+        // represents the entire transferred operand in that case.
         if (out.getDefiningOp<memref::SubViewOp>() &&
+            (region.whole() || region.sliced()) &&
             (!producer.getOutputPartitionDimsAttr() ||
              producer.getTarget() == task.getTarget()))
           written.push_back(out);
@@ -577,41 +641,9 @@ ScheduleObservations::entryInputs(const TaskOpInfo &info,
     }
     return false;
   };
-  auto replicated = [&](Value base, ArrayRef<Value> reads) {
-    unsigned i = cast<BlockArgument>(base).getArgNumber();
-    auto input = cast<DictionaryAttr>(scope.getInputs()[i]);
-    auto attrs = dyn_cast_or_null<DictionaryAttr>(input.get("attrs"));
-    if (!attrs || !isa_and_nonnull<UnitAttr>(attrs.get("dhir.replicated")))
-      return false;
-    auto conflicts = [&](Value other) {
-      return !other || (!guards.provesSeparated(aliases, task, base, other) &&
-                        !llvm::all_of(reads, [&](Value view) {
-                          return disjointStaticSubviews(
-                              view, other, nearestEnclosingSerialLoop(task));
-                        }));
-    };
-    for (const auto &use : observations) {
-      if (precedesVersion(use.op, task) ||
-          inMutuallyExclusiveRankAgreedBranch(task, use.op, scope, guards))
-        continue;
-      if (use.kind == BufferObservation::Task) {
-        if (use.op == task && !nearestEnclosingSerialLoop(task))
-          continue;
-        const auto &writer = tasks.find(use.op)->second;
-        if (llvm::any_of(writer.writes, conflicts) ||
-            llvm::any_of(writer.capturedWrites, conflicts))
-          return false;
-      } else if (use.kind == BufferObservation::Opaque ||
-                 ((use.kind == BufferObservation::Write ||
-                   use.kind == BufferObservation::Release) &&
-                  conflicts(use.view)))
-        return false;
-    }
-    return true;
-  };
   SmallVector<Value> result;
   for (const auto &item : inputs)
-    if (!replicated(item.first, item.second) &&
+    if (!replicatedEntry(task, item.first, item.second, guards) &&
         !supplied(item.first, item.second))
       result.push_back(item.first);
   return result;

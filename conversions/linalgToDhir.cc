@@ -108,8 +108,9 @@ LogicalResult materializeMapped(const KernelPlacement &tiles,
       Value view = opd.get();
       int64_t sd = tiles.sliceDims[opd.getOperandNumber()];
       if (sd >= 0 && isa<MemRefType>(view.getType())) {
-        FailureOr<Value> slice =
-            makeSliceAlongDim(rw, loc, view, sd, c.start, size);
+        FailureOr<Value> slice = makeSliceAlongDim(
+            rw, loc, view, sd, c.start,
+            size ? size + tiles.sliceExtra[opd.getOperandNumber()] : 0);
         if (failed(slice))
           return failure();
         view = *slice;

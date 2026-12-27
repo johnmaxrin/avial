@@ -1,0 +1,8 @@
+# REQUIRES: tier1, mpi
+# Exercise both ordered inner folds and the original destination seed. Every
+# call changes both inputs and checks the complete, strided result on root.
+# RUN: env OMP_NUM_THREADS=2 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --lower-replicate --task-parallel-min-work=0 --dhir-to-mpi --lower-to-llvm" %run_mpi %S/../compile/projected_loops.mlir --driver %S/projected_loops_driver.c --np 2 --config %configs/system_config_2_cpu.json
+# RUN: env OMP_NUM_THREADS=1 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --lower-replicate --task-parallel-loops=false --dhir-to-mpi --lower-to-llvm" %run_mpi %S/../compile/projected_loops.mlir --driver %S/projected_loops_driver.c --np 3 --config %configs/system_config_3_cpu.json
+# No replication promises. Only rank zero has valid inputs or an accumulator.
+# RUN: sed 's/ {dhir.replicated}//g' %S/../compile/projected_loops.mlir > %t.root.mlir
+# RUN: env OMP_NUM_THREADS=2 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --lower-replicate --dhir-to-mpi --lower-to-llvm" %run_mpi %t.root.mlir --driver %S/projected_loops_driver.c --np 4 --config %configs/system_config_4_cpu.json -- --root-inputs

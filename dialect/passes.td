@@ -276,7 +276,7 @@ def LowerReplicateOpPass : Pass<"dhir-lower-replicate", "::mlir::ModuleOp">
 
 def LowerConvergeOpPass : Pass<"dhir-lower-converge", "::mlir::ModuleOp">
 {
-  let summary = "Inline dhir.converge and preserve generated exit observations "
+  let summary = "Inline dhir.converge and preserve per-output exit observations "
                 "or legacy highest-ID broadcast obligations";
   let dependentDialects = ["mlir::dhir::DhirDialect"];
 }

@@ -14,6 +14,9 @@ struct ValidityEvent {
   // (target, source) pairs read the incoming state simultaneously. A repeated
   // target requires every source to be current.
   SmallVector<std::pair<unsigned, unsigned>> copy;
+  // An unknown clobber kills every must-valid fact, including exact views.
+  // It does not discharge pending writes.
+  bool invalidateAll = false;
 };
 using ValidityEvents = DenseMap<Operation *, ValidityEvent>;
 
@@ -78,8 +81,11 @@ public:
     }
     // Kills override replacement even if an alias was discovered later. A
     // source killed by this operation still supplied its pre-operation value.
-    for (unsigned id : event->invalidate)
-      available.erase(id);
+    if (event->invalidateAll)
+      available.clear();
+    else
+      for (unsigned id : event->invalidate)
+        available.erase(id);
     for (unsigned id : event->write)
       modified.insert(id);
     return merge(available, modified);

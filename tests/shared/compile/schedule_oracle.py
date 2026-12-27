@@ -208,7 +208,10 @@ def stencil(n, bits):
 }}'''
 
 
-def check_stencil(ir, n, bits, order, steps, flag):
+def check_stencil(ir, n, bits, order, steps, flag, observe_exit=(True, True)):
+    # A unit marker requests both publications. The per-field contract is in
+    # source write order (scratch, caller), independent of emitted MPI sites.
+    publish_scratch, publish_caller = observe_exit
     mask = (1 << bits) - 1
     initial = [[(123 + 41*i + 53*node) & mask for i in range(n)] for node in order]
     fields = [View.buffer(values.copy()) for values in initial]
@@ -225,10 +228,16 @@ def check_stencil(ir, n, bits, order, steps, flag):
     cut = (n+1)//2
     expected = []
     if steps:
-        expected.extend(['broadcast'] * 2)
+        expected.extend([('broadcast', 'scratch', 0), ('broadcast', 'caller', 0)])
         for t in range(steps):
-            expected.extend([(0, range(cut-1, cut), t), (1, range(cut, cut+1), t)])
-        expected.extend([(1, range(cut, n-1), steps), 'broadcast'] * 2)
+            expected.extend([(0, 'caller', range(cut-1, cut), t),
+                             (1, 'caller', range(cut, cut+1), t)])
+        if publish_scratch:
+            expected.extend([(1, 'scratch', range(cut, n-1), steps),
+                             ('broadcast', 'scratch', steps)])
+        expected.append((1, 'caller', range(cut, n-1), steps))
+        if publish_caller:
+            expected.append(('broadcast', 'caller', steps))
     expected.append('barrier')
     ranks = [rank_program(ir, order, rank, [a, steps, flag], bits)
              for rank, a in enumerate(fields)]
@@ -236,13 +245,20 @@ def check_stencil(ir, n, bits, order, steps, flag):
         require(left and right and event, 'unmatched operation')
         if event == 'barrier':
             require(left == right == ('barrier',), 'missing barrier')
-        elif event == 'broadcast':
-            require(left[0] == right[0] == event, 'missing publication')
+            continue
+        slot = event[1]
+        for rank, actual in enumerate((left, right)):
+            if actual[0] != 'barrier':
+                require((actual[1].cells is fields[rank].cells) == (slot == 'caller'),
+                        'wrong field')
+        if event[0] == 'broadcast':
+            require(left[0] == right[0] == 'broadcast', 'missing publication')
             require(left[2:] == right[2:] == (bits//8, n, root), 'broadcast shape')
             pair = (left[1], right[1])
+            require(pair[root].cells == states[event[2]], 'stale publication')
             pair[1-root].copy_from(pair[root])
         else:
-            owner, addresses, version = event
+            owner, _, addresses, version = event
             sender = order.index(owner)
             tx, rx = (left, right) if sender == 0 else (right, left)
             require(tx[0] == 'mpi.send' and rx[0] == 'mpi.recv', 'unmatched peer')
@@ -252,7 +268,14 @@ def check_stencil(ir, n, bits, order, steps, flag):
                 require(tx[1].read(j) == states[version][i], 'stale send')
             rx[1].copy_from(tx[1])
     for rank, field in enumerate(fields):
-        require(field.cells == (states[-1] if steps else initial[rank]), 'wrong visible stencil')
+        result = states[-1] if steps else initial[rank]
+        if steps and rank != root and not publish_caller:
+            # The peer owns the upper rows. Its lower halo is from the last
+            # iteration's input and the other lower rows retain the root seed.
+            result = states[0].copy()
+            result[cut-1] = states[-2][cut-1]
+            result[cut:n-1] = states[-1][cut:n-1]
+        require(field.cells == result, 'wrong visible stencil')
 
 
 def check_cpu(n, bits):
@@ -260,13 +283,25 @@ def check_cpu(n, bits):
                           '--distribute-min-work=0', '--lower-replicate', '--task-parallel-loops=false')
     flags = [cpu_config, '--lower-converge', '--dhir-to-mpi', '--debug-depgraph',
              '--print-ownership', '--dhir-comm-report']
-    ir, log = compile_ir(tasks, *flags)
-    sites = re.findall(r'\[comm\] (\S+)', log)
-    require(sites == re.findall(r'(dhir_comm_bcast|mpi\.(?:send|recv|barrier))\(',
-                                ir.split('call @buildRankNodeMaps(')[1]), 'communication trace')
-    require(len(re.findall(r'\[halo-demand\].* left=1 right=1', log)) == 2, 'halo trace')
-    for order, steps, flag in product(((0, 1), (1, 0)), (0, 1, 3), (False, True)):
-        check_stencil(ir, n, bits, order, steps, flag)
+    marker = 'dhir.observe_exit = array<i1: false, false>'
+    require(tasks.count(marker) == 1, 'unexpected source exit contract')
+
+    def verify_checkpoint(replacement, observation):
+        ir, log = compile_ir(tasks.replace(marker, replacement), *flags)
+        sites = re.findall(r'\[comm\] (\S+)', log)
+        require(sites == re.findall(r'(dhir_comm_bcast|mpi\.(?:send|recv|barrier))\(',
+                                    ir.split('call @buildRankNodeMaps(')[1]), 'communication trace')
+        require(len(re.findall(r'\[halo-demand\].* left=1 right=1', log)) == 2, 'halo trace')
+        for order, steps, flag in product(((0, 1), (1, 0)), (0, 1, 3), (False, True)):
+            check_stencil(ir, n, bits, order, steps, flag, observation)
+        return ir
+
+    ir = verify_checkpoint(marker, (False, False))
+    verify_checkpoint('dhir.observe_exit = array<i1: true, false>', (True, False))
+    verify_checkpoint('dhir.observe_exit = array<i1: false, true>', (False, True))
+    both = verify_checkpoint('dhir.observe_exit = array<i1: true, true>', (True, True))
+    unit = verify_checkpoint('dhir.observe_exit', (True, True))
+    require(unit == both, 'unit and all-true exit contracts disagree')
     if (n, bits) != (7, 32):
         return
     # These are malformed *inputs*. Require compiler diagnostics before MPI
@@ -276,15 +311,23 @@ def check_cpu(n, bits):
         ('outRanges = array<i64: 1, 4>', 'outRanges = array<i64: 1, 3>', 'region mismatch'),
         ('localOutputs = array<i64: 0>', 'localOutputs = array<i64: 1>', 'not the index'),
         ('repId = 1', 'repId = 9', 'matching shardGroup and repId'),
+        (marker, 'dhir.observe_exit = array<i1: false>', 'one flag per destination'),
     ]:
         require(old in tasks, f'missing {old}')
         compile_ir(tasks.replace(old, new, -1 if old.startswith('halo') else 1), *flags, reject=reason)
 
     # Post-emission mutations go only to the offline protocol checker.
     def replay(mutant):
+        check_stencil(mutant, n, bits, (1, 0), 3, True, (False, False))
+
+    reject('wrong field', replay, ir, re.sub(r'^.*call @dhir_comm_bcast\(.*$', '', ir, 1, re.M))
+    # A missing mandatory exit broadcast must still fail after all local
+    # computations, halo exchanges and the final root gather succeeded.
+    def replay_unit(mutant):
         check_stencil(mutant, n, bits, (1, 0), 3, True)
 
-    reject('missing publication', replay, ir, re.sub(r'^.*call @dhir_comm_bcast\(.*$', '', ir, 1, re.M))
+    last = unit.rindex('func.call @dhir_comm_bcast(')
+    reject('missing publication', replay_unit, unit, unit[:last] + unit[unit.index('\n', last):])
     reject('unmatched peer', replay, ir, re.sub(r'^.*mpi.recv\(.*$', '', ir, 1, re.M))
     reject('wrong transmitted cells', replay, ir,
            re.sub(r'(memref.subview %arg0\[)%\w+(\] \[%)', r'\g<1>0\2', ir, 1))

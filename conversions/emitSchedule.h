@@ -9,6 +9,8 @@ struct DependencyGraph;
 struct TaskOpInfo;
 class ScheduleObservations;
 struct ScalarDeliveryPlan;
+Value agreeOnPredicate(ConversionPatternRewriter &rewriter, Location loc,
+                       Value valid, Value world);
 // A task sees the root version through a private copy. The original
 // descriptors remain available to serial users and to output exchange.
 class TaskInputs {
@@ -18,11 +20,12 @@ class TaskInputs {
   llvm::MapVector<Value, Copy> copies;
 
 public:
+  bool empty() const { return copies.empty(); }
   LogicalResult snapshot(OpBuilder &b, Location loc,
                          const ClusterValues &cluster, Value rankNode,
                          const IRMapping &mapping, Value arg,
                          Value nonempty = {});
-  void bind(OpBuilder &b, const TaskOpInfo &task, IRMapping &local) const;
+  Value lookup(Value field) const;
   void release(OpBuilder &b, Location loc, Value field);
   void release(OpBuilder &b, Location loc) const;
 };

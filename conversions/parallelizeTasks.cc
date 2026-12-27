@@ -16,6 +16,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "llvm/Support/MathExtras.h"
+#include <algorithm>
 
 namespace mlir {
 namespace dhir {
@@ -65,7 +66,7 @@ struct ParallelizeTasksPass
       return signalPassFailure();
     }
     IRRewriter rewriter(&getContext());
-    if (failed(makeSmallLoopsSequential(rewriter)))
+    if (failed(adjustParallelLoops(rewriter)))
       return signalPassFailure();
     if (!parallelLoops)
       return;
@@ -80,8 +81,8 @@ struct ParallelizeTasksPass
     });
 
     for (linalg::LinalgOp op : ops) {
-      auto plan = planLocalExecution(op, op->getParentOfType<TaskOp>(), minWork,
-                                     parallelLoops);
+      auto task = op->getParentOfType<TaskOp>();
+      auto plan = planLocalExecution(op, task, minWork, parallelLoops);
       if (plan.kind == LocalExecution::Serial)
         continue;
 
@@ -107,48 +108,65 @@ struct ParallelizeTasksPass
           else
             outermost = parallel;
         }
-      for (scf::ParallelOp parallel : nested) {
-        rewriter.setInsertionPoint(parallel);
-        if (failed(scf::parallelForToNestedFors(rewriter, parallel))) {
-          parallel.emitOpError("cannot be turned into sequential loops");
+      for (scf::ParallelOp parallel : llvm::reverse(nested))
+        if (failed(applyHostBand(rewriter, parallel, 0)))
           return signalPassFailure();
-        }
-      }
       if (!outermost)
         continue;
 
-      splitParallelLoop(rewriter, outermost, plan.dimensions);
+      // Constants and index computations in the scalar region may disappear
+      // or cost no work in the lowered band. Apply the checkpoint policy now
+      // too, without widening the prefix proved for the structured payload.
+      auto lowered =
+          planLocalExecution(outermost, task, minWork, parallelLoops);
+      if (failed(applyHostBand(rewriter, outermost,
+                               std::min(plan.dimensions, lowered.dimensions))))
+        return signalPassFailure();
     }
   }
 
 private:
-  /// The parallel loops that the tasks have already, such as those
-  /// dhir-lower-replicate makes.
-  LogicalResult makeSmallLoopsSequential(RewriterBase &rewriter) {
-    SmallVector<scf::ParallelOp> small;
+  static LogicalResult applyHostBand(RewriterBase &rewriter,
+                                     scf::ParallelOp loop,
+                                     unsigned dimensions) {
+    if (dimensions) {
+      splitParallelLoop(rewriter, loop, dimensions);
+      return success();
+    }
+    rewriter.setInsertionPoint(loop);
+    if (failed(scf::parallelForToNestedFors(rewriter, loop)))
+      return loop.emitOpError("cannot be turned into sequential loops");
+    return success();
+  }
+
+  /// Apply the same outer-band choice to existing task loops, including
+  /// projected kernels and loops reloaded from a task checkpoint.
+  LogicalResult adjustParallelLoops(RewriterBase &rewriter) {
+    SmallVector<std::pair<scf::ParallelOp, unsigned>> changes;
     getOperation().walk<WalkOrder::PreOrder>([&](scf::ParallelOp loop) {
       auto task = loop->getParentOfType<TaskOp>();
       if (!task)
         return WalkResult::skip();
-      auto around = loop->getParentOfType<scf::ParallelOp>();
-      bool inSmall = around && llvm::is_contained(small, around);
+      // This walk only descends into a band selected for serialization.
+      bool nested = bool(loop->getParentOfType<scf::ParallelOp>());
       auto plan =
-          planLocalExecution(loop, task, minWork, parallelLoops && !inSmall);
+          planLocalExecution(loop, task, minWork, parallelLoops && !nested);
       if (plan.kind == LocalExecution::Serial) {
-        small.push_back(loop);
+        changes.emplace_back(loop, 0);
         // Each of its iterations would now start the threads of the loops
         // inside it, which do even less work.
         return WalkResult::advance();
       }
+      if (plan.kind == LocalExecution::Workshare &&
+          plan.dimensions < loop.getNumLoops())
+        changes.emplace_back(loop, plan.dimensions);
       // The loops inside it start no threads of their own.
       return WalkResult::skip();
     });
     // The inner ones first: converting a loop may replace those inside it.
-    for (scf::ParallelOp loop : llvm::reverse(small)) {
-      rewriter.setInsertionPoint(loop);
-      if (failed(scf::parallelForToNestedFors(rewriter, loop)))
-        return loop.emitOpError("cannot be turned into sequential loops");
-    }
+    for (auto [loop, dimensions] : llvm::reverse(changes))
+      if (failed(applyHostBand(rewriter, loop, dimensions)))
+        return failure();
     return success();
   }
 };

@@ -132,10 +132,15 @@ FailureOr<AxisPayloadPlan> planAxisPayload(ReplicateOp op, Value iv,
 LocalExecution planLocalExecution(Operation *payload, TaskOp task,
                                   int64_t minimumWork, bool enabled) {
   LocalBand band{0, {}, usesDevice(task)};
+  bool preserveRank = false;
   if (auto loop = dyn_cast<scf::ParallelOp>(payload)) {
     band.work = getLoopWork(loop);
     band.reduction = loop.getNumReductions() != 0;
-    band.parallelTrips.assign(loop.getNumLoops(), ShapedType::kDynamic);
+    band.parallelTrips = getParallelTrips(loop);
+    // Without a bounded work estimate we cannot shorten an existing band.
+    // A mapping or other annotation may also depend on the original rank.
+    preserveRank = band.work == kLargeWork ||
+                   !loop->getDiscardableAttrDictionary().empty();
   } else {
     auto kernel = describeKernel(payload);
     auto axes = ArrayRef(kernel.domain);
@@ -173,7 +178,10 @@ LocalExecution planLocalExecution(Operation *payload, TaskOp task,
       }
     }
   }
-  return chooseLocalExecution(band, minimumWork, enabled);
+  auto plan = chooseLocalExecution(band, minimumWork, enabled);
+  if (preserveRank && plan.kind == LocalExecution::Workshare)
+    plan.dimensions = band.parallelTrips.size();
+  return plan;
 }
 
 SmallVector<PrivateUpdatePlan, 2> planPrivateUpdates(TaskOp task,

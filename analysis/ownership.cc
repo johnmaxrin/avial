@@ -1,4 +1,6 @@
 #include "analysis/ownershipPlan.h"
+#include "analysis/accessDependence.h"
+#include "analysis/window.h"
 #include "analysis/accessProof.h"
 #include "analysis/bodyWrites.h"
 #include "includes/clusterConfig.h"
@@ -12,9 +14,58 @@
 #include "analysis/scheduleAlias.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 
 namespace mlir::dhir {
 namespace {
+// A task with fixed placement cannot be silently moved to the root when a
+// payload backedge aliases. For a single linear pass we can check the live
+// addresses at execution, just as for dynamic transport endpoints.
+static std::optional<EntryCheck>
+linearEntryCheck(const TaskOpInfo::EntryDependence &edge, Operation *task) {
+  auto loop = dyn_cast<scf::ForOp>(edge.writer->getParentOp());
+  if (!loop || loop->getParentOp() != task || loop.getUnsignedCmp() ||
+      edge.reader->getParentOp() != loop || edge.reader == edge.writer ||
+      !edge.reader->isBeforeInBlock(edge.writer) ||
+      getConstantIntValue(loop.getStep()) != 1)
+    return std::nullopt;
+  auto lo = getConstantIntValue(loop.getLowerBound());
+  auto hi = getConstantIntValue(loop.getUpperBound());
+  auto layout = DataLayout::closest(task);
+  if (!lo || !hi || *lo < 0 || *lo >= *hi ||
+      layout.getTypeSizeInBits(loop.getInductionVar().getType()) != 64)
+    return std::nullopt;
+  auto span = [&](Value v, Operation *op) -> std::optional<EntrySpan> {
+    auto view = getStaticViewLayout(v);
+    auto access = getAccessOperands(op);
+    if (!view || view->shape.size() != 1 || view->strides[0] != 1 ||
+        !access || !definedOutsideScope(v, task))
+      return std::nullopt;
+    auto type = cast<MemRefType>(v.getType());
+    Type element = type.getElementType();
+    if (type.getMemorySpace() || !element.isIntOrIndexOrFloat())
+      return std::nullopt;
+    auto bits = layout.getTypeSizeInBits(element);
+    if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
+      return std::nullopt;
+    auto delta = accessIVOffset(op, access->buffer, 0, loop.getInductionVar());
+    int64_t start, end;
+    if (!delta || llvm::AddOverflow(*lo, *delta, start) || start < 0 ||
+        llvm::AddOverflow(*hi, *delta, end) || end > view->shape[0])
+      return std::nullopt;
+    int64_t bytes = bits.getFixedValue() / 8;
+    if (llvm::MulOverflow(view->offset + start, bytes, start) ||
+        llvm::MulOverflow(view->offset + end, bytes, end))
+      return std::nullopt;
+    return EntrySpan{v, start, end};
+  };
+  auto write = span(edge.store, edge.writer), read = span(edge.read, edge.reader);
+  if (!write || !read)
+    return std::nullopt;
+  bool sameWidth = write->end - write->begin == read->end - read->begin;
+  return EntryCheck{*write, *read, sameWidth};
+}
+
 // Collective control has already established identical enclosing loop IVs.
 // Within one group invocation a path can fix an IV to a constant. Substitute
 // that value in the other path's guards. This never rules out a backedge.
@@ -219,20 +270,15 @@ class VerifiedSchedule::Builder {
   VerifiedSchedule plan;
   EntryInputs entries;
   DenseMap<Value, SmallVector<std::pair<const TaskOpInfo *, unsigned>>> writers;
-  bool suppliedByOwner(const TaskOpInfo &task, Value field) const {
+  // Straight-line coverage is checked per view by entryInputs. Only the
+  // loop proof can additionally supply an input across an iteration edge.
+  bool suppliedByLoop(const TaskOpInfo &task, Value field) const {
     auto it = writers.find(field);
     if (it == writers.end())
       return false;
     for (auto [producer, slot] : it->second) {
       auto &transfer = plan.lookup(*producer, slot);
       if (transfer.exitLoop && transfer.exitLoop->isAncestor(task.op))
-        return true;
-      if (transfer.materializeAt &&
-          transfer.materializeAt->getBlock() == task.op->getBlock() &&
-          transfer.materializeAt->isBeforeInBlock(task.op))
-        continue;
-      if (transfer.local() && producer->op->getBlock() == task.op->getBlock() &&
-          producer->op->isBeforeInBlock(task.op))
         return true;
     }
     return false;
@@ -301,11 +347,31 @@ public:
           return failure();
         plan.devices.try_emplace(task.op, std::move(*device));
       }
+      if (task.node)
+        for (const auto &edge : task.entryDependences) {
+          if (graph.guards.provesSeparated(aliases, task.op, edge.store,
+                                           edge.read))
+            continue;
+          auto check = linearEntryCheck(edge, task.op);
+          if (!check)
+            return task.op->emitOpError(
+                "cannot preserve a peer read after a write through possibly "
+                "aliased entry descriptors");
+          plan.entryChecks[task.op].push_back(*check);
+        }
       auto needed = inventory.entryInputs(task, graph.guards);
       if (failed(needed))
         return failure();
       entries.try_emplace(task.op, std::move(*needed));
     }
+    DenseSet<Value> otherViews;
+    for (const auto &task : graph.tasks)
+      if (&graph.shards(task).back() == &task)
+        for (auto [i, field] : llvm::enumerate(task.actualBuffer)) {
+          writers[field].emplace_back(&task, i);
+          if (Value root = baseOf(field); root && root != field)
+            otherViews.insert(root);
+        }
     inventory.indexReplacements(graph);
     if (failed(plan.residency.build(scope, graph, regions, accesses, inventory,
                                     entries, print)))
@@ -350,7 +416,7 @@ public:
         for (const auto &member : members) {
           const auto &r = regions.find(member.op)->second[i];
           auto use = inventory.demand(
-              member.op, r.reduction() ? r.logical : r.written, graph);
+              member.op, r.reduction() ? r.logical : r.written, graph, &entries);
           demand.afterLoop |= use.afterLoop;
           demand.serialConflictInLoop |= use.serialConflictInLoop;
           demand.rootReader |= use.rootReader;
@@ -398,6 +464,35 @@ public:
                            ? entry.reader->getName().getStringRef().str()
                        : entry.local() ? "private owner-local version"
                                        : "output contract";
+        // A single fully defined private version can stay distributed.
+        // The consumer pays only for its missing rows, before first use.
+        if (!entry.local() && !entry.reduction && privateBuffer && !loop &&
+            !demand.rootReader && !demand.serialReader &&
+            !demand.unresolvedAlias && entry.refreshReason.empty() &&
+            base == task.actualBuffer[i] && !otherViews.contains(base) &&
+            writers.find(base)->second.size() == 1) {
+          if (auto window = projectWindow(graph, inventory, scope, task, i)) {
+            entry.delivery = OutputDelivery::Local;
+            entry.reason = "private slabs with checked input faces";
+            entry.windowReader = window->consumer;
+            if (print) {
+              for (auto [node, owner] :
+                   llvm::enumerate(window->exchange.owners))
+                llvm::errs()
+                    << "[window] group=" << task.group << " out=" << i
+                    << " reader="
+                    << graph.position.find(window->consumer)->second
+                    << " node=" << node << " axis=" << window->exchange.axis
+                    << " owned=[" << *getConstantIntValue(owner.start) << ","
+                    << *getConstantIntValue(owner.end)
+                    << ") left=" << owner.left << " right=" << owner.right
+                    << "\n";
+            }
+            plan.residency.addWindow(window->consumer,
+                                     std::move(window->exchange));
+            continue;
+          }
+        }
         // A hard delivery at completion survives even a later full write.
         // A generated local floor leaves only real consumers and escapes.
         if (!entry.reduction && entry.refreshReason.empty() &&
@@ -473,6 +568,9 @@ public:
       }
     }
     planSnapshots(inventory);
+    for (const auto &task : graph.tasks)
+      if (failed(planBindings(task)))
+        return failure();
     planLifetimes(aliases);
     planAllgathers(regions, accesses, aliases);
     if (failed(freeze(regions)))
@@ -529,23 +627,44 @@ public:
         }
         if (entry.local() || entry.reduction || entry.allgather)
           continue;
-        // A declared assembled-field promise also covers the complement.
-        // Exact subviews have already applied their origins.
         const auto &r = regions.find(task.op)->second[i];
-        if (!task.shardGroup && (r.sliced() || r.whole())) {
-          entry.exactViews = true;
-          if (entry.exitLoop)
-            for (const auto &member : graph.shards(task)) {
-              auto *def = member.writes[i].getDefiningOp();
-              if (def && entry.exitLoop->isAncestor(def)) {
-                if (!isPure(def) ||
-                    llvm::any_of(def->getOperands(), [&](Value v) {
-                      return !definedOutsideScope(v, entry.exitLoop);
-                    }))
-                  return task.op->emitOpError("cannot rematerialize exit view");
-                entry.rebuild.push_back(def);
-              }
+        // Replace assembly plus refresh with an exact collective only for
+        // complete, dense slabs. A root-only assembly already moves each
+        // remote byte once. Keep its direct transfers and hard refreshes.
+        bool completeRows = task.shardGroup && r.axis == 0 && r.sliced() &&
+                            entry.refreshReason.empty() && entry.publishes() &&
+                            completeSlabs(graph, regions, task, i);
+        bool exact = completeRows ||
+                     (!task.shardGroup && (r.sliced() || r.whole()));
+        SmallVector<Operation *> views;
+        if (exact && entry.exitLoop)
+          for (const auto &member : graph.shards(task)) {
+            Value view = member.writes[i];
+            if (definedOutsideScope(view, entry.exitLoop))
+              continue;
+            auto *def = view.getDefiningOp();
+            if (!def || def->getNumRegions() || !isPure(def) ||
+                llvm::any_of(def->getOperands(), [&](Value v) {
+                  return !definedOutsideScope(v, entry.exitLoop);
+                })) {
+              if (!completeRows)
+                return task.op->emitOpError("cannot rematerialize exit view");
+              exact = false;
+              break;
             }
+            views.push_back(def);
+          }
+        if (exact) {
+          // A complete inner-axis partition can use the same strided
+          // point-to-point assembly as an explicitly partitioned field.
+          // Never broadcast the complement of a partial view.
+          if (r.sliced() && !entry.exitLoop &&
+              getContiguity(cast<MemRefType>(r.written.getType())) ==
+                  Contiguity::NonContiguous &&
+              completeSlabs(graph, regions, task, i))
+            continue;
+          entry.exactViews = true;
+          llvm::append_range(entry.rebuild, views);
           entry.transfers =
               planRegionExchange(contributions(task, i, false), nodes());
           if (entry.broadcastOnAlias)
@@ -561,18 +680,12 @@ public:
   // elision are final. A root snapshot would overwrite a retained owner's
   // newer bytes, including when its consumer runs inside another loop.
   void planSnapshots(ScheduleObservations &inventory) {
-
-    for (const auto &task : graph.tasks)
-      if (&graph.shards(task).back() == &task)
-        for (auto [i, field] : llvm::enumerate(task.actualBuffer))
-          writers[field].emplace_back(&task, i);
-
     auto supplied = [&](const TaskOpInfo &task, Value field) {
       for (auto *p = task.op->getParentOp(); p && p != scope;
            p = p->getParentOp())
         if (llvm::is_contained(plan.initialPublications(p), field))
           return true;
-      return suppliedByOwner(task, field);
+      return suppliedByLoop(task, field);
     };
 
     // Resolve all candidate scopes first. An outer snapshot also supplies
@@ -613,6 +726,70 @@ public:
           plan.snapshots[home].push_back(field);
       }
     }
+  }
+
+  LogicalResult planBindings(const TaskOpInfo &task) {
+    InputBindings binding;
+    for (Value base : entries.find(task.op)->second)
+      for (auto *p = task.op; p && p != scope; p = p->getParentOp())
+        if (llvm::is_contained(plan.snapshotsAt(p), base)) {
+          binding.copies.push_back(base);
+          break;
+        }
+    if (binding.copies.empty())
+      return success();
+
+    DenseSet<Value> seen;
+    std::function<bool(Value)> project = [&](Value v) {
+      if (!isa<MemRefType>(v.getType()) || !seen.insert(v).second)
+        return true;
+      SmallVector<Value> bases;
+      collectUnderlyingMemRefs(v, bases);
+      if (llvm::none_of(bases, [&](Value base) {
+            return llvm::is_contained(binding.copies, base);
+          }) || llvm::is_contained(binding.copies, v))
+        return true;
+      InputProjection step{v, {}};
+      if (auto view = v.getDefiningOp<ViewLikeOpInterface>()) {
+        if (!isContainedView(view) || !project(view.getViewSource()))
+          return false;
+      } else if (auto select = v.getDefiningOp<arith::SelectOp>()) {
+        if (!project(select.getTrueValue()) || !project(select.getFalseValue()))
+          return false;
+      } else if (auto branch = v.getDefiningOp<scf::IfOp>()) {
+        unsigned index = cast<OpResult>(v).getResultNumber();
+        for (unsigned arm : {0u, 1u}) {
+          Block &block = branch->getRegion(arm).front();
+          DenseSet<Operation *> done;
+          std::function<bool(Value)> require = [&](Value value) {
+            if (value.getParentBlock() != &block)
+              return project(value);
+            auto *op = value.getDefiningOp();
+            if (!op || op->getNumRegions() || !isMemoryEffectFree(op))
+              return false;
+            if (done.insert(op).second) {
+              if (!llvm::all_of(op->getOperands(), require))
+                return false;
+              step.arms[arm].push_back(op);
+            }
+            return true;
+          };
+          if (!require(block.getTerminator()->getOperand(index)))
+            return false;
+        }
+      } else {
+        return false;
+      }
+      binding.projections.push_back(std::move(step));
+      return true;
+    };
+    for (Value value : llvm::concat<const Value>(
+             task.reads, task.capturedReads, task.writes))
+      if (!project(value))
+        return task.op->emitOpError("cannot rebuild peer snapshot view ")
+               << value;
+    plan.bindings.try_emplace(task.op, std::move(binding));
+    return success();
   }
 
   // A snapshot may survive adjacent levels until a possible write. Each
@@ -731,6 +908,15 @@ public:
         for (unsigned i = 0; i < task.actualBuffer.size(); ++i)
           outputs.emplace_back(&task, i);
       }
+      // Import records the logical destination for each slot. Distinct direct
+      // allocations prove separation for the whole level in one pass. Include
+      // even the slots that will not use a collective in this proof.
+      DenseSet<Value> allocations;
+      bool distinctAllocations =
+          outputs.size() <= 1 || llvm::all_of(outputs, [&](const auto &output) {
+            Value field = output.first->actualBuffer[output.second];
+            return isFreshAllocation(field) && allocations.insert(field).second;
+          });
       for (auto [task, i] : outputs) {
         auto &entry = plan.outputs.find(task->group)->second[i];
         if (!entry.publishes() || entry.exitLoop || entry.reduction ||
@@ -756,8 +942,10 @@ public:
             (cast<TaskOp>(task->op).getRangeOperands().empty() ||
              !plan.residency.hasSeededWriter(task->op->getParentOp(), buffer)))
           continue;
-        // Avoid changing the order of overlapping publications in a level.
-        if (llvm::any_of(outputs, [&](const auto &other) {
+        // Views, repeated destinations and external storage still need the
+        // full alias and guard proof before reordering publications.
+        if (!distinctAllocations &&
+            llvm::any_of(outputs, [&](const auto &other) {
               auto [writer, slot] = other;
               return (writer != task || slot != i) &&
                      !graph.guards.provesSeparated(aliases, task->op, buffer,
@@ -802,6 +990,31 @@ public:
     }
     if (failed(verifyDevices(graph, plan, inventory, scope)))
       return failure();
+    // Replay the entry obligations even for a strict schedule. Reordering
+    // tasks cannot repair a dependence inside a single remote payload.
+    AliasAnalysis aliases(scope);
+    aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
+    for (const auto &task : graph.tasks) {
+      if (!task.node || task.entryDependences.empty())
+        continue;
+      auto checks = plan.checksFor(task.op);
+      auto matches = [](const EntrySpan &a, const EntrySpan &b) {
+        return a.view == b.view && a.begin == b.begin && a.end == b.end;
+      };
+      for (const auto &edge : task.entryDependences) {
+        if (graph.guards.provesSeparated(aliases, task.op, edge.store, edge.read))
+          continue;
+        auto expected = linearEntryCheck(edge, task.op);
+        if (!expected || checks.empty() ||
+            !matches(checks.front().store, expected->store) ||
+            !matches(checks.front().read, expected->read) ||
+            checks.front().allowCoincidence != expected->allowCoincidence)
+          return task.op->emitOpError("invalid peer binding overlap check");
+        checks = checks.drop_front();
+      }
+      if (!checks.empty())
+        return task.op->emitOpError("unmatched peer binding overlap check");
+    }
     DenseSet<Value> live;
     auto replay = [&](ArrayRef<size_t> level, bool conservative) {
       auto &batch = plan.levelInputs(level.front(), conservative);
@@ -843,21 +1056,37 @@ public:
         printDevice(task, id, *plan.device(task.op), llvm::errs());
       for (Value v : entries.find(task.op)->second) {
         bool found = false;
-        for (auto *p = task.op; p && p != scope; p = p->getParentOp())
-          found |= llvm::is_contained(plan.snapshotsAt(p), v) ||
-                   llvm::is_contained(plan.initialPublications(p), v);
-        if (!found && !suppliedByOwner(task, v))
+        for (auto *p = task.op; p && p != scope; p = p->getParentOp()) {
+          if (llvm::is_contained(plan.snapshotsAt(p), v)) {
+            auto *binding = plan.inputsFor(task.op);
+            if (!binding || !llvm::is_contained(binding->copies, v) ||
+                (p != task.op && !inventory.loopInvariant(v, p, graph.guards)))
+              return task.op->emitOpError("invalid input snapshot binding");
+            found = true;
+          }
+          found |= llvm::is_contained(plan.initialPublications(p), v);
+        }
+        if (!found && !suppliedByLoop(task, v))
           return task.op->emitOpError("missing input snapshot");
       }
       for (auto [i, out] : llvm::enumerate(task.writes)) {
         auto &action = plan.lookup(task, i);
         auto &r = regions.find(task.op)->second[i];
-        auto need =
-            inventory.demand(task.op, r.reduction() ? r.logical : out, graph);
+        auto need = inventory.demand(task.op, r.reduction() ? r.logical : out,
+                                     graph, &entries);
+        if (action.windowReader && task.group == id) {
+          auto reader = graph.position.find(action.windowReader);
+          if (reader == graph.position.end() || !action.local() ||
+              levelOf[id] >= levelOf[reader->second] ||
+              !verifyWindow(graph, inventory, task, i, action.windowReader,
+                            plan.inputHalos(action.windowReader)))
+            return task.op->emitOpError()
+                   << "invalid input faces for output " << i;
+        }
         if ((task.floors[i] == OutputDelivery::EveryNode &&
              (!action.publishes() || action.exitLoop)) ||
             (need.serialReader && !action.publishes()) ||
-            (!action.exitLoop && !action.reduction &&
+            (!action.exitLoop && !action.reduction && !action.windowReader &&
              action.delivery < need.readers) ||
             (need.rootReader && action.local()) ||
             r.reduction() != bool(action.reduction))

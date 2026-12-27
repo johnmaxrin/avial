@@ -1,21 +1,15 @@
 #include "analysis/integerScatterAnalysis.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 
 namespace mlir::dhir {
-IntegerScatterPlan
-analyzeIntegerScatter(scf::ForOp loop,
-                      const llvm::SmallPtrSetImpl<Value> &histograms) {
+static IntegerScatterPlan
+checkUpdates(Operation *loop, Value iv, const ScalarAccessSummary &summary,
+             const llvm::SmallPtrSetImpl<Value> &histograms) {
   IntegerScatterPlan plan;
   auto refuse = [&](llvm::StringLiteral reason) {
     plan.proof = {ProofStatus::Unknown, reason};
     return plan;
   };
-  IntegerAttr step;
-  if (!loop.getInductionVar().getType().isIndex() || loop.getUnsignedCmp() ||
-      !loop.getInitArgs().empty() ||
-      !matchPattern(loop.getStep(), m_Constant(&step)) || step.getInt() != 1)
-    return refuse("unsupported-scatter-step-or-carry");
-
-  auto summary = summarizeScfAccesses(loop);
   const auto &accesses = summary.accesses;
   const auto &writes = summary.writes;
   llvm::SmallPtrSet<Operation *, 8> reductionLoads;
@@ -59,9 +53,7 @@ analyzeIntegerScatter(scf::ForOp loop,
           continue;
         for (const ScalarAccess &b : accesses)
           if (b.memref == written && (a.writes || b.writes) &&
-              !disjointIterationSlices(a.indices, b.indices,
-                                       loop.getInductionVar())
-                   .isProven())
+              !disjointIterationSlices(a.indices, b.indices, iv).isProven())
             return refuse("ordinary-output-has-cross-iteration-access");
       } else if (!disjointStorage(aliases, written, a.memref).isProven()) {
         if (!definedOutsideScope(a.memref, loop))
@@ -77,6 +69,31 @@ analyzeIntegerScatter(scf::ForOp loop,
   plan.proof = {ProofStatus::Proven,
                 "integer-scatter-with-independent-outputs"};
   return plan;
+}
+
+IntegerScatterPlan
+analyzeIntegerScatter(scf::ForOp loop,
+                      const llvm::SmallPtrSetImpl<Value> &histograms) {
+  IntegerAttr step;
+  if (!loop.getInductionVar().getType().isIndex() || loop.getUnsignedCmp() ||
+      !loop.getInitArgs().empty() ||
+      !matchPattern(loop.getStep(), m_Constant(&step)) || step.getInt() != 1)
+    return {{ProofStatus::Unknown, "unsupported-scatter-step-or-carry"},
+            {}, {}, {}};
+  return checkUpdates(loop, loop.getInductionVar(), summarizeScfAccesses(loop),
+                      histograms);
+}
+
+IntegerScatterPlan
+analyzeIntegerScatter(affine::AffineForOp loop,
+                      const llvm::SmallPtrSetImpl<Value> &histograms) {
+  if (loop.getStepAsInt() != 1 || loop.getNumRegionIterArgs())
+    return {{ProofStatus::Unknown, "unsupported-scatter-step-or-carry"},
+            {}, {}, {}};
+  auto summary = summarizeScalarAccesses(loop, [](Operation *op) {
+    return isa<affine::AffineForOp, scf::ForOp, scf::IfOp, scf::WhileOp>(op);
+  });
+  return checkUpdates(loop, loop.getInductionVar(), summary, histograms);
 }
 
 } // namespace mlir::dhir

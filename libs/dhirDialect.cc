@@ -32,9 +32,10 @@ LogicalResult DhirDialect::verifyOperationAttribute(Operation *op,
                                                     NamedAttribute attr) {
   StringRef key = attr.getName().getValue();
   if (key == "dhir.observe_exit") {
-    if (!isa<ConvergeOp>(op) || !isa<UnitAttr>(attr.getValue()))
+    if (!isa<ConvergeOp>(op) ||
+        !isa<UnitAttr, DenseBoolArrayAttr>(attr.getValue()))
       return op->emitOpError(
-          "dhir.observe_exit must be a unit attribute on dhir.converge");
+          "dhir.observe_exit requires a unit or boolean array on dhir.converge");
     return success();
   }
   if (key == "dhir.partition_axes" || key == "dhir.cpu_shard" ||

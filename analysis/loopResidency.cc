@@ -433,7 +433,7 @@ public:
   // A publication replaces the peer's former contents. Even a private
   // allocation can have a serial user relying on those local bytes. Check
   // the entire input set before committing to an eager or resident path.
-  LogicalResult verifyPublications(const ScheduleObservations &inventory,
+  LogicalResult verifyPublications(ScheduleObservations &inventory,
                                    const BufferAvailability &available,
                                    ArrayRef<Value> initial) {
     if (initial.empty())
@@ -463,10 +463,13 @@ public:
         continue;
       // A peer computing an index from two divergent copies of the same
       // source can go out of bounds if only one of the copies is replaced.
+      // The availability solver tracks allocations. A schedule argument
+      // may instead carry a still-valid replicated entry promise.
       for (auto [view, base] : reads) {
         if (!base || !isSameOrSafeViewOf(view, base) ||
             (!published.contains(base) &&
-             available.before(loop, base) != Availability::Replicated))
+             available.before(loop, base) != Availability::Replicated &&
+             !inventory.replicatedEntry(task, base, {view}, graph.guards)))
           return task.emitOpError(
               "cannot mix published and unproved loop inputs on a peer");
         if (isFreshAllocation(base))
@@ -607,6 +610,10 @@ LogicalResult LoopResidencyPlan::build(Operation *scope,
     if (!isa_and_nonnull<scf::ForOp>(loop) || nearestEnclosingSerialLoop(loop))
       continue;
     auto &initial = candidates[loop];
+    // The root already has its own entry version. Only peer tasks can
+    // require a preheader copy. Keep the loop for exit demand analysis.
+    if (!task.node)
+      continue;
     auto consider = [&](Value view) {
       Value base = uniqueBufferBase(view);
       if (isFreshAllocation(base) && definedOutsideScope(base, loop) &&

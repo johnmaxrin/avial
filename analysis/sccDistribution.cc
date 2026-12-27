@@ -3,6 +3,8 @@
 #include "analysis/accessDependence.h"
 #include "analysis/shardPartition.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/GraphTraits.h"
 #include "llvm/ADT/SCCIterator.h"
@@ -327,6 +329,43 @@ SCCSplitPlan analyzeSCCDistribution(scf::ForOp loop,
     return refuse("scc:unsupported-shard-output");
   if (!writesAny && crossing.empty())
     return refuse("scc:no-observable-independent-output");
+
+  // A local vote only separates accesses in the split body. A different
+  // descriptor read elsewhere in an enclosing loop can observe the map's
+  // output on a later iteration, even when that read lexically precedes it.
+  // Decline before fission if the schedule could not deliver that version.
+  if (writesAny && allowRuntimeDisjoint) {
+    Operation *outer = nullptr;
+    for (auto *p = loop->getParentOp(); p; p = p->getParentOp())
+      if (isa<LoopLikeOpInterface>(p))
+        outer = p;
+    if (outer) {
+      auto effects = getEffectsRecursively(outer);
+      if (!effects)
+        return refuse("scc:unknown-enclosing-effect");
+      for (const auto &access : mapAccesses) {
+        if (!access.writes)
+          continue;
+        for (const auto &effect : *effects) {
+          if (!isa<MemoryEffects::Read>(effect.getEffect()))
+            continue;
+          Value read = effect.getValue();
+          if (read == access.memref)
+            continue;
+          if (read && definedOutsideScope(read, outer) &&
+              definedOutsideScope(access.memref, outer) &&
+              llvm::any_of(plan.runtimeDisjoint, [&](auto pair) {
+                return pair == std::make_pair(access.memref, read) ||
+                       pair == std::make_pair(read, access.memref);
+              }))
+            continue;
+          if (!read || !isa<BaseMemRefType>(read.getType()) ||
+              !disjointStorage(aliases, access.memref, read).isProven())
+            return refuse("scc:unproved-loop-carried-delivery");
+        }
+      }
+    }
+  }
 
   plan.materializedValues = crossing.takeVector();
   plan.proof = {ProofStatus::Proven, "scc:acyclic-work-separated-from-cyclic"};

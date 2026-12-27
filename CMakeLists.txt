@@ -157,6 +157,8 @@ add_llvm_executable(dhir-opt
   analysis/kernelDescription.cc
   analysis/localExecution.cc
   analysis/kernelPlacement.cc
+  analysis/projectedLoop.cc
+  analysis/window.cc
   analysis/polyhedralAnalysis.cc
   analysis/shardRegion.cc
   analysis/collectiveControl.cc
@@ -167,6 +169,7 @@ add_llvm_executable(dhir-opt
   analysis/loopResidency.cc
   analysis/bufferAvailability.cc
   conversions/affineToDhir.cc
+  conversions/projectedLoop.cc
   conversions/entryGuard.cc
   conversions/cpuLoops.cc
   conversions/checkDeviceAccess.cc

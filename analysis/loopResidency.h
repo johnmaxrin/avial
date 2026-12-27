@@ -41,6 +41,9 @@ public:
                       const ShardAccesses &accesses,
                       ScheduleObservations &inventory,
                       const EntryInputs &entries, bool print);
+  void addWindow(Operation *reader, InputHaloExchange exchange) {
+    inputs[reader].push_back(std::move(exchange));
+  }
   bool contains(Operation *loop) const { return loops.contains(loop); }
   bool contains(Operation *loop, Value field) const {
     return contains(loop) || fixed.contains({loop, field});

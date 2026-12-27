@@ -425,9 +425,10 @@ void buildDhirPipeline(OpPassManager &pm, const DhirPipelineOptions &options) {
       linalgOptions.profitability = options.profitability;
       pm.addPass(dhir::createConvertLinalgToDhirPass(linalgOptions));
     }
-    if (options.taskParallelLoops) {
+    // Joint discovery can already have formed a projected parallel band.
+    // Apply the serial opt-out even when lower-replicate is omitted.
+    if (options.taskParallelLoops || options.affineToDhir)
       pm.addPass(dhir::createParallelizeTasksPass(parallelOptions));
-    }
     pm.addPass(createConvertLinalgToLoopsPass());
   }
 

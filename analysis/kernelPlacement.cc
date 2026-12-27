@@ -6,14 +6,19 @@
 #include "analysis/bufferAvailability.h"
 #include "analysis/collectiveControl.h"
 #include "analysis/depGraph.h"
+#include "analysis/integerScatterAnalysis.h"
 #include "analysis/opCost.h"
 #include "analysis/placementDemand.h"
 #include "analysis/polyhedralAnalysis.h"
+#include "analysis/projectedLoop.h"
+#include "analysis/window.h"
 #include "analysis/reduction.h"
+#include "analysis/scheduleObservations.h"
 #include "analysis/shardRegion.h"
 #include "includes/clusterConfig.h"
 #include "includes/dhirOps.h"
 #include "includes/memrefLayout.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -23,6 +28,69 @@
 #include <map>
 
 namespace mlir::dhir {
+
+SmallVector<bool> convergenceObservations(const KernelDescription &loop,
+                                          const KernelPlacements &placements) {
+  SmallVector<bool> observe(loop.outputs.size(), true);
+  if (loop.unknownEffects)
+    return observe;
+
+  // Only fields written exclusively by partitioned groups use per-field
+  // completion. A direct or ordered writer, even through a view, keeps the
+  // exit deadline. The ownership plan must still prove any actual retention.
+  Region &body = loop.source->getRegion(0);
+  DenseSet<Value> partitioned, other;
+  for (const auto &access : loop.accesses) {
+    if (!access.writes)
+      continue;
+    SmallVector<Value> bases;
+    if (!collectUnderlyingMemRefs(access.value, bases, &body))
+      return observe;
+    Operation *writer = body.front().findAncestorOpInBlock(*access.site);
+    auto it = placements.find(writer);
+    bool perField = it != placements.end() && it->second.axes &&
+                    it->second.execution == KernelPlacement::Split;
+    (perField ? partitioned : other).insert(bases.begin(), bases.end());
+  }
+  for (auto [i, out] : llvm::enumerate(loop.outputs))
+    observe[i] = !partitioned.contains(out) || other.contains(out);
+  return observe;
+}
+
+// Expose only a single exact fold to the loop builder. A reduction iterator
+// alone does not justify reassociation. Inspect the actual payload and maps
+// before converting, then require the ordinary scatter proof on the result.
+bool canExposeIntegerFold(const KernelDescription &k) {
+  if (k.domain.size() != 1 || k.domain.front().order != KernelAxis::Reduction ||
+      k.domain.front().trips <= 0 || !k.purePayload || k.sideWrites ||
+      k.unknownEffects || k.outputs.size() != 1 || !k.captured.empty() ||
+      k.operandCount < 2 || k.accesses.size() != k.operandCount)
+    return false;
+  auto &out = k.operands().back();
+  auto type = dyn_cast<MemRefType>(out.value.getType());
+  if (!out.writes || !out.reads || !type || type.getRank() != 1 ||
+      type.getDimSize(0) != 1 || !type.getLayout().isIdentity() ||
+      !type.getElementType().isSignlessInteger() || !out.map ||
+      out.map.getNumResults() != 1 || out.map.getResult(0) != 0)
+    return false;
+  for (const auto &input : k.operands().drop_back()) {
+    auto mem = dyn_cast<MemRefType>(input.value.getType());
+    if (!mem || input.value == out.value || input.writes || !input.map ||
+        !input.map.isIdentity() || mem.getRank() != 1 ||
+        mem.getDimSize(0) != k.domain.front().trips)
+      return false;
+  }
+  auto &body = k.source->getRegion(0).front();
+  auto *yield = body.getTerminator();
+  if (yield->getNumOperands() != 1 || body.getNumArguments() != k.operandCount)
+    return false;
+  auto combiner = matchIntegerCombiner(yield->getOperand(0).getDefiningOp());
+  Value prior = body.getArguments().back();
+  return combiner && (combiner->lhs == prior) != (combiner->rhs == prior) &&
+         llvm::all_of(prior.getUsers(), [&](Operation *user) {
+           return llvm::is_contained(combiner->ops, user);
+         });
+}
 
 bool hasHalo(Operation *loop) {
   auto kernel = describeKernel(loop);
@@ -38,21 +106,32 @@ bool isIntegerScatter(affine::AffineForOp loop) {
   if (loop.getStepAsInt() != 1 || loop.getNumRegionIterArgs() ||
       loop.getInductionVar().use_empty())
     return false;
-  AliasAnalysis aliases(loop->getParentOp());
-  bool seen = false;
+  llvm::SmallPtrSet<Value, 4> targets;
   auto check = loop.walk([&](Operation *op) {
     if (auto store = dyn_cast<memref::StoreOp>(op)) {
-      seen = true;
       if (!supportsPartitionTransfer(store.getMemRefType()) ||
-          !matchIntegerReduction(store, &aliases))
+          !store.getMemRefType().getLayout().isIdentity())
         return WalkResult::interrupt();
+      targets.insert(store.getMemRef());
     } else if (!isa<affine::AffineForOp, affine::AffineLoadOp, memref::LoadOp,
                     scf::IfOp, scf::WhileOp>(op) &&
                !isMemoryEffectFree(op))
       return WalkResult::interrupt();
     return WalkResult::advance();
   });
-  return seen && !check.wasInterrupted();
+  if (targets.empty() || check.wasInterrupted())
+    return false;
+  auto proof = analyzeIntegerScatter(loop, targets);
+  // The affine entry guard can compare arguments of this function only.
+  auto argument = [&](Value v) {
+    auto arg = dyn_cast<BlockArgument>(v);
+    return arg && arg.getOwner() == loop->getBlock() &&
+           supportsRuntimeDisjointLayout(v);
+  };
+  return proof.proof.isProven() &&
+         llvm::all_of(proof.runtimeDisjoint, [&](auto pair) {
+           return argument(pair.first) && argument(pair.second);
+         });
 }
 
 // A loop can be split if its iterations are independent and each writes only
@@ -208,8 +287,6 @@ std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards) {
     if (!supportsRuntimeDisjointMemRef(a, loop) ||
         !supportsRuntimeDisjointMemRef(b, loop))
       return std::nullopt;
-  if (plan->hasReduction)
-    llvm::errs() << "Exact integer reduction loop is independent\n";
   return plan;
 }
 
@@ -228,9 +305,63 @@ bool canBuildRows(scf::ForOp loop, const ScfShardPlan &proof) {
 }
 
 namespace {
+// A projected pointwise band needs no producer/consumer window proof. The
+// loop description already checks positive static ranges, full stores and
+// disjoint coordinates. Require every read to cover that same domain too.
+static bool canStageBand(const KernelDescription &kernel) {
+  return llvm::all_of(kernel.operands(), [&](const KernelAccess &access) {
+    auto type = dyn_cast<MemRefType>(access.value.getType());
+    return type && supportsSlabExchange(kernel.source, type);
+  });
+}
+
+static bool isPointwiseBand(const KernelDescription &kernel) {
+  if (kernel.domain.size() < 2 ||
+      !canStageBand(kernel) ||
+      !llvm::all_of(kernel.domain, [](const KernelAxis &axis) {
+        return axis.order == KernelAxis::Parallel;
+      }))
+    return false;
+  for (const KernelAccess &access : kernel.operands()) {
+    auto type = cast<MemRefType>(access.value.getType());
+    if (!access.map || !access.map.isIdentity())
+      return false;
+    for (auto [dim, axis] : llvm::enumerate(kernel.domain))
+      if (type.getDimSize(dim) != axis.trips)
+        return false;
+  }
+  return true;
+}
+
+} // namespace
+
+// Preserve the time domain when the entire body is one independent
+// rectangular update of a private field. Interchanging time into each
+// point would lose the zero-trip bypass and hide the per-step work.
+std::optional<KernelDescription> repeatedPointwiseUpdate(Operation *loop) {
+  if (!isa<scf::ForOp, affine::AffineForOp>(loop) || loop->getNumResults() ||
+      !isa<func::FuncOp>(loop->getParentOp()))
+    return std::nullopt;
+  auto body = loop->getRegion(0).front().without_terminator();
+  if (!llvm::hasSingleElement(body))
+    return std::nullopt;
+  auto *update = &*body.begin();
+  auto kernel = describeProjectedLoop(update);
+  if (!kernel || !isPointwiseBand(*kernel) || kernel->outputs.size() != 1 ||
+      !kernel->operands().back().reads ||
+      !isPrivateAllocation(kernel->outputs.front(), loop->getParentOp()) ||
+      !definedOutsideScope(kernel->outputs.front(), loop) ||
+      !hasUniformDistributionDomain(update) ||
+      !hasSupportedScalarSources(update))
+    return std::nullopt;
+  return kernel;
+}
+
+namespace {
 // A transportable projected band has a common outermost non-singleton
 // output axis. Prove every operand occurrence can be realized independently.
-static int64_t projectedAxis(const KernelDescription &kernel) {
+static int64_t projectedAxis(const KernelDescription &kernel,
+                             int64_t preferred = -1, bool windows = false) {
   if (kernel.sideWrites || kernel.outputs.empty())
     return -1;
   auto outermost = [](Value value) -> int64_t {
@@ -245,7 +376,7 @@ static int64_t projectedAxis(const KernelDescription &kernel) {
                              [](const KernelAccess &op) { return op.writes; });
   if (first == kernel.operands().end() || !first->map)
     return -1;
-  int64_t axis = outermost(first->value);
+  int64_t axis = preferred >= 0 ? preferred : outermost(first->value);
   if (axis < 0 || axis >= first->map.getNumResults())
     return -1;
   auto projected = dyn_cast<AffineDimExpr>(first->map.getResult(axis));
@@ -258,13 +389,17 @@ static int64_t projectedAxis(const KernelDescription &kernel) {
     return -1;
   for (const KernelAccess &operand : kernel.operands()) {
     Type type = operand.value.getType();
-    auto slice = operand.projection(dim);
+    auto slice = projectAccess(kernel, operand, dim, windows);
     if (!slice || isa<TensorType>(type))
       return -1;
     if (auto memref = dyn_cast<MemRefType>(type);
-        memref && *slice >= 0 && !memref.isStrided())
+        memref && slice->axis >= 0 && !memref.isStrided())
       return -1;
-    if (operand.writes && *slice != outermost(operand.value))
+    if (operand.writes &&
+        (slice->axis < 0 ||
+         (preferred < 0 && slice->axis != outermost(operand.value)) ||
+         (preferred >= 0 &&
+          !supportsSlabExchange(kernel.source, cast<MemRefType>(type)))))
       return -1;
   }
   return dim;
@@ -277,11 +412,16 @@ static bool overwritesInit(const KernelDescription &kernel,
   auto type = dyn_cast<MemRefType>(init.value.getType());
   AffineMap map = init.map;
   if (!type || !init.writes || init.reads || !map ||
-      !map.isProjectedPermutation() ||
+      !map.isProjectedPermutation(/*allowZeroInResults=*/true) ||
       llvm::is_contained(kernel.captured, init.value) ||
       kernel.unknownEffects || map.getNumResults() != type.getRank())
     return false;
   for (auto [i, result] : llvm::enumerate(map.getResults())) {
+    if (isa<AffineConstantExpr>(result)) {
+      if (type.getDimSize(i) != 1)
+        return false;
+      continue;
+    }
     auto &axis = kernel.domain[cast<AffineDimExpr>(result).getPosition()];
     if (type.isDynamicDim(i)) {
       if (axis.extentOf != init.value ||
@@ -303,6 +443,7 @@ struct Footprint {
   int64_t axis = -1;
   bool rootSeed = false;
   bool preserveHoles = false;
+  int64_t extra = 0;
 };
 struct Use {
   unsigned consumer;
@@ -392,9 +533,130 @@ class PlacementSearch {
     return it->second;
   }
 
+  // An input window and its unique private producer are a joint axis trial.
+  // A negative preference keeps the ordinary outermost partition.
+  DenseMap<Operation *, int64_t> preferred;
+  DenseSet<Operation *> projectedBands;
+  DenseMap<Operation *, KernelDescription> descriptions;
+
+  void matchWindow(const KernelDescription &consumer, unsigned axis,
+                   unsigned dim, const KernelAccess &input,
+                   const KernelDescription &producer) {
+    auto slice = projectAccess(consumer, input, dim, true);
+    if (!slice || !slice->extra || producer.outputs.size() != 1 ||
+        !producer.purePayload || producer.operands().empty())
+      return;
+    auto &output = producer.operands().back();
+    if (!overwritesInit(producer, output) || output.value != input.value ||
+        !isPrivateAllocation(input.value, scope) ||
+        llvm::any_of(input.value.getUsers(), [&](Operation *user) {
+          return !isa<memref::DeallocOp, memref::DimOp>(user) &&
+                 !producer.source->isAncestor(user) &&
+                 !consumer.source->isAncestor(user);
+        }))
+      return;
+    // A common outer partition covers every spatial read locally.
+    int64_t outer = projectedAxis(consumer), origin = projectedAxis(producer);
+    if (outer >= 0 && origin >= 0 &&
+        input.projection(outer).value_or(-1) >= 0 &&
+        input.projection(outer) == output.projection(origin)) {
+      preferred.try_emplace(consumer.source, -1);
+      preferred.try_emplace(producer.source, -1);
+      return;
+    }
+    if (projectedAxis(producer, slice->axis, true) < 0 ||
+        projectedAxis(consumer, axis, true) != int64_t(dim))
+      return;
+    auto chosen = preferred.try_emplace(consumer.source, axis).first;
+    if (chosen->second == int64_t(axis))
+      preferred.try_emplace(producer.source, slice->axis);
+  }
+
+  void findProjections() {
+    if (devices.empty())
+      return;
+    for (auto &block : scope->getRegion(0)) {
+      DenseMap<Value, Operation *> producers;
+      // A later serial reader with untraceable storage prevents the importer
+      // from proving delivery of a direct output. Do not rediscover an
+      // ordered writer as a pointwise task. Check the block at most once.
+      Operation *lastUnresolved = nullptr;
+      if (policy.projectLoops && policy.mapped && devices.size() > 1)
+        for (Operation &op : llvm::reverse(block.without_terminator()))
+          if (hasUnresolvedRead(&op)) {
+            lastUnresolved = &op;
+            break;
+          }
+      for (Operation &op : block.without_terminator()) {
+        if (op.hasAttr("dhir.serialReplicated"))
+          continue;
+        bool projectBand =
+            policy.mapped && policy.projectLoops &&
+            (!lastUnresolved || !op.isBeforeInBlock(lastUnresolved));
+        if (!hasGpu && projectBand && !loops.count(&op))
+          if (auto update = repeatedPointwiseUpdate(&op)) {
+            auto *inner = update->source;
+            projectedBands.insert(inner);
+            descriptions.try_emplace(inner, std::move(*update));
+            continue;
+          }
+        std::optional<KernelDescription> candidate;
+        if (!hasGpu && policy.mapped && isa<linalg::LinalgOp>(op)) {
+          candidate = describeKernel(&op);
+        } else if (policy.projectLoops) {
+          candidate = describeProjectedLoop(&op);
+          // Joint task formation can project a whole pointwise band. Keep
+          // the standalone loop stage's ordinary replicate checkpoint.
+          if (projectBand && candidate) {
+            // An ordered inner fold is local to the proved output point.
+            // Preserve its full serial body, including the old destination.
+            // If a window producer has other uses, the outer projection is
+            // still legal and ordinary delivery supplies the whole input.
+            bool localFold =
+                !hasGpu && candidate->outputs.size() == 1 &&
+                candidate->domain.back().order == KernelAxis::Reduction &&
+                candidate->operands().back().reads && canStageBand(*candidate) &&
+                projectedAxis(*candidate) >= 0;
+            if (isPointwiseBand(*candidate) || localFold)
+              projectedBands.insert(&op);
+          }
+        }
+        if (!candidate || (hasGpu && !projectedBands.contains(&op)))
+          continue;
+        auto &k =
+            descriptions.try_emplace(&op, std::move(*candidate)).first->second;
+        // Only host schedules support window exchange. Pointwise bands use
+        // the ordinary outermost cut, on a host or a device.
+        if (hasGpu)
+          continue;
+        for (auto &out : k.operands()) {
+          if (!out.writes || !out.map)
+            continue;
+          for (auto [axis, expr] : llvm::enumerate(out.map.getResults())) {
+            auto d = dyn_cast<AffineDimExpr>(expr);
+            if (!d || d.getPosition() >= k.domain.size() ||
+                k.domain[d.getPosition()].trips < 2 ||
+                k.domain[d.getPosition()].order != KernelAxis::Parallel)
+              continue;
+            for (auto &input : k.operands())
+              if (auto *producer = producers.lookup(input.value))
+                matchWindow(k, axis, d.getPosition(), input,
+                            descriptions.find(producer)->second);
+          }
+        }
+        for (Value out : k.outputs)
+          producers[out] = &op;
+      }
+    }
+  }
+
   LogicalResult describe(Operation *op, const LoopRecipe *recipe) {
     auto &p = plans[op];
-    auto &k = p.kernel = describeKernel(op);
+    auto candidate = descriptions.find(op);
+    p.projectedLoop = !recipe && !isa<linalg::LinalgOp>(op);
+    auto &k = p.kernel = !recipe && candidate != descriptions.end()
+                             ? std::move(candidate->second)
+                             : describeKernel(op);
     bool supported = hasSupportedScalarSources(op);
     bool uniform = hasUniformDistributionDomain(op);
     bool root = devices.empty() || !deviceHasGpus(devices.front()) ||
@@ -412,7 +674,9 @@ class PlacementSearch {
     } else if (commonInitializer(k)) {
       p.execution = Place::EveryNode;
     } else if (supported) {
-      p.dim = projectedAxis(k);
+      auto axis = preferred.find(op);
+      p.dim = projectedAxis(k, axis == preferred.end() ? -1 : axis->second,
+                            axis != preferred.end());
     }
     if (p.dim >= 0)
       p.execution = Place::Split;
@@ -451,8 +715,11 @@ class PlacementSearch {
     if (!recipe) {
       unsigned slot = 0;
       for (const auto &operand : k.operands()) {
-        int64_t axis = p.dim >= 0 ? *operand.projection(p.dim) : -1;
+        auto slice = p.dim >= 0 ? *projectAccess(k, operand, p.dim, !hasGpu)
+                                : AccessSlice{};
+        int64_t axis = slice.axis;
         p.sliceDims.push_back(axis);
+        p.sliceExtra.push_back(slice.extra);
         if (operand.writes) {
           write(operand.value, axis);
           if (overwritesInit(k, operand)) {
@@ -461,14 +728,19 @@ class PlacementSearch {
           }
           ++slot;
         }
-        read(operand.value, axis);
+        if (isa<BaseMemRefType>(operand.value.getType()))
+          t.reads.push_back({operand.value, axis, false, false, slice.extra});
       }
       for (Value extra : ArrayRef(k.outputs).drop_front(slot))
         write(extra, -1);
       for (Value capture : k.captured)
         read(capture, -1);
-      auto mapped = cast<linalg::LinalgOp>(op);
-      t.work = getWork(mapped.getStaticLoopRanges(), getBodyCost(mapped));
+      if (p.projectedLoop)
+        t.work = getLoopWork(op);
+      else {
+        auto mapped = cast<linalg::LinalgOp>(op);
+        t.work = getWork(mapped.getStaticLoopRanges(), getBodyCost(mapped));
+      }
     } else {
       ArrayPartitioningAnalysis analysis(op, k.domain.front().iv);
       for (const auto &access : k.accesses)
@@ -784,9 +1056,10 @@ class PlacementSearch {
     }
     Builder b(scope->getContext());
     for (auto &c : p.chunks)
-      visit(PlacedRegion{f.view, f.axis, b.getIndexAttr(c.start),
-                         b.getIndexAttr(c.end),
-                         static_cast<unsigned>(c.deviceIndex)});
+      visit(
+          PlacedRegion{f.view, f.axis, b.getIndexAttr(c.start),
+                       b.getIndexAttr(c.end + (c.start < c.end ? f.extra : 0)),
+                       static_cast<unsigned>(c.deviceIndex)});
   }
 
   // Use the schedule importer's view comparison, including projected row
@@ -820,6 +1093,11 @@ class PlacementSearch {
       return true;
     if (p.execution != Place::Split || f.axis < 0 || p.chunks.empty())
       return getContiguity(type) != Contiguity::NonContiguous;
+    if (preferred.count(p.kernel.source) &&
+        supportsSlabExchange(p.kernel.source, type) &&
+        f.axis < type.getRank() &&
+        type.getDimSize(f.axis) == p.kernel.domain[p.dim].trips)
+      return true; // A complete interval group supports strided host pairs.
     SmallVector<int64_t> shape(type.getShape());
     int64_t size = 0;
     for (auto &c : p.chunks)
@@ -845,6 +1123,48 @@ class PlacementSearch {
       return work < s.work && work + staged < s.work + s.staged;
     }
   };
+  // Charge each directional face once, even when the payload reads the
+  // view more than once. The importer rederives this from the actual views.
+  std::optional<double> windowCost(const Version &v, double bytes) const {
+    auto &p = *trials[v.owner].plan;
+    if (!preferred.count(p.kernel.source) || p.execution != Place::Split ||
+        v.serial || v.observable || v.part.axis < 0 || v.uses.empty() ||
+        p.chunks.size() != devices.size() || !bytes)
+      return std::nullopt;
+    auto type = cast<MemRefType>(v.part.view.getType());
+    if (!supportsSlabExchange(p.kernel.source, type) ||
+        type.getDimSize(v.part.axis) != p.kernel.domain[p.dim].trips)
+      return std::nullopt;
+    Builder b(scope->getContext());
+    InputHaloExchange exchange{v.part.view, v.part.axis, {}};
+    for (auto [node, c] : llvm::enumerate(p.chunks)) {
+      if (c.deviceIndex != static_cast<int>(node))
+        return std::nullopt;
+      exchange.owners.push_back(
+          {b.getIndexAttr(c.start), b.getIndexAttr(c.end)});
+    }
+    for (auto &use : v.uses) {
+      auto &consumer = *trials[use.consumer].plan;
+      if (use.backedge || use.consumer != v.uses.front().consumer ||
+          consumer.execution != Place::Split || use.part.axis != v.part.axis ||
+          use.part.view != v.part.view || !use.part.extra)
+        return std::nullopt;
+      for (auto &c : consumer.chunks)
+        if (c.start < c.end && !requireWindow(exchange, c.deviceIndex, c.start,
+                                              c.end + use.part.extra))
+          return std::nullopt;
+    }
+    if (!neighborsCover(exchange))
+      return std::nullopt;
+    double cost = 0;
+    double row = bytes / type.getDimSize(v.part.axis);
+    for (auto &o : exchange.owners)
+      for (int64_t width : {o.left, o.right})
+        if (width)
+          cost += 1 + width * row / 32768.0;
+    return cost;
+  }
+
   Score transfers(unsigned i) const {
     Score cost;
     auto &t = trials[i];
@@ -864,6 +1184,10 @@ class PlacementSearch {
         bytes = llvm::divideCeil(type.getElementTypeBitWidth(), 8);
         for (auto n : type.getShape())
           bytes *= n;
+      }
+      if (auto faces = windowCost(v, bytes)) {
+        cost.work += t.multiplicity * policy.messageWork * *faces;
+        continue;
       }
       if (p.execution == Place::Split)
         bytes -= bytes / devices.size();
@@ -1007,6 +1331,7 @@ public:
       slowness.push_back(cost ? cost.getValueAsDouble() : 1.0);
       hasGpu |= deviceHasGpus(device);
     }
+    findProjections();
     auto result = scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
       if (op == scope)
         return WalkResult::advance();
@@ -1015,6 +1340,9 @@ public:
       if (auto guard = op->getParentOfType<DisjointOp>())
         if (guard.getOrdered().isAncestor(op->getParentRegion()))
           return WalkResult::skip();
+      if (preferred.count(op) || projectedBands.contains(op))
+        return failed(describe(op, nullptr)) ? WalkResult::interrupt()
+                                             : WalkResult::skip();
       auto loop = loops.find(op);
       if (loop == loops.end() && !isa<linalg::LinalgOp>(op))
         return WalkResult::advance();

@@ -15,6 +15,7 @@ struct KernelPolicy {
   bool profitability = false;
   bool print = false;
   int64_t messageWork = 0;
+  bool projectLoops = false;
 };
 
 // These describe *proved* alternatives. A row builder can also run a whole
@@ -37,6 +38,8 @@ SplitCheck checkSplit(affine::AffineForOp loop, bool singleCPU = false);
 bool canCheckExtent(affine::AffineForOp loop, Value out);
 bool canShardAxis(affine::AffineForOp loop);
 bool isIntegerScatter(affine::AffineForOp loop);
+bool canExposeIntegerFold(const KernelDescription &kernel);
+std::optional<KernelDescription> repeatedPointwiseUpdate(Operation *loop);
 bool hasHalo(Operation *loop);
 std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards);
 bool canBuildRows(scf::ForOp loop, const ScfShardPlan &proof);
@@ -46,7 +49,8 @@ struct KernelPlacement {
   KernelDescription kernel;
   int64_t dim = -1;
   // One entry per operand position, including duplicates with different maps.
-  SmallVector<int64_t> sliceDims, overwrites;
+  SmallVector<int64_t> sliceDims, sliceExtra, overwrites;
+  bool projectedLoop = false;
   SmallVector<DeviceChunk> chunks;
   bool axes = false, stencil = false;
   bool becomesTasks() const {
@@ -54,6 +58,11 @@ struct KernelPlacement {
   }
 };
 using KernelPlacements = llvm::MapVector<Operation *, KernelPlacement>;
+
+// Which source destinations impose a hard all-node observation at loop exit.
+// A false slot still has the ordinary reader and caller obligations.
+SmallVector<bool> convergenceObservations(const KernelDescription &loop,
+                                          const KernelPlacements &placements);
 
 // Plan one immutable scope before any selected operation is wrapped. Delivery
 // estimates are private to the search and are never part of the task contract.

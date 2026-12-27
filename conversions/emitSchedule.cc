@@ -1,4 +1,6 @@
 #include "conversions/emitSchedule.h"
+#include "conversions/runtimeMemoryGuards.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "conversions/gpuStaging.h"
 #include "conversions/mapGpuTasks.h"
 #include "analysis/ownershipPlan.h"
@@ -364,6 +366,49 @@ LogicalResult mlir::dhir::emitSchedule(
 
   TaskInputs inputs;
   auto emitLevel = [&](ArrayRef<size_t> level, bool strict) -> LogicalResult {
+    // Validate the original descriptors on every rank before rebinding
+    // inputs. The root and peer layouts may differ. A snapshot must not
+    // hide a write that feeds a later iteration of a fixed payload.
+    Value valid;
+    for (size_t id : level) {
+      const auto &task = order.tasks[id];
+      auto checks = plan.checksFor(task.op);
+      if (checks.empty())
+        continue;
+      auto loc = task.op->getLoc();
+      RuntimeMemoryGuards guards(rewriter, loc);
+      auto span = [&](EntrySpan region) {
+        Value ptr = guards.i64(memref::ExtractAlignedPointerAsIndexOp::create(
+            rewriter, loc, mapping.lookup(region.view)));
+        auto address = [&](int64_t offset) {
+          return guards.add(ptr, arith::ConstantIntOp::create(
+                                     rewriter, loc, offset, 64));
+        };
+        return std::make_pair(address(region.begin), address(region.end));
+      };
+      for (const auto &check : checks) {
+        auto dest = span(check.store), src = span(check.read);
+        Value safe = guards.separated(dest, src);
+        if (check.allowCoincidence)
+          safe = arith::OrIOp::create(
+              rewriter, loc, safe,
+              guards.cmp(arith::CmpIPredicate::eq, dest.first, src.first));
+        guards.require(safe);
+      }
+      Value ok = guards.valid;
+      if (valid)
+        ok = arith::AndIOp::create(rewriter, loc, valid, ok);
+      valid = ok;
+      if (printOwnership)
+        llvm::errs() << "[entry] task=" << id << " checked-linear-accesses="
+                     << checks.size() << " reason=payload-backedge\n";
+    }
+    if (valid) {
+      auto loc = order.tasks[level.front()].op->getLoc();
+      Value agreed = agreeOnPredicate(rewriter, loc, valid, cluster.comm);
+      cf::AssertOp::create(rewriter, loc, agreed,
+                           "overlapping peer bindings carry a dependence");
+    }
     const auto &batch = plan.levelInputs(level.front(), strict);
     for (Value field : batch.acquire)
       if (failed(inputs.snapshot(rewriter,
@@ -420,20 +465,69 @@ LogicalResult mlir::dhir::emitSchedule(
         if (device)
           for (auto *view : device->setup)
             rewriter.clone(*view, prepared);
-        IRMapping local = prepared;
-        if (task.node) {
-          for (auto *copies : invariants)
-            copies->bind(rewriter, task, local);
-          inputs.bind(rewriter, task, local);
+        // A plain host payload can only refer to its operands and captures.
+        // Staging and peer snapshots may also rebuild projections using
+        // external offsets, dimensions and predicates from the full scope.
+        IRMapping local;
+        const auto *binding = plan.inputsFor(task.op);
+        if (device || binding) {
+          local = prepared;
+        } else {
+          auto inherit = [&](Value value) {
+            if (Value mapped = prepared.lookupOrNull(value))
+              local.map(value, mapped);
+          };
+          for (Value operand : op->getOperands())
+            inherit(operand);
+          for (Value capture : task.captures)
+            inherit(capture);
         }
-        IRMapping host = local;
+        if (binding) {
+          for (Value field : binding->copies) {
+            Value copy = inputs.lookup(field);
+            for (auto *outer : invariants)
+              if (!copy)
+                copy = outer->lookup(field);
+            if (!copy)
+              return task.op->emitOpError("missing live snapshot");
+            local.map(field, copy);
+          }
+          for (const auto &step : binding->projections) {
+            Value v = step.result;
+            auto branch = v.getDefiningOp<scf::IfOp>();
+            if (!branch) {
+              rewriter.clone(*v.getDefiningOp(), local);
+              continue;
+            }
+            unsigned index = cast<OpResult>(v).getResultNumber();
+            auto join = scf::IfOp::create(rewriter, loc, TypeRange{v.getType()},
+                                          local.lookup(branch.getCondition()),
+                                          /*withElseRegion=*/true);
+            for (unsigned arm : {0u, 1u}) {
+              OpBuilder::InsertionGuard guard(rewriter);
+              rewriter.setInsertionPointToStart(&join->getRegion(arm).front());
+              IRMapping path = local;
+              for (Operation *def : step.arms[arm])
+                rewriter.clone(*def, path);
+              auto *yield = branch->getRegion(arm).front().getTerminator();
+              scf::YieldOp::create(rewriter, loc,
+                                   path.lookup(yield->getOperand(index)));
+            }
+            local.map(v, join.getResult(0));
+          }
+        }
+        // Only output bindings are needed after device and scalar rebinding.
+        const auto &outputs = regions.find(task.op)->second;
+        SmallVector<Value, 2> host;
+        for (const auto &r : outputs)
+          host.push_back(local.lookup(r.written));
         if (device && failed(scope.stage(rewriter, loc, *device, local)))
           return failure();
         cloneTaskBody(rewriter, payloads.lookup(op), local, bindings);
         if (device)
           scope.finish(rewriter, loc, *device);
-        for (auto &r : regions.find(task.op)->second) {
-          Value from = host.lookup(r.written), to = prepared.lookup(r.written);
+        for (auto [r, from] : llvm::zip_equal(outputs, host)) {
+          Value to = prepared.lookup(r.written);
           if (from == to)
             continue;
           if (!r.sliced() && r.axis >= 0) {
@@ -537,7 +631,8 @@ LogicalResult mlir::dhir::emitSchedule(
       // attributes. Only its scheduled blocks need reconstruction. This maps
       // iter_args, both while regions and result-producing branches uniformly.
       Operation *shell = rewriter.cloneWithoutRegions(*op, mapping);
-      invariants.push_back(&copies);
+      if (!copies.empty())
+        invariants.push_back(&copies);
       for (auto [oldRegion, newRegion] :
            llvm::zip_equal(op->getRegions(), shell->getRegions())) {
         if (oldRegion.empty())
@@ -555,7 +650,8 @@ LogicalResult mlir::dhir::emitSchedule(
           return failure();
         rewriter.clone(*src.getTerminator(), mapping);
       }
-      invariants.pop_back();
+      if (!copies.empty())
+        invariants.pop_back();
       rewriter.setInsertionPointAfter(shell);
       copies.release(rewriter, loc);
       if (!exits.empty()) {

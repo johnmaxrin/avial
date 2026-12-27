@@ -12,6 +12,8 @@
 
 namespace mlir::dhir {
 namespace {
+bool sameTile(const DeviceBinding &a, const DeviceBinding &b);
+
 bool written(const TaskOpInfo &task, Value value) {
   return llvm::is_contained(task.writes, value) ||
          llvm::is_contained(task.capturedWrites, value);
@@ -84,6 +86,17 @@ FailureOr<DevicePlan> planDevice(const TaskOpInfo &task) {
     plan.buffers.push_back({value, dense, host, *bytes,
                             needsInitialContents(task, value),
                             written(task, value)});
+    // Share an exact read-only tile within this launch, even on the first
+    // launch of a chain. The owning slot may later inherit a current copy.
+    auto &dst = plan.buffers.back();
+    if (!dst.upload || dst.download)
+      continue;
+    for (auto [i, owner] : llvm::enumerate(ArrayRef(plan.buffers).drop_back()))
+      if (owner.upload && !owner.download && sameTile(owner, dst)) {
+        dst.readAlias = i;
+        dst.upload = false;
+        break;
+      }
   }
   return plan;
 }
@@ -142,7 +155,10 @@ LaunchEdges launchEdges(const DependencyGraph &graph,
       DenseSet<unsigned> multiple;
       for (size_t id : level) {
         auto &task = graph.tasks[id];
-        barrier |= !schedule.inputHalos(task.op).empty();
+        // Reuse emits the next launch in its predecessor's rank arm. No
+        // launch in this level may move ahead of a collective entry vote.
+        barrier |= !schedule.checksFor(task.op).empty() ||
+                   !schedule.inputHalos(task.op).empty();
         for (const auto &[i, r] :
              llvm::enumerate(inventory.regions.find(task.op)->second)) {
           auto &action = schedule.lookup(task, i);
@@ -257,20 +273,8 @@ void planDeviceReuse(const DependencyGraph &graph, const VerifiedSchedule &plan,
       auto &consumer = graph.tasks[id];
       auto &before = devices.find(task.op)->second;
       auto &after = devices.find(consumer.op)->second;
-      for (auto [slot, dst] : llvm::enumerate(after.buffers)) {
+      for (auto &dst : after.buffers) {
         if (!dst.upload)
-          continue;
-        if (!written(consumer, dst.value))
-          for (unsigned i = 0; i < slot; ++i) {
-            auto &owner = after.buffers[i];
-            if (owner.fromPrevious && !written(consumer, owner.value) &&
-                sameTile(owner, dst)) {
-              dst.readAlias = i;
-              dst.upload = false;
-              break;
-            }
-          }
-        if (dst.readAlias)
           continue;
         for (auto [i, src] : llvm::enumerate(before.buffers)) {
           if (src.retain || src.readAlias || !sameTile(src, dst) ||
@@ -299,6 +303,9 @@ static LogicalResult verifyDevice(const TaskOpInfo &task,
                                   const DevicePlan &plan) {
   if (!task.isGPU() || plan.node != task.node)
     return task.op->emitOpError("device plan names the wrong executor");
+  if (task.conflictingDeviceRead)
+    return task.conflictingDeviceRead->emitOpError(
+        "GPU staging separates overlapping views of a write and later read");
   if (requiresWorkGuard(task) ? !llvm::equal(task.writes, plan.work)
                               : !plan.work.empty())
     return task.op->emitOpError("incorrect GPU launch predicate");
@@ -360,6 +367,8 @@ LogicalResult verifyDevices(const DependencyGraph &graph,
     if (failed(verifyDevice(task, *device)))
       return failure();
     if (device->previous) {
+      if (!plan.checksFor(task.op).empty())
+        return task.op->emitOpError("GPU launch precedes its entry vote");
       auto edge = allowed.find(id);
       if (edge == allowed.end() || edge->second.source != *device->previous ||
           device->setup != edge->second.setup ||
@@ -375,7 +384,9 @@ LogicalResult verifyDevices(const DependencyGraph &graph,
         continue;
       unsigned owner = *slot.readAlias;
       if (owner >= i || slot.upload || slot.fromPrevious || slot.retain ||
-          written(task, slot.value) || !device->buffers[owner].fromPrevious ||
+          written(task, slot.value) || device->buffers[owner].readAlias ||
+          (!device->buffers[owner].upload &&
+           !device->buffers[owner].fromPrevious) ||
           written(task, device->buffers[owner].value) ||
           !sameTile(device->buffers[owner], slot))
         return task.op->emitOpError("invalid shared GPU read binding");

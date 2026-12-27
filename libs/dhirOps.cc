@@ -320,6 +320,13 @@ LogicalResult mlir::dhir::ScheduleOp::verify() {
   return success();
 }
 
+LogicalResult ConvergeOp::verify() {
+  auto mask = (*this)->getAttrOfType<DenseBoolArrayAttr>("dhir.observe_exit");
+  if (mask && mask.size() != static_cast<int64_t>(getWrites().size()))
+    return emitOpError("dhir.observe_exit requires one flag per destination");
+  return success();
+}
+
 LogicalResult ObserveOp::verify() {
   if (getBuffers().empty())
     return emitOpError("requires at least one ranked buffer");

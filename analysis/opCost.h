@@ -12,6 +12,9 @@
 // compare with their thresholds.
 
 namespace mlir {
+namespace scf {
+class ParallelOp;
+}
 namespace dhir {
 
 // Work that is not known at compile time (dynamic shapes, calls, loops in a
@@ -38,6 +41,9 @@ inline int64_t getWork(ArrayRef<int64_t> tripCounts, int64_t cost) {
       return kLargeWork;
   return cost;
 }
+
+// One count per dimension, using kDynamic for unknown or overflowing spans.
+SmallVector<int64_t, 4> getParallelTrips(scf::ParallelOp loop);
 
 // Estimate one invocation, excluding repetitions of enclosing loops. A
 // proposed distribution may move only a subset of the original body.

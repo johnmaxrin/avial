@@ -1,9 +1,9 @@
 // REQUIRES: tier1, mpi
 // DHIR-CATEGORY: multi-output (row max + argmax: two outputs per task)
-// A two-output linalg.generic split by rows over 4 ranks: every rank's chunk of
-// both outputs must reach rank 0. @argmax_rows_bcast's consumer reads both
-// outputs along its non-partitioned dim, so they are broadcast to every rank.
+// Always check the two caller-visible outputs on root. When split, the
+// second consumer reads every row of both outputs on every rank.
 // RUN: %run_mpi %s --driver %S/argmax_rows_driver.c --np 4
+// RUN: env DHIR_DISTRIBUTE_MIN_WORK=0 %run_mpi %s --driver %S/argmax_rows_driver.c --np 4 -- --check-peers
 
 #in = affine_map<(d0, d1) -> (d0, d1)>
 #row = affine_map<(d0, d1) -> (d0)>

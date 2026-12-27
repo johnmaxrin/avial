@@ -6,6 +6,7 @@
 
 #include "includes/dhirOps.h"
 
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -15,6 +16,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
@@ -38,6 +40,11 @@ static bool initializedInTask(TaskOp task, memref::LoadOp load) {
 
 void collectTaskReads(TaskOp task, TaskOpInfo &info) {
   llvm::SetVector<Value> reads, entry, covered;
+  struct EntryAccess {
+    Operation *op;
+    Value view, base;
+  };
+  SmallVector<EntryAccess, 4> loads, stores;
   for (Value value :
        llvm::concat<Value>(info.reads, info.capturedReads, info.reduceTargets))
     if (isa<BaseMemRefType>(value.getType()))
@@ -60,18 +67,26 @@ void collectTaskReads(TaskOp task, TaskOpInfo &info) {
     SmallVector<MemoryEffects::EffectInstance> effects;
     memory.getEffects(effects);
     for (const auto &effect : effects) {
-      if (!isa<MemoryEffects::Read>(effect.getEffect()))
+      bool isRead = isa<MemoryEffects::Read>(effect.getEffect());
+      if (!isRead && !isa<MemoryEffects::Write>(effect.getEffect()))
         continue;
       Value value = effect.getValue();
       if (!value || !isa<BaseMemRefType>(value.getType())) {
-        info.touchesUnknownMemory = true;
+        info.touchesUnknownMemory |= isRead;
         continue;
       }
       value = resolveTaskOperand(task, value);
       SmallVector<Value> bases;
-      if (!collectUnderlyingMemRefs(value, bases, nullptr, nullptr,
-                                    ViewTraversal::Contained) ||
-          bases.empty())
+      bool traced = collectUnderlyingMemRefs(value, bases, nullptr, nullptr,
+                                             ViewTraversal::Contained);
+      // Use the actual effects, even when the optional shard footprint
+      // analysis cannot summarize a local view. Joins can name many bases.
+      for (Value base : bases)
+        if (isa<BlockArgument>(base) || info.isGPU())
+          (isRead ? loads : stores).push_back({op, value, base});
+      if (!isRead)
+        continue;
+      if (!traced || bases.empty())
         info.touchesUnknownMemory = true;
       else if (llvm::all_of(bases, [&](Value base) {
                  return isFreshAllocation(base) &&
@@ -85,6 +100,54 @@ void collectTaskReads(TaskOp task, TaskOpInfo &info) {
         entry.insert(value);
     }
   });
+  for (const auto &store : stores)
+    for (const auto &load : loads) {
+      bool sameBase = store.base == load.base;
+      if (sameBase ? (!info.isGPU() || store.view == load.view)
+                   : (!isa<BlockArgument>(store.base) ||
+                      !isa<BlockArgument>(load.base)))
+        continue;
+      // A common serial loop can carry a dependence even if the write is
+      // last in the body or in the opposite branch from the read.
+      bool reaches = false;
+      for (auto *at = store.op; at != task; at = at->getParentOp()) {
+        if (auto *other = at->getBlock()->findAncestorOpInBlock(*load.op);
+            other && other != at && at->isBeforeInBlock(other)) {
+          reaches = true;
+          break;
+        }
+        if (!at->isProperAncestor(load.op) ||
+            !isa<scf::ForOp, scf::WhileOp, affine::AffineForOp>(at))
+          continue;
+        if (auto loop = dyn_cast<scf::ForOp>(at)) {
+          auto lb = getConstantIntValue(loop.getLowerBound());
+          auto ub = getConstantIntValue(loop.getUpperBound());
+          auto step = getConstantIntValue(loop.getStep());
+          if (lb && ub && step && *step > 0 && !loop.getUnsignedCmp() &&
+              (*ub <= *lb || uint64_t(*ub) - uint64_t(*lb) <= uint64_t(*step)))
+            continue;
+        }
+        reaches = true;
+        break;
+      }
+      if (!reaches)
+        continue;
+      if (!sameBase) {
+        info.entryDependences.push_back({store.view, load.view, store.op,
+                                         load.op});
+        continue;
+      }
+      // Internal views of a single binding share its device allocation.
+      // Two external views are staged independently, even on node zero.
+      SmallVector<Value> written, read;
+      collectUnderlyingMemRefs(store.view, written, &task.getBody());
+      collectUnderlyingMemRefs(load.view, read, &task.getBody());
+      for (Value a : written)
+        for (Value b : read)
+          if (a != b && !disjointStaticSubviews(a, b) &&
+              !disjointStaticSubviews(store.view, load.view))
+            info.conflictingDeviceRead = load.op;
+    }
   info.memoryReads.assign(reads.begin(), reads.end());
   info.entryReads.assign(entry.begin(), entry.end());
   for (Value output : info.writes)
@@ -183,22 +246,34 @@ AllocationEscape classifyAllocationEscape(Value base, Operation *bound) {
 }
 
 // A private symbol alone is insufficient. An entry descriptor could have
-// been obtained through another getter or an escaped pointer.
-bool isUnescapedGlobal(Value base) {
-  auto get = base.getDefiningOp<memref::GetGlobalOp>();
-  if (!get)
-    return false;
-  auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
-      get, get.getNameAttr());
-  if (!global || !global.isPrivate() || global.isExternal())
-    return false;
-  auto *scope = global->getParentOp();
-  auto uses = SymbolTable::getSymbolUses(global, scope);
-  return uses && llvm::all_of(*uses, [&](const SymbolTable::SymbolUse &use) {
-           auto other = dyn_cast<memref::GetGlobalOp>(use.getUser());
-           return other &&
-                  classifyEscape(other, scope) == AllocationEscape::Private;
-         });
+// been obtained through a different getter, even for a constant table.
+// Index the symbol uses once, before lowering introduces address extraction.
+DenseSet<Value> unescapedGlobalBindings(Operation *scope) {
+  DenseMap<StringAttr, SmallVector<Value, 1>> getters;
+  for (auto global : scope->getRegion(0).getOps<memref::GlobalOp>())
+    if (global.isPrivate() && !global.isExternal())
+      getters.try_emplace(global.getSymNameAttr());
+  if (getters.empty())
+    return {};
+  auto uses = SymbolTable::getSymbolUses(&scope->getRegion(0));
+  if (!uses)
+    return {};
+  for (const auto &use : *uses) {
+    auto it = getters.find(use.getSymbolRef().getRootReference());
+    if (it == getters.end())
+      continue;
+    auto get = dyn_cast<memref::GetGlobalOp>(use.getUser());
+    if (!get || get.getNameAttr() != use.getSymbolRef() ||
+        classifyEscape(get, scope) != AllocationEscape::Private) {
+      getters.erase(it);
+      continue;
+    }
+    it->second.push_back(get);
+  }
+  DenseSet<Value> bindings;
+  for (auto &entry : getters)
+    bindings.insert(entry.second.begin(), entry.second.end());
+  return bindings;
 }
 
 bool isPrivateAllocation(Value base, Operation *bound) {

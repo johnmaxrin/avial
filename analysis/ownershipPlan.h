@@ -16,6 +16,8 @@ struct OutputTransfer {
   OutputDelivery delivery = OutputDelivery::EveryNode;
   std::string reason;
   Operation *reader = nullptr;
+  // A retained private field can supply this reader through input faces.
+  Operation *windowReader = nullptr;
   // A complete transfer of a set of checked operand views, or an assembly
   // from logical-coordinate intervals. Reduction completion is separate.
   bool exactViews = false;
@@ -50,6 +52,30 @@ struct LevelInputs {
   SmallVector<Value> acquire, release;
 };
 
+// Half-open byte intervals relative to the aligned descriptor pointers.
+// A matching first byte is safe only for equal, forward, unit-stride lanes
+// that read before writing. A shifted overlap can carry a dependence.
+struct EntrySpan {
+  Value view;
+  int64_t begin, end;
+};
+struct EntryCheck {
+  EntrySpan store, read;
+  bool allowCoincidence;
+};
+
+// Rebuild only descriptor expressions affected by this task's private inputs.
+// An if result keeps its original predicate. Each arm lists only the local
+// definitions needed for that result, in dependency order.
+struct InputProjection {
+  Value result;
+  SmallVector<Operation *, 2> arms[2];
+};
+struct InputBindings {
+  SmallVector<Value, 2> copies;
+  SmallVector<InputProjection, 2> projections;
+};
+
 // Immutable transfer plan computed before schedule mutation; unknowns preserve
 // baseline transfers.
 class VerifiedSchedule {
@@ -57,6 +83,8 @@ class VerifiedSchedule {
   LoopResidencyPlan residency;
   // Private copies, keyed by the loop preheader or consuming task.
   EntryInputs snapshots;
+  DenseMap<Operation *, InputBindings> bindings;
+  DenseMap<Operation *, SmallVector<EntryCheck, 1>> entryChecks;
   DenseMap<std::pair<size_t, unsigned>, LevelInputs> lifetimes;
   // One row per validated group, shared by every contributing owner.
   DenseMap<size_t, SmallVector<OutputTransfer, 1>> outputs;
@@ -85,6 +113,14 @@ public:
   ArrayRef<Value> snapshotsAt(Operation *op) const {
     auto it = snapshots.find(op);
     return it == snapshots.end() ? ArrayRef<Value>() : it->second;
+  }
+  const InputBindings *inputsFor(Operation *task) const {
+    auto it = bindings.find(task);
+    return it == bindings.end() ? nullptr : &it->second;
+  }
+  ArrayRef<EntryCheck> checksFor(Operation *task) const {
+    auto it = entryChecks.find(task);
+    return it == entryChecks.end() ? ArrayRef<EntryCheck>() : it->second;
   }
 
   ArrayRef<Value> initialPublications(Operation *loop) const {

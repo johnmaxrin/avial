@@ -95,6 +95,10 @@ class RankAgreement {
                  (v.getType().isF32() || v.getType().isF64())));
       if (!isa<scf::ForOp, affine::AffineForOp>(op))
         return false;
+      // The induction variable depends only on the common loop domain.
+      // Other carried values may legitimately differ on each host.
+      if (arg.getArgNumber() == 0)
+        return enter(op);
     }
     // Common trip domain and initial state establish the zero-trip case.
     // Assuming common iter_args at the header, prove every yielded component

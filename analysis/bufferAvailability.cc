@@ -6,11 +6,42 @@
 #include "analysis/collectiveControl.h"
 #include "analysis/depGraph.h"
 #include "analysis/shardRegion.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 namespace mlir::dhir {
 namespace {
+// A direct copy in the entry block can inherit an explicit input promise
+// before the first possible clobber. Do not look through a view here:
+// different rank-local offsets need not select the same logical cells.
+bool copiesReplicatedEntry(memref::CopyOp copy) {
+  auto arg = dyn_cast<BlockArgument>(copy.getSource());
+  if (!arg || arg.getOwner() != copy->getBlock() ||
+      !arg.getOwner()->isEntryBlock())
+    return false;
+  Attribute promise;
+  unsigned i = arg.getArgNumber();
+  if (auto func = dyn_cast<func::FuncOp>(copy->getParentOp()))
+    promise = func.getArgAttr(i, "dhir.replicated");
+  else if (auto schedule = dyn_cast<ScheduleOp>(copy->getParentOp())) {
+    auto input = cast<DictionaryAttr>(schedule.getInputs()[i]);
+    if (auto attrs = dyn_cast_or_null<DictionaryAttr>(input.get("attrs")))
+      promise = attrs.get("dhir.replicated");
+  }
+  if (!isa_and_nonnull<UnitAttr>(promise))
+    return false;
+  for (auto *op = copy->getPrevNode(); op; op = op->getPrevNode()) {
+    if (isa<memref::AllocOp, memref::AllocaOp>(op) || isMemoryEffectFree(op))
+      continue;
+    auto prior = dyn_cast<memref::CopyOp>(op);
+    if (!prior || !isFreshAllocation(prior.getTarget()))
+      return false;
+  }
+  return true;
+}
+
 // Start at a covering store. Inspect its nest only once, even for multiple
 // stores. Argument agreement alone cannot establish a loaded payload.
 bool replicatedFill(scf::ForOp loop, Value target) {
@@ -69,8 +100,9 @@ class BufferAvailability::Analysis {
         invalidate(op, base);
       return;
     }
-    for (auto &item : fields)
-      invalidate(op, item.first);
+    // All region IDs in this solver belong to fields or their exact views.
+    // Avoid materializing that entire set at every opaque operation.
+    events[op].invalidateAll = true;
   }
 
   void copy(memref::CopyOp op) {
@@ -87,7 +119,7 @@ class BufferAvailability::Analysis {
     // these elements. Neither agreement nor a larger read follows from it.
     if (isa<BlockArgument>(base) || isDefinedConstantGlobal(base)) {
       event.initialize.push_back(dst.defined);
-      if (uniform && isDefinedConstantGlobal(base))
+      if (uniform && (isDefinedConstantGlobal(base) || copiesReplicatedEntry(op)))
         event.initialize.append({dst.common, dst.supplied});
       else
         event.invalidate.append({dst.common, dst.supplied});
@@ -205,8 +237,8 @@ public:
     DenseSet<Operation *> checkedFills;
     scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
       if (op == scope || (!writers.contains(op) &&
-                          isa<AllDisjointOp, dhir::YieldOp, scf::ForOp,
-                              scf::IfOp, scf::WhileOp>(op)))
+                          isa<AllDisjointOp, dhir::YieldOp, affine::AffineForOp,
+                              scf::ForOp, scf::IfOp, scf::WhileOp>(op)))
         return WalkResult::advance();
       if (auto it = writers.find(op); it != writers.end()) {
         writer(op, it->second);

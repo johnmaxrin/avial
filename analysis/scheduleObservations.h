@@ -3,6 +3,7 @@
 #include "includes/outputDelivery.h"
 #include "analysis/depGraph.h"
 #include "analysis/bufferAvailability.h"
+#include "analysis/loopResidency.h"
 #include "analysis/shardRegion.h"
 #include "mlir/Analysis/AliasAnalysis.h"
 
@@ -72,14 +73,20 @@ public:
   Operation *ownerSuccessor(const TaskOpInfo &producer, unsigned slot,
                             const DependencyGraph &graph) const;
   // Compute demand for this producer's version, including loop backedges.
-  // The same footprint and placement test applies at every control depth.
+  // During delivery planning and replay, include the root reads needed to
+  // seed peer snapshots. Loop analysis can query the source effects alone.
   OutputDemand demand(Operation *producer, Value output,
-                      const DependencyGraph &graph);
-  // Entry storage actually read on a peer, after applying entry promises
-  // and checking potential clobbers, including loop backedges.
+                      const DependencyGraph &graph,
+                      const EntryInputs *entries = nullptr);
+  // Recheck the entry promise for these views at the reader, including
+  // prior overwrites and clobbers that can reach it on a backedge.
+  bool replicatedEntry(TaskOp task, Value base, ArrayRef<Value> reads,
+                       const ScheduleGuards &guards);
   // Every write, release or unknown effect within the loop must be
   // separated under a guard that dominates the preheader.
   bool loopInvariant(Value base, Operation *loop, const ScheduleGuards &guards);
+  // Entry storage actually read on a peer, after applying entry promises
+  // and checking potential clobbers, including loop backedges.
   FailureOr<SmallVector<Value>> entryInputs(const TaskOpInfo &info,
                                             const ScheduleGuards &guards);
 };

@@ -25,6 +25,11 @@ struct IntegerScatterPlan {
 IntegerScatterPlan
 analyzeIntegerScatter(scf::ForOp loop,
                       const llvm::SmallPtrSetImpl<Value> &histograms);
+// Check accumulator uses before committing an affine scatter recipe. The
+// lowered payload is checked again after conversion and checkpoint import.
+IntegerScatterPlan
+analyzeIntegerScatter(affine::AffineForOp loop,
+                      const llvm::SmallPtrSetImpl<Value> &histograms);
 
 } // namespace mlir::dhir
 #endif

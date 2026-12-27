@@ -29,9 +29,14 @@ struct ConvertConvergeOp : public OpConversionPattern<mlir::dhir::ConvergeOp> {
       // Use the declared destinations after the complete body. This keeps
       // ordered writes, branches, loop exits and repeated writes in program
       // order even when a checkpoint has renumbered or removed task IDs.
-      if (!adaptor.getWrites().empty()) {
+      auto mask = op->getAttrOfType<DenseBoolArrayAttr>("dhir.observe_exit");
+      SmallVector<Value> observed;
+      for (auto [i, value] : llvm::enumerate(adaptor.getWrites()))
+        if (!mask || mask[i])
+          observed.push_back(value);
+      if (!observed.empty()) {
         rewriter.setInsertionPoint(body.getTerminator());
-        rewriter.create<ObserveOp>(op.getLoc(), adaptor.getWrites());
+        rewriter.create<ObserveOp>(op.getLoc(), observed);
       }
     } else {
       importLegacyConvergence(op, rewriter);

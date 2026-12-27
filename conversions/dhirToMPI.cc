@@ -5,7 +5,6 @@
 #include "analysis/ownershipPlan.h"
 #include "analysis/accessProof.h"
 #include "analysis/bodyWrites.h"
-#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "analysis/scheduleObservations.h"
 #include "analysis/collectiveControl.h"
 #include "mlir/IR/Verifier.h"
@@ -109,35 +108,9 @@ LogicalResult TaskInputs::snapshot(OpBuilder &b, Location loc,
   return success();
 }
 
-void TaskInputs::bind(OpBuilder &b, const TaskOpInfo &task,
-                      IRMapping &local) const {
-  if (copies.empty())
-    return;
-  // Rebuild only projections whose source changed, including both arms
-  // of a select. Offsets and predicates keep their original SSA values.
-  DenseMap<Value, bool> rebound;
-  std::function<bool(Value)> bindView = [&](Value v) {
-    if (auto it = rebound.find(v); it != rebound.end())
-      return it->second;
-    if (auto it = copies.find(v); it != copies.end()) {
-      local.map(v, it->second.view);
-      return rebound[v] = true;
-    }
-    bool changed = false;
-    if (auto step = v.getDefiningOp<ViewLikeOpInterface>())
-      changed = isContainedView(step) && bindView(step.getViewSource());
-    else if (auto select = v.getDefiningOp<arith::SelectOp>()) {
-      changed = bindView(select.getTrueValue());
-      changed |= bindView(select.getFalseValue());
-    }
-    if (changed)
-      b.clone(*v.getDefiningOp(), local);
-    return rebound[v] = changed;
-  };
-  for (Value v :
-       llvm::concat<const Value>(task.reads, task.capturedReads, task.writes))
-    if (isa<MemRefType>(v.getType()))
-      bindView(v);
+Value TaskInputs::lookup(Value field) const {
+  auto it = copies.find(field);
+  return it == copies.end() ? Value() : it->second.view;
 }
 
 void TaskInputs::release(OpBuilder &b, Location loc, Value field) {
@@ -389,6 +362,12 @@ static Value agreeOnDisjointness(ConversionPatternRewriter &rewriter,
     pairs.emplace_back(buffers[i], buffers[i + 1]);
   Value valid =
       RuntimeMemoryGuards::buildDisjointOrEmptyCondition(rewriter, loc, pairs);
+  return agreeOnPredicate(rewriter, loc, valid, world);
+}
+} // namespace
+
+Value agreeOnPredicate(ConversionPatternRewriter &rewriter, Location loc,
+                       Value valid, Value world) {
   auto type = MemRefType::get({1}, rewriter.getI32Type());
   // Allocate in the schedule entry, even for checks in a serial loop. A
   // blocking vote has completed before either slot can be used again.
@@ -412,6 +391,7 @@ static Value agreeOnDisjointness(ConversionPatternRewriter &rewriter,
       arith::ConstantIntOp::create(rewriter, loc, 0, 32));
 }
 
+namespace {
 struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
   bool emitMpiInit, printOwnership;
   const DenseSet<Value> &unescapedGlobals;
@@ -715,21 +695,7 @@ struct ConvertDhirToMPIPass
       return signalPassFailure();
 
     RewritePatternSet patterns(context);
-    // Analyze source escapes once. Address extraction for MPI in a previously
-    // emitted function must not change the facts for another schedule.
-    DenseSet<Value> unescapedGlobals;
-    DenseMap<Operation *, bool> privateStorage;
-    module.walk([&](memref::GetGlobalOp get) {
-      auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
-          get, get.getNameAttr());
-      if (!global || global.getConstant() || !global.isPrivate())
-        return;
-      auto [it, first] = privateStorage.try_emplace(global, false);
-      if (first)
-        it->second = isUnescapedGlobal(get);
-      if (it->second)
-        unescapedGlobals.insert(get);
-    });
+    DenseSet<Value> unescapedGlobals = unescapedGlobalBindings(module);
     patterns.add<ConvertScheduleOp>(context, emitMpiInit, printOwnership,
                                     unescapedGlobals);
 

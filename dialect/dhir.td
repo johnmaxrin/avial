@@ -257,14 +257,16 @@ def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, Single
 
 def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBlockImplicitTerminator<"YieldOp">]>
 {
-  let summary = "Stages whose final results every node needs";
+  let summary = "Stages with per-destination exit requirements";
   let description = [{
-    dhir-lower-converge inlines the body. Generated convergence regions
-    carry the unit `dhir.observe_exit` and require the reaching writes to the
-    declared destinations to be available on all ranks at exit. Inlining
-    preserves this deadline with dhir.observe. Legacy regions without this
-    marker retain their highest-repId direct-task broadcast convention and
-    the ownership plan determines delivery for axis partitions inside loops.
+    dhir-lower-converge inlines the body. A unit `dhir.observe_exit` requires
+    all ranks to see the reaching writes to every destination at exit. A
+    boolean array specifies that same requirement per write operand. False
+    leaves delivery to actual readers, caller visibility and explicit task
+    requirements. Inlining preserves the selected deadlines with dhir.observe.
+    Legacy regions without the marker retain their highest-repId direct-task
+    broadcast convention. The ownership plan determines delivery for axis
+    partitions inside loops.
     `reads` and `writes` are as in `dhir.replicate`.
   }];
   let arguments = (ins
@@ -272,6 +274,7 @@ def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBl
                    Variadic<AnyType>: $writes
                     );
 
+  let hasVerifier = 1;
   let regions = (region SizedRegion<1> : $body); 
 }
 

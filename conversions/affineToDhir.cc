@@ -15,6 +15,7 @@
 #include "analysis/scheduleObservations.h"
 #include "analysis/shardPartition.h"
 #include "conversions/linalgToDhir.h"
+#include "conversions/projectedLoop.h"
 #include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
@@ -27,6 +28,7 @@
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/PassManager.h"
@@ -127,8 +129,8 @@ struct Selection {
   // that lists the buffers it reads and writes, and sets its attribute `idName`
   // to `id`.
   template <typename OpTy>
-  static void wrapLoop(affine::AffineForOp loop, StringRef idName, int64_t id) {
-    auto insouts = describeKernel(loop);
+  static OpTy wrapLoop(affine::AffineForOp loop, StringRef idName, int64_t id,
+                       const KernelDescription &insouts) {
     OpBuilder builder(loop);
     auto wrapper =
         builder.create<OpTy>(loop.getLoc(), insouts.inputs, insouts.outputs);
@@ -137,6 +139,7 @@ struct Selection {
     loop->moveBefore(block, block->end());
     builder.setInsertionPointToEnd(block);
     builder.create<YieldOp>(builder.getUnknownLoc());
+    return wrapper;
   }
 
   static InFlightDiagnostic reportUnsplit(Operation *loop,
@@ -241,6 +244,35 @@ struct Selection {
 
   LogicalResult convertFunction(func::FuncOp func, const IRMapping &scratch,
                                 func::FuncOp original) {
+    // The joint pipeline has a loop partition stage. Preserve mapped-only
+    // entry points, which stop at tasks without running lower-replicate.
+    if (policy.mapped && hostOnly) {
+      IRRewriter rw(func.getContext());
+      for (auto op : llvm::make_early_inc_range(
+               func.front().getOps<linalg::GenericOp>())) {
+        if (!canExposeIntegerFold(describeKernel(op)))
+          continue;
+        // Keep the original operation until the re-imported body proves
+        // the same trip count and exact private update with legal guards.
+        auto *previous = op->getPrevNode();
+        rw.setInsertionPoint(op);
+        auto loops = linalg::linalgOpToLoops(rw, op);
+        bool valid = false;
+        if (succeeded(loops) && loops->size() == 1) {
+          auto loop = cast<scf::ForOp>(loops->front());
+          auto proof = planScfLoop(loop, /*allowGuards=*/true);
+          valid = proof && proof->hasReduction &&
+                  getConstantIntValue(loop.getLowerBound()) == 0 &&
+                  getConstantIntValue(loop.getUpperBound()) ==
+                      op.getStaticLoopRanges().front();
+        }
+        if (valid)
+          rw.eraseOp(op);
+        else
+          while (op->getPrevNode() != previous)
+            rw.eraseOp(op->getPrevNode());
+      }
+    }
     struct TimeLoop {
       affine::AffineForOp loop;
       SmallVector<affine::AffineForOp> inner;
@@ -248,8 +280,6 @@ struct Selection {
     foldLoopBounds(func);
     SmallVector<UnsplitLoop> nested;
     collectNestedLoops(func, nested, &func.getBody().front());
-    for (const UnsplitLoop &loop : nested)
-      reportUnsplit(loop.loop, loop.reason);
     SmallVector<affine::AffineForOp> toReplicate;
     SmallVector<TimeLoop> timeLoops;
     struct Band {
@@ -268,6 +298,8 @@ struct Selection {
       }
       hoistGlobals(loop);
       lookThroughCasts(loop);
+      if (hostOnly && policy.mapped && repeatedPointwiseUpdate(loop))
+        continue;
       SplitCheck check = checkSplit(loop, singleCPU);
       // An unsupported operation can keep the outer loop ordered while
       // independent children still have a valid scalar source proof.
@@ -414,14 +446,24 @@ struct Selection {
     ScfCandidates candidates;
     if (!devices.empty())
       candidates = describeScfLoops(func, recipes, hostOnly);
-    auto result = placeKernels(func, devices, recipes, policy);
+    KernelPolicy selectionPolicy = policy;
+    selectionPolicy.projectLoops = true;
+    auto result = placeKernels(func, devices, recipes, selectionPolicy);
     if (failed(result))
       return failure();
     auto &placements = *result;
+    for (const UnsplitLoop &loop : nested) {
+      auto it = placements.find(loop.loop);
+      if (it == placements.end() || !it->second.becomesTasks())
+        reportUnsplit(loop.loop, loop.reason);
+    }
     auto selected = [&](Operation *op) {
       auto it = placements.find(op);
-      return it != placements.end() && it->second.becomesTasks();
+      return it != placements.end() && it->second.becomesTasks() &&
+             !it->second.projectedLoop;
     };
+    llvm::erase_if(candidates,
+                   [&](const auto &c) { return !selected(c.loop); });
     llvm::erase_if(toReplicate, [&](auto loop) { return !selected(loop); });
     for (auto &time : timeLoops)
       llvm::erase_if(time.inner, [&](auto loop) { return !selected(loop); });
@@ -432,8 +474,8 @@ struct Selection {
     for (auto &[op, p] : placements) {
       if (!p.becomesTasks())
         continue;
-      if (isa<linalg::LinalgOp>(op) && devices.size() > 1 &&
-          (p.dim >= 0 || p.kernel.sideWrites))
+      if (p.projectedLoop || (isa<linalg::LinalgOp>(op) && devices.size() > 1 &&
+                              (p.dim >= 0 || p.kernel.sideWrites)))
         entry = true;
       llvm::append_range(writes, p.kernel.outputs);
     }
@@ -448,8 +490,10 @@ struct Selection {
       }
       for (auto loop : toReplicate)
         reportUnsplit(loop, "argument disjointness cannot be checked safely");
-      toReplicate.clear();
-      timeLoops.clear();
+      // Removing a loop producer invalidates its consumers' supply proofs.
+      // Start from the still intact body so mapped users see the ordered
+      // writes and cannot consume a rank-local temporary as a shared input.
+      return policy.mapped ? mappedOnly(func) : success();
     }
     // Save all ordered arms before rewriting any sibling inside them.
     for (auto &time : timeLoops)
@@ -459,8 +503,8 @@ struct Selection {
     materializeScf(func, candidates, placements, repId);
     auto replicate = [&](affine::AffineForOp loop) {
       const auto &p = placements.find(loop)->second;
-      wrapLoop<ReplicateOp>(loop, "replicateID", repId++);
-      auto *rep = loop->getParentOp();
+      auto rep = wrapLoop<ReplicateOp>(loop, "replicateID", repId++,
+                                       describeKernel(loop));
       auto unit = UnitAttr::get(loop.getContext());
       rep->setAttr("dhir.infer_delivery", unit);
       if (p.axes)
@@ -473,17 +517,29 @@ struct Selection {
     for (auto loop : toReplicate)
       replicate(loop);
     for (auto &time : timeLoops) {
+      auto boundary = describeKernel(time.loop);
+      auto observe = convergenceObservations(boundary, placements);
+      auto region = wrapLoop<ConvergeOp>(time.loop, "ConvergeID", convergeId++,
+                                         boundary);
+      if (llvm::is_contained(observe, false))
+        region->setAttr("dhir.observe_exit",
+                        DenseBoolArrayAttr::get(func.getContext(), observe));
+      else
+        region->setAttr("dhir.observe_exit", UnitAttr::get(func.getContext()));
       for (auto loop : time.inner)
         replicate(loop);
-      wrapLoop<ConvergeOp>(time.loop, "ConvergeID", convergeId++);
-      time.loop->getParentOp()->setAttr("dhir.observe_exit",
-                                        UnitAttr::get(func.getContext()));
     }
     IRRewriter rw(func.getContext());
-    for (auto &[op, p] : placements)
-      if (isa<linalg::LinalgOp>(op) && p.becomesTasks() &&
-          failed(materializeMapped(p, devices, repId++, rw)))
+    for (auto &[op, p] : placements) {
+      if (!p.becomesTasks())
+        continue;
+      if (p.projectedLoop) {
+        if (failed(materializeProjectedLoop(p, devices, repId++, rw)))
+          return failure();
+      } else if (isa<linalg::LinalgOp>(op) &&
+                 failed(materializeMapped(p, devices, repId++, rw)))
         return failure();
+    }
     if (hostOnly)
       distributeSCCs(func, repId,
                      policy.messageWork

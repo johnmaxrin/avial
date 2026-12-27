@@ -4,6 +4,7 @@
 
 #include "mlir/IR/Region.h"
 #include "mlir/IR/Value.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -24,7 +25,7 @@ bool needsInitialContents(const TaskOpInfo &info, Value binding);
 // Freshness concerns the origin of the storage. Privacy additionally requires
 // that every descriptor derived from it stays inside the given boundary.
 bool isFreshAllocation(Value base);
-bool isUnescapedGlobal(Value base);
+DenseSet<Value> unescapedGlobalBindings(Operation *symbolTable);
 bool isPrivateAllocation(Value base, Operation *bound);
 
 // A returned descriptor makes the final version observable by the caller,

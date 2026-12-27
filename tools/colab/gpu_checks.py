@@ -318,7 +318,7 @@ class Runner:
 
     # --- the checks ----------------------------------------------------------------------------
 
-    def kernel(self, name, kernel, cfg, pipeline_extra=""):
+    def kernel(self, name, kernel, cfg, pipeline_extra="", driver_args=()):
         if not self.selected(name):
             return
         check = self.new_check(name)
@@ -326,7 +326,7 @@ class Runner:
         prog = self.build(check, self.handwritten / f"{kernel}.mlir", self.handwritten / f"{kernel}_driver.c", cfg,
                           pipeline_extra=pipeline_extra)
         if prog:
-            self.run_prog(check, prog, cfg)
+            self.run_prog(check, prog, cfg, driver_args)
         check.seconds = time.monotonic() - start
         print(f"{check.status} {name} {check.diff} ({check.seconds:.0f}s)", flush=True)
 
@@ -393,6 +393,11 @@ class Runner:
             self.kernel(f"b/{k}", k, "gpu2")
         for k in KERNELS:
             self.kernel(f"c/{k}", k, "hetero")
+        # Check the all-rank contract when the second consumer is split.
+        # The ordinary check above also covers the default root placement.
+        for group, cfg in (("b", "gpu2"), ("c", "hetero")):
+            self.kernel(f"{group}/argmax_rows.broadcast", "argmax_rows", cfg,
+                        "--distribute-min-work=0", ("--check-peers",))
         models = list(MODELS)
         if (self.models / "mlp_wide" / "mlp_wide.mlir").is_file():
             models.append("mlp_wide")

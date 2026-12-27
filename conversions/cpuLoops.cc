@@ -590,9 +590,19 @@ struct CpuLoops {
     struct GuardSet {
       GuardPairs pairs;
       SmallVector<PartitionExtent> extents;
+      SmallVector<Operation *, 1> siblings;
+
+      // Pairs in this set have already been deduplicated, including reversals.
+      bool sameVote(const GuardPairs &other) const {
+        return pairs.size() == other.size() && llvm::all_of(pairs, [&](auto p) {
+          return llvm::is_contained(other, p) ||
+                 llvm::is_contained(other, std::make_pair(p.second, p.first));
+        });
+      }
     };
     llvm::MapVector<Operation *, GuardSet> hoistedGuards;
     llvm::DenseMap<Operation *, Operation *> savedFallbacks;
+    Operation *leader = nullptr;
     for (auto &cand : scfCandidates) {
       if (cand.proof.runtimeDisjoint.empty() && cand.proof.extents.empty())
         continue;
@@ -631,7 +641,27 @@ struct CpuLoops {
         hoistRoot = parent;
       }
       Operation *guardTarget = hoistRoot ? hoistRoot : cand.loop.getOperation();
-      auto &[list, extents] = hoistedGuards[guardTarget];
+      // Adjacent result-free kernels testing the same live descriptors cannot
+      // take different arms. Keep them under one vote so an ordered consumer
+      // is never treated as a reader of the distributed producer. The SCF
+      // access proof excludes calls and lifetime changes inside these loops.
+      // Never absorb a serial sibling, a hoisted scope or an extent condition.
+      if (!hoistRoot && guardTarget->getParentOp() == module &&
+          !guardTarget->getNumResults() && cand.proof.extents.empty()) {
+        if (leader) {
+          auto &run = hoistedGuards[leader];
+          auto *last = run.siblings.empty() ? leader : run.siblings.back();
+          if (last->getNextNode() == guardTarget &&
+              run.sameVote(cand.proof.runtimeDisjoint)) {
+            run.siblings.push_back(guardTarget);
+            continue;
+          }
+        }
+        leader = guardTarget;
+      }
+      auto &guard = hoistedGuards[guardTarget];
+      auto &list = guard.pairs;
+      auto &extents = guard.extents;
       for (auto check : cand.proof.extents)
         if (!llvm::is_contained(extents, check))
           extents.push_back(check);
@@ -665,8 +695,11 @@ struct CpuLoops {
             pairs.emplace_back(a, b);
     }
     // Snapshot unmodified fallbacks before wrapping any SCF loop.
-    for (auto &kv : hoistedGuards)
-      savedFallbacks[kv.first] = kv.first->clone();
+    for (auto &[root, guard] : hoistedGuards) {
+      savedFallbacks[root] = root->clone();
+      for (auto *sibling : guard.siblings)
+        savedFallbacks[sibling] = sibling->clone();
+    }
     for (auto &cand : scfCandidates)
       wrapScfLoop(cand.loop, builder, repId,
                   placements.find(cand.loop)->second);
@@ -711,15 +744,23 @@ struct CpuLoops {
           branch.elseBlock()->back().hasTrait<OpTrait::IsTerminator>())
         branch.elseBlock()->back().erase();
       thenOp->moveBefore(branch.thenBlock(), branch.thenBlock()->end());
+      for (auto *sibling : kv.second.siblings) {
+        auto rep = cast<ReplicateOp>(sibling->getParentOp());
+        rep->moveBefore(branch.thenBlock(), branch.thenBlock()->end());
+      }
       guardRewriter.setInsertionPointToEnd(branch.thenBlock());
       if (thenOp->getNumResults() > 0)
         guardRewriter.create<scf::YieldOp>(thenOp->getLoc(),
                                            thenOp->getResults());
       else
         guardRewriter.create<scf::YieldOp>(thenOp->getLoc());
-      branch.elseBlock()->getOperations().insert(branch.elseBlock()->end(),
-                                                 fallback);
-      fallback->setAttr("dhir.serialReplicated", guardRewriter.getUnitAttr());
+      auto appendFallback = [&](Operation *original) {
+        branch.elseBlock()->push_back(original);
+        original->setAttr("dhir.serialReplicated", guardRewriter.getUnitAttr());
+      };
+      appendFallback(fallback);
+      for (auto *sibling : kv.second.siblings)
+        appendFallback(savedFallbacks[sibling]);
       guardRewriter.setInsertionPointToEnd(branch.elseBlock());
       if (fallback->getNumResults() > 0)
         guardRewriter.create<scf::YieldOp>(thenOp->getLoc(),
@@ -763,6 +804,8 @@ ScfCandidates describeScfLoops(func::FuncOp func, LoopRecipes &recipes,
     bool rows = canBuildRows(loop, *proof);
     if (!hostOnly && !rows)
       return WalkResult::advance();
+    if (proof->hasReduction)
+      llvm::errs() << "Exact integer reduction loop is independent\n";
     recipes[loop] = {rows, hostOnly, proof->hasReduction,
                      hostOnly && hasHalo(loop)};
     candidates.push_back({loop, std::move(*proof)});

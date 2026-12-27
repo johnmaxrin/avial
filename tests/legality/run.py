@@ -768,9 +768,12 @@ def check_deliveries(ctx, out):
     # The copy back to the input is consumed by the next stencil update.
     # A saved deferral hint cannot override that cross-owner dependency
     # when the observer prevents the use of input halos.
-    copies = ') <{name = '
-    assert observed.count(copies) == 2
-    hinted = observed.replace(copies, ') <{deferSync, name = ').replace(
+    # Select the tasks writing the field by their backing operand. The first
+    # printed property may be localOutputs, name or another optional flag.
+    copies = r'("dhir\.task"\([^()\n]*, %arg2\) <\{)'
+    hinted, count = re.subn(copies, r'\1deferSync, ', observed)
+    assert count == 2
+    hinted = hinted.replace(
         'scheduleName = "observed_jacobi"', 'scheduleName = "hinted_jacobi"')
     _, deferred = ctx.lower_to_obj(out, "hinted_reader", hinted, 2, flags=FULL_FLAGS[-2:])
     sources = [single, (poly / "2mm.mlir").read_text(),
@@ -791,7 +794,10 @@ def check_deliveries(ctx, out):
         assert total == sent + bcast + gather + allgather + vote + maps, line
         assert maps == (16 if name == "products" else 0), line
         assert vote == (0 if name in ("multi", "narrow") else 8), line
-        assert not allgather and not gather, line
+        assert not allgather, line
+        # Only 2mm uses dense row gathers. Six of thirteen rows are remote
+        # for each of the two caller-visible products.
+        assert gather == (6 * (9 + 11) * 4 if name == "products" else 0), line
         assert (name, steps) not in rows
         rows[name, steps] = (sent, bcast, remote)
         print(line, flush=True)
@@ -809,12 +815,18 @@ def check_deliveries(ctx, out):
         assert bcast == fields * 3 * 4 * 4 and sent == remote == (fields - 4) * 4 * 4, rows
     assert rows["hinted", "5"] == rows["observer", "5"]
     assert rows["observer", "5"][1] >= 5 * 31 * 4
-    # Alpha and beta are separately delivered f32 arguments.
-    assert rows["products", "1"] == (480, 2 * 4, 480)
+    # Neither these inputs nor the old result carry a replication promise.
+    # Snapshot A, B, C and the old D once, plus scalar alpha and beta. The
+    # fully overwritten temporary needs no seed or intermediate broadcast.
+    inputs = 13 * 7 + 7 * 9 + 9 * 11 + 13 * 11
+    assert rows["products", "1"] == (0, (inputs + 2) * 4, 6 * (9 + 11) * 4)
     for name, faces in [("single", 2 * 4), ("multi", (2 + 1) * 4 * 4)]:
         assert rows[name, "0"] == (0, 0, 0)
         first, final, remote = rows[name, "1"]
-        assert remote and (first - faces, final) == ((256, 6 * 17 * 4 * 4) if name == "multi" else (112, 0))
+        # Jacobi starts with a single root seed of the 31-element input.
+        # Only the two owned interiors return to root after the loop.
+        expected = (256, 6 * 17 * 4 * 4) if name == "multi" else (2 * 14 * 4, 31 * 4)
+        assert remote and (first - faces, final) == expected, rows
         for steps in (3, 9):
             sent, bcast, remote = rows[name, str(steps)]
             assert remote and bcast == final and sent - first == (steps - 1) * faces, rows

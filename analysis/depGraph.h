@@ -33,9 +33,22 @@ struct TaskOpInfo {
   // capturedWrites (linalg-to-dhir makes what a body writes an output).
   llvm::SmallVector<mlir::Value> capturedReads;
   llvm::SmallVector<mlir::Value> capturedWrites;
+  // All external SSA uses, including scalar and index values. The payload
+  // cloner needs these even when they have no associated memory effect.
+  SmallVector<Value, 4> captures;
   // Boundary reads include nested memory effects, even for values defined
   // in the task. Unlike captures, these need no argument or device staging.
   llvm::SmallVector<Value> memoryReads, entryReads, fullyWritten;
+  // Ordered write/read pairs between distinct entry descriptors. A peer
+  // must prove their bindings separated, including across payload backedges.
+  struct EntryDependence {
+    Value store, read;
+    Operation *writer, *reader;
+  };
+  SmallVector<EntryDependence, 1> entryDependences;
+  // A write and a later read of the same storage would be separated by
+  // staging distinct external descriptors in independent device buffers.
+  Operation *conflictingDeviceRead = nullptr;
   SmallVector<OutputDelivery> floors;
   unsigned node = 0;
 
