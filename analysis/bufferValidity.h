@@ -98,18 +98,23 @@ public:
 class BufferValidityAnalysis
     : public dataflow::DenseForwardDataFlowAnalysis<BufferValidityState> {
   const ValidityEvents &events;
+  unsigned *updates;
   llvm::SmallSet<unsigned, 8> initialValid;
   void transfer(Operation *op, const BufferValidityState &before,
                 BufferValidityState *after, bool completed = true) {
     auto found = events.find(op);
     const auto *event = found == events.end() ? nullptr : &found->second;
-    propagateIfChanged(after, after->mergeTransfer(before, event, completed));
+    auto change = after->mergeTransfer(before, event, completed);
+    if (updates && change == ChangeResult::Change)
+      ++*updates;
+    propagateIfChanged(after, change);
   }
 
 public:
   BufferValidityAnalysis(DataFlowSolver &solver, const ValidityEvents &events,
-                         llvm::ArrayRef<unsigned> entryValid = {})
-      : DenseForwardDataFlowAnalysis(solver), events(events) {
+                         llvm::ArrayRef<unsigned> entryValid = {},
+                         unsigned *updates = nullptr)
+      : DenseForwardDataFlowAnalysis(solver), events(events), updates(updates) {
     for (unsigned id : entryValid)
       initialValid.insert(id);
   }

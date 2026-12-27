@@ -1,0 +1,4 @@
+# REQUIRES: tier0
+# Replay the real post-schedule IR, including the two blocking participants,
+# mapped device loops and their copies. No MPI runtime or hardware needed.
+# RUN: %python %S/schedule_oracle.py %dhir_opt %configs/system_config_2_cpu.json %config_1_gpu

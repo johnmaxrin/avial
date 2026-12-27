@@ -47,6 +47,7 @@ class BufferAvailability::Analysis {
   ValidityEvents events;
   DataFlowSolver solver{DataFlowConfig().setInterprocedural(false)};
   bool solved = false;
+  unsigned updates = 0;
 
   void invalidate(Operation *op, Value base) {
     auto it = fields.find(base);
@@ -246,8 +247,9 @@ public:
     });
     solver.load<dataflow::DeadCodeAnalysis>();
     solver.load<dataflow::SparseConstantPropagation>();
-    solver.load<BufferValidityAnalysis>(events);
+    solver.load<BufferValidityAnalysis>(events, ArrayRef<unsigned>(), &updates);
     solved = succeeded(solver.initializeAndRun(scope));
+    DHIR_DEPGRAPH_LOG(llvm::errs() << "[validity] updates=" << updates << "\n");
   }
 
   Availability before(Operation *op, Value base, Value view = {}) {
