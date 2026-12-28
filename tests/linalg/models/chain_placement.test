@@ -1,0 +1,48 @@
+# REQUIRES: tier3, torch
+# DHIR-CATEGORY: model
+# A correct numerical result on node zero can hide loss of all peer work.
+# Inspect the actual owner tasks on both sides of each chain. Common host
+# initializers are allowed. With the threshold disabled these exports have
+# no single-owner tasks, independently of the number of fused operations.
+# RUN: %python %frontends/torch/export.py --model transformer_block --out %model_cache/transformer_block
+# RUN: %dhir_opt %model_cache/transformer_block/transformer_block.mlir --dhir-bufferize -o %t.transformer.mlir
+# RUN: %dhir_opt %t.transformer.mlir %configs/system_config_2_cpu.json --linalg-to-dhir | FileCheck %s --check-prefix=BLOCK
+# RUN: %dhir_opt %t.transformer.mlir %configs/system_config_2_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=BLOCK --implicit-check-not='partitioned = false'
+# BLOCK: name = "0", {{.*}}partitioned = true
+# BLOCK: cf.assert
+# BLOCK: name = "1", {{.*}}partitioned = true
+# BLOCK: cf.assert
+# BLOCK: name = "0", {{.*}}partitioned = true
+# BLOCK: math.erf
+# BLOCK: name = "1", {{.*}}partitioned = true
+# BLOCK: math.erf
+# BLOCK: name = "1", {{.*}}partitioned = true
+
+# RUN: %python %frontends/torch/export.py --model resnet18 --out %model_cache/resnet18
+# RUN: %dhir_opt %model_cache/resnet18/resnet18.mlir --dhir-bufferize -o %t.resnet.mlir
+# RUN: %dhir_opt %t.resnet.mlir %configs/system_config_2_cpu.json --linalg-to-dhir | FileCheck %s --check-prefix=RESNET
+# RUN: %dhir_opt %t.resnet.mlir %configs/system_config_2_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=RESNET --implicit-check-not='partitioned = false'
+# RESNET: name = "0", {{.*}}partitioned = true
+# RESNET: memref.load {{.*}} : memref<64x3x7x7xf32>
+# RESNET: name = "1", {{.*}}partitioned = true
+# RESNET: memref.load {{.*}} : memref<64x3x7x7xf32>
+# RESNET: name = "1", {{.*}}partitioned = true
+# RESNET: memref.load {{.*}} : memref<512x512x3x3xf32>
+
+# Check emitted communication too. A root-only chain could pass a bandwidth
+# limit, and a fully distributed chain could still gather every padding copy.
+# RUN: %dhir_opt %t.resnet.mlir %configs/system_config_2_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=PAD --implicit-check-not='call @dhir_comm_'
+# PAD: call @dhir_comm_bcast(
+# PAD: call @dhir_comm_allgather(
+
+# The input is delivered once. The default may reuse a gathered version on
+# every node. Forced splitting still distributes the transformations.
+# RUN: %dhir_opt %t.transformer.mlir %configs/system_config_2_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=TWO --implicit-check-not='call @dhir_comm_'
+# RUN: %dhir_opt %t.transformer.mlir %config_4_cpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=FOUR --implicit-check-not='call @dhir_comm_'
+# RUN: %dhir_opt %t.transformer.mlir %config_4_cpu --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=FORCE --implicit-check-not='call @dhir_comm_'
+# TWO: call @dhir_comm_bcast(
+# TWO-COUNT-5: call @dhir_comm_allgather(
+# FOUR: call @dhir_comm_bcast(
+# FOUR-COUNT-10: call @dhir_comm_allgather(
+# FORCE: call @dhir_comm_bcast(
+# FORCE-COUNT-16: call @dhir_comm_allgather(

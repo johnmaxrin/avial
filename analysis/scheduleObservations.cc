@@ -1,11 +1,13 @@
 #include "analysis/scheduleObservations.h"
 #include "analysis/placementDemand.h"
+#include "analysis/ownershipPlan.h"
 #include "analysis/collectiveControl.h"
 #include "analysis/accessDependence.h"
 
 #include "analysis/scheduleAlias.h"
 #include "analysis/bodyWrites.h"
 #include "analysis/shardRegion.h"
+#include "analysis/window.h"
 #include "includes/clusterConfig.h"
 #include "analysis/scheduleControl.h"
 #include "mlir/Interfaces/CallInterfaces.h"
@@ -75,12 +77,78 @@ bool hasUnresolvedRead(Operation *op) {
   });
 }
 
+bool preservesCopyAxis(memref::CopyOp copy, int64_t axis) {
+  auto src = dyn_cast<MemRefType>(copy.getSource().getType());
+  auto dst = dyn_cast<MemRefType>(copy.getTarget().getType());
+  if (!src || !dst || axis < 0 || axis >= src.getRank() ||
+      src.getShape() != dst.getShape() || !supportsSlabExchange(copy, src))
+    return false;
+  auto sub = copy.getTarget().getDefiningOp<memref::SubViewOp>();
+  if (!sub)
+    return supportsSlabExchange(copy, dst);
+  auto parent = sub.getSourceType();
+  if (parent.getRank() != dst.getRank() ||
+      !supportsSlabExchange(copy, parent) ||
+      parent.getDimSize(axis) != src.getDimSize(axis))
+    return false;
+  // Strided interiors (e.g. inserted zeros) still preserve ownership
+  // when the partition coordinate is unchanged. Check bounds without
+  // multiplying strides by possibly large extents.
+  if (sub.getStaticOffsets()[axis] || sub.getStaticStrides()[axis] != 1 ||
+      !getStaticViewLayout(copy.getTarget()))
+    return false;
+  for (auto [offset, size, stride, extent] :
+       llvm::zip_equal(sub.getStaticOffsets(), sub.getStaticSizes(),
+                       sub.getStaticStrides(), parent.getShape()))
+    if (stride <= 0 || offset < 0 || offset >= extent || size <= 0 ||
+        size - 1 > (extent - 1 - offset) / stride)
+      return false;
+  return true;
+}
+
+// A dense reshape may regroup trailing dimensions without changing the
+// origin or width of any row. A different leading dimension is not enough.
+bool sameCopyAxis(Value base, Value view, int64_t axis) {
+  if (view == base)
+    return true;
+  auto a = getStaticViewLayout(base), b = getStaticViewLayout(view);
+  return axis == 0 && a && b && !a->shape.empty() && !b->shape.empty() &&
+         a->base == base && b->base == base && a->offset == b->offset &&
+         a->shape.front() == b->shape.front() &&
+         a->strides.front() == b->strides.front() &&
+         cast<MemRefType>(view.getType()).getLayout().isIdentity();
+}
+
+static SmallVector<memref::CopyOp, 2> assemblyAt(memref::CopyOp copy,
+                                                 Value base) {
+  auto last = copy;
+  while (true) {
+    Operation *next = last->getNextNode();
+    while (next && isMemoryEffectFree(next))
+      next = next->getNextNode();
+    auto part = dyn_cast_or_null<memref::CopyOp>(next);
+    if (!part || uniqueBufferBase(part.getTarget()) != base)
+      break;
+    last = part;
+  }
+  auto parts = coveringCopies(last, base);
+  if (parts.size() < 2 || !llvm::is_contained(parts, copy))
+    return {};
+  for (auto part : parts) {
+    auto src = uniqueBufferBase(part.getSource());
+    if (!src || src == base || !part.getTarget().hasOneUse())
+      return {};
+  }
+  return parts;
+}
+
 // Padding can be initialized before a copy into a subview. Check every use
 // of the allocation, including views formed earlier. Later writes might
 // publish inherited bytes. An escaping or indirect use keeps the copy on
 // all nodes, as does a copy in a loop or conditional region.
 bool hasPrivateCopyReaders(memref::CopyOp copy, Operation *scope,
-                           function_ref<bool(Operation *, Value)> readOnly) {
+                           function_ref<bool(Operation *, Value)> readOnly,
+                           CopyPath *projection) {
   auto *parent = copy->getParentOp();
   if (parent != scope &&
       !(isa<DisjointOp>(parent) && parent->getParentOp() == scope))
@@ -91,18 +159,120 @@ bool hasPrivateCopyReaders(memref::CopyOp copy, Operation *scope,
   if (src == base || (interior && !dst.hasOneUse()) ||
       !isPrivateAllocation(base, scope) || !isPrivateAllocation(src, scope))
     return false;
+  if (projection && interior) {
+    projection->assembly = assemblyAt(copy, base);
+    // A constant SSA offset can establish coverage without proving the
+    // static disjointness required to keep a partial copy local.
+    for (auto part : projection->assembly)
+      if (part != copy && !disjointStaticSubviews(dst, part.getTarget()))
+        return false;
+  }
   bool consumed = false;
-  for (Operation *user : base.getUsers()) {
-    if (user == copy || user == interior || isa<memref::DeallocOp>(user))
-      continue;
-    auto *at = copy->getBlock()->findAncestorOpInBlock(*user);
-    if (!at)
+  SmallVector<Value> views{base};
+  while (!views.empty()) {
+    Value view = views.pop_back_val();
+    for (Operation *user : view.getUsers()) {
+      if (user == copy || user == interior)
+        continue;
+      auto *at = copy->getBlock()->findAncestorOpInBlock(*user);
+      if (!at)
+        return false;
+      if (isa<memref::DeallocOp>(user)) {
+        if (at->isBeforeInBlock(copy))
+          return false;
+        continue;
+      }
+      // Task formation introduces a separate binding for each reader.
+      // Follow views even when they were formed before the copy.
+      if (projection && at == user && isContainedView(user)) {
+        if (llvm::any_of(projection->assembly, [&](memref::CopyOp part) {
+              return user == part.getTarget().getDefiningOp();
+            }))
+          continue;
+        views.push_back(user->getResult(0));
+        continue;
+      }
+      // An assembled field can itself be staged. Require the second copy
+      // to be a direct read of the completed field. Its own readers and
+      // padding are checked separately, with the same owner cuts.
+      if (projection && !projection->assembly.empty() && view == base &&
+          at == user && isa<memref::CopyOp>(user) &&
+          cast<memref::CopyOp>(user).getSource() == base &&
+          projection->assembly.front()->isBeforeInBlock(user)) {
+        if (projection->forward)
+          return false;
+        projection->forward = cast<memref::CopyOp>(user);
+        consumed = true;
+        continue;
+      }
+      if (at->isBeforeInBlock(copy) && !at->getNumResults())
+        continue;
+      if (!readOnly(at, view))
+        return false;
+      consumed = true;
+    }
+  }
+  return consumed;
+}
+
+bool hasEntryCopyReaders(memref::CopyOp copy, Operation *scope,
+                         function_ref<bool(Operation *, Value)> readOnly) {
+  auto arg = dyn_cast<BlockArgument>(copy.getSource());
+  auto *parent = copy->getParentOp();
+  if (!arg || arg.getOwner() != &scope->getRegion(0).front() ||
+      (parent != scope &&
+       !(isa<DisjointOp>(parent) && parent->getParentOp() == scope)) ||
+      hasCurrentEntryPromise(arg, copy))
+    return false;
+  auto type = dyn_cast<MemRefType>(arg.getType());
+  if (!type || type.getMemorySpace() ||
+      !supportsSlabExchange(
+          copy, MemRefType::get(type.getShape(), type.getElementType())))
+    return false;
+
+  // Follow the copied version, never the original entry descriptor. A
+  // later serial observer must keep its local contents, so only another
+  // private staging copy or a task reader may consume this version.
+  bool consumed = false;
+  SmallVector<memref::CopyOp> pending{copy};
+  DenseSet<Value> seen;
+  while (!pending.empty()) {
+    auto part = pending.pop_back_val();
+    Value base = uniqueBufferBase(part.getTarget());
+    if (!base || !seen.insert(base).second ||
+        !isPrivateAllocation(base, scope) ||
+        !isSameOrSafeViewOf(part.getTarget(), base) ||
+        !hasUniformDistributionDomain(part))
       return false;
-    if (at->isBeforeInBlock(copy) && !at->getNumResults())
-      continue;
-    if (!readOnly(at, base))
-      return false;
-    consumed = true;
+    SmallVector<Value> views{base};
+    while (!views.empty()) {
+      Value view = views.pop_back_val();
+      for (Operation *user : view.getUsers()) {
+        if (user == part ||
+            isa<memref::DeallocOp, memref::DimOp, memref::RankOp>(user))
+          continue;
+        auto *at = part->getBlock()->findAncestorOpInBlock(*user);
+        if (!at)
+          return false;
+        // Slicing can introduce new views between placement and import.
+        // Earlier views may also have users after this copy.
+        if (at == user && isContainedView(user)) {
+          views.push_back(user->getResult(0));
+          continue;
+        }
+        if (at->isBeforeInBlock(part) &&
+            (!at->getNumResults() || isa<TaskOp>(at)))
+          continue;
+        if (auto next = dyn_cast<memref::CopyOp>(user);
+            next && at == user && next.getSource() == view) {
+          pending.push_back(next);
+          continue;
+        }
+        if (!readOnly(at, view))
+          return false;
+        consumed = true;
+      }
+    }
   }
   return consumed;
 }
@@ -347,9 +517,10 @@ ScheduleObservations::ownerSuccessor(const TaskOpInfo &producer, unsigned slot,
   return peers.back().op;
 }
 
-OutputDemand ScheduleObservations::demand(
-    Operation *producer, Value output, const DependencyGraph &graph,
-    const EntryInputs *entries, const DenseSet<Operation *> *rootCopies) {
+OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
+                                          const DependencyGraph &graph,
+                                          const EntryInputs *entries,
+                                          const VerifiedSchedule *copies) {
   OutputDemand result;
   // Only a delivery to a different node can overwrite storage with a
   // different alias topology. Local conflicts still constrain motion.
@@ -410,10 +581,25 @@ OutputDemand ScheduleObservations::demand(
         use.kind == BufferObservation::Write)
       return;
     if (use.kind == BufferObservation::RootRead ||
-        (rootCopies && rootCopies->contains(use.op))) {
+        (copies && copies->copyOnRoot(use.op))) {
       result.rootReader = true;
       return;
     }
+    // Project the read, never erase it. Every reaching writer (including
+    // the source of inherited cells) must supply each copied slab. Competing
+    // serial readers and explicit delivery floors remain separate demands.
+    if (copies && use.kind == BufferObservation::Read && base == use.base)
+      if (auto *copy = copies->ownerCopy(use.op)) {
+        for (const auto &peer : graph.shards(graph.tasks[copy->group])) {
+          auto required =
+              delivery(owned, {peer.writes[copy->slot], -1, {}, {}, peer.node});
+          if (required > result.readers) {
+            result.witness = use.op;
+            result.readers = required;
+          }
+        }
+        return;
+      }
     // A peer reading a distinct entry descriptor receives a private root
     // snapshot. Assemble the root before taking it. A send into that other
     // descriptor on every rank would clobber rank-local storage.

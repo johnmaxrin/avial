@@ -70,6 +70,15 @@ LogicalResult materializeMapped(const KernelPlacement &tiles,
                     rw.getDenseI64ArrayAttr(tiles.overwrites));
   };
 
+  // Keep every operand on the payload for bounds inference. Only declare
+  // data bindings here. Any surviving capture is inventoried on import.
+  auto bind = [&](TaskSpec &spec, OpOperand &operand, Value view) {
+    auto &access = tiles.kernel.operands()[operand.getOperandNumber()];
+    if (access.writes)
+      spec.writes.push_back(view);
+    else if (access.reads)
+      spec.reads.push_back(view);
+  };
   IntegerAttr repIdAttr = rw.getI64IntegerAttr(repId);
 
   if (dp < 0) {
@@ -78,7 +87,7 @@ LogicalResult materializeMapped(const KernelPlacement &tiles,
     TaskSpec spec;
     spec.device = devices[0];
     for (OpOperand &opd : raw->getOpOperands())
-      (op.isDpsInit(&opd) ? spec.writes : spec.reads).push_back(opd.get());
+      bind(spec, opd, opd.get());
     llvm::append_range(spec.writes, bodyWrites);
     spec.bases = llvm::to_vector(bases);
     spec.outStart = 0;
@@ -116,7 +125,7 @@ LogicalResult materializeMapped(const KernelPlacement &tiles,
         view = *slice;
       }
       views.push_back(view);
-      (op.isDpsInit(&opd) ? spec.writes : spec.reads).push_back(view);
+      bind(spec, opd, view);
     }
     spec.bases = llvm::to_vector(bases);
     spec.outStart = c.start;

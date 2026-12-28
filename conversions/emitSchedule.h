@@ -11,6 +11,10 @@ class ScheduleObservations;
 struct ScalarDeliveryPlan;
 Value agreeOnPredicate(ConversionPatternRewriter &rewriter, Location loc,
                        Value valid, Value world);
+// Pack the current logical input on node zero and distribute those cells.
+LogicalResult broadcastInput(OpBuilder &b, Location loc,
+                             const ClusterValues &cluster, Value rankNode,
+                             Value source, Value copy);
 // A task sees the root version through a private copy. The original
 // descriptors remain available to serial users and to output exchange.
 class TaskInputs {

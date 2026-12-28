@@ -40,6 +40,21 @@ namespace dhir {
 #define GEN_PASS_DEF_CONVERTDHIRTOMPIPASS
 #include "dialect/Passes.h.inc"
 
+LogicalResult broadcastInput(OpBuilder &b, Location loc,
+                             const ClusterValues &cluster, Value rankNode,
+                             Value source, Value copy) {
+  Value zero = arith::ConstantIntOp::create(b, loc, 0, 32);
+  Value root =
+      arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, rankNode, zero);
+  auto branch = scf::IfOp::create(b, loc, root, false);
+  {
+    OpBuilder::InsertionGuard insertion(b);
+    b.setInsertionPoint(branch.thenYield());
+    memref::CopyOp::create(b, loc, source, copy);
+  }
+  return emitRegionExchange(b, loc, cluster, {copy, 0, true});
+}
+
 LogicalResult TaskInputs::snapshot(OpBuilder &b, Location loc,
                                    const ClusterValues &cluster, Value rankNode,
                                    const IRMapping &mapping, Value arg,
@@ -88,16 +103,7 @@ LogicalResult TaskInputs::snapshot(OpBuilder &b, Location loc,
       auto active = scf::IfOp::create(b, loc, nonempty, false);
       b.setInsertionPoint(active.thenYield());
     }
-    Value zero = arith::ConstantIntOp::create(b, loc, 0, 32);
-    Value root =
-        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, rankNode, zero);
-    auto branch = scf::IfOp::create(b, loc, root, false);
-    {
-      OpBuilder::InsertionGuard insertion(b);
-      b.setInsertionPoint(branch.thenYield());
-      memref::CopyOp::create(b, loc, source, copy);
-    }
-    if (failed(emitRegionExchange(b, loc, cluster, {copy, 0, true})))
+    if (failed(broadcastInput(b, loc, cluster, rankNode, source, copy)))
       return failure();
     if (allocation != copy)
       memref::CopyOp::create(b, loc, copy, view);

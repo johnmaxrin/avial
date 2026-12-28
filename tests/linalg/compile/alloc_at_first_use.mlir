@@ -34,14 +34,26 @@ func.func @chain(%a: memref<64x64xf32> {dhir.replicated}, %out: memref<64x64xf32
 }
 
 // %t1 is freed in the level that is the first to use %t3: first the free, then
-// the allocation. %t2's first use is a copy, which every rank runs, and %t3's
-// is through a view, which is made after it.
+// the allocation. Each owner copies its slice into the newly allocated %t2.
+// The view of %t3 is created only after freeing %t1.
 // CHECK-LABEL: func.func @copy_and_view(
 // CHECK:         %[[T1:.*]] = memref.alloc() : memref<6x4xf32>
+// CHECK-NEXT:    %[[SRC0:.*]] = memref.subview %[[T1]][0, 0] [3, 4]
+// CHECK-NEXT:    %[[SRC1:.*]] = memref.subview %[[T1]][3, 0] [3, 4]
 // CHECK-NOT:     memref.alloc()
 // CHECK-COUNT-2: scf.if
+// CHECK-NOT:     {{memref.alloc|call @dhir_comm}}
 // CHECK:         %[[T2:.*]] = memref.alloc() : memref<6x4xf32>
-// CHECK-NEXT:    memref.copy %[[T1]], %[[T2]]
+// CHECK-NOT:     {{memref.alloc|memref.dealloc|call @dhir_comm}}
+// CHECK:         scf.if
+// CHECK-NEXT:    %[[DST0:.*]] = memref.subview %[[T2]][0, 0] [3, 4]
+// CHECK-NEXT:    memref.copy %[[SRC0]], %[[DST0]]
+// CHECK-NEXT:    }
+// CHECK-NOT:     {{memref.alloc|memref.dealloc|call @dhir_comm}}
+// CHECK:         scf.if
+// CHECK-NEXT:    %[[DST1:.*]] = memref.subview %[[T2]][3, 0] [3, 4]
+// CHECK-NEXT:    memref.copy %[[SRC1]], %[[DST1]]
+// CHECK-NEXT:    }
 // CHECK-NEXT:    memref.dealloc %[[T1]]
 // CHECK-NOT:     scf.if
 // CHECK:         %[[T3:.*]] = memref.alloc() : memref<8x4xf32>

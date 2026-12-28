@@ -8,6 +8,7 @@
 #include "analysis/shardRegion.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
@@ -28,25 +29,72 @@ bool hasReplicatedEntryPromise(BlockArgument arg) {
   return isa_and_nonnull<UnitAttr>(promise);
 }
 
-namespace {
-// A direct copy in the entry block can inherit an explicit input promise
-// before the first possible clobber. Do not look through a view here:
-// different rank-local offsets need not select the same logical cells.
-bool copiesReplicatedEntry(memref::CopyOp copy) {
-  auto arg = dyn_cast<BlockArgument>(copy.getSource());
-  if (!arg || arg.getOwner() != copy->getBlock() ||
-      !hasReplicatedEntryPromise(arg))
+bool hasCurrentEntryPromise(BlockArgument arg, Operation *read) {
+  if (!hasReplicatedEntryPromise(arg))
     return false;
-  for (auto *op = copy->getPrevNode(); op; op = op->getPrevNode()) {
-    if (isa<memref::AllocOp, memref::AllocaOp>(op) || isMemoryEffectFree(op))
-      continue;
-    auto prior = dyn_cast<memref::CopyOp>(op);
-    if (!prior || !isFreshAllocation(prior.getTarget()))
+  // Task formation may wrap the same entry sequence in a disjointness
+  // guard. Check both the prefix before the guard and the selected arm.
+  if (arg.getOwner() != read->getBlock()) {
+    auto guard = dyn_cast<DisjointOp>(read->getParentOp());
+    if (!guard || read->getParentRegion() != &guard.getDistributed() ||
+        !hasCurrentEntryPromise(arg, guard))
       return false;
+  }
+  for (auto *op = read->getPrevNode(); op; op = op->getPrevNode()) {
+    if (isMemoryEffectFree(op))
+      continue;
+    // In particular, initializing a private destination before padding
+    // cannot modify the caller's buffer. Unknown effects end the proof.
+    auto effects = getEffectsRecursively(op);
+    if (!effects)
+      return false;
+    for (auto &effect : *effects) {
+      if (isa<MemoryEffects::Allocate, MemoryEffects::Read>(effect.getEffect()))
+        continue;
+      Value value = effect.getValue();
+      if (!value || !isa<MemRefType>(value.getType()) ||
+          !isFreshAllocation(uniqueBufferBase(value)))
+        return false;
+    }
   }
   return true;
 }
 
+// A sequence of adjacent slabs can replace a whole field without a prior
+// initializer. Walk back from the upper edge in a single block. Only pure
+// operations may intervene, and every copy must read distinct storage from
+// the destination, so all source facts still hold at the final copy.
+SmallVector<memref::CopyOp, 2> coveringCopies(memref::CopyOp last, Value base) {
+  auto type = cast<MemRefType>(base.getType());
+  for (int64_t axis = 0; axis < type.getRank(); ++axis) {
+    int64_t end = type.getDimSize(axis);
+    SmallVector<memref::CopyOp, 2> parts;
+    Operation *op = last;
+    while (end > 0) {
+      auto copy = dyn_cast_or_null<memref::CopyOp>(op);
+      if (!copy)
+        break;
+      auto slab = getSlabRegion(copy.getTarget(), axis);
+      if (!slab || slab->base != base)
+        break;
+      auto start = getConstantIntValue(slab->offset);
+      auto size = getConstantIntValue(slab->extent);
+      if (!start || !size || *start < 0 || *start >= end ||
+          *size != end - *start)
+        break;
+      parts.push_back(copy);
+      end = *start;
+      if (!end)
+        return parts;
+      do {
+        op = op->getPrevNode();
+      } while (op && isMemoryEffectFree(op));
+    }
+  }
+  return {};
+}
+
+namespace {
 // Start at a covering store. Inspect its nest only once, even for multiple
 // stores. Argument agreement alone cannot establish a loaded payload.
 bool replicatedFill(scf::ForOp loop, Value target) {
@@ -110,34 +158,55 @@ class BufferAvailability::Analysis {
     events[op].invalidateAll = true;
   }
 
-  void copy(memref::CopyOp op) {
-    auto it = fields.find(op.getTarget());
-    if (it == fields.end())
+  void copy(memref::CopyOp op, const DenseSet<Operation *> &entryCopies) {
+    Value target = op.getTarget(), parent = uniqueBufferBase(target);
+    auto it = fields.find(parent);
+    if (it == fields.end() || !isSameOrSafeViewOf(target, parent))
       return kill(op, op.getTarget());
     Facts dst = it->second;
-    Value source = op.getSource(), base = uniqueBufferBase(source);
-    if (!base || !isSameOrSafeViewOf(source, base) || base == op.getTarget())
-      return kill(op, op.getTarget());
     auto &event = events[op];
-    bool uniform = hasUniformDistributionDomain(op);
-    // An executed copy witnesses the source read on logical zero for just
-    // these elements. Neither agreement nor a larger read follows from it.
-    if (isa<BlockArgument>(base) || isDefinedConstantGlobal(base)) {
-      event.initialize.push_back(dst.defined);
-      if (uniform && (isDefinedConstantGlobal(base) || copiesReplicatedEntry(op)))
-        event.initialize.append({dst.common, dst.supplied});
-      else
-        event.invalidate.append({dst.common, dst.supplied});
-    } else if (auto from = fields.find(base); from != fields.end()) {
-      event.copy.emplace_back(dst.defined, from->second.defined);
-      if (uniform) {
-        event.copy.emplace_back(dst.common, from->second.common);
-        event.copy.emplace_back(dst.supplied, from->second.supplied);
+    SmallVector<memref::CopyOp, 2> parts;
+    if (target != parent)
+      parts = coveringCopies(op, parent);
+    if (parts.empty()) {
+      // Without a complete replacement, the untouched complement must
+      // already be current. Repeated copy prerequisites intersect.
+      if (target != parent)
+        for (unsigned id : {dst.defined, dst.common, dst.supplied})
+          event.copy.emplace_back(id, id);
+      parts.push_back(op);
+    }
+    for (auto part : parts) {
+      Value source = part.getSource(), base = uniqueBufferBase(source);
+      if (!base || base == parent || !isSameOrSafeViewOf(source, base))
+        return kill(op, target);
+      bool uniform = hasUniformDistributionDomain(part);
+      // An executed copy witnesses a read on logical zero. It does not
+      // imply agreement on the source contents or the selected cells.
+      if (isa<BlockArgument>(base) || isDefinedConstantGlobal(base)) {
+        event.initialize.push_back(dst.defined);
+        auto arg = dyn_cast<BlockArgument>(source);
+        if (uniform && (isDefinedConstantGlobal(base) ||
+                        (arg && hasCurrentEntryPromise(arg, part)))) {
+          event.initialize.append({dst.common, dst.supplied});
+        } else {
+          event.invalidate.push_back(dst.common);
+          if (uniform && entryCopies.contains(part))
+            event.initialize.push_back(dst.supplied);
+          else
+            event.invalidate.push_back(dst.supplied);
+        }
+      } else if (auto from = fields.find(base); from != fields.end()) {
+        event.copy.emplace_back(dst.defined, from->second.defined);
+        if (uniform) {
+          event.copy.emplace_back(dst.common, from->second.common);
+          event.copy.emplace_back(dst.supplied, from->second.supplied);
+        } else
+          event.invalidate.append({dst.common, dst.supplied});
       } else
-        event.invalidate.append({dst.common, dst.supplied});
-    } else
-      return kill(op, op.getTarget());
-    if (auto views = byBase.find(op.getTarget()); views != byBase.end())
+        return kill(op, target);
+    }
+    if (auto views = byBase.find(parent); views != byBase.end())
       llvm::append_range(event.invalidate, views->second);
   }
 
@@ -204,7 +273,8 @@ class BufferAvailability::Analysis {
 
 public:
   Analysis(Operation *scope, const BufferWriters &writers,
-           const DenseSet<Value> &unescaped) {
+           const DenseSet<Value> &unescaped,
+           const DenseSet<Operation *> &entryCopies) {
     // A verified entry guard has only constants before it, and ends the
     // scope. The ordered fallback is not a predecessor of the distributed
     // arm. Analyze that arm as an independent entry with no initial facts.
@@ -248,7 +318,7 @@ public:
       if (auto it = writers.find(op); it != writers.end()) {
         writer(op, it->second);
       } else if (auto cp = dyn_cast<memref::CopyOp>(op)) {
-        copy(cp);
+        copy(cp, entryCopies);
       } else if (isa<memref::AllocOp, memref::AllocaOp>(op)) {
         invalidate(op, op->getResult(0));
       } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
@@ -313,8 +383,10 @@ public:
 
 BufferAvailability::BufferAvailability(Operation *scope,
                                        const BufferWriters &writers,
-                                       const DenseSet<Value> &unescaped)
-    : analysis(std::make_unique<Analysis>(scope, writers, unescaped)) {}
+                                       const DenseSet<Value> &unescaped,
+                                       const DenseSet<Operation *> &entryCopies)
+    : analysis(
+          std::make_unique<Analysis>(scope, writers, unescaped, entryCopies)) {}
 BufferAvailability::~BufferAvailability() = default;
 Availability BufferAvailability::before(Operation *op, Value base) const {
   return analysis->before(op, base);

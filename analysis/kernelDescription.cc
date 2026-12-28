@@ -58,9 +58,9 @@ void describeMappedOperands(linalg::LinalgOp op, KernelDescription &kernel) {
   }
   for (OpOperand &operand : op->getOpOperands()) {
     bool init = op.isDpsInit(&operand);
-    kernel.accesses.push_back(
-        {op, operand.get(), op.getMatchingIndexingMap(&operand),
-         !init || op.payloadUsesValueFromOperand(&operand), init});
+    kernel.accesses.push_back({op, operand.get(),
+                               op.getMatchingIndexingMap(&operand),
+                               op.payloadUsesValueFromOperand(&operand), init});
     (init ? kernel.outputs : kernel.inputs).push_back(operand.get());
   }
   kernel.operandCount = kernel.accesses.size();

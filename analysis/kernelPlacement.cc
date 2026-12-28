@@ -407,11 +407,11 @@ static int64_t projectedAxis(const KernelDescription &kernel,
 
 // Ignoring an old scalar does not prove that the writes cover the view.
 // Match dynamic bounds to the actual descriptor used to drive the loop.
-static bool overwritesInit(const KernelDescription &kernel,
-                           const KernelAccess &init) {
+static bool coversInit(const KernelDescription &kernel,
+                       const KernelAccess &init) {
   auto type = dyn_cast<MemRefType>(init.value.getType());
   AffineMap map = init.map;
-  if (!type || !init.writes || init.reads || !map ||
+  if (!type || !init.writes || !map ||
       !map.isProjectedPermutation(/*allowZeroInResults=*/true) ||
       llvm::is_contained(kernel.captured, init.value) ||
       kernel.unknownEffects || map.getNumResults() != type.getRank())
@@ -436,6 +436,11 @@ static bool overwritesInit(const KernelDescription &kernel,
   return true;
 }
 
+static bool overwritesInit(const KernelDescription &kernel,
+                           const KernelAccess &init) {
+  return !init.reads && coversInit(kernel, init);
+}
+
 using Place = KernelPlacement;
 using Assignment = Place::Execution;
 struct Footprint {
@@ -455,14 +460,18 @@ struct Version {
   unsigned owner;
   Footprint part;
   SmallVector<Use, 2> uses;
-  bool serial = false, observable = false;
+  bool serial = false, observable = false, covers = false;
 };
 struct Trial {
   Place *plan;
+  Value unavailable;
   SmallVector<Footprint, 4> reads;
   SmallVector<unsigned, 2> produced;
   llvm::SmallSetVector<unsigned, 4> sources;
   llvm::SmallSetVector<unsigned, 2> snapshots;
+  // Exact versions required by a host duplicate, apart from inputs already
+  // common independently of the assignment.
+  llvm::SmallSetVector<unsigned, 2> deliveries;
   bool duplicate = false, root = true;
   int64_t work = 0;
   double splitCost = 0, splitStaging = 0, rootStaging = 0;
@@ -757,13 +766,18 @@ class PlacementSearch {
         p.sliceExtra.push_back(slice.extra);
         if (operand.writes) {
           write(operand.value, axis);
-          if (overwritesInit(k, operand)) {
+          versions.back().covers = coversInit(k, operand);
+          if (!operand.reads && versions.back().covers) {
             p.overwrites.push_back(slot++);
             continue;
           }
           ++slot;
         }
-        if (isa<BaseMemRefType>(operand.value.getType()))
+        // A shape operand still constrains the iteration domain and slice,
+        // but its contents need no supplier. Preserve old output cells when
+        // coverage is incomplete even if the scalar is unused.
+        if ((operand.reads || operand.writes) &&
+            isa<BaseMemRefType>(operand.value.getType()))
           t.reads.push_back({operand.value, axis, false, false, slice.extra});
       }
       for (Value extra : ArrayRef(k.outputs).drop_front(slot))
@@ -831,7 +845,29 @@ class PlacementSearch {
     writer.outputs = k.outputs;
     for (Value out : k.outputs)
       escape(uniqueBufferBase(out));
-    if (k.unknownEffects || k.sideWrites || (!recipe && !k.purePayload) ||
+    // A successful task supplies its outputs even when its payload cannot
+    // be duplicated (e.g. checked reads). Captures are prerequisites above.
+    // Unknown effects and extra writes still defeat the coverage proof.
+    auto knownRead = [&](const KernelAccess &access) {
+      if (!access.reads || access.writes)
+        return false;
+      Value base = uniqueBufferBase(access.value);
+      if (!base || !isSameOrSafeViewOf(access.value, base))
+        return false;
+      if (isDefinedConstantGlobal(base))
+        return true;
+      if (!isFreshAllocation(base) && !isa<BlockArgument>(base))
+        return false;
+      // Reject untracked payload-local storage and reads through unrelated
+      // aliases. The boundary read must account for the entire access.
+      return llvm::any_of(writer.reads, [&](Value view) {
+        return isSameOrSafeViewOf(access.value, view);
+      });
+    };
+    if (k.unknownEffects || k.sideWrites ||
+        (!recipe && !k.purePayload &&
+         !llvm::all_of(ArrayRef(k.accesses).drop_front(k.operandCount),
+                       knownRead)) ||
         (writer.replicated && p.overwrites.size() != k.outputs.size()))
       writers.erase(op);
     return success();
@@ -956,45 +992,152 @@ class PlacementSearch {
     }
   }
 
-  // A host copy into private staging storage can run on root if both
-  // endpoints stay there. Record the downstream readers as dependents so
-  // a trial that moves one of them also reconsiders the source broadcast.
+  // An entry copy can be supplied at its original point by a single packed
+  // snapshot. Register this conditional supply before solving availability.
+  // The schedule independently reconstructs demand from actual peer tasks.
+  DenseSet<Operation *> indexEntryCopies(ArrayRef<memref::CopyOp> copies) {
+    DenseSet<Operation *> staged;
+    for (auto copy : copies) {
+      llvm::SmallSetVector<unsigned, 4> consumers;
+      auto readOnly = [&](Operation *op, Value view) {
+        auto it = index.find(op);
+        if (it == index.end())
+          return false;
+        auto &t = trials[it->second];
+        auto &k = t.plan->kernel;
+        // A reader that could fall back to ordinary serial execution would
+        // be entitled to its rank-local input, even if a sibling splits.
+        if (!t.root || !t.plan->becomesTasks() || k.unknownEffects ||
+            k.sideWrites ||
+            !llvm::any_of(t.reads, [&](Footprint r) { return r.view == view; }))
+          return false;
+        for (Value out : k.outputs) {
+          Value base = uniqueBufferBase(out);
+          if (!base || base == uniqueBufferBase(view))
+            return false;
+        }
+        consumers.insert(it->second);
+        return true;
+      };
+      if (!hasEntryCopyReaders(copy, scope, readOnly))
+        continue;
+      staged.insert(copy);
+      auto type = cast<MemRefType>(copy.getSource().getType());
+      unsigned id = snapshots.size();
+      snapshots.push_back(
+          {policy.messageWork * (1 + transferBytes(type) / 32768.0)});
+      for (unsigned i : consumers)
+        trials[i].snapshots.insert(id);
+    }
+    return staged;
+  }
+
+  // Project every occurrence back through the copy. A reader move must
+  // reconsider the source delivery even when the target is private.
   bool indexPrivateCopy(memref::CopyOp copy, const Live &live) {
     auto it = live.find(copy.getSource());
     if (it == live.end() || it->second.empty())
       return false;
-    SmallVector<unsigned> readers;
-    if (!hasPrivateCopyReaders(copy, scope, [&](Operation *op, Value base) {
-          auto pos = index.find(op);
-          if (pos == index.end())
-            return false;
-          auto &t = trials[pos->second];
-          auto &kernel = t.plan->kernel;
-          if (kernel.unknownEffects || kernel.sideWrites ||
-              llvm::is_contained(kernel.outputs, base) ||
-              !llvm::any_of(t.reads,
-                            [&](Footprint f) { return f.view == base; }))
-            return false;
-          readers.push_back(pos->second);
-          return true;
-        }))
+    SmallVector<std::pair<unsigned, int64_t>> readers;
+    auto readOnly = [&](Operation *op, Value view) {
+      auto pos = index.find(op);
+      if (pos == index.end())
+        return false;
+      auto &t = trials[pos->second];
+      auto &kernel = t.plan->kernel;
+      Value base = uniqueBufferBase(view);
+      if (!base || kernel.unknownEffects || kernel.sideWrites ||
+          llvm::any_of(kernel.outputs,
+                       [&](Value v) { return uniqueBufferBase(v) == base; }))
+        return false;
+      bool found = false;
+      for (auto f : t.reads)
+        if (f.view == view) {
+          bool local = !f.extra && !f.rootSeed &&
+                       sameCopyAxis(base, view, f.axis) &&
+                       preservesCopyAxis(copy, f.axis);
+          readers.emplace_back(pos->second, local ? f.axis : -1);
+          found = true;
+        }
+      return found;
+    };
+    CopyPath path;
+    if (!hasPrivateCopyReaders(copy, scope, readOnly, &path))
       return false;
+    if (path.forward) {
+      CopyPath next;
+      if (!hasPrivateCopyReaders(path.forward, scope, readOnly, &next) ||
+          !next.assembly.empty())
+        return false;
+      for (auto &entry : readers)
+        if (!preservesCopyAxis(path.forward, entry.second))
+          entry.second = -1;
+    }
     for (unsigned id : it->second) {
       auto &v = versions[id];
-      for (unsigned reader : readers) {
+      for (auto [reader, axis] : readers) {
         trials[reader].sources.insert(v.owner);
-        v.uses.push_back({reader, {copy.getSource()}, nullptr, true});
+        v.uses.push_back({reader, {copy.getSource(), axis}, nullptr, true});
       }
     }
     return true;
   }
 
-  void indexBlock(Block &block, Live &live, Operation *backedge = nullptr) {
+  // Require a unique whole-field version per output. In particular, a
+  // second destination through a view cannot overlap an indexed version.
+  bool hasPrivateVersions(const Trial &t) {
+    auto &p = *t.plan;
+    if (!policy.messageWork || p.execution != Place::Split ||
+        p.chunks.empty() || !p.kernel.purePayload || p.kernel.sideWrites ||
+        inLoop(p.kernel.source))
+      return false;
+    llvm::SmallSetVector<Value, 2> outputs;
+    return llvm::all_of(t.produced, [&](unsigned id) {
+      auto &v = versions[id];
+      return v.covers && escape(v.part.view) == AllocationEscape::Private &&
+             outputs.insert(v.part.view);
+    });
+  }
+
+  // Scheduled is a conditional fact. A duplicate can consume it only through
+  // an exact reaching version, with full delivery checked against the current
+  // assignment before the move. Keep entry snapshots, joins and copies out of
+  // this proof. They may supply a task without supplying a serial host reader.
+  bool indexDuplicate(Trial &t, const BufferAvailability &available,
+                      const DenseMap<Value, unsigned> &latest, bool exact) {
+    auto &p = *t.plan;
+    Operation *op = p.kernel.source;
+    if (!p.becomesTasks() || inLoop(op) || p.kernel.unknownEffects ||
+        p.kernel.sideWrites ||
+        (p.kernel.operandCount && !p.kernel.purePayload) || p.stencil ||
+        (hasGpu && t.work >= policy.messageWork) ||
+        !hasSupportedScalarSources(op, PayloadPlacement::EveryNode))
+      return false;
+    for (auto use : t.reads) {
+      Value base = uniqueBufferBase(use.view);
+      if (!base || !isSameOrSafeViewOf(use.view, base))
+        return false;
+      auto state = available.before(op, base);
+      if (state == Availability::Replicated)
+        continue;
+      auto it = latest.find(base);
+      if (!exact || state != Availability::Scheduled || it == latest.end())
+        return false;
+      t.deliveries.insert(it->second);
+    }
+    return true;
+  }
+
+  void indexBlock(Block &block, Live &live, const BufferAvailability &available,
+                  Operation *backedge = nullptr) {
     EntryBlock entries;
+    DenseMap<Value, unsigned> latest;
     for (Operation &op : block) {
       if (auto it = index.find(&op); it != index.end()) {
         unsigned id = it->second;
         Trial &t = trials[id];
+        bool exact = hasPrivateVersions(t);
+        t.duplicate = indexDuplicate(t, available, latest, exact);
         for (auto part : t.reads)
           observe(live, part, id, backedge, &entries);
         auto &p = *t.plan;
@@ -1004,12 +1147,15 @@ class PlacementSearch {
         }
         if (p.kernel.unknownEffects || !p.becomesTasks())
           entries.clear();
+        if (p.kernel.unknownEffects || p.kernel.sideWrites)
+          latest.clear();
         for (auto [slot, v] : llvm::enumerate(t.produced)) {
           auto &version = versions[v];
           Value view = version.part.view;
           Value base = uniqueBufferBase(view);
           if (!base) {
             version.serial = true;
+            latest.clear();
             entries.clear();
             replicated.clear();
             continue;
@@ -1024,6 +1170,12 @@ class PlacementSearch {
                  (p.kernel.operandCount && !p.kernel.sideWrites)))
               entries.supplied.insert(view);
           }
+          // Unlike the may-reach set, a full RMW supplies its own new
+          // version. Its old destination is a separate incoming demand.
+          if (exact)
+            latest[base] = v;
+          else
+            latest.erase(base);
           auto &defs = live[base];
           if (view == base && llvm::is_contained(p.overwrites, slot))
             defs.clear();
@@ -1034,14 +1186,20 @@ class PlacementSearch {
       }
       if (auto guard = dyn_cast<DisjointOp>(&op)) {
         entries.clear();
-        indexBlock(guard.getDistributed().front(), live, backedge);
+        latest.clear();
+        indexBlock(guard.getDistributed().front(), live, available, backedge);
         continue;
       }
       if (!backedge && isa<LoopLikeOpInterface>(&op))
         indexLoopInputs(&op);
       if (!isa<memref::AllocOp, memref::AllocaOp>(op) &&
-          !isMemoryEffectFree(&op))
+          !isMemoryEffectFree(&op)) {
         entries.clear();
+        // A serial reader can itself justify a materialization. A write
+        // invalidates the exact version through all of its aliases below.
+        if (!isa<MemoryEffectOpInterface>(&op) || op.getNumRegions())
+          latest.clear();
+      }
       if (auto task = dyn_cast<TaskOp>(&op)) {
         for (Value value : task.getInputs())
           observe(live, {value}, std::nullopt);
@@ -1051,6 +1209,7 @@ class PlacementSearch {
            !op.hasTrait<OpTrait::HasRecursiveMemoryEffects>() &&
            !op.hasTrait<OpTrait::IsTerminator>())) {
         observe(live, {}, std::nullopt);
+        latest.clear();
         replicated.clear();
       }
       if (auto effects = dyn_cast<MemoryEffectOpInterface>(&op)) {
@@ -1062,15 +1221,19 @@ class PlacementSearch {
             if (!copy || !indexPrivateCopy(copy, live))
               observe(live, {effect.getValue()}, std::nullopt);
           }
-          if (!replicated.empty() &&
+          if ((!replicated.empty() || !latest.empty()) &&
               isa<MemoryEffects::Write, MemoryEffects::Free>(
                   effect.getEffect())) {
             Value view = effect.getValue();
             SmallVector<Value> bases;
-            if (!view || !collectUnderlyingMemRefs(view, bases))
+            if (!view || !collectUnderlyingMemRefs(view, bases)) {
+              latest.clear();
               replicated.clear();
-            for (Value base : bases)
+            }
+            for (Value base : bases) {
+              latest.erase(base);
               replicated.erase(base);
+            }
           }
         }
       }
@@ -1078,12 +1241,12 @@ class PlacementSearch {
       for (auto &region : op.getRegions())
         for (auto &nested : region) {
           Live outgoing = live;
-          indexBlock(nested, outgoing, backedge);
+          indexBlock(nested, outgoing, available, backedge);
           // The exit versions can reach reads before their first replacement
           // at the next header. One extra pass closes those edges without
           // expanding trip counts. Nested loops share the outer re-entry.
           if (!backedge && isa<LoopLikeOpInterface>(&op))
-            indexBlock(nested, outgoing, &op);
+            indexBlock(nested, outgoing, available, &op);
           for (auto &[base, defs] : outgoing)
             for (unsigned v : defs)
               if (!llvm::is_contained(live[base], v))
@@ -1198,22 +1361,16 @@ class PlacementSearch {
                       supportsRuntimeDisjointLayout(base);
              });
     };
-    if (p.execution == Place::Split && !llvm::all_of(t.reads, supplied)) {
-      p.execution = t.root ? Place::NodeZero : Place::Ordered;
-      p.dim = -1;
-    }
+    if (p.execution == Place::Split)
+      for (auto use : t.reads)
+        if (!supplied(use)) {
+          t.unavailable = use.view;
+          p.execution = t.root ? Place::NodeZero : Place::Ordered;
+          p.dim = -1;
+          break;
+        }
     if (p.execution == Place::Ordered)
       return;
-    t.duplicate =
-        !inLoop(op) && !p.kernel.unknownEffects && !p.kernel.sideWrites &&
-        (!p.kernel.operandCount || p.kernel.purePayload) && !p.stencil &&
-        (!hasGpu || t.work < policy.messageWork) &&
-        hasSupportedScalarSources(op, PayloadPlacement::EveryNode) &&
-        llvm::all_of(t.reads, [&](Footprint use) {
-          auto base = uniqueBufferBase(use.view);
-          return base && isSameOrSafeViewOf(use.view, base) &&
-                 available.before(op, base) == Availability::Replicated;
-        });
     for (auto *parent = op->getParentOp(); parent != scope && parent;
          parent = parent->getParentOp())
       if (auto loop = dyn_cast<LoopLikeOpInterface>(parent)) {
@@ -1275,8 +1432,19 @@ class PlacementSearch {
         if (joined == OutputDelivery::EveryNode)
           break;
         auto &reader = *trials[use.consumer].plan;
-        if (use.viaHostCopy && (p.execution != Place::NodeZero ||
-                                reader.execution != Place::NodeZero)) {
+        if (use.viaHostCopy) {
+          if (p.execution == Place::NodeZero &&
+              reader.execution == Place::NodeZero)
+            continue;
+          if (p.execution == Place::Split && reader.execution == Place::Split &&
+              !p.axes && !reader.axes && use.part.axis >= 0 &&
+              v.part.view == use.part.view && v.part.axis == use.part.axis &&
+              p.chunks.size() > 1 &&
+              llvm::equal(p.chunks, reader.chunks, [](auto &a, auto &b) {
+                return a.deviceIndex == b.deviceIndex && a.start == b.start &&
+                       a.end == b.end;
+              }))
+            continue;
           joined = OutputDelivery::EveryNode;
           break;
         }
@@ -1463,7 +1631,11 @@ class PlacementSearch {
         llvm::any_of(group, [&](unsigned i) { return !trials[i].known; }))
       return false;
     bool changed = false;
+    bool common =
+        llvm::is_contained(choices, Place::EveryNode) && hasCommonInputs(group);
     for (auto choice : choices) {
+      if (choice == Place::EveryNode && !common)
+        continue;
       Score cost;
       for (unsigned i : group) {
         assign(i, choice);
@@ -1487,6 +1659,30 @@ class PlacementSearch {
     for (auto [i, cost] : llvm::zip_equal(affected, bestMessages))
       messages[i] = cost;
     return changed;
+  }
+
+  // Check the incumbent before changing any reader. A candidate must not
+  // justify its own inputs by introducing new broadcasts. Internal versions
+  // in a source-ordered chain are common by induction. An external version
+  // requires full delivery. An owner match or face exchange is insufficient.
+  bool hasCommonInputs(ArrayRef<unsigned> group) const {
+    llvm::SmallSetVector<unsigned, 4> common;
+    for (unsigned i : group) {
+      for (unsigned id : trials[i].deliveries) {
+        auto &v = versions[id];
+        auto &producer = *trials[v.owner].plan;
+        if (common.contains(v.owner) || producer.execution == Place::EveryNode)
+          continue;
+        auto type = cast<MemRefType>(v.part.view.getType());
+        if (producer.execution != Place::Split ||
+            !transferable(producer, v.part) ||
+            estimate(v) != OutputDelivery::EveryNode ||
+            windowCost(v, transferBytes(type)))
+          return false;
+      }
+      common.insert(i);
+    }
+    return true;
   }
 
   void rank() {
@@ -1588,6 +1784,7 @@ public:
       hasGpu |= deviceHasGpus(device);
     }
     findProjections();
+    SmallVector<memref::CopyOp> copies;
     auto result = scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
       if (op == scope)
         return WalkResult::advance();
@@ -1596,6 +1793,8 @@ public:
       if (auto guard = op->getParentOfType<DisjointOp>())
         if (guard.getOrdered().isAncestor(op->getParentRegion()))
           return WalkResult::skip();
+      if (auto copy = dyn_cast<memref::CopyOp>(op))
+        copies.push_back(copy);
       if (preferred.count(op) || projectedBands.contains(op))
         return failed(describe(op, nullptr)) ? WalkResult::interrupt()
                                              : WalkResult::skip();
@@ -1617,15 +1816,20 @@ public:
       double fastest = *llvm::min_element(slowness);
       for (double &s : slowness)
         s /= fastest;
-      BufferAvailability availability(scope, writers, local);
-      for (auto &t : trials)
+      BufferAvailability availability(scope, writers, local,
+                                      indexEntryCopies(copies));
+      for (auto &t : trials) {
         constrain(t, availability);
+        if (t.plan->execution == Place::Split)
+          for (unsigned id : t.snapshots)
+            ++snapshots[id].readers;
+      }
       Live live;
       for (auto arg : scope->getRegion(0).front().getArguments())
         if (isa<MemRefType>(arg.getType()) && hasReplicatedEntryPromise(arg))
           replicated.insert(arg);
       for (auto &block : scope->getRegion(0))
-        indexBlock(block, live);
+        indexBlock(block, live, availability);
       for (auto &[base, defs] : live)
         if (escape(base) != AllocationEscape::Private)
           for (unsigned v : defs)
@@ -1647,6 +1851,10 @@ public:
                      << " cost-known=" << (t && t->known)
                      << " message-work=" << policy.messageWork;
         if (t && devices.size() > 1) {
+          if (t->unavailable)
+            llvm::errs() << " unavailable-input=" << t->unavailable.getLoc();
+          if (p.execution == Place::EveryNode && !t->deliveries.empty())
+            llvm::errs() << " common-inputs=delivered";
           auto computeCost = compute(it->second);
           // Attribute shared snapshots once to the first selected peer read.
           double entryWork = 0;

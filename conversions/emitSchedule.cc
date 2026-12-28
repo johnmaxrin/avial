@@ -565,6 +565,54 @@ LogicalResult mlir::dhir::emitSchedule(
       if (event.kind == ScheduleEvent::Serial) {
         if (isa<ObserveOp>(op))
           continue; // Its readers are already supplied.
+        if (plan.stageCopy(op)) {
+          auto copy = cast<memref::CopyOp>(op);
+          auto type = cast<MemRefType>(copy.getSource().getType());
+          auto dense = MemRefType::get(type.getShape(), type.getElementType());
+          Value packed = memref::AllocOp::create(rewriter, loc, dense);
+          if (failed(broadcastInput(rewriter, loc, cluster, rankNode,
+                                    mapping.lookup(copy.getSource()), packed)))
+            return failure();
+          memref::CopyOp::create(rewriter, loc, packed,
+                                 mapping.lookup(copy.getTarget()));
+          memref::DeallocOp::create(rewriter, loc, packed);
+          if (printOwnership)
+            llvm::errs() << "[ownership] entry snapshot for memref.copy at "
+                         << loc << "\n";
+          continue;
+        }
+        if (auto *action = plan.ownerCopy(op)) {
+          auto copy = cast<memref::CopyOp>(op);
+          for (auto &peer : order.shards(order.tasks[action->group])) {
+            auto &part = regions.find(peer.op)->second[action->slot];
+            int64_t start = *getConstantIntValue(part.start);
+            int64_t size = *getConstantIntValue(part.end) - start;
+            if (!size)
+              continue;
+            auto node =
+                arith::ConstantIntOp::create(rewriter, loc, peer.node, 32);
+            auto active = arith::CmpIOp::create(
+                rewriter, loc, arith::CmpIPredicate::eq, rankNode, node);
+            auto branch = scf::IfOp::create(rewriter, loc, active, false);
+            OpBuilder::InsertionGuard guard(rewriter);
+            rewriter.setInsertionPoint(branch.thenYield());
+            auto slice = [&](Value v) {
+              return axisSlab(rewriter, loc, mapping.lookup(v), part.axis,
+                              rewriter.getIndexAttr(start),
+                              rewriter.getIndexAttr(size));
+            };
+            Value src = action->component ? slice(copy.getSource())
+                                          : mapping.lookup(part.written);
+            memref::CopyOp::create(rewriter, loc, src, slice(copy.getTarget()));
+            if (printOwnership)
+              llvm::errs() << "[ownership] owner-local memref.copy group="
+                           << action->group << " out=" << action->slot
+                           << " node=" << peer.node << " axis=" << part.axis
+                           << " [" << start << "," << start + size << ") at "
+                           << loc << "\n";
+          }
+          continue;
+        }
         if (plan.copyOnRoot(op)) {
           auto zero = arith::ConstantIntOp::create(rewriter, loc, 0, 32);
           auto root = arith::CmpIOp::create(

@@ -48,6 +48,16 @@ struct OutputTransfer {
   Operation *materializeAt = nullptr;
 };
 
+// The group's verified output slabs specify both the host source views
+// and the cuts to apply to the copy target at the original serial event.
+struct OwnerCopy {
+  size_t group;
+  unsigned slot;
+  // For a second copy after assembly, take the same cuts on the assembled
+  // source descriptor. The component's original source may already be dead.
+  Operation *component = nullptr;
+};
+
 struct LevelInputs {
   SmallVector<Value> acquire, release;
 };
@@ -83,6 +93,9 @@ class VerifiedSchedule {
   LoopResidencyPlan residency;
   // Serial host copies into private storage used only by node zero.
   DenseSet<Operation *> rootCopies;
+  DenseMap<Operation *, OwnerCopy> ownerCopies;
+  // Packed entry snapshots consumed by a serial copy at its original site.
+  DenseSet<Operation *> stagedCopies;
   // Private copies, keyed by the loop preheader or consuming task.
   EntryInputs snapshots;
   DenseMap<Operation *, InputBindings> bindings;
@@ -101,6 +114,11 @@ public:
         const ShardAccesses &accesses, bool print);
 
   bool copyOnRoot(Operation *op) const { return rootCopies.contains(op); }
+  const OwnerCopy *ownerCopy(Operation *op) const {
+    auto it = ownerCopies.find(op);
+    return it == ownerCopies.end() ? nullptr : &it->second;
+  }
+  bool stageCopy(Operation *op) const { return stagedCopies.contains(op); }
   const DevicePlan *device(Operation *op) const {
     auto it = devices.find(op);
     return it == devices.end() ? nullptr : &it->second;
