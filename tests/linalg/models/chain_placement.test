@@ -35,13 +35,14 @@
 # PAD: call @dhir_comm_bcast(
 # PAD: call @dhir_comm_allgather(
 
-# The input is delivered once. The default may reuse a gathered version on
-# every node. Forced splitting still distributes the transformations.
+# Two ranks keep the activation and QKV bias on the batch owners. The
+# attention result, flattened projection and final output still gather.
+# At P4 only two batches exist. Keep all four matmul workers active.
 # RUN: %dhir_opt %t.transformer.mlir %configs/system_config_2_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=TWO --implicit-check-not='call @dhir_comm_'
 # RUN: %dhir_opt %t.transformer.mlir %config_4_cpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=FOUR --implicit-check-not='call @dhir_comm_'
 # RUN: %dhir_opt %t.transformer.mlir %config_4_cpu --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=FORCE --implicit-check-not='call @dhir_comm_'
 # TWO: call @dhir_comm_bcast(
-# TWO-COUNT-5: call @dhir_comm_allgather(
+# TWO-COUNT-3: call @dhir_comm_allgather(
 # FOUR: call @dhir_comm_bcast(
 # FOUR-COUNT-10: call @dhir_comm_allgather(
 # FORCE: call @dhir_comm_bcast(

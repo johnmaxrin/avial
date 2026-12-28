@@ -1,0 +1,103 @@
+// REQUIRES: tier0, filecheck
+// RUN: %dhir_opt %S/../handwritten/batch_axis_chain.mlir %configs/system_config_2_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --emit-bytecode -o %t.bc
+// RUN: %dhir_opt %t.bc | FileCheck %s --check-prefix=CUTS --implicit-check-not='memref.subview {{.*}}: memref<5x6x18xf32>'
+// RUN: %dhir_opt %t.bc | FileCheck %s --check-prefix=TASKS
+// RUN: %dhir_opt %t.bc --convert-dhir-to-mpi | FileCheck %s --check-prefix=MPI --implicit-check-not='call @dhir_comm_' --implicit-check-not='mpi.{{send|recv|barrier}}' --implicit-check-not='memref.copy'
+// RUN: %dhir_opt %S/../handwritten/batch_axis_guard.mlir %configs/system_config_2_cpu.json --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --emit-bytecode -o %t.odd.bc
+// RUN: %dhir_opt %t.odd.bc | FileCheck %s --check-prefix=ODD
+// RUN: %dhir_opt %t.odd.bc --convert-dhir-to-mpi | FileCheck %s --check-prefix=GUARD
+
+// Keep both owners active for every split. The matmul needs all sequence
+// positions of its shared weight and all K coordinates on each owner.
+// TASKS-LABEL: scheduleName = "batch_axis_chain"
+// TASKS-COUNT-20: partitioned = true
+// TASKS-NOT: "dhir.task"
+// TASKS: memref.copy {{.*}}, %arg1
+// CUTS-LABEL: scheduleName = "batch_axis_chain"
+// CUTS: memref.subview {{.*}}[2, 0, 0] [2, 5, 6]
+// CUTS: memref.subview {{.*}}[0, 2, 0] [5, 2, 6]
+// CUTS: memref.subview {{.*}}[0, 2, 0] [5, 2, 18]
+// CUTS: memref.subview {{.*}}[0, 2, 0] [5, 2, 18]
+// CUTS: memref.subview {{.*}}[0, 0, 2, 0, 0] [1, 5, 2, 3, 6]
+// CUTS: memref.subview {{.*}}[0, 0, 2, 0, 0] [3, 5, 2, 1, 6]
+// CUTS-COUNT-3: memref.subview {{.*}}[0, 4, 0] [5, 4, 3]
+// CUTS: memref.copy {{.*}}, %arg1
+
+// Re-import the actual views and prove locality again. Only input supply
+// and the final all-rank copy may communicate or use a staging copy.
+// MPI-LABEL: func.func @batch_axis_chain(
+// MPI: memref.copy %arg0,
+// MPI: call @dhir_comm_bcast(
+// MPI: arith.mulf
+// MPI: arith.addf
+// MPI: call @dhir_comm_allgather(
+// MPI: memref.copy {{.*}}, %arg1
+// MPI: mpi.barrier
+// MPI: return
+
+// Do not rebalance six heads into two groups of three. Leave the independent
+// flat projection on contiguous rows, even though its cut bisects a token.
+// ODD-LABEL: scheduleName = "odd_heads"
+// ODD: memref.subview {{.*}}[0, 2, 0] [5, 1, 4]
+// ODD: memref.subview {{.*}}[0, 4, 0] [5, 2, 2]
+// ODD: outRanges = array<i64: 4, 6>
+// ODD-LABEL: scheduleName = "observed_projection"
+// ODD: outRanges = array<i64: 0, 8>
+// ODD: outRanges = array<i64: 8, 15>
+// GUARD-LABEL: func.func @odd_heads(
+// GUARD: call @dhir_comm_bcast(
+// GUARD-NOT: {{call @dhir_comm_|mpi.(send|recv)}}
+// GUARD: call @dhir_comm_allgather(
+// GUARD-NOT: {{call @dhir_comm_|mpi.(send|recv)}}
+// GUARD: memref.copy {{.*}}, %arg1
+// GUARD-LABEL: func.func @observed_projection(
+// GUARD: call @dhir_comm_allgather(
+// GUARD: memref.copy {{.*}}, %arg1
+// GUARD: call @dhir_comm_allgather(
+// GUARD: memref.load {{.*}} : memref<15x4xf32>
+// GUARD: memref.store {{.*}} : memref<15x4xf32>
+// GUARD: memref.copy {{.*}}, %arg2
+// GUARD-LABEL: func.func @escaping_transpose(
+// GUARD: call @dhir_comm_gather(
+// GUARD: return
+
+// A pure broadcast can feed both GPU tasks from the original 2-D global.
+// Negating that matrix changes its values. Both tasks must then keep their
+// original sequence cuts and read the 3-D result of the generic operation.
+// RUN: %dhir_opt %S/../handwritten/batch_axis_chain.mlir %config_2_gpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=GPU
+// RUN: sed 's/linalg.yield %x : f32/%neg = arith.negf %x : f32 linalg.yield %neg : f32/' %S/../handwritten/batch_axis_chain.mlir > %t.neg.mlir
+// RUN: %dhir_opt %t.neg.mlir %config_2_gpu --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=NEG
+// GPU-LABEL: func.func @batch_axis_chain(
+// GPU: %[[W:.*]] = memref.get_global @weight : memref<6x18xf32>
+// GPU: "dhir.task"({{.*}}, %[[W]],
+// GPU: memref.load %[[W]][{{.*}}] : memref<6x18xf32>
+// GPU: "dhir.task"({{.*}}, %[[W]],
+// GPU: memref.load %[[W]][{{.*}}] : memref<6x18xf32>
+// NEG-LABEL: func.func @batch_axis_chain(
+// NEG: %[[B:.*]] = memref.alloc() : memref<5x6x18xf32>
+// NEG: %[[VALUE:.*]] = arith.negf
+// NEG: memref.store %[[VALUE]], %[[B]][
+// NEG: %[[LEFT:.*]] = memref.subview %[[B]][0, 0, 0] [3, 6, 18]
+// NEG: "dhir.task"({{.*}}, %[[LEFT]],
+// NEG: %[[RIGHT:.*]] = memref.subview %[[B]][3, 0, 0] [2, 6, 18]
+// NEG: "dhir.task"({{.*}}, %[[RIGHT]],
+
+// On the weighted P4 topology two nodes own batches, three own sequence
+// positions and four own heads. Keep the wider cuts and their deliveries.
+// RUN: %dhir_opt %S/../handwritten/batch_axis_guard.mlir %config_4_costs --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --emit-bytecode -o %t.weighted.bc
+// RUN: %dhir_opt %t.weighted.bc | FileCheck %s --check-prefix=WEIGHTED
+// RUN: %dhir_opt %t.weighted.bc --convert-dhir-to-mpi | FileCheck %s --check-prefix=DELIVER
+// WEIGHTED-LABEL: scheduleName = "odd_heads"
+// WEIGHTED: name = "0"{{.*}}outRanges = array<i64: 0, 2>
+// WEIGHTED: name = "3"{{.*}}outRanges = array<i64: 2, 3>
+// WEIGHTED: memref.alloc() : memref<5x3x4xf32>
+// WEIGHTED-COUNT-3: partitioned = true
+// WEIGHTED: memref.expand_shape
+// WEIGHTED: outRanges = array<i64: 0, 3>{{.*}}partitioned = true
+// WEIGHTED-COUNT-3: partitioned = true
+// WEIGHTED: memref.copy {{.*}}, %arg1
+// DELIVER-LABEL: func.func @odd_heads(
+// DELIVER-COUNT-2: call @dhir_comm_allgather(
+// DELIVER: memref.expand_shape
+// DELIVER: call @dhir_comm_allgather(
+// DELIVER: memref.copy {{.*}}, %arg1

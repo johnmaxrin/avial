@@ -50,6 +50,9 @@ struct KernelPlacement {
   int64_t dim = -1;
   // One entry per operand position, including duplicates with different maps.
   SmallVector<int64_t> sliceDims, sliceExtra, overwrites;
+  // Optional invariant matrix and indexing map for a broadcast RHS.
+  Value broadcastRhs;
+  AffineMap broadcastMap;
   bool projectedLoop = false;
   SmallVector<DeviceChunk> chunks;
   bool axes = false, stencil = false;

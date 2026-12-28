@@ -100,7 +100,8 @@ public:
   OutputDemand demand(Operation *producer, Value output,
                       const DependencyGraph &graph,
                       const EntryInputs *entries = nullptr,
-                      const VerifiedSchedule *copies = nullptr);
+                      const VerifiedSchedule *copies = nullptr,
+                      bool traceLocal = false);
   // Recheck the entry promise for these views at the reader, including
   // prior overwrites and clobbers that can reach it on a backedge.
   bool replicatedEntry(TaskOp task, Value base, ArrayRef<Value> reads,

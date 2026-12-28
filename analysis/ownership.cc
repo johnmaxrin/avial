@@ -1346,8 +1346,9 @@ public:
       for (auto [i, out] : llvm::enumerate(task.writes)) {
         auto &action = plan.lookup(task, i);
         auto &r = regions.find(task.op)->second[i];
-        auto need = inventory.demand(task.op, r.reduction() ? r.logical : out,
-                                     graph, &entries, &plan);
+        auto need =
+            inventory.demand(task.op, r.reduction() ? r.logical : out, graph,
+                             &entries, &plan, print && action.local());
         if (action.windowReader && task.group == id) {
           auto reader = graph.position.find(action.windowReader);
           if (reader == graph.position.end() || !action.local() ||

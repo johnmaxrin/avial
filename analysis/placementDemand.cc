@@ -3,6 +3,7 @@
 #include "analysis/accessProof.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "llvm/Support/MathExtras.h"
 
 namespace mlir::dhir {
 namespace {
@@ -79,7 +80,80 @@ std::optional<Interval> span(const PlacedRegion &part,
     return std::nullopt;
   return layout.span(part.axis, range->first, range->second);
 }
+
+// A contiguous interval (pitch == 0) or a run of equal-width intervals.
+// The checked span supplies the first origin and the last exclusive end.
+// Descriptors use the original aligned pointer even after reassociation.
+struct Rows {
+  int64_t width = 1, pitch = 0;
+};
+
+std::optional<Rows> rows(const PlacedRegion &part,
+                         const StaticViewLayout &layout, Interval bounds) {
+  auto base = getStaticViewLayout(layout.base);
+  if (!base ||
+      !cast<MemRefType>(layout.base.getType()).getLayout().isIdentity() ||
+      bounds.first < base->offset || bounds.second > base->span().second)
+    return std::nullopt;
+
+  // Fold dense inner dimensions in physical order. Outer dimensions must
+  // then enumerate consecutive rows. Reject repeated addresses, additional
+  // gaps and unrepresentable products instead of filling in holes.
+  SmallVector<unsigned> dims;
+  for (unsigned d = 0; d < layout.shape.size(); ++d)
+    if (layout.shape[d] > 1)
+      dims.push_back(d);
+  llvm::sort(dims, [&](unsigned x, unsigned y) {
+    return layout.strides[x] < layout.strides[y];
+  });
+  Rows result;
+  int64_t outer = 1, fullSpan = 1;
+  for (unsigned d : dims) {
+    int64_t stride = layout.strides[d], n = layout.shape[d];
+    if (stride < fullSpan)
+      return std::nullopt;
+    // getStaticViewLayout checked the sum for the full descriptor.
+    fullSpan += (n - 1) * stride;
+    if (int64_t(d) == part.axis)
+      n = *getConstantIntValue(part.end) - *getConstantIntValue(part.begin);
+    if (n == 1)
+      continue;
+    if (!result.pitch && stride == result.width) {
+      if (llvm::MulOverflow(result.width, n, result.width))
+        return std::nullopt;
+      continue;
+    }
+    if (!result.pitch)
+      result.pitch = stride;
+    int64_t expected;
+    if (llvm::MulOverflow(result.pitch, outer, expected) ||
+        stride != expected || llvm::MulOverflow(outer, n, outer))
+      return std::nullopt;
+  }
+  return result;
+}
 } // namespace
+
+bool containsStaticRegion(const PlacedRegion &owned, const PlacedRegion &read) {
+  if (!owned.view || !read.view)
+    return false;
+  auto x = getStaticViewLayout(owned.view), y = getStaticViewLayout(read.view);
+  if (!x || !y || x->base != y->base)
+    return false;
+  if (empty(read))
+    return true;
+  auto a = span(owned, *x), b = span(read, *y);
+  if (!a || !b || a->first > b->first || a->second < b->second)
+    return false;
+  auto left = rows(owned, *x, *a), right = rows(read, *y, *b);
+  if (!left || !right)
+    return false;
+  // Every needed row must keep the same phase within an owned row. The
+  // bounding check above also keeps the first and last rows inside it.
+  return !left->pitch ||
+         (right->pitch % left->pitch == 0 &&
+          (b->first - a->first) % left->pitch <= left->width - right->width);
+}
 
 bool disjointRegions(const PlacedRegion &a, const PlacedRegion &b,
                      Operation *backedge) {
@@ -93,8 +167,6 @@ bool disjointRegions(const PlacedRegion &a, const PlacedRegion &b,
             before(b.end, a.begin, backedge));
   if (disjointSubviews(a.view, b.view, backedge))
     return true;
-  if (a.axis < 0 && b.axis < 0)
-    return false;
   auto separate = [](const Interval &x, const Interval &y) {
     return x.second <= y.first || y.second <= x.first;
   };
@@ -121,7 +193,22 @@ bool disjointRegions(const PlacedRegion &a, const PlacedRegion &b,
   if (!x || !y || x->base != y->base || !stable(x->base, backedge))
     return false;
   auto left = span(a, *x), right = span(b, *y);
-  return left && right && separate(*left, *right);
+  if (!left || !right)
+    return false;
+  if (separate(*left, *right))
+    return true;
+  auto p = rows(a, *x, *left), q = rows(b, *y, *right);
+  if (!p || !q)
+    return false;
+  // Bounding spans may overlap even when every inner strip is disjoint.
+  // Align the origins modulo the common row pitch and check both seams.
+  int64_t pitch = p->pitch ? p->pitch : q->pitch;
+  if (!pitch || (q->pitch && q->pitch != pitch))
+    return false;
+  int64_t delta = (right->first - left->first) % pitch;
+  if (delta < 0)
+    delta += pitch;
+  return p->width <= delta && q->width <= pitch - delta;
 }
 
 OutputDelivery delivery(const PlacedRegion &owned, const PlacedRegion &read,

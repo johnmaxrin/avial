@@ -114,7 +114,9 @@ LogicalResult materializeMapped(const KernelPlacement &tiles,
     spec.device = c.device;
     SmallVector<Value> views;
     for (OpOperand &opd : raw->getOpOperands()) {
-      Value view = opd.get();
+      Value view = tiles.broadcastRhs && opd.getOperandNumber() == 1
+                       ? tiles.broadcastRhs
+                       : opd.get();
       int64_t sd = tiles.sliceDims[opd.getOperandNumber()];
       if (sd >= 0 && isa<MemRefType>(view.getType())) {
         FailureOr<Value> slice = makeSliceAlongDim(
@@ -147,6 +149,12 @@ LogicalResult materializeMapped(const KernelPlacement &tiles,
     Operation *tiled = rw.clone(*raw);
     for (auto [i, v] : llvm::enumerate(views))
       tiled->setOperand(i, v);
+    if (tiles.broadcastRhs) {
+      auto matmul = cast<linalg::BatchMatmulOp>(tiled);
+      auto maps = matmul.getIndexingMapsArray();
+      maps[1] = tiles.broadcastMap;
+      matmul.setIndexingMapsAttr(rw.getAffineMapArrayAttr(maps));
+    }
     rebaseLinalgIndex(tiled, dp, c.start, rw);
   }
 

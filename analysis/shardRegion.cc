@@ -1,5 +1,6 @@
 #include "analysis/shardRegion.h"
 #include "analysis/accessProof.h"
+#include "analysis/placementDemand.h"
 #include "analysis/arrayPartitionAnalysis.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -241,8 +242,11 @@ bool shardOwnsView(const ShardRegion &region, Value view) {
     return false;
   if (region.sliced())
     return isSameOrSafeViewOf(view, region.written) ||
-           shardRegionContains(region.written, view).isProven();
-  return matchesShardSlice(region, view);
+           shardRegionContains(region.written, view).isProven() ||
+           containsStaticRegion({region.written}, {view});
+  return matchesShardSlice(region, view) ||
+         containsStaticRegion(
+             {region.logical, region.axis, region.start, region.end}, {view});
 }
 
 bool shardOwnsRead(const ShardRegion &region, TaskOp task,

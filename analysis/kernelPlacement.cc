@@ -449,12 +449,15 @@ struct Footprint {
   bool rootSeed = false;
   bool preserveHoles = false;
   int64_t extra = 0;
+  // Preserve the occurrence when an axis trial changes a reader's map.
+  unsigned operand = UINT_MAX;
 };
 struct Use {
   unsigned consumer;
   Footprint part;
   Operation *backedge = nullptr;
   bool viaHostCopy = false;
+  bool exact = false;
 };
 struct Version {
   unsigned owner;
@@ -758,7 +761,7 @@ class PlacementSearch {
     };
     if (!recipe) {
       unsigned slot = 0;
-      for (const auto &operand : k.operands()) {
+      for (auto [position, operand] : llvm::enumerate(k.operands())) {
         auto slice = p.dim >= 0 ? *projectAccess(k, operand, p.dim, !hasGpu)
                                 : AccessSlice{};
         int64_t axis = slice.axis;
@@ -778,7 +781,8 @@ class PlacementSearch {
         // coverage is incomplete even if the scalar is unused.
         if ((operand.reads || operand.writes) &&
             isa<BaseMemRefType>(operand.value.getType()))
-          t.reads.push_back({operand.value, axis, false, false, slice.extra});
+          t.reads.push_back({operand.value, axis, false, false, slice.extra,
+                             static_cast<unsigned>(position)});
       }
       for (Value extra : ArrayRef(k.outputs).drop_front(slot))
         write(extra, -1);
@@ -963,7 +967,8 @@ class PlacementSearch {
   // Record possible source edges only. A serial observer requires the union on
   // all hosts. Unknown aliases widen the estimate, never a legality proof.
   void observe(Live &live, Footprint use, std::optional<unsigned> reader,
-               Operation *backedge = nullptr, EntryBlock *entries = nullptr) {
+               Operation *backedge = nullptr, EntryBlock *entries = nullptr,
+               const DenseMap<Value, unsigned> *latest = nullptr) {
     SmallVector<Value> bases;
     if (!use.view || !isa<BaseMemRefType>(use.view.getType()) ||
         !collectUnderlyingMemRefs(use.view, bases, nullptr, nullptr,
@@ -987,7 +992,8 @@ class PlacementSearch {
           continue;
         }
         trials[*reader].sources.insert(version.owner);
-        version.uses.push_back({*reader, use, backedge});
+        bool exact = latest && latest->count(base) && latest->lookup(base) == v;
+        version.uses.push_back({*reader, use, backedge, false, exact});
       }
     }
   }
@@ -1087,9 +1093,8 @@ class PlacementSearch {
   // second destination through a view cannot overlap an indexed version.
   bool hasPrivateVersions(const Trial &t) {
     auto &p = *t.plan;
-    if (!policy.messageWork || p.execution != Place::Split ||
-        p.chunks.empty() || !p.kernel.purePayload || p.kernel.sideWrites ||
-        inLoop(p.kernel.source))
+    if (p.execution != Place::Split || p.chunks.empty() ||
+        !p.kernel.purePayload || p.kernel.sideWrites || inLoop(p.kernel.source))
       return false;
     llvm::SmallSetVector<Value, 2> outputs;
     return llvm::all_of(t.produced, [&](unsigned id) {
@@ -1139,7 +1144,7 @@ class PlacementSearch {
         bool exact = hasPrivateVersions(t);
         t.duplicate = indexDuplicate(t, available, latest, exact);
         for (auto part : t.reads)
-          observe(live, part, id, backedge, &entries);
+          observe(live, part, id, backedge, &entries, &latest);
         auto &p = *t.plan;
         if (p.kernel.unknownEffects) {
           observe(live, {}, id, backedge);
@@ -1255,27 +1260,42 @@ class PlacementSearch {
     }
   }
 
+  struct AxisCost {
+    bool unknown = false;
+    double work = 0, staged = 0, bytes = 0;
+    double peak = 0, upload = 0, download = 0;
+    unsigned launches = 0;
+  };
+  // A zero threshold forces splits. Still compare alternative legal cuts
+  // using the ordinary startup estimate, without enabling root moves.
+  double messageWeight() const {
+    return policy.messageWork ? policy.messageWork : 32768;
+  }
+
   // Estimate the rank-local launch and its staged copies from the same
   // footprints used in communication scoring. A duplicated view with a
   // different map occupies a separate staging buffer. Equal bindings share
   // one allocation and at most one copy in each direction.
-  double staging(const Trial &t, unsigned node,
-                 const DeviceChunk *chunk) const {
+  double staging(const Trial &t, unsigned node, const DeviceChunk *chunk,
+                 AxisCost *axisCost = nullptr) const {
     if (!deviceHasGpus(devices[node]))
       return 0;
     struct Copies {
       bool upload = false, download = false;
     };
     DenseMap<std::pair<Value, int64_t>, Copies> copies;
-    for (auto f : t.reads)
+    for (auto f : t.reads) {
+      if (t.plan->broadcastRhs && f.operand == 1)
+        f.view = t.plan->broadcastRhs;
       copies[{f.view, chunk ? f.axis : -1}].upload = true;
+    }
     for (unsigned output : t.produced) {
       auto f = versions[output].part;
       copies[{f.view, chunk ? f.axis : -1}].download = true;
     }
     // One launch and wait, one allocation per binding. Use the existing
     // message model as a sensitivity bound when GPU calibration is absent.
-    double cost = 2 + copies.size();
+    double cost = 2 + copies.size(), live = 0;
     for (auto &[key, directions] : copies) {
       auto type = dyn_cast<MemRefType>(key.first.getType());
       if (!type || !type.getElementType().isIntOrFloat())
@@ -1293,7 +1313,22 @@ class PlacementSearch {
       unsigned moves = directions.upload + directions.download;
       if (getContiguity(type) == Contiguity::NonContiguous)
         moves *= 2;
+      if (axisCost) {
+        live += bytes;
+        axisCost->upload += directions.upload * bytes;
+        axisCost->download += directions.download * bytes;
+        // An inner strip needs host packing even in a dense parent.
+        if (key.second > 0 && getContiguity(type) == Contiguity::Contiguous &&
+            llvm::any_of(type.getShape().take_front(key.second),
+                         [](int64_t n) { return n > 1; }))
+          cost += moves * bytes / 32768.0;
+      }
       cost += moves * (1 + bytes / 32768.0);
+    }
+    if (axisCost) {
+      ++axisCost->launches;
+      axisCost->peak = std::max(axisCost->peak, live);
+      return messageWeight() * cost;
     }
     return policy.messageWork * cost;
   }
@@ -1383,6 +1418,12 @@ class PlacementSearch {
     t.known &= t.work != kLargeWork;
     if (hasGpu)
       t.rootStaging = staging(t, 0, nullptr);
+    priceSplit(t);
+  }
+
+  void priceSplit(Trial &t) const {
+    auto &p = *t.plan;
+    t.splitCost = t.splitStaging = 0;
     if (p.dim >= 0 && !p.chunks.empty()) {
       auto &axis = p.kernel.domain[p.dim];
       auto step = getConstantIntValue(axis.step).value();
@@ -1448,7 +1489,10 @@ class PlacementSearch {
           joined = OutputDelivery::EveryNode;
           break;
         }
-        eachPart(reader, use.part, [&](const auto &read) {
+        auto part = use.part;
+        if (part.operand != UINT_MAX)
+          part.axis = reader.sliceDims[part.operand];
+        eachPart(reader, part, [&](const auto &read) {
           joined = std::max(joined, delivery(owned, read, use.backedge));
         });
       }
@@ -1685,6 +1729,286 @@ class PlacementSearch {
     return true;
   }
 
+  // Transport an existing cut through the actual read descriptor. Scaling
+  // endpoints by the extent ratio only proposes an interval. Its physical
+  // cells must fit in the corresponding producer tile, including at offsets
+  // and through reassociation. A flattened union of strips fails this test.
+  static bool inheritCut(const Place &writer, Footprint out, Value view,
+                         int64_t axis, SmallVectorImpl<DeviceChunk> &chunks) {
+    if (out.axis < 0 || axis < 0)
+      return false;
+    int64_t from = cast<MemRefType>(out.view.getType()).getDimSize(out.axis);
+    int64_t to = cast<MemRefType>(view.getType()).getDimSize(axis);
+    if (from < 2 || to < 2 || from != writer.kernel.domain[writer.dim].trips)
+      return false;
+    Builder b(view.getContext());
+    chunks.clear();
+    for (auto c : writer.chunks) {
+      int64_t lo, hi;
+      if (llvm::MulOverflow(c.start, to, lo) ||
+          llvm::MulOverflow(c.end, to, hi) || lo % from || hi % from)
+        return false;
+      PlacedRegion owned{out.view, out.axis, b.getIndexAttr(c.start),
+                         b.getIndexAttr(c.end)};
+      c.start = lo / from;
+      c.end = hi / from;
+      if (!containsStaticRegion(owned, {view, axis, b.getIndexAttr(c.start),
+                                        b.getIndexAttr(c.end)}))
+        return false;
+      chunks.push_back(c);
+    }
+    return true;
+  }
+
+  // A broadcast of an immutable matrix need not be staged once per leading
+  // coordinate on every device. Find the last direct definition with the
+  // exact drop-leading map, and compose that map with the RHS indexing map.
+  // The broadcasted matmul still executes its original inner reduction.
+  void projectBroadcast(Place &p) const {
+    auto &k = p.kernel;
+    auto mm = dyn_cast<linalg::BatchMatmulOp>(k.source);
+    if (!mm || p.sliceDims[1] >= 0 ||
+        mm.getIndexingMapsArray() !=
+            linalg::BatchMatmulOp::getDefaultIndexingMaps(mm.getContext()))
+      return;
+    Value rhs = k.operands()[1].value;
+    if (!isFreshAllocation(rhs) || !isPrivateAllocation(rhs, scope))
+      return;
+    // The allocation may be reused by later broadcasts. Require direct
+    // uses only, excluding aliases and intervening writes through views.
+    Operation *last = nullptr;
+    for (Operation *user : rhs.getUsers()) {
+      if (user->getBlock() != mm->getBlock() ||
+          !isa<linalg::GenericOp, linalg::BatchMatmulOp, memref::DeallocOp>(
+              user))
+        return;
+      if (user->isBeforeInBlock(mm) && (!last || last->isBeforeInBlock(user)))
+        last = user;
+    }
+    auto copy = dyn_cast_or_null<linalg::GenericOp>(last);
+    if (!copy || copy->getNumOperands() != 2 || copy->getOperand(1) != rhs ||
+        !isDefinedConstantGlobal(copy->getOperand(0)) ||
+        copy.getNumParallelLoops() != 3 || copy.getNumLoops() != 3 ||
+        !copy.getBlock()->without_terminator().empty() ||
+        copy.getBlock()->getTerminator()->getOperand(0) !=
+            copy.getBlock()->getArgument(0))
+      return;
+    auto maps = copy.getIndexingMapsArray();
+    auto type = cast<MemRefType>(rhs.getType());
+    auto src = cast<MemRefType>(copy->getOperand(0).getType());
+    if (!maps[1].isIdentity() || maps[0] != maps[1].getMinorSubMap(2) ||
+        type.getShape().drop_front() != src.getShape() ||
+        type.getElementType() != src.getElementType())
+      return;
+    p.broadcastRhs = copy->getOperand(0);
+    p.broadcastMap = maps[0].compose(k.operands()[1].map);
+  }
+
+  // Extend a move until every branch rejoins the incumbent or ends in a
+  // dense publication. Only walk exact forward versions. Copies, windows,
+  // arbitrary captures and loop-carried dependences keep the old plan.
+  using CutMove = std::map<unsigned, Place>;
+  bool followCut(const Place &writer, Footprint out, const Use &use,
+                 CutMove &move) {
+    unsigned i = use.consumer;
+    auto &t = trials[i];
+    auto &p = *t.plan;
+    auto &k = p.kernel;
+    if (!use.exact || use.backedge || use.viaHostCopy || use.part.extra ||
+        use.part.operand == UINT_MAX || !t.known || p.dim < 0 ||
+        (p.execution != Place::Split && p.execution != Place::EveryNode) ||
+        preferred.count(k.source) || p.projectedLoop || p.axes || p.stencil ||
+        !k.purePayload || k.unknownEffects || k.sideWrites ||
+        k.source->getBlock() != writer.kernel.source->getBlock() ||
+        p.chunks.empty() || k.outputs.empty() || !t.snapshots.empty() ||
+        llvm::any_of(
+            k.captured,
+            [](Value v) { return isa<BaseMemRefType>(v.getType()); }))
+      return false;
+    auto &input = k.operands()[use.part.operand];
+    auto output = llvm::find_if(k.operands(), [](auto &a) { return a.writes; });
+    if (output == k.operands().end() || !output->map)
+      return false;
+    // An owner that worked before must still work. In particular keep a
+    // wider sequence/head split when a small batch would idle peers.
+    for (auto &c : p.chunks)
+      if (llvm::none_of(writer.chunks, [&](auto &w) {
+            return w.deviceIndex == c.deviceIndex;
+          }))
+        return false;
+    SmallVector<DeviceChunk> chunks;
+    for (unsigned axis = 0; axis < output->map.getNumResults(); ++axis) {
+      int64_t dim = projectedAxis(k, axis, /*windows=*/false);
+      if (dim < 0)
+        continue;
+      auto readAxis = input.projection(dim);
+      if (!readAxis || !inheritCut(writer, out, input.value, *readAxis, chunks))
+        continue;
+      auto same = [&](const Place &other) {
+        return other.execution == Place::Split && other.dim == dim &&
+               llvm::equal(chunks, other.chunks, [](auto &a, auto &b) {
+                 return a.deviceIndex == b.deviceIndex && a.start == b.start &&
+                        a.end == b.end;
+               });
+      };
+      if (auto found = move.find(i); found != move.end())
+        return same(found->second);
+      if (same(p))
+        return true;
+      if (move.size() >= 32 || (move.empty() && axis == 0))
+        return false;
+      auto &next = move.emplace(i, p).first->second;
+      next.execution = Place::Split;
+      next.dim = dim;
+      next.chunks = std::move(chunks);
+      unsigned slot = 0;
+      DenseMap<Value, int64_t> written;
+      for (auto [pos, a] : llvm::enumerate(k.operands())) {
+        auto slice = projectAccess(k, a, dim, false);
+        if (!slice || slice->extra || !a.map ||
+            !a.map.isProjectedPermutation(true))
+          return false;
+        next.sliceDims[pos] = slice->axis;
+        next.sliceExtra[pos] = 0;
+        auto type = dyn_cast<MemRefType>(a.value.getType());
+        if (type && (!type.hasStaticShape() ||
+                     (slice->axis >= 0 &&
+                      type.getDimSize(slice->axis) != k.domain[dim].trips)))
+          return false;
+        if (!a.writes)
+          continue;
+        auto &v = versions[t.produced[slot++]];
+        if (!v.covers || escape(a.value) != AllocationEscape::Private ||
+            !written.try_emplace(a.value, slice->axis).second ||
+            (slice->axis > 0 && (v.serial || v.observable || v.uses.empty())))
+          return false;
+      }
+      // An in-place read may only address the tile being overwritten.
+      for (auto [pos, a] : llvm::enumerate(k.operands())) {
+        if (!a.reads || !isa<MemRefType>(a.value.getType()))
+          continue;
+        auto it = written.find(uniqueBufferBase(a.value));
+        if (it != written.end() &&
+            (a.value != it->first || next.sliceDims[pos] != it->second))
+          return false;
+      }
+      if (hasGpu)
+        projectBroadcast(next);
+      for (unsigned id : t.produced) {
+        auto &v = versions[id];
+        Footprint part{v.part.view, written.lookup(v.part.view)};
+        for (auto &edge : v.uses)
+          if (!followCut(next, part, edge, move))
+            return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  // Swap all positions and costs as a unit. Version uses retain their
+  // operand number so even repeated inputs are reprojected independently.
+  void exchangeCuts(CutMove &move) {
+    for (auto &[i, other] : move) {
+      auto &t = trials[i];
+      auto &p = *t.plan;
+      std::swap(p, other);
+      for (auto &read : t.reads)
+        if (read.operand != UINT_MAX)
+          read.axis = p.sliceDims[read.operand];
+      unsigned slot = 0;
+      for (auto [pos, a] : llvm::enumerate(p.kernel.operands()))
+        if (a.writes)
+          versions[t.produced[slot++]].part.axis = p.sliceDims[pos];
+      priceSplit(t);
+    }
+  }
+
+  void alignCuts() {
+    for (const auto &seed : versions) {
+      auto &writer = *trials[seed.owner].plan;
+      if (writer.execution != Place::Split || writer.chunks.size() < 2 ||
+          seed.part.axis != 0 || seed.serial || seed.observable ||
+          !seed.covers || preferred.count(writer.kernel.source) ||
+          writer.axes || writer.projectedLoop || seed.uses.empty() ||
+          estimate(seed) == OutputDelivery::Local)
+        continue;
+      for (const Use &use : seed.uses) {
+        // Start at a permutation of a directly supplied outer coordinate.
+        if (use.part.view != seed.part.view || use.part.axis == 0 || !use.exact)
+          continue;
+        CutMove move;
+        if (!followCut(writer, seed.part, use, move) || move.empty())
+          continue;
+        llvm::SmallSetVector<unsigned, 16> affected;
+        for (auto &[i, p] : move) {
+          affected.insert(i);
+          auto &sources = trials[i].sources;
+          affected.insert(sources.begin(), sources.end());
+        }
+        auto price = [&]() {
+          AxisCost cost;
+          for (auto &[i, unused] : move) {
+            auto &t = trials[i];
+            auto &p = *t.plan;
+            if (p.execution == Place::EveryNode) {
+              cost.work += t.work * *llvm::max_element(slowness);
+              continue;
+            }
+            cost.work += t.splitCost;
+            double slowest = 0;
+            if (hasGpu)
+              for (auto &c : p.chunks)
+                slowest =
+                    std::max(slowest, staging(t, c.deviceIndex, &c, &cost));
+            cost.staged += slowest;
+          }
+          for (unsigned i : affected)
+            for (unsigned id : trials[i].produced) {
+              auto &v = versions[id];
+              auto &p = *trials[i].plan;
+              auto demand = estimate(v);
+              if (demand == OutputDelivery::Local)
+                continue;
+              if (!transferable(p, v.part) || preferred.count(p.kernel.source))
+                cost.unknown = true;
+              auto bytes =
+                  transferBytes(dyn_cast<MemRefType>(v.part.view.getType()));
+              if (!bytes)
+                cost.unknown = true;
+              cost.bytes += bytes;
+              cost.work += messageWeight() *
+                           (1 + bytes * (1 - 1.0 / devices.size()) / 32768.0);
+            }
+          return cost;
+        };
+        AxisCost before = price();
+        exchangeCuts(move);
+        AxisCost after = price();
+        bool accept =
+            !before.unknown && !after.unknown &&
+            estimate(seed) == OutputDelivery::Local &&
+            after.bytes < before.bytes && after.work < before.work &&
+            after.staged + after.work < before.staged + before.work &&
+            after.launches <= before.launches && after.peak <= before.peak &&
+            after.upload <= before.upload && after.download <= before.download;
+        if (policy.print)
+          llvm::errs() << "[axis-trial] kernels=" << move.size()
+                       << " bytes=" << before.bytes << "->" << after.bytes
+                       << " work=" << before.work << "->" << after.work
+                       << " staging=" << before.staged << "->" << after.staged
+                       << " h2d=" << before.upload << "->" << after.upload
+                       << " d2h=" << before.download << "->" << after.download
+                       << " peak=" << before.peak << "->" << after.peak
+                       << " selected=" << accept << " at "
+                       << writer.kernel.source->getLoc() << "\n";
+        if (accept)
+          break;
+        exchangeCuts(move);
+      }
+    }
+  }
+
   void rank() {
     std::vector<Score> messages;
     for (unsigned i = 0; i < trials.size(); ++i)
@@ -1835,6 +2159,7 @@ public:
           for (unsigned v : defs)
             versions[v].observable = true;
       rank();
+      alignCuts();
     }
     DenseSet<unsigned> reported;
     for (auto &[op, p] : plans) {

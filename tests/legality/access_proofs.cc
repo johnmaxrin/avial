@@ -85,6 +85,23 @@ module {
         : memref<16x16xi32> to memref<?x8xi32, strided<[16, 1]>>
     return
   }
+  func.func @strips(%a: memref<3x4x5x1x6xi32>, %other: memref<4x15x2xi32>) {
+    %owner = memref.subview %a[0, 0, 2, 0, 0] [3, 4, 3, 1, 6] [1, 1, 1, 1, 1] {test.name = "batches"}
+        : memref<3x4x5x1x6xi32> to memref<3x4x3x1x6xi32, strided<[120, 30, 6, 6, 1], offset: 12>>
+    %qkv = memref.collapse_shape %a [[0], [1], [2, 3], [4]]
+        : memref<3x4x5x1x6xi32> into memref<3x4x5x6xi32>
+    %k = memref.subview %qkv[1, 0, 0, 0] [1, 4, 5, 6] [1, 1, 1, 1]
+        : memref<3x4x5x6xi32> to memref<1x4x5x6xi32, strided<[120, 30, 6, 1], offset: 120>>
+    %flat = memref.collapse_shape %k [[0, 1], [2, 3]]
+        : memref<1x4x5x6xi32, strided<[120, 30, 6, 1], offset: 120>> into memref<4x30xi32, strided<[30, 1], offset: 120>>
+    %heads = memref.expand_shape %flat [[0], [1, 2]] output_shape [4, 15, 2]
+        : memref<4x30xi32, strided<[30, 1], offset: 120>> into memref<4x15x2xi32, strided<[30, 2, 1], offset: 120>>
+    %local = memref.subview %heads[0, 6, 0] [4, 9, 2] [1, 1, 1] {test.name = "local"}
+        : memref<4x15x2xi32, strided<[30, 2, 1], offset: 120>> to memref<4x9x2xi32, strided<[30, 2, 1], offset: 132>>
+    %peer = memref.subview %heads[0, 0, 0] [4, 6, 2] [1, 1, 1] {test.name = "peer"}
+        : memref<4x15x2xi32, strided<[30, 2, 1], offset: 120>> to memref<4x6x2xi32, strided<[30, 2, 1], offset: 120>>
+    return
+  }
   func.func @cuts(%a: memref<?xi32>, %x: index, %y: index, %z: index) {
     %zero = arith.constant 0 : index
     %lo = arith.maxsi %x, %zero : index
@@ -279,6 +296,40 @@ module {
          "shifted cut intersects the rebased view");
   expect(delivery(rows, {values.lookup("stride")}) == OutputDelivery::NodeZero,
          "gapped access cannot be treated as a unit-stride rectangle");
+  // The middle plane starts at a nonzero offset. Compare every pair of
+  // cuts, including idle owners and cuts inside a three-head batch.
+  auto strips = module->lookupSymbol<func::FuncOp>("strips");
+  Value heads =
+      values.lookup("local").getDefiningOp<memref::SubViewOp>().getSource();
+  for (int i = 0; i <= 5; ++i)
+    for (int j = i; j <= 5; ++j)
+      for (int lo = 0; lo <= 15; ++lo)
+        for (int hi = lo; hi <= 15; ++hi) {
+          auto a = part(strips.getArgument(0), 2, i, j, 0);
+          auto b = part(heads, 1, lo, hi, 1);
+          bool overlap = false, covered = true;
+          for (int h = lo; h < hi; ++h) {
+            bool hit = i <= h / 3 && h / 3 < j;
+            overlap |= hit;
+            covered &= hit;
+          }
+          expect(disjointRegions(a, b) == !overlap &&
+                     disjointRegions(b, a) == !overlap,
+                 "reshaped inner strips overlap exactly at shared heads");
+          expect(containsStaticRegion(a, b) == covered,
+                 "every head of every row must belong to its batch owner");
+        }
+  PlacedRegion batches{values.lookup("batches")};
+  PlacedRegion local{values.lookup("local")}, peer{values.lookup("peer")};
+  expect(containsStaticRegion(batches, local) &&
+             !containsStaticRegion(batches, peer) &&
+             disjointRegions(batches, peer),
+         "replay rebased inner slices without adding their origins twice");
+  expect(!containsStaticRegion(batches, {strips.getArgument(1)}) &&
+             !containsStaticRegion(batches, part(heads, 1, 6, 16, 0)) &&
+             !containsStaticRegion({matrix}, {values.lookup("dynamic")}),
+         "unrelated allocation, invalid endpoint or dynamic layout cannot "
+         "prove coverage");
   auto carried = module->lookupSymbol<func::FuncOp>("band3");
   auto loop = *carried.getOps<affine::AffineForOp>().begin();
   Value iv = loop.getInductionVar(), buf = carried.getArgument(0);

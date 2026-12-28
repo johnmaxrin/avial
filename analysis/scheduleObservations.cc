@@ -520,7 +520,8 @@ ScheduleObservations::ownerSuccessor(const TaskOpInfo &producer, unsigned slot,
 OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
                                           const DependencyGraph &graph,
                                           const EntryInputs *entries,
-                                          const VerifiedSchedule *copies) {
+                                          const VerifiedSchedule *copies,
+                                          bool traceLocal) {
   OutputDemand result;
   // Only a delivery to a different node can overwrite storage with a
   // different alias topology. Local conflicts still constrain motion.
@@ -625,6 +626,25 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
       if (entries && base && use.base == base && reader.group != writer.group &&
           llvm::is_contained(entries->find(use.op)->second, base))
         result.rootReader = true;
+      // Trace the endpoints of an inner-axis edge once on each local
+      // owner during replay. Other owners check peer demand below.
+      if (traceLocal && slot && !loop && base && base == use.base &&
+          reader.node == writer.node && graph.shards(writer).size() > 1 &&
+          (regions.find(producer)->second[*slot].axis > 0 ||
+           llvm::any_of(regions.find(reader.op)->second,
+                        [](const ShardRegion &r) { return r.axis > 0; })) &&
+          containsStaticRegion(owned, {use.view})) {
+        auto &r = regions.find(producer)->second[*slot];
+        llvm::errs() << "[owner-read] group=" << writer.group
+                     << " version=" << writer.repId << " out=" << *slot
+                     << " node=" << writer.node << " axis=" << r.axis
+                     << " owned=[" << getConstantIntValue(r.start).value_or(-1)
+                     << "," << getConstantIntValue(r.end).value_or(-1)
+                     << ") reader=" << reader.group
+                     << " view=" << use.view.getType() << " from "
+                     << producer->getLoc() << " to " << use.op->getLoc()
+                     << "\n";
+      }
       // Ordered, disjoint group intervals were checked at import. A view
       // proved inside the reader's owner cannot read another owner's cells.
       if (slot && !loop && base && base == use.base && use.view &&
