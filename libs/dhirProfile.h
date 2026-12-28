@@ -29,9 +29,9 @@ void dhir_prof_reset(void);
 // before a generated function has run.
 void dhir_prof_report(void);
 
-// For libdhir_gpu (libs/dhirGpu.c), which wraps the GPU runtime: record one
-// mgpuMemcpy (timed until its stream is synchronized) or one
-// mgpuStreamSynchronize, taking `ms`. libdhir_gpu declares them weak.
+// For libdhir_gpu (libs/dhirGpuMemory.c), which wraps the GPU runtime: record
+// one mgpuMemcpy (timed until its stream is synchronized) or one wait for a
+// stream, taking `ms`. libdhir_gpu declares them weak.
 void dhir_prof_gpu_memcpy(double ms);
 void dhir_prof_gpu_sync(double ms);
 

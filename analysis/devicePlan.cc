@@ -5,6 +5,11 @@
 #include "analysis/scheduleAlias.h"
 #include "analysis/scheduleObservations.h"
 #include "includes/memrefLayout.h"
+#include "includes/clusterConfig.h"
+#include "libs/dhirGpuMemory.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "includes/mpiExchange.h"
 
 #include "llvm/ADT/SetVector.h"
@@ -17,6 +22,199 @@ bool sameTile(const DeviceBinding &a, const DeviceBinding &b);
 bool written(const TaskOpInfo &task, Value value) {
   return llvm::is_contained(task.writes, value) ||
          llvm::is_contained(task.capturedWrites, value);
+}
+
+static bool isConstantData(Value value) {
+  SmallVector<Value> bases;
+  return collectUnderlyingMemRefs(value, bases) &&
+         llvm::all_of(bases, [](Value base) {
+           auto get = base.getDefiningOp<memref::GetGlobalOp>();
+           if (!get)
+             return false;
+           auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
+               get, get.getNameAttr());
+           return global && global.getConstant();
+         });
+}
+
+// Whether `value` can only be (a view of) a buffer the program allocates.
+static bool isAllocatedHere(Value value) {
+  SmallVector<Value> bases;
+  return collectUnderlyingMemRefs(value, bases) &&
+         llvm::all_of(bases, [](Value base) {
+           return base.getDefiningOp<memref::AllocOp>() ||
+                  base.getDefiningOp<memref::AllocaOp>();
+         });
+}
+
+// Whether the scf.for nest `op` writes every element of `buffer`, by a store at
+// the nest's induction variables.
+static bool overwritesBuffer(Operation &op, Value buffer) {
+  auto type = dyn_cast<MemRefType>(buffer.getType());
+  if (!isa<scf::ForOp>(op) || !type || !type.hasStaticShape() ||
+      getContiguity(type) != Contiguity::Contiguous)
+    return false;
+  return op
+      .walk([&](memref::StoreOp store) {
+        if (store.getMemRef() != buffer)
+          return WalkResult::advance();
+        // The size of the buffer's dimension each loop runs over.
+        llvm::SmallDenseMap<Value, int64_t> sizes;
+        for (auto [index, size] :
+             llvm::zip_equal(store.getIndices(), type.getShape()))
+          if (!sizes.try_emplace(index, size).second)
+            return WalkResult::advance();
+        for (Operation *parent = store->getParentOp();;
+             parent = parent->getParentOp()) {
+          auto loop = dyn_cast<scf::ForOp>(parent);
+          if (!loop || loop.getUnsignedCmp())
+            return WalkResult::advance();
+          std::optional<int64_t> lower =
+              getConstantIntValue(loop.getLowerBound());
+          std::optional<int64_t> upper =
+              getConstantIntValue(loop.getUpperBound());
+          std::optional<int64_t> step = getConstantIntValue(loop.getStep());
+          if (!lower || !upper || !step || *lower >= *upper)
+            return WalkResult::advance();
+          if (auto it = sizes.find(loop.getInductionVar()); it != sizes.end()) {
+            if (*lower != 0 || *upper != it->second || *step != 1)
+              return WalkResult::advance();
+            sizes.erase(it);
+          }
+          if (parent == &op)
+            break;
+        }
+        return sizes.empty() ? WalkResult::interrupt() : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
+// The store of a loop nest that writes one value to every element of a buffer
+// and does nothing else; else null.
+static memref::StoreOp getFillStore(Operation &op) {
+  Operation *current = &op;
+  while (auto loop = dyn_cast<scf::ForOp>(current)) {
+    if (loop.getNumResults() != 0 ||
+        !llvm::hasNItems(*loop.getBody(), 2)) // and the scf.yield
+      return nullptr;
+    current = &loop.getBody()->front();
+  }
+  auto store = dyn_cast<memref::StoreOp>(current);
+  return store && current != &op &&
+                 !op.isAncestor(
+                     store.getValue().getParentRegion()->getParentOp()) &&
+                 overwritesBuffer(op, store.getMemRef())
+             ? store
+             : nullptr;
+}
+
+// Whether GPU tasks use `root`, or views of it, and whatever is copied into it
+// comes from a buffer of the program: the caller's data are on the host.
+static bool isFilledForDevice(Value root) {
+  bool usedByTask = false;
+  SmallVector<Value> values{root};
+  while (!values.empty()) {
+    Value value = values.pop_back_val();
+    for (Operation *user : value.getUsers()) {
+      if (auto view = dyn_cast<ViewLikeOpInterface>(user))
+        values.append(view->result_begin(), view->result_end());
+      auto copy = dyn_cast<memref::CopyOp>(user);
+      if (copy && copy.getTarget() == value &&
+          !isAllocatedHere(copy.getSource()))
+        return false;
+      auto task = dyn_cast<TaskOp>(user);
+      if (!task)
+        task = user->getParentOfType<TaskOp>();
+      auto target =
+          task ? task->getAttrOfType<TargetDeviceSpecAttr>("target") : nullptr;
+      usedByTask |= target && deviceHasGpus(target);
+    }
+  }
+  return usedByTask;
+}
+
+// The overwrittenOutputs attribute is deliberately irrelevant here. The
+// importer has reconstructed actual reads and complete stores, including
+// holes, captures and mapped tails, from this revision of the payload.
+int32_t taskAccess(const TaskOpInfo &task, Value v) {
+  if (!written(task, v))
+    return DHIR_GPU_READ | (isConstantData(v) ? DHIR_GPU_CONSTANT : 0);
+  return DHIR_GPU_WRITE |
+         (needsInitialContents(task, v) ? DHIR_GPU_READ : DHIR_GPU_OVERWRITE);
+}
+
+HostPlan hostPlan(Operation *op, const TaskOpInfo *task) {
+  HostPlan result;
+  if (task) {
+    if (task->touchesUnknownMemory) {
+      result.sync = true;
+      return result;
+    }
+    llvm::SetVector<Value> buffers;
+    for (Value v :
+         llvm::concat<const Value>(task->reads, task->capturedReads,
+                                   task->writes, task->capturedWrites))
+      if (isa<BaseMemRefType>(v.getType()))
+        buffers.insert(v);
+    for (Value v : buffers) {
+      int32_t access = taskAccess(*task, v);
+      if (access & DHIR_GPU_CONSTANT)
+        continue;
+      auto type = dyn_cast<MemRefType>(v.getType());
+      if (!type || getContiguity(type) != Contiguity::Contiguous)
+        access &= ~DHIR_GPU_OVERWRITE;
+      result.uses.emplace_back(v, access);
+    }
+    // Preserve aliasing inputs before invalidating a fully written output.
+    std::stable_partition(result.uses.begin(), result.uses.end(),
+                          [](auto use) { return use.second & DHIR_GPU_READ; });
+    return result;
+  }
+  // A for loop can reuse its stack addresses on the next iteration. A
+  // nested branch can hide the allocation from the yield's SSA scope, so
+  // finish outstanding device writes before the stack frame expires.
+  if (isa<scf::YieldOp>(op) && isa<scf::ForOp>(op->getParentOp())) {
+    auto *loop = op->getParentOp();
+    result.sync = loop->walk([&](memref::AllocaOp alloc) {
+                        return alloc->getParentWithTrait<
+                                   OpTrait::AutomaticAllocationScope>() == loop
+                                   ? WalkResult::interrupt()
+                                   : WalkResult::advance();
+                      })
+                      .wasInterrupted();
+    return result;
+  }
+  if (auto free = dyn_cast<memref::DeallocOp>(op)) {
+    result.discard = free.getMemref();
+    return result;
+  }
+  SmallVector<Value> reads, writes;
+  if (!collectMemoryEffects(op, reads, writes, result.sync) || result.sync)
+    return result;
+  llvm::SetVector<Value> used(reads.begin(), reads.end());
+  used.insert(writes.begin(), writes.end());
+  for (Value v : used) {
+    int32_t access = llvm::is_contained(reads, v) ? DHIR_GPU_READ : 0;
+    if (llvm::is_contained(writes, v)) {
+      if (!access && overwritesBuffer(*op, v))
+        access |= DHIR_GPU_OVERWRITE;
+      if (isAllocatedHere(v))
+        access |= DHIR_GPU_PAGEABLE;
+      access |= DHIR_GPU_WRITE;
+    } else if (isConstantData(v))
+      continue;
+    result.uses.emplace_back(v, access);
+  }
+  if (auto store = getFillStore(*op)) {
+    auto type = cast<MemRefType>(store.getMemRef().getType());
+    Value root = uniqueBufferBase(store.getMemRef());
+    if (!type.getMemorySpace() &&
+        (type.getElementType().isF32() ||
+         type.getElementType().isInteger(32)) &&
+        root && isAllocatedHere(root) && isFilledForDevice(root))
+      result.fill = store;
+  }
+  return result;
 }
 
 // A statically nonempty output is sufficient to run the task. A static
@@ -60,6 +258,21 @@ FailureOr<int64_t> elementSize(const TaskOpInfo &task, MemRefType type) {
 }
 } // namespace
 
+void planHostAccess(const DependencyGraph &graph, HostPlans &plans) {
+  for (const auto &[block, events] : graph.blocks) {
+    for (auto event : events)
+      if (event.kind == ScheduleEvent::Serial)
+        plans.try_emplace(event.op, hostPlan(event.op, nullptr));
+    if (isa<scf::ForOp>(block->getParentOp())) {
+      Operation *end = block->getTerminator();
+      plans.try_emplace(end, hostPlan(end, nullptr));
+    }
+  }
+  for (const auto &task : graph.tasks)
+    if (!task.isGPU())
+      plans.try_emplace(task.op, hostPlan(task.op, &task));
+}
+
 FailureOr<DevicePlan> planDevice(const TaskOpInfo &task) {
   if (!task.isGPU())
     return task.op->emitOpError("expected a GPU task for device planning");
@@ -83,8 +296,9 @@ FailureOr<DevicePlan> planDevice(const TaskOpInfo &task) {
                     ? HostTransfer::FirstElement
                     : HostTransfer::Pack;
     auto dense = MemRefType::get(type.getShape(), type.getElementType());
-    plan.buffers.push_back({value, dense, host, *bytes,
-                            needsInitialContents(task, value),
+    int32_t access = taskAccess(task, value);
+    plan.buffers.push_back({value, dense, host, *bytes, access,
+                            bool(access & DHIR_GPU_READ),
                             written(task, value)});
     // Share an exact read-only tile within this launch, even on the first
     // launch of a chain. The owning slot may later inherit a current copy.
@@ -110,7 +324,8 @@ namespace {
 // slot replaces an allocation of the same dense type, and all other slots
 // are released first, the peak cannot exceed task-at-a-time staging.
 bool sameTile(const DeviceBinding &a, const DeviceBinding &b) {
-  if (a.deviceType != b.deviceType || !a.deviceType.hasStaticShape() ||
+  if ((a.host == HostTransfer::Pack) != (b.host == HostTransfer::Pack) ||
+      a.deviceType != b.deviceType || !a.deviceType.hasStaticShape() ||
       llvm::is_contained(a.deviceType.getShape(), 0))
     return false;
   if (a.value == b.value)
@@ -331,7 +546,8 @@ static LogicalResult verifyDevice(const TaskOpInfo &task,
     auto bytes = elementSize(task, type);
     if (failed(bytes))
       return failure();
-    if (binding.deviceType !=
+    if (binding.access != taskAccess(task, binding.value) ||
+        binding.deviceType !=
             MemRefType::get(type.getShape(), type.getElementType()) ||
         binding.elementBytes != *bytes ||
         (binding.host == HostTransfer::Direct &&
@@ -364,11 +580,30 @@ LogicalResult verifyDevices(const DependencyGraph &graph,
     return success();
   AliasAnalysis aliases(scope);
   aliases.addAnalysisImplementation(ScheduleAllocationAliasAnalysis(scope));
+  auto checkHost = [&](Operation *op, const TaskOpInfo *task) -> LogicalResult {
+    const auto *access = plan.hostPlan(op);
+    if (!access || !(*access == hostPlan(op, task)))
+      return op->emitOpError(
+          "host accesses disagree with current GPU bindings");
+    return success();
+  };
+  for (const auto &[block, events] : graph.blocks) {
+    for (auto event : events)
+      if (event.kind == ScheduleEvent::Serial &&
+          failed(checkHost(event.op, nullptr)))
+        return failure();
+    if (isa<scf::ForOp>(block->getParentOp()) &&
+        failed(checkHost(block->getTerminator(), nullptr)))
+      return failure();
+  }
   auto allowed = launchEdges(graph, plan, inventory);
   for (auto [id, task] : llvm::enumerate(graph.tasks)) {
     auto *device = plan.device(task.op);
-    if (!task.isGPU() && !device)
+    if (!task.isGPU() && !device) {
+      if (failed(checkHost(task.op, &task)))
+        return failure();
       continue;
+    }
     if (!device)
       return task.op->emitOpError("missing GPU launch plan");
     if (failed(verifyDevice(task, *device)))

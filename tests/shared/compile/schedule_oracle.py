@@ -68,6 +68,88 @@ class View:
             self.cells[self.at(i)] = source.read(i)
 
 
+@dataclass
+class Slot:
+    host: View
+    access: int
+    previous: int = -1
+    retain: bool = False
+    discharge: bool = False
+    device: View = None
+
+
+class Device:
+    """Replay the exact-tile contract with no optional runtime cache.
+
+    Only the two full, dense kernels below are supported. A device pointer is
+    obtained through the emitted ABI, independently of the ownership trace.
+    """
+    def __init__(self, bits):
+        self.width = bits // 8
+        self.slots = []
+        self.retained = {}
+        self.allocations = self.uploads = self.downloads = self.completed = 0
+        self.discarded = set()
+        self.synced = False
+
+    def task_uses(self, base, capacity, host, count, access):
+        require(not self.synced and not any(s.device for s in self.slots), 'task order')
+        require(base.cells is host.cells and base.addresses == host.addresses and
+                capacity == count == self.width * len(host.addresses), 'device span')
+        require(not host.device and access in (1, 6), 'device access')
+        self.slots.append(Slot(host, access))
+
+    def task_link(self, previous, retain, discharge):
+        require(self.slots and previous >= -1 and retain in (0, 1) and
+                discharge in (0, 1), 'device link')
+        slot = self.slots[-1]
+        require(not slot.device and (not discharge or (retain and slot.access == 6)),
+                'device discharge')
+        slot.previous, slot.retain, slot.discharge = previous, retain, discharge
+
+    def acquire(self, index):
+        require(0 <= index < len(self.slots), 'device slot')
+        slot = self.slots[index]
+        require(not slot.device, 'duplicate acquire')
+        if slot.previous >= 0:
+            old = self.retained.pop(slot.previous, None)
+            require(old and old.host.cells is slot.host.cells and
+                    old.host.addresses == slot.host.addresses, 'wrong retained tile')
+            slot.device = old.device
+        else:
+            slot.device = View.buffer([None] * len(slot.host.addresses), True)
+            self.allocations += 1
+            if slot.access == 1:
+                slot.device.copy_from(slot.host)
+                self.uploads += 1
+        return slot.device
+
+    def task_done(self):
+        require(not self.retained and len(self.slots) == 3 and
+                all(slot.device for slot in self.slots), 'device lifetime')
+        for i, slot in enumerate(self.slots):
+            if slot.access == 6 and not slot.discharge:
+                slot.host.copy_from(slot.device)
+                self.downloads += 1
+            if not slot.retain:
+                slot.device.cells.clear()
+            else:
+                self.retained[i] = slot
+        self.slots.clear()
+        self.completed += 1
+
+    def discard(self, host, count):
+        require(count == self.width * len(host.addresses) and
+                all(slot.host.cells is not host.cells for slot in self.retained.values()),
+                'early discard')
+        self.discarded.add(id(host.cells))
+
+    def sync_host(self):
+        require(not self.slots and not self.retained and self.completed == 2, 'device lifetime')
+        require((self.allocations, self.uploads, self.downloads) == (4, 2, 1), 'device copies')
+        self.synced = True
+
+
 def region(lines):
     """Split structured control recursively, preserving SSA names and both arms."""
     ops = []
@@ -96,7 +178,7 @@ def program(ir):
     return (rank, *names), code
 
 
-def run(code, env, bits, live, on_device=False):
+def run(code, env, bits, live, gpu, on_device=False):
     """Yield blocking calls to the protocol checker. All other work is local."""
     for line, body, other in code:
         result, _, rhs = line.partition(' = ') if line.startswith('%') else ('', '', line)
@@ -105,17 +187,18 @@ def run(code, env, bits, live, on_device=False):
         if op in ('scf.for', 'scf.parallel'):
             iv, lower, upper, step = names
             for i in range(env[lower], env[upper], env[step]):
-                yield from run(body, {**env, iv: i}, bits, live, on_device or op == 'scf.parallel')
+                yield from run(body, {**env, iv: i}, bits, live, gpu, on_device or op == 'scf.parallel')
             continue
         if op == 'scf.if':
             chosen = body if env[names[0]] else other
-            env[result] = yield from run(chosen, env.copy(), bits, live, on_device)
+            env[result] = yield from run(chosen, env.copy(), bits, live, gpu, on_device)
             continue
         if op == 'scf.yield':
             return env[names[0]]
         if op == 'scf.reduce':
             continue
         if op == 'mpi.barrier':
+            require(not gpu.completed or gpu.synced, 'missing wait')
             yield ('barrier',)
             continue
         if op in ('mpi.send', 'mpi.recv'):
@@ -124,6 +207,29 @@ def run(code, env, bits, live, on_device=False):
         args = [env[name] for name in names]
         if op in ('call', 'func.call') and '@dhir_comm_bcast(' in rhs:
             yield ('broadcast', *args)
+        elif op in ('call', 'func.call') and '@dhir_gpu_' in rhs:
+            name = rhs.split('@dhir_gpu_')[1].split('(')[0]
+            require(name in ('task_uses', 'task_link', 'acquire', 'task_done', 'discard',
+                             'sync_host'), 'unsupported runtime call')
+            env[result] = getattr(gpu, name)(*args)
+        elif op in ('llvm.mlir.undef', 'llvm.mlir.poison'):
+            env[result] = {}
+        elif op == 'llvm.mlir.constant':
+            env[result] = int(re.search(r'constant\((-?\d+)', rhs)[1])
+        elif op == 'llvm.insertvalue':
+            value, descriptor = args
+            index = int(re.search(r'\[(\d+)\]', rhs)[1])
+            env[result] = {**descriptor, index: value}
+        elif op == 'builtin.unrealized_conversion_cast':
+            desc, = args
+            require('dhir.device_memory' in rhs and desc[0] is desc[1] and
+                    desc[1].device and desc[2] == 0, 'device descriptor')
+            env[result] = desc[1]
+        elif op == 'memref.reinterpret_cast':
+            buf, = args
+            require(buf.device and f'offset: [0], sizes: [{len(buf.addresses)}], strides: [1]' in rhs,
+                    'device layout')
+            env[result] = buf
         elif op == 'arith.constant':
             literal = rhs.split()[1]
             env[result] = True if literal == 'true' else int(literal)
@@ -136,14 +242,15 @@ def run(code, env, bits, live, on_device=False):
             value = {'arith.addi': operator.add, 'arith.subi': operator.sub,
                      'arith.muli': operator.mul, 'arith.andi': operator.and_}[op](*args)
             env[result] = value % (1 << bits) if rhs.endswith(f': i{bits}') else value
-        elif op in ('memref.alloc', 'gpu.alloc'):
+        elif op == 'memref.alloc':
             extent = int(re.search(r'memref<(\d+)x', rhs)[1])
-            buf = View.buffer([None] * extent, op == 'gpu.alloc')
+            buf = View.buffer([None] * extent)
             env[result] = buf
             live.add(id(buf.cells))
-        elif op in ('memref.dealloc', 'gpu.dealloc'):
+        elif op == 'memref.dealloc':
             buf, = args
-            require(id(buf.cells) in live and buf.device == (op == 'gpu.dealloc'), 'invalid free')
+            require(id(buf.cells) in live and not buf.device, 'invalid free')
+            require(not gpu.completed or id(buf.cells) in gpu.discarded, 'missing discard')
             live.remove(id(buf.cells))
             buf.cells.clear()
         elif op == 'memref.subview':
@@ -152,9 +259,9 @@ def run(code, env, bits, live, on_device=False):
                                  for x in re.findall(r'\[([^\]]+)\]', rhs.split(' : ')[0]))
             base.at(off + stride * (size - 1))
             env[result] = View(base.cells, base.addresses[off:off+size*stride:stride], base.device)
-        elif op in ('gpu.memcpy', 'memref.copy'):
-            dst, src = args if op == 'gpu.memcpy' else reversed(args)
-            require((dst.device != src.device) == (op == 'gpu.memcpy'), 'copy space')
+        elif op == 'memref.copy':
+            src, dst = args
+            require(not (dst.device or src.device), 'copy space')
             dst.copy_from(src)
         elif op == 'memref.load':
             buf, i = args
@@ -174,7 +281,8 @@ def rank_program(ir, order, rank, arguments, bits):
            node_to_rank: View.buffer([order.index(n) for n in range(len(order))])}
     env.update({f'%arg{i}': value for i, value in enumerate(arguments)})
     live = set()
-    yield from run(code, env, bits, live)
+    gpu = Device(bits)
+    yield from run(code, env, bits, live, gpu)
     require(not live, 'unreleased buffer')
 
 
@@ -346,14 +454,21 @@ def check_device(ir, n, bits):
 
 
 def check_wait(llvm):
-    # All launches and the last D2H must precede a wait on the same stream.
-    launches = re.findall(r'gpu.launch_func <(%\w+) :', llvm)
-    copies = list(re.finditer(r'llvm.call @mgpuMemcpy\(.*?, (%\w+)\)', llvm))
-    require(len(launches) == 2 and len(copies) == 3, 'device calls')
-    stream = launches[0]
-    require(launches[1] == stream and all(copy[1] == stream for copy in copies), 'wrong stream')
-    tail = llvm[copies[-1].end():].split('llvm.call @mgpuStreamDestroy(')[0]
-    require(f'llvm.call @mgpuStreamSynchronize({stream})' in tail, 'missing wait')
+    # The wrappers return a common stream inside tasks. Each launch must
+    # still signal that stream before task_done, and the runtime must drain
+    # outstanding work before the schedule returns control to the caller.
+    tasks = llvm.split('llvm.call @dhir_gpu_task_done()')
+    require(len(tasks) == 3, 'device calls')
+    for task in tasks[:2]:
+        stream = re.search(r'(%\w+) = llvm.call @mgpuStreamCreate\(\)', task)
+        launch = re.search(r'gpu.launch_func <(%\w+) :', task)
+        require(stream and launch and stream[1] == launch[1] and
+                task.index('llvm.call @dhir_gpu_acquire(') < stream.start() < launch.start(),
+                'wrong stream')
+        tail = task[launch.end():].split('llvm.call @mgpuStreamDestroy(')[0]
+        require(f'llvm.call @mgpuStreamSynchronize({stream[1]})' in tail, 'missing wait')
+    require('llvm.call @dhir_gpu_sync_host()' in tasks[-1].split('llvm.call @MPI_Barrier(')[0],
+            'missing wait')
 
 
 def check_gpu(n, bits):
@@ -372,17 +487,32 @@ def check_gpu(n, bits):
     bindings = re.findall(r'upload=(\d) download=(\d).*? bytes=(\d+)', log)
     require(len(bindings) == 6 and all(int(size) == n*bits//8 for _, _, size in bindings), 'device extent')
     require(sum(int(up) for up, _, _ in bindings) == 2 and
-            sum(int(down) for _, down, _ in bindings) == 1 and ir.count('gpu.memcpy') == 3,
+            sum(int(down) for _, down, _ in bindings) == 1,
             'device copies')
-    require(log.count('reuse-task=') == 2 and ir.count('gpu.alloc') == 4, 'device reuse')
+    require(log.count('reuse-task=') == 2, 'device reuse')
     if (n, bits) != (7, 32):
         return
 
     def replay(mutant):
         check_device(mutant, n, bits)
 
-    reject('uninitialized read', replay, ir, re.sub(r'^.*gpu.memcpy.*$', '', ir, 1, re.M))
-    reject('unreleased buffer', replay, ir, re.sub(r'^.*gpu.dealloc.*$', '', ir, 1, re.M))
+    # Mark the input as a complete overwrite, losing its initial upload.
+    uses = re.findall(r'call @dhir_gpu_task_uses\(([^)]+)\)', ir)
+    require(len(uses) == 6, 'device operands')
+    omit_input = uses[1].rsplit(', ', 1)[0] + ', ' + uses[0].rsplit(', ', 1)[1]
+    reject('uninitialized read', replay, ir, ir.replace(uses[1], omit_input, 1))
+    reject('device span', replay, ir, ir.replace('arith.constant 28 : i64',
+                                                'arith.constant 24 : i64', 1))
+    # A same-sized tile with a different host origin is not interchangeable.
+    links = re.findall(r'call @dhir_gpu_task_link\(([^)]+)\)', ir)
+    require(len(links) == 4, 'device links')
+    wrong_slot = re.findall(r'call @dhir_gpu_acquire\(([^)]+)\)', ir)[2]
+    bad_link = links[2].replace(links[2].split(', ')[0], wrong_slot, 1)
+    reject('wrong retained tile', replay, ir, ir.replace(links[2], bad_link, 1))
+    reject('task order', replay, ir, re.sub(r'^.*call @dhir_gpu_task_done.*$', '', ir, 1, re.M))
+    reject('missing discard', replay, ir, re.sub(r'^.*call @dhir_gpu_discard.*$', '', ir, 1, re.M))
+    reject('unreleased buffer', replay, ir, re.sub(r'^.*memref.dealloc.*$', '', ir, 1, re.M))
+    reject('missing wait', replay, ir, re.sub(r'^.*call @dhir_gpu_sync_host.*$', '', ir, 1, re.M))
     reject('out of bounds', replay, ir, ir.replace('arith.cmpi ult', 'arith.cmpi eq', 1))
     # Redirect the final producer edge to the still-live second input, with
     # the same type and valid address, so a lifetime-only check would pass.

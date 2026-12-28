@@ -1,8 +1,8 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: gpu-kernels
 // A malformed grid in the second task must leave the first one untouched.
-// RUN: not %dhir_opt %s --dhir-map-gpu-tasks --mlir-print-ir-after-failure -o /dev/null 2>&1 | FileCheck %s
-// RUN: not %dhir_opt %s --convert-std-to-dhir --convert-dhir-to-mpi --mlir-print-ir-after-failure -o /dev/null 2>&1 | FileCheck %s
+// RUN: not %dhir_opt %s --dhir-map-gpu-tasks --mlir-print-ir-after-failure -o /dev/null 2>&1 | FileCheck %s --implicit-check-not='@dhir_gpu_' --implicit-check-not='dhir.device_memory'
+// RUN: not %dhir_opt %s --convert-std-to-dhir --convert-dhir-to-mpi --mlir-print-ir-after-failure -o /dev/null 2>&1 | FileCheck %s --implicit-check-not='@dhir_gpu_' --implicit-check-not='dhir.device_memory'
 // RUN: sed 's/map = (d0) -> (d0),/map = (d0) -> (d0 + 1),/' %s | not %dhir_opt --dhir-map-gpu-tasks -o /dev/null 2>&1 | FileCheck %s --check-prefix=INDEX
 // CHECK: error: mapped GPU block exceeds CUDA thread limit
 // CHECK: IR Dump After

@@ -45,13 +45,13 @@ func.func @steps(%b: memref<10xf32>) {
 // CHECK: memref.load %arg0[%[[ABOVE]], %
 // CHECK: memref.store %{{.*}}, %[[B1]][%[[ROW]], %
 
-// A GPU task copies in all of %a, and its own rows of %b.
+// A GPU task uses all of %a, and its own rows of %b.
 // GPU-LABEL: func.func @neighbours
-// GPU: gpu.alloc () : memref<6x4xf32>
-// GPU: gpu.alloc () : memref<14x4xf32>
-// GPU: gpu.alloc () : memref<6x4xf32>
-// GPU: gpu.alloc () : memref<14x4xf32>
-// GPU-NOT: gpu.alloc
+// GPU: memref.reinterpret_cast {{.*}} to memref<6x4xf32>
+// GPU: memref.reinterpret_cast {{.*}} to memref<14x4xf32>
+// GPU: memref.reinterpret_cast {{.*}} to memref<6x4xf32>
+// GPU: memref.reinterpret_cast {{.*}} to memref<14x4xf32>
+// GPU-NOT: memref.reinterpret_cast
 func.func @neighbours(%a: memref<14x4xf32>, %b: memref<14x4xf32>) {
   affine.for %i = 1 to 13 {
     affine.for %j = 0 to 4 {

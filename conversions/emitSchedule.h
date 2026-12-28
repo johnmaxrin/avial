@@ -5,6 +5,7 @@
 #include "llvm/ADT/MapVector.h"
 namespace mlir::dhir {
 class VerifiedSchedule;
+class GpuMemory;
 struct DependencyGraph;
 struct TaskOpInfo;
 class ScheduleObservations;
@@ -14,7 +15,7 @@ Value agreeOnPredicate(ConversionPatternRewriter &rewriter, Location loc,
 // Pack the current logical input on node zero and distribute those cells.
 LogicalResult broadcastInput(OpBuilder &b, Location loc,
                              const ClusterValues &cluster, Value rankNode,
-                             Value source, Value copy);
+                             Value source, Value copy, GpuMemory &gpu);
 // A task sees the root version through a private copy. The original
 // descriptors remain available to serial users and to output exchange.
 class TaskInputs {
@@ -22,8 +23,10 @@ class TaskInputs {
     Value allocation, view;
   };
   llvm::MapVector<Value, Copy> copies;
+  GpuMemory &gpu;
 
 public:
+  explicit TaskInputs(GpuMemory &gpu) : gpu(gpu) {}
   bool empty() const { return copies.empty(); }
   LogicalResult snapshot(OpBuilder &b, Location loc,
                          const ClusterValues &cluster, Value rankNode,
@@ -38,6 +41,7 @@ struct ScalarBindings {
   const ScalarDeliveryPlan &plan;
   const ClusterValues &cluster;
   Value rankNode;
+  GpuMemory &gpu;
   SmallVector<std::pair<Value, Value>> values;
   LogicalResult publishArguments(OpBuilder &builder, Location loc,
                                  IRMapping &mapping);

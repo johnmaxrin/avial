@@ -8,36 +8,59 @@
 // TRACE: binding=2 {{.*}} upload=1 download=0 retain-until-task=1
 // TRACE: binding=1 {{.*}} upload=0 download=0 reuse-task=0 slot=0
 // TRACE: binding=2 {{.*}} upload=0 download=0 reuse-task=0 slot=2
+// Link arguments name the prior acquisition (-1 for fresh storage), whether
+// the next launch retains this slot, and whether host write-back is discharged.
 // CHECK-LABEL: func.func @elementwise(
-// CHECK: %[[TEMP:.*]] = gpu.alloc
-// CHECK: %[[A:.*]] = gpu.alloc
-// CHECK: gpu.memcpy %[[A]],
-// CHECK: %[[B:.*]] = gpu.alloc
-// CHECK: gpu.memcpy %[[B]],
+// CHECK: call @dhir_gpu_task_uses({{.*}}, %c6_i32{{[_0-9]*}})
+// CHECK: call @dhir_gpu_task_link(%c-1_i32{{[_0-9]*}}, %c1_i32{{[_0-9]*}}, %c1_i32{{[_0-9]*}})
+// CHECK: call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// CHECK-NOT: call @dhir_gpu_task_link(
+// CHECK: call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// CHECK: call @dhir_gpu_task_link(%c-1_i32{{[_0-9]*}}, %c1_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}})
+// CHECK: call @dhir_gpu_acquire(%c0_i32
+// CHECK: call @dhir_gpu_acquire(%c1_i32
+// CHECK: call @dhir_gpu_acquire(%c2_i32
+// CHECK-NOT: call @dhir_gpu_acquire(
 // CHECK: gpu.launch_func
-// CHECK-NEXT: gpu.dealloc %[[A]] :
-// CHECK-NOT: gpu.memcpy
-// CHECK: %[[OUT:.*]] = gpu.alloc
-// CHECK-NOT: gpu.memcpy
+// CHECK-NEXT: call @dhir_gpu_task_done()
+// CHECK-NOT: @dhir_gpu_{{host_access|sync_host|before_exchange}}
+// CHECK: call @dhir_gpu_task_uses({{.*}}, %c6_i32{{[_0-9]*}})
+// CHECK-NOT: call @dhir_gpu_task_link(
+// CHECK: call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// CHECK: call @dhir_gpu_task_link(%c0_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}})
+// CHECK: call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// CHECK: call @dhir_gpu_task_link(%c2_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}})
+// CHECK: call @dhir_gpu_acquire(%c0_i32
+// CHECK: call @dhir_gpu_acquire(%c1_i32
+// CHECK: call @dhir_gpu_acquire(%c2_i32
+// CHECK-NOT: call @dhir_gpu_acquire(
 // CHECK: gpu.launch_func
-// CHECK-NEXT: gpu.memcpy {{.*}}, %[[OUT]] :
-// CHECK-NEXT: gpu.dealloc %[[OUT]] :
-// CHECK-NEXT: gpu.dealloc %[[TEMP]] :
-// CHECK-NEXT: gpu.dealloc %[[B]] :
-// CHECK-NOT: gpu.alloc
-// CHECK-NOT: gpu.memcpy
-// CHECK: mpi.barrier
+// CHECK-NEXT: call @dhir_gpu_task_done()
+// CHECK: call @dhir_gpu_discard(
+// CHECK-NEXT: memref.dealloc
+// CHECK-NEXT: call @dhir_gpu_sync_host()
+// CHECK-NEXT: mpi.barrier
 
-// A host read splits the device scope and must see a current temporary.
+// An observable copy splits the verified chain. The runtime can still make
+// the copy on the device and must supply current bytes to the caller.
 // RUN: %dhir_opt %s %config_1_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=HOST
 // HOST-LABEL: func.func @observer(
-// HOST: %[[D:.*]] = gpu.alloc
+// HOST: %[[TEMP:.*]] = memref.alloc()
+// HOST-NOT: call @dhir_gpu_task_link(
 // HOST: gpu.launch_func
-// HOST: gpu.memcpy {{.*}}, %[[D]] :
-// HOST: gpu.dealloc %[[D]] :
-// HOST: memref.copy
-// HOST: gpu.memcpy
+// HOST-NEXT: call @dhir_gpu_task_done()
+// HOST: memref.extract_aligned_pointer_as_index %arg3
+// HOST: %[[ADDR:.*]] = memref.extract_aligned_pointer_as_index %[[TEMP]]
+// HOST-NEXT: %[[INT:.*]] = arith.index_cast %[[ADDR]]
+// HOST-NEXT: %[[SRC:.*]] = llvm.inttoptr %[[INT]]
+// HOST: call @dhir_gpu_copy({{.*}}, %[[SRC]], %{{.*}})
+// HOST-NOT: call @dhir_gpu_task_link(
 // HOST: gpu.launch_func
+// HOST-NEXT: call @dhir_gpu_task_done()
+// HOST: call @dhir_gpu_discard(
+// HOST-NEXT: memref.dealloc
+// HOST: call @dhir_gpu_sync_host()
+// HOST-NEXT: mpi.barrier
 func.func @observer(%a: memref<5x4xf32>, %b: memref<5x4xf32>, %out: memref<5x4xf32>, %visible: memref<5x4xf32>) {
   %t = memref.alloc() : memref<5x4xf32>
   linalg.add ins(%a, %b : memref<5x4xf32>, memref<5x4xf32>) outs(%t : memref<5x4xf32>)
@@ -51,27 +74,36 @@ func.func @observer(%a: memref<5x4xf32>, %b: memref<5x4xf32>, %out: memref<5x4xf
 // Its initial zero fill feeds the matmul and both results reach the host.
 // RUN: %dhir_opt %S/../handwritten/matmul_relu.mlir %config_1_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=PUBLIC
 // PUBLIC-LABEL: func.func @matmul_relu(
-// PUBLIC: %[[TMP:.*]] = gpu.alloc
-// PUBLIC-NEXT: gpu.memcpy %[[TMP]],
+// PUBLIC: call @dhir_gpu_task_uses({{.*}}, %c3_i32{{[_0-9]*}})
+// PUBLIC: call @dhir_gpu_task_link(%c-1_i32{{[_0-9]*}}, %c1_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}})
 // PUBLIC: gpu.launch_func
-// PUBLIC-NEXT: gpu.memcpy {{.*}}, %[[TMP]] :
-// PUBLIC-NOT: gpu.dealloc %[[TMP]] :
-// PUBLIC-NOT: gpu.memcpy
-// PUBLIC: gpu.launch_func {{.*}}%[[TMP]] :
-// PUBLIC-NEXT: gpu.memcpy
-// PUBLIC: gpu.dealloc %[[TMP]] :
-// PUBLIC: mpi.barrier
+// PUBLIC-NEXT: call @dhir_gpu_task_done()
+// PUBLIC-NOT: @dhir_gpu_{{host_access|sync_host|before_exchange}}
+// PUBLIC: call @dhir_gpu_task_uses({{.*}}, %c6_i32{{[_0-9]*}})
+// PUBLIC: call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// PUBLIC: call @dhir_gpu_task_link(%c0_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}})
+// PUBLIC: gpu.launch_func
+// PUBLIC-NEXT: call @dhir_gpu_task_done()
+// PUBLIC: call @dhir_gpu_sync_host()
+// PUBLIC-NEXT: mpi.barrier
 
 // RUN: %dhir_opt %s %config_1_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=PRIVATE
 // PRIVATE-LABEL: func.func @private_matmul(
-// PRIVATE: %[[D:.*]] = gpu.alloc
-// PRIVATE-NEXT: gpu.memcpy %[[D]],
+// PRIVATE: call @dhir_gpu_fill(
+// PRIVATE: call @dhir_gpu_task_uses({{.*}}, %c3_i32{{[_0-9]*}})
+// PRIVATE: call @dhir_gpu_task_link(%c-1_i32{{[_0-9]*}}, %c1_i32{{[_0-9]*}}, %c1_i32{{[_0-9]*}})
 // PRIVATE: gpu.launch_func
-// PRIVATE-NOT: gpu.memcpy
-// PRIVATE: gpu.launch_func {{.*}}%[[D]] :
-// PRIVATE-NEXT: gpu.memcpy
-// PRIVATE: gpu.dealloc %[[D]] :
-// PRIVATE: mpi.barrier
+// PRIVATE-NEXT: call @dhir_gpu_task_done()
+// PRIVATE-NOT: @dhir_gpu_{{host_access|sync_host|before_exchange}}
+// PRIVATE: call @dhir_gpu_task_uses({{.*}}, %c6_i32{{[_0-9]*}})
+// PRIVATE: call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// PRIVATE: call @dhir_gpu_task_link(%c0_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}})
+// PRIVATE: gpu.launch_func
+// PRIVATE-NEXT: call @dhir_gpu_task_done()
+// PRIVATE: call @dhir_gpu_discard(
+// PRIVATE-NEXT: memref.dealloc
+// PRIVATE: call @dhir_gpu_sync_host()
+// PRIVATE-NEXT: mpi.barrier
 func.func @private_matmul(%a: memref<5x3xf32>, %b: memref<3x4xf32>, %out: memref<5x4xf32>) {
   %t = memref.alloc() : memref<5x4xf32>
   %z = arith.constant 0.0 : f32
@@ -91,15 +123,34 @@ func.func @private_matmul(%a: memref<5x3xf32>, %b: memref<3x4xf32>, %out: memref
 }
 
 // Same logical shape and allocation but different offsets. Only the first
-// view is current on the device. Its overlapping bytes must reach the host.
+// view is current on the device. Only %b (slot 2) can be carried whole.
+// The runtime receives the shifted address for the overlapping read.
 // PRIVATE-LABEL: func.func @shifted(
-// PRIVATE: %[[FIRST:.*]] = gpu.alloc
+// PRIVATE: call @dhir_gpu_task_uses({{.*}}, %c6_i32{{[_0-9]*}})
+// PRIVATE-NOT: call @dhir_gpu_task_link(
+// PRIVATE: call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// PRIVATE-NOT: call @dhir_gpu_task_link(
+// PRIVATE: call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// PRIVATE: call @dhir_gpu_task_link(%c-1_i32{{[_0-9]*}}, %c1_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}})
 // PRIVATE: gpu.launch_func
-// PRIVATE-NEXT: gpu.memcpy {{.*}}, %[[FIRST]] :
-// PRIVATE: gpu.dealloc %[[FIRST]] :
-// PRIVATE: gpu.memcpy
+// PRIVATE-NEXT: call @dhir_gpu_task_done()
+// PRIVATE: %[[SHIFT:.*]] = memref.subview %{{.*}}[1] [5] [1]
+// PRIVATE: call @dhir_gpu_task_uses({{.*}}, %c6_i32{{[_0-9]*}})
+// PRIVATE: %[[BASE:.*]] = memref.extract_aligned_pointer_as_index %[[SHIFT]]
+// PRIVATE-NEXT: %[[FOUR:.*]] = arith.constant 4 : index
+// PRIVATE-NEXT: %[[START:.*]] = arith.addi %[[BASE]], %[[FOUR]]
+// PRIVATE-NEXT: %[[INT:.*]] = arith.index_cast %[[START]]
+// PRIVATE-NEXT: %[[PTR:.*]] = llvm.inttoptr %[[INT]]
+// PRIVATE: call @dhir_gpu_task_uses({{.*}}, %[[PTR]], %{{.*}}, %c1_i32{{[_0-9]*}})
+// PRIVATE-NOT: call @dhir_gpu_task_link(
+// PRIVATE: call @dhir_gpu_task_uses({{.*}}, %c1_i32{{[_0-9]*}})
+// PRIVATE: call @dhir_gpu_task_link(%c2_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}}, %c0_i32{{[_0-9]*}})
 // PRIVATE: gpu.launch_func
-// PRIVATE: mpi.barrier
+// PRIVATE-NEXT: call @dhir_gpu_task_done()
+// PRIVATE: call @dhir_gpu_discard(
+// PRIVATE-NEXT: memref.dealloc
+// PRIVATE: call @dhir_gpu_sync_host()
+// PRIVATE-NEXT: mpi.barrier
 func.func @shifted(%a: memref<5xf32>, %b: memref<5xf32>, %out: memref<5xf32>) {
   %t = memref.alloc() : memref<6xf32>
   %z = arith.constant 0.0 : f32

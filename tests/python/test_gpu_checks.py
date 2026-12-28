@@ -1,6 +1,8 @@
 """tools/colab/gpu_checks.py without a GPU or MPI: its options, the mpirun command lines of each config, the GPU
 configs retargeted to another architecture, the results directory, what the mock GPU runtime's logs show wrong,
 the cut-down output in the report, and the report and logs zip."""
+import contextlib
+import io
 import os
 import pathlib
 import subprocess
@@ -18,7 +20,7 @@ import gpu_checks  # noqa: E402
 
 
 def options(**kwargs):
-    values = dict(only=None, mock=True, gpu_arch=None, iters=5, repo=REPO)
+    values = dict(only=None, mock=True, gpu_arch=None, iters=5, rounds=3, baseline=None, repo=REPO)
     values.update(kwargs)
     return types.SimpleNamespace(**values)
 
@@ -29,6 +31,7 @@ def bare_runner(impl="openmpi", mpmd=True, gpus=1, **kwargs):
     r.args = options(**kwargs)
     r.mpirun, r.mpi_impl, r.mpmd, r.gpus = "mpirun", impl, mpmd, gpus
     r.mpi_flags = ["--oversubscribe"] if impl == "openmpi" else []
+    r.keep_on_gpu = "all"
     return r
 
 
@@ -86,6 +89,15 @@ class Launch(unittest.TestCase):
         self.assertFalse(bare_runner(gpus=2).own_gpus(1))
         self.assertTrue(bare_runner(gpus=2).own_gpus(2))
 
+    def test_ranks_of_a_node_with_two_gpus_see_both(self):
+        r = bare_runner(gpus=2)
+        self.assertEqual(r.launch("P", "node2", []), ["mpirun", "--oversubscribe", "-np", "2", "-x",
+                                                      "CUDA_VISIBLE_DEVICES=0,1", "P"])
+        self.assertFalse(r.lacks_gpus("node2"))
+        self.assertTrue(bare_runner(gpus=1, mock=False).lacks_gpus("node2"))
+        self.assertFalse(bare_runner(gpus=1, mock=False).lacks_gpus("gpu2"))  # whose ranks can share a GPU
+        self.assertFalse(bare_runner(gpus=1, mock=True).lacks_gpus("node2"))
+
     def test_mpich_and_a_wrapper(self):
         r = bare_runner(impl="mpich")
         self.assertEqual(r.set_env("A", "1"), ["-env", "A", "1"])
@@ -95,6 +107,152 @@ class Launch(unittest.TestCase):
 
     def test_gpu_count_under_the_mock(self):
         self.assertEqual(bare_runner(mock=True).count_gpus(), 1)
+
+
+class Environment(unittest.TestCase):
+    """What the builds and runs of the checks get in their environment."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("DHIR_")}
+        patch = mock.patch.dict(os.environ, clean, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.calls = []
+
+        def run(cmd, log, timeout, env=None):
+            self.calls.append((cmd, env))
+            return 0, "PASS\n"
+
+        patch = mock.patch.object(gpu_checks, "run", run)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.runner = bare_runner(mock=False, build_timeout=1, run_timeout=1, sanitizer_timeout=1)
+        r = self.runner
+        r.root = r.results = r.progs = r.handwritten = pathlib.Path(self.tmp.name)
+        r.build_script, r.checks, r.sanitizer = pathlib.Path("build.sh"), [], "cs"
+        r.config_paths = {name: pathlib.Path(file) for name, (file, _, _) in gpu_checks.CONFIGS.items()}
+
+    def test_small_kernels_are_split(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.runner.kernel("b/k", "k", "gpu2")
+            self.runner.kernel("a/k.fatbin", "k", "gpu1", "--gpu-binary-format=fatbin")
+        build, program, fatbin_build, _ = [env for _, env in self.calls]
+        for env in (build, fatbin_build):
+            self.assertEqual((env["DHIR_TASK_PARALLEL_MIN_WORK"], env["DHIR_DISTRIBUTE_MIN_WORK"]), ("0", "0"))
+        self.assertNotIn("DHIR_PIPELINE", build)
+        # A DHIR_PIPELINE is taken as it is, so it has to have the flags itself.
+        self.assertTrue(fatbin_build["DHIR_PIPELINE"].endswith(
+            " --task-parallel-min-work=0 --distribute-min-work=0 --gpu-binary-format=fatbin"))
+        self.assertEqual(program["DHIR_GPU_RESIDENCY"], "all")
+
+    def test_models_are_split_as_by_default(self):
+        self.runner.build(self.runner.new_check("d/m"), "m.mlir", "m.c", "gpu2")
+        self.assertNotIn("DHIR_DISTRIBUTE_MIN_WORK", self.calls[0][1])
+
+    def test_sanitizer_runs_what_failed(self):
+        self.runner.sanitize(self.runner.new_check("g/m"), "P", "gpu1", [], {"DHIR_GPU_RESIDENCY": "weights"})
+        self.assertEqual(self.calls[0][1]["DHIR_GPU_RESIDENCY"], "weights")
+
+    def test_a_chosen_residency_is_kept(self):
+        self.runner.keep_on_gpu = "none"
+        self.runner.run_prog(self.runner.new_check("a/k"), "P", "gpu1")
+        self.assertEqual(self.calls[0][1]["DHIR_GPU_RESIDENCY"], "none")
+
+    def test_ranks_share_the_cores(self):
+        with mock.patch.object(os, "cpu_count", return_value=4), mock.patch.dict(os.environ):
+            os.environ.pop("OMP_NUM_THREADS", None)
+            for cfg, threads in (("gpu1", "4"), ("gpu2", "2"), ("node2", "2"), ("cpu3", "1")):
+                self.assertEqual(self.runner.program_env(cfg)["OMP_NUM_THREADS"], threads)
+            with mock.patch.dict(os.environ, {"OMP_NUM_THREADS": "3"}):
+                self.assertEqual(self.runner.program_env("gpu2")["OMP_NUM_THREADS"], "3")
+
+    def run_node2(self, peak, samples):
+        class Watch(gpu_checks.GpuMemoryWatch):
+            def __init__(self, enabled):
+                super().__init__(False)
+                self.peak, self.samples = peak, samples
+
+        check = self.runner.new_check("g/m.node2")
+        with mock.patch.object(gpu_checks, "GpuMemoryWatch", Watch):
+            self.runner.run_prog(check, "P", "node2")
+        return check
+
+    def test_a_gpu_that_no_rank_uses(self):
+        self.assertEqual(self.run_node2([900, 880], 20).status, "PASS")
+        check = self.run_node2([1800, 3], 20)
+        self.assertEqual((check.status, check.step), ("FAIL", "a GPU per rank"))
+        self.assertIn("[1800, 3]", check.tail)
+        # Too short to tell, which the report says.
+        self.assertEqual(self.run_node2([900, 880], 20).note, "")
+        check = self.run_node2([0, 0], 1)
+        self.assertEqual((check.status, check.note),
+                         ("PASS", "not checked that each rank used its own GPU: nvidia-smi answered 1 times"))
+
+    def test_the_watch_keeps_each_gpus_peak(self):
+        answers = iter(["5\n700\n", "300\n20\n"])
+        with gpu_checks.GpuMemoryWatch(False) as watch:
+            def command_output(cmd):
+                answer = next(answers)
+                if answer.startswith("300"):
+                    watch.stop.set()
+                return answer
+
+            with mock.patch.object(gpu_checks, "command_output", command_output), \
+                    mock.patch.object(watch.stop, "wait"):
+                watch.watch()
+        self.assertEqual((watch.peak, watch.samples), ([300, 700], 2))
+
+
+class Residency(unittest.TestCase):
+    """Check (g), with builds and runs that only say what they were asked."""
+
+    def run_check(self, baseline, fail_in=None, cfg="gpu1", gpus=1, variants=None):
+        r = bare_runner(mock=False, iters=5, rounds=2, gpus=gpus)
+        r.baseline, r.checks, r.timings, r.profiles = baseline, [], [], []
+        r.results = r.models = pathlib.Path("/nowhere")
+        r.repo = REPO
+        runs = []
+
+        def run_prog(check, prog, cfg, args, extra_env):
+            runs.append((prog, (extra_env or {}).get("DHIR_GPU_RESIDENCY")))
+            check.status = "FAIL" if fail_in == len(runs) else "PASS"
+            return f"DHIR_BENCH_MAX,iters=20,first_ms=9.0,mean_ms={len(runs)}.5,min_ms=1.0,max_ms=8.0\n"
+
+        r.model_driver = lambda check, model, iters: f"driver{iters}"
+        r.build = lambda check, mlir, driver, cfg, checkout=None: f"{driver}.{'old' if checkout else 'new'}"
+        r.run_prog = run_prog
+        with contextlib.redirect_stdout(io.StringIO()):
+            r.residency("mlp", cfg, variants)
+        return r, runs
+
+    def test_variants_take_turns(self):
+        r, runs = self.run_check("/old")
+        turn = [("driver20.old", None), ("driver20.new", "none"), ("driver20.new", "weights"), ("driver20.new", "all")]
+        self.assertEqual(runs, 2 * turn)
+        name, times = r.timings[0]
+        self.assertEqual(name, "g/mlp.gpu1")
+        self.assertEqual(times["baseline"], [[9.0, 1.5, 1.0], [9.0, 5.5, 1.0]])
+        self.assertEqual(times["all"], [[9.0, 4.5, 1.0], [9.0, 8.5, 1.0]])
+
+    def test_without_a_baseline(self):
+        r, runs = self.run_check(None)
+        self.assertEqual([mode for _, mode in runs], 2 * ["none", "weights", "all"])
+        self.assertNotIn("baseline", r.timings[0][1])
+
+    def test_a_node_with_two_gpus_has_no_baseline(self):
+        r, runs = self.run_check("/old", cfg="node2", gpus=2, variants=["baseline", "all"])
+        self.assertEqual(runs, 2 * [("driver20.new", "all")])
+        self.assertEqual(list(r.timings[0][1]), ["all"])
+        r, runs = self.run_check("/old", cfg="node2", gpus=1)
+        self.assertEqual((r.checks[0].status, r.checks[0].note, runs), ("SKIP", "needs 2 GPUs, nvidia-smi lists 1", []))
+
+    def test_a_failing_run_ends_the_check(self):
+        r, runs = self.run_check("/old", fail_in=2)
+        self.assertEqual(len(runs), 2)
+        self.assertEqual((r.checks[0].status, r.checks[0].note), ("FAIL", "in none"))
+        self.assertEqual(r.timings, [])
 
 
 class RunnerSetUp(unittest.TestCase):
@@ -182,6 +340,23 @@ class MockProblems(unittest.TestCase):
         # Rank 1 and 2 have no log: CPU ranks never call into the GPU runtime.
         self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 3), [])
 
+    def test_a_gpu_rank_without_kernels(self):
+        self.rank_log(0, "summary allocs=1 frees=1 live=0 launches=10")
+        self.rank_log(1, "summary allocs=0 frees=0 live=0 launches=0")
+        self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 3, 1), [])
+        self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 3, 3),
+                         ["rank 1: launched no kernel", "rank 2: launched no kernel"])
+
+    def test_ranks_on_one_gpu(self):
+        summary = "summary allocs=1 frees=1 live=0 launches=1"
+        self.rank_log(0, "launch k smem=0", summary)
+        self.rank_log(1, "launch k smem=0 device=1", summary + " device=1")
+        self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 2, 2, own_gpus=True), [])
+        self.rank_log(1, "launch k smem=0", summary)
+        self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 2, 2), [])
+        self.assertEqual(gpu_checks.Runner.mock_problems(self.log, 2, 2, own_gpus=True),
+                         ["rank 1: launched kernels on GPU 0"])
+
     def test_problems(self):
         self.rank_log(0, "alloc d1 bytes=4", "error: host read of device memory d1", "summary allocs=1 live=0")
         self.rank_log(1, "alloc d1 bytes=4", "leak d1 bytes=4", "summary allocs=1 frees=0 live=1")
@@ -217,7 +392,8 @@ class Report(unittest.TestCase):
         self.runner.progs.mkdir(parents=True)
         (self.runner.results / gpu_checks.RESULTS_MARKER).write_text("")
         (self.runner.progs / "a_x").write_text("program")
-        self.runner.checks, self.runner.profiles = [], []
+        self.runner.checks, self.runner.profiles, self.runner.timings = [], [], []
+        self.runner.baseline = None
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -228,6 +404,21 @@ class Report(unittest.TestCase):
             sanitizer
         c.log.write_text(f"log of {name}\n")
         return c
+
+    def test_timings(self):
+        self.runner.timings.append(("g/mlp.gpu1", {"none": [[9.0, 3.0, 2.0], [7.0, 1.0, 1.0], [8.0, 2.0, 0.5]]}))
+        lines = self.runner.report().splitlines()
+        self.assertEqual(lines[-3:], ["| Run | Variant | Runs | Per call | Best call | First call |",
+                                      "|---|---|---|---|---|---|",
+                                      "| mlp.gpu1 | none | 3 | 2.000 (1.000-3.000) | 0.500 | 8.0 |"])
+
+    def test_the_baseline_has_its_own_commit(self):
+        self.runner.baseline = self.root / "baseline"
+        self.runner.baseline.mkdir()
+        (self.runner.baseline / "built").write_text("0123abc\n")
+        self.assertEqual(self.runner.baseline_name(), "0123abc")
+        self.runner.args.baseline = self.runner.baseline = pathlib.Path("/elsewhere")
+        self.assertEqual(self.runner.baseline_name(), "/elsewhere")
 
     def test_report_and_zip(self):
         self.check("a/x", "PASS", "0")

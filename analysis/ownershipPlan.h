@@ -48,14 +48,16 @@ struct OutputTransfer {
   Operation *materializeAt = nullptr;
 };
 
-// The group's verified output slabs specify both the host source views
-// and the cuts to apply to the copy target at the original serial event.
+// The group's verified output slabs supply the cuts at the original copy.
 struct OwnerCopy {
   size_t group;
   unsigned slot;
   // For a second copy after assembly, take the same cuts on the assembled
   // source descriptor. The component's original source may already be dead.
   Operation *component = nullptr;
+  // A private staging chain can take its cuts from a consuming task group.
+  // In that case project both copy operands, including any source offset.
+  bool readerCuts = false;
 };
 
 struct LevelInputs {
@@ -104,6 +106,7 @@ class VerifiedSchedule {
   // One row per validated group, shared by every contributing owner.
   DenseMap<size_t, SmallVector<OutputTransfer, 1>> outputs;
   DenseMap<Operation *, DevicePlan> devices;
+  HostPlans host;
   DenseMap<Operation *, SmallVector<std::pair<size_t, unsigned>>> exits;
   VerifiedSchedule() = default;
 
@@ -119,6 +122,11 @@ public:
     return it == ownerCopies.end() ? nullptr : &it->second;
   }
   bool stageCopy(Operation *op) const { return stagedCopies.contains(op); }
+  bool hasGpuTasks() const { return !devices.empty(); }
+  const HostPlan *hostPlan(Operation *op) const {
+    auto it = host.find(op);
+    return it == host.end() ? nullptr : &it->second;
+  }
   const DevicePlan *device(Operation *op) const {
     auto it = devices.find(op);
     return it == devices.end() ? nullptr : &it->second;

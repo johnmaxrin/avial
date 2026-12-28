@@ -1,0 +1,294 @@
+name: frontend model tests
+
+# The tests generated from the frontends' manifests (tests/linalg/zoo, frontends/README.md), which the other workflows
+# leave out:
+#   plan           chooses the tests and packs them into jobs (frontends/common/manifest.py ci-matrix)
+#   zoo            runs them on CPU nodes, each with both MPIs: tiers 2 and 3 of every frontend on a pull request, and
+#                  tier 4 of the frontends it changes; all of tier 4 every week; what is asked for when started by hand,
+#                  the only way to run tier 5
+#   zoo-gpu-mock   the _hetero tests, on a cluster with a GPU node under the mock GPU runtime: weekly or by hand
+#   summary        one table of the results of all jobs, on the run's summary page
+
+on:
+  pull_request:
+    paths:
+      - "conversions/**"
+      - "analysis/**"
+      - "dialect/**"
+      - "libs/**"
+      - "includes/**"
+      - "main.cc"
+      - "CMakeLists.txt"
+      - "frontends/**"
+      - "tests/**"
+      - ".github/workflows/frontend-tests.yml"
+      - ".github/actions/**"
+      - "!**/*.md"
+  schedule:
+    - cron: "0 3 * * 2"  # Tuesdays, 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      frontends:
+        description: "Frontends, separated by commas (blank: all)"
+        required: false
+        default: ""
+      tiers:
+        description: "Tiers, separated by commas (blank: 4 on CPU nodes, 2 to 4 under the mock GPU runtime)"
+        required: false
+        default: ""
+      filter:
+        description: "Only the models whose name matches this regex"
+        required: false
+        default: ""
+      mpi:
+        description: "MPI (the GPU-mock tests always run with MPICH)"
+        type: choice
+        options: [both, openmpi, mpich]
+        default: both
+
+permissions:
+  contents: read
+
+# A new push cancels the previous run of its pull request. Runs started by hand are never cancelled.
+concurrency:
+  group: frontend-tests-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      gpu_jobs: ${{ steps.plan.outputs.gpu_jobs }}
+    defaults:
+      run:
+        shell: bash  # bash -eo pipefail
+
+    steps:
+      # A pull request checks out the commit that merges it: its first parent is the base.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 2
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Plan the jobs
+        id: plan
+        env:
+          FRONTENDS: ${{ inputs.frontends }}
+          TIERS: ${{ inputs.tiers }}
+          FILTER: ${{ inputs.filter }}
+          MPI: ${{ inputs.mpi }}
+        run: |
+          args=(--event "$GITHUB_EVENT_NAME" --frontends="$FRONTENDS" --filter="$FILTER")
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-files"
+            args+=(--changed-files "$RUNNER_TEMP/changed-files")
+          fi
+          if [[ -n $TIERS ]]; then args+=(--tiers="$TIERS"); fi
+          case ${MPI:-both} in both) mpis=openmpi,mpich ;; *) mpis=$MPI ;; esac
+          jobs=$(python frontends/common/manifest.py ci-matrix "${args[@]}" --mpi "$mpis")
+          gpu_jobs=$(python frontends/common/manifest.py ci-matrix "${args[@]}" --mpi mpich --hetero)
+          # Started by hand, a run that tests nothing is a mistake in what it asks for, e.g. a model with a
+          # hand-written test, which other workflows run.
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch && $jobs == '[]' ]]; then
+            asked="frontends='$FRONTENDS' tiers='${TIERS:-default}' filter='$FILTER'"
+            if [[ $gpu_jobs == '[]' ]]; then
+              echo "::error::no generated test matches $asked (manifest.py list shows the models; those with a" \
+                "hand-written test run in linalg-tests.yml and linalg-heavy-tests.yml)"
+              exit 1
+            fi
+            echo "::warning::no test on CPU nodes matches $asked: only the GPU-mock tests run, which check no results"
+          fi
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+          echo "gpu_jobs=$gpu_jobs" >> "$GITHUB_OUTPUT"
+          python -m json.tool <<< "$jobs"
+          python -m json.tool <<< "$gpu_jobs"
+
+  zoo:
+    name: zoo (${{ matrix.job.id }})
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'  # a matrix without jobs is an error
+    runs-on: ubuntu-26.04
+    # A job of tiers 2 to 4 has at most 40 minutes of tests, as measured on a small machine, after the build.
+    timeout-minutes: ${{ matrix.job.tiers == '5' && 300 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      ID: ${{ matrix.job.id }}
+      FRONTEND: ${{ matrix.job.frontend }}
+      LIT_TIERS: ${{ matrix.job.tiers }}
+      LIT_FILTER_REGEX: ${{ matrix.job.filter }}
+      # Tier 5 has real-size models, which take several GB each and many ranks: one test and one thread at a time, and
+      # no limit on a test's time but the job's.
+      LIT_JOBS: ${{ matrix.job.tiers == '5' && '1' || '2' }}
+      LIT_TIMEOUT: ${{ matrix.job.tiers == '5' && '0' || '900' }}
+      OMP_NUM_THREADS: ${{ matrix.job.tiers == '5' && '1' || '2' }}
+      # lit.cfg.py fails if mpirun belongs to a different MPI.
+      DHIR_EXPECT_MPI_IMPL: ${{ matrix.job.mpi }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: ./.github/actions/setup-dhir
+        with:
+          mpi: ${{ matrix.job.mpi }}
+          requirements: ${{ matrix.job.requirements }}
+          interpreter: ${{ matrix.job.python }}
+          frontend: ${{ matrix.job.frontend }}
+          downloads: ${{ matrix.job.downloads }}
+
+      - name: Run the tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          lit -sv tests/linalg/zoo -Dzoo=1 -Dfrontends="$FRONTEND" -Dtiers="$LIT_TIERS" -j"$LIT_JOBS" \
+            --filter "$LIT_FILTER_REGEX" --timeout="$LIT_TIMEOUT" --time-tests -o "$RUNNER_TEMP/results/$ID.json" \
+            2>&1 | tee "$RUNNER_TEMP/results/$ID.log"
+          # Everything a generated test needs is installed, so an unsupported one is a mistake.
+          if grep -q "^  Unsupported" "$RUNNER_TEMP/results/$ID.log"; then
+            echo "::error::some tests were unsupported"
+            exit 1
+          fi
+
+      # The tests with several rank counts write conformance.py's reports beside their output.
+      - name: Collect the conformance reports
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/results/$ID"
+          if [[ -d $DHIR_TEST_OUTPUT ]]; then
+            find "$DHIR_TEST_OUTPUT" -name '*.np*.md' -exec cp -t "$RUNNER_TEMP/results/$ID" {} +
+          fi
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: zoo-results-${{ matrix.job.id }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload lit output on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: zoo-output-${{ matrix.job.id }}
+          path: ${{ runner.temp }}/lit-output
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # As linalg-heavy-tests.yml's tier4-gpu-mock, with the same toolkit. Kernels do not run, so results are not checked:
+  # the tests check the GPU calls of each rank, host accesses to device memory and leaks.
+  zoo-gpu-mock:
+    name: zoo (${{ matrix.job.id }})
+    needs: plan
+    if: needs.plan.outputs.gpu_jobs != '[]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.gpu_jobs) }}
+    env:
+      ID: ${{ matrix.job.id }}
+      FRONTEND: ${{ matrix.job.frontend }}
+      LIT_TIERS: ${{ matrix.job.tiers }}
+      LIT_FILTER_REGEX: ${{ matrix.job.filter }}
+      DHIR_GPU_ARCH: sm_75
+      OMP_NUM_THREADS: "2"
+      DHIR_EXPECT_MPI_IMPL: ${{ matrix.job.mpi }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: ./.github/actions/setup-dhir
+        with:
+          mpi: ${{ matrix.job.mpi }}
+          requirements: ${{ matrix.job.requirements }}
+          interpreter: ${{ matrix.job.python }}
+          frontend: ${{ matrix.job.frontend }}
+          downloads: ${{ matrix.job.downloads }}
+          cuda: "13.0"
+
+      # lit must find the whole toolkit (it prints "CUDA toolkit features: ..."), and then no test may be unsupported.
+      - name: Run the tests
+        run: |
+          log=$RUNNER_TEMP/results/$ID.log
+          mkdir -p "$RUNNER_TEMP/results"
+          lit -sv tests/linalg/zoo -Dzoo=1 -Dfrontends="$FRONTEND" -Dtiers="$LIT_TIERS" -j2 \
+            --filter "$LIT_FILTER_REGEX" --timeout=900 --time-tests -o "$RUNNER_TEMP/results/$ID.json" 2>&1 | tee "$log"
+          features=$(grep -o "CUDA toolkit features: .*" "$log" || true)
+          for f in ptxas fatbinary libdevice "ptxas-$DHIR_GPU_ARCH"; do
+            if [[ " ${features#*: } " != *" $f "* ]]; then
+              echo "::error::lit did not find '$f' in CUDA $DHIR_CUDA_PATH (${features:-no features line})"
+              exit 1
+            fi
+          done
+          if grep -q "^  Unsupported" "$log"; then
+            echo "::error::some tests were unsupported"
+            exit 1
+          fi
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: zoo-results-${{ matrix.job.id }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload lit output on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: zoo-output-${{ matrix.job.id }}
+          path: ${{ runner.temp }}/lit-output
+          if-no-files-found: ignore
+          retention-days: 14
+
+  summary:
+    needs: [plan, zoo, zoo-gpu-mock]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.14"
+
+      # No artifact is no error here: the table says which jobs left no results, and the last step then fails.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: zoo-results-*
+          path: results
+          merge-multiple: true
+
+      - name: Summarise the results
+        env:
+          JOBS: ${{ needs.plan.outputs.jobs }}
+          GPU_JOBS: ${{ needs.plan.outputs.gpu_jobs }}
+        run: |
+          printf '%s\n' "$JOBS" "$GPU_JOBS" > "$RUNNER_TEMP/jobs"
+          {
+            echo "## Frontend model tests"
+            echo
+            python frontends/common/ci_summary.py --jobs "$RUNNER_TEMP/jobs" results
+          } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: Python tools (bench_compare.py)
+# RUN: %python -B -m unittest discover -s %S -p test_bench_compare.py -v

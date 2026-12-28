@@ -1,0 +1,8 @@
+name = "torch_stablehlo"
+description = "The torch frontend's models through torch-mlir's StableHLO and the jax frontend's lowering to linalg"
+exporter = "export.py"
+models_from = "torch"
+python = "default"
+requirements = "tests/linalg/requirements-heavy.txt"
+probe = ["torch", "torchvision", "torch_mlir"]
+golden = "torch"

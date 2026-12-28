@@ -24,6 +24,8 @@ struct DeviceBinding {
   MemRefType deviceType;
   HostTransfer host;
   int64_t elementBytes;
+  // Logical task effects survive launch-to-launch transfer elision.
+  int32_t access;
   bool upload, download;
   // This slot takes a live allocation from the preceding launch, or allocates
   // its own. Only a matching use by the very next launch permits retention.
@@ -34,7 +36,7 @@ struct DeviceBinding {
   std::optional<unsigned> readAlias = {};
 };
 
-// One synchronous launch scope on the named logical node. An empty work
+// One launch scope on the named logical node. An empty work
 // predicate means unconditional execution. Otherwise at least one listed
 // destination must have elements. All copies precede their dependent uses,
 // including host writes after the kernel completes.
@@ -46,6 +48,21 @@ struct DevicePlan {
   // Pure projections between levels needed in the same rank arm.
   SmallVector<Operation *> setup;
 };
+
+// Host actions at original schedule events. Runtime addresses are bound only
+// after entry snapshots and control flow have been materialized.
+struct HostPlan {
+  bool sync = false;
+  Value discard;
+  Operation *fill = nullptr;
+  SmallVector<std::pair<Value, int32_t>, 2> uses;
+  bool operator==(const HostPlan &other) const {
+    return sync == other.sync && discard == other.discard &&
+           fill == other.fill && uses == other.uses;
+  }
+};
+using HostPlans = DenseMap<Operation *, HostPlan>;
+void planHostAccess(const DependencyGraph &graph, HostPlans &plans);
 
 // A pure host projection can be duplicated in the launch arm without
 // changing the lifetime or current generation of an entry snapshot.

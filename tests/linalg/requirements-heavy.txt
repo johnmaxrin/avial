@@ -1,4 +1,10 @@
-# Python deps for test tiers 4 and 5 (the heavier models): those of tiers 0-3, which so far are all they need (torchvision
-# is already there). Add here what only those models need.
+# Python deps for test tiers 4 and 5 (the heavier models) and for the frontends' model manifests: those of tiers 0-3,
+# and below them the packages that only such models need.
 #   python3 -m pip install -r tests/linalg/requirements-heavy.txt
 -r requirements.txt
+# Model definitions from Hugging Face and timm (built with random weights; nothing downloads pretrained ones), ONNX
+# Runtime for the reference outputs of ONNX files, and the client that fetches files from the Hugging Face Hub.
+transformers==5.27.1
+timm==1.0.32
+onnxruntime==1.32.0
+huggingface_hub==2.8.0

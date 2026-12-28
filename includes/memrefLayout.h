@@ -2,6 +2,7 @@
 
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/MathExtras.h"
 
 /// Whether the elements of a memref of some type lie one after another in
 /// memory (row-major, without gaps), as far as the type shows it.
@@ -37,9 +38,9 @@ inline Contiguity getContiguity(mlir::MemRefType type) {
       else if (strides[d] != expectedStride)
         return Contiguity::NonContiguous;
     }
-    expectedStride = isDynamic(shape[d]) || isDynamic(expectedStride)
-                         ? mlir::ShapedType::kDynamic
-                         : expectedStride * shape[d];
+    if (isDynamic(shape[d]) || isDynamic(expectedStride) ||
+        llvm::MulOverflow(expectedStride, shape[d], expectedStride))
+      expectedStride = mlir::ShapedType::kDynamic;
   }
   return unknown ? Contiguity::Unknown : Contiguity::Contiguous;
 }

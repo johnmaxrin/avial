@@ -11,12 +11,14 @@
 #   apt         LLVM/MLIR/clang/libomp 23 from apt.llvm.org for this Ubuntu release, Open MPI, hwloc, ninja, cmake
 #   cuda-rt     libmlir_cuda_runtime (MLIR's mgpu* wrappers), which apt.llvm.org does not package: built from
 #               CudaRuntimeWrappers.cpp of the release llvm-config reports, against this runtime's CUDA
-#   unpack      the bundle (--bundle, else the newest /content/dhir-bundle-*.tar.gz) into $DHIR_COLAB
+#   unpack      the bundle (--bundle, else the newest /content/dhir-bundle-*.tar.gz) into $DHIR_COLAB, and the
+#               source of the older commit, if the bundle has one (make_bundle.sh --baseline)
 #   build       dhir-opt, dhir_runtime, dhir_profile, dhir_gpu, dhir_mock_gpu
+#   baseline    the same of the older commit, unless it is built already
 #   env         $DHIR_COLAB/colab_env.sh, which run_gpu_checks.sh sources
 #   smoke       hwloc sees the GPU; dhir-opt compiles a GPU kernel to PTX with libdevice
 # --toolchain-only stops after cuda-rt (no bundle needed yet). --apply patches an unpacked bundle with a diff from
-# make_bundle.sh --diff-since, then runs the patched setup.sh with --rebuild: build, env and smoke only.
+# make_bundle.sh --diff-since, then runs the patched setup.sh with --rebuild: build, baseline, env and smoke only.
 #
 # DHIR_COLAB (default /content/dhir) is where everything goes. DHIR_COLAB_CACHE, if set (e.g.
 # /content/drive/MyDrive/dhir-colab, with Drive mounted), keeps libmlir_cuda_runtime and the build directory between
@@ -43,7 +45,7 @@ while [[ $# -gt 0 ]]; do
     --toolchain-only) toolchain_only=1; shift;;
     --apply) apply=$(realpath "$2"); shift 2;;
     --rebuild) rebuild=1; shift;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0;;
     *) echo "setup.sh: unknown argument $1" >&2; exit 2;;
   esac
 done
@@ -66,6 +68,27 @@ step() {
 # Runs a command with its output in the step's log.
 logged() { "$@" >> "$LOGS/$STEP.log" 2>&1; }
 
+# The source of the bundle's older commit in $ROOT/baseline. BASELINE.diff makes it from the source as it was bundled,
+# so this has to come before --apply. A bundle without one ends an earlier bundle's comparison.
+unpack_baseline() {
+  if [[ ! -f $ROOT/avial/BASELINE.diff ]]; then
+    if [[ -f $ROOT/baseline/commit || -f $ROOT/baseline/built ]]; then rm -rf "$ROOT/baseline"; fi
+    return 0
+  fi
+  local commit file
+  commit=$(sed -n 's/^baseline=//p' "$ROOT/avial/BUNDLE_INFO")
+  for file in commit built; do
+    if [[ -f $ROOT/baseline/$file && $(cat "$ROOT/baseline/$file") == "$commit" ]]; then return 0; fi
+  done
+  rm -rf "$ROOT/baseline"
+  mkdir -p "$ROOT/baseline"
+  logged tar -C "$ROOT/avial" --exclude=./build -cf "$ROOT/baseline/source.tar" .
+  logged tar -C "$ROOT/baseline" -xf "$ROOT/baseline/source.tar"
+  rm -f "$ROOT/baseline/source.tar"
+  (cd "$ROOT/baseline" && logged git apply --whitespace=nowarn BASELINE.diff) || fail "BASELINE.diff does not apply"
+  echo "$commit" > "$ROOT/baseline/commit"
+}
+
 step info "the runtime"
 . /etc/os-release
 echo "OS: $PRETTY_NAME ($VERSION_CODENAME), $(nproc) CPUs, $(free -g | awk '/Mem:/ {print $2}') GB"
@@ -85,6 +108,7 @@ echo "libcuda: $libcuda_dir"
 if [[ -n $apply ]]; then
   step apply "$(basename "$apply")"
   [[ -d $ROOT/avial ]] || fail "no unpacked bundle in $ROOT/avial"
+  unpack_baseline
   (cd "$ROOT/avial" && logged git apply --whitespace=nowarn "$apply") || fail "the diff does not apply"
   name=$(basename "$apply" .diff)
   head=${name##*-}
@@ -163,6 +187,7 @@ elif [[ $rebuild == 0 ]]; then
     mv -T "$ROOT/build.keep" "$ROOT/avial/build"
   fi
   rm -rf "$ROOT/unpack.tmp"
+  unpack_baseline
   echo "$(basename "$bundle"): $(grep -E '^(commit|branch)=' "$ROOT/avial/BUNDLE_INFO" | tr '\n' ' ')"
 else
   [[ -f $ROOT/.mgpu_dir && -d $ROOT/avial ]] || fail "--rebuild needs a full setup first"
@@ -192,6 +217,26 @@ if [[ -n ${DHIR_COLAB_CACHE:-} ]]; then
   echo "saved the build directory to $DHIR_COLAB_CACHE/build.tar"
 fi
 echo "built $(ls "$B/bin/dhir-opt") and $(cd "$B" && ls libdhir_*.a | tr '\n' ' ')"
+
+# A bundle made with --baseline: the build of an older commit too, for check (g). An unpacked bundle (Kaggle) comes
+# without the unpack step.
+step baseline "dhir-opt and its libraries of the older commit, if the bundle has one (as long again)"
+unpack_baseline
+if [[ -f $ROOT/avial/BASELINE.diff ]]; then
+  baseline=$(sed -n 's/^baseline=//p' "$ROOT/avial/BUNDLE_INFO")
+  if [[ ! -f $ROOT/baseline/built ]]; then
+    logged cmake -G Ninja -S "$ROOT/baseline" -B "$ROOT/baseline/build" -DCMAKE_BUILD_TYPE=Release \
+      -DLLVM_DIR=/usr/lib/llvm-$LLVM_VER/lib/cmake/llvm -DMLIR_DIR=/usr/lib/llvm-$LLVM_VER/lib/cmake/mlir
+    if ! logged ninja -C "$ROOT/baseline/build" -j "$(nproc)" "${targets[@]}"; then
+      echo "retrying with one job"
+      logged ninja -C "$ROOT/baseline/build" -j 1 "${targets[@]}"
+    fi
+    echo "$baseline" > "$ROOT/baseline/built"
+  fi
+  echo "built $ROOT/baseline at ${baseline:0:10}"
+else
+  echo "none"
+fi
 
 step env "$ROOT/colab_env.sh"
 # The GPU's architecture (compute capability 7.5 is sm_75): the checked-in GPU configs are for the cluster's

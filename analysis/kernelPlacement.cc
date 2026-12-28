@@ -316,8 +316,7 @@ static bool canStageBand(const KernelDescription &kernel) {
 }
 
 static bool isPointwiseBand(const KernelDescription &kernel) {
-  if (kernel.domain.size() < 2 ||
-      !canStageBand(kernel) ||
+  if (kernel.domain.size() < 2 || !canStageBand(kernel) ||
       !llvm::all_of(kernel.domain, [](const KernelAxis &axis) {
         return axis.order == KernelAxis::Parallel;
       }))
@@ -357,16 +356,15 @@ std::optional<KernelDescription> repeatedPointwiseUpdate(Operation *loop) {
   return kernel;
 }
 
-namespace {
-// A transportable projected band has a common outermost non-singleton
-// output axis. Prove every operand occurrence can be realized independently.
-static int64_t projectedAxis(const KernelDescription &kernel,
-                             int64_t preferred = -1, bool windows = false) {
+// Prove every operand occurrence can be realized independently. Before
+// bufferization we know tensor shapes and maps, but no storage layout.
+int64_t projectedAxis(const KernelDescription &kernel, int64_t preferred,
+                      bool windows) {
   if (kernel.sideWrites || kernel.outputs.empty())
     return -1;
   auto outermost = [](Value value) -> int64_t {
-    auto type = dyn_cast<MemRefType>(value.getType());
-    if (!type)
+    auto type = dyn_cast<ShapedType>(value.getType());
+    if (!type || !type.hasRank())
       return -1;
     auto shape = type.getShape();
     return llvm::find_if(shape, [](int64_t extent) { return extent != 1; }) -
@@ -390,7 +388,7 @@ static int64_t projectedAxis(const KernelDescription &kernel,
   for (const KernelAccess &operand : kernel.operands()) {
     Type type = operand.value.getType();
     auto slice = projectAccess(kernel, operand, dim, windows);
-    if (!slice || isa<TensorType>(type))
+    if (!slice || (preferred >= 0 && isa<TensorType>(type)))
       return -1;
     if (auto memref = dyn_cast<MemRefType>(type);
         memref && slice->axis >= 0 && !memref.isStrided())
@@ -405,6 +403,7 @@ static int64_t projectedAxis(const KernelDescription &kernel,
   return dim;
 }
 
+namespace {
 // Ignoring an old scalar does not prove that the writes cover the view.
 // Match dynamic bounds to the actual descriptor used to drive the loop.
 static bool coversInit(const KernelDescription &kernel,
@@ -566,6 +565,12 @@ class PlacementSearch {
   DenseMap<Operation *, unsigned> index;
   SmallVector<double> slowness;
   bool hasGpu = false;
+  // The message calibration is in CPU work units. On uniform GPU clusters
+  // use the approximate 32x compute rate for MPI. Mixed deployments retain
+  // the configured relative costs. Host duplication and staging retain the
+  // host calibration. Convert before scaling even at INT64_MAX.
+  double networkScale = 1;
+  double messageWork() const { return networkScale * policy.messageWork; }
   using Live = DenseMap<Value, SmallVector<unsigned, 2>>;
   using Domain = std::tuple<int64_t, int64_t, int64_t>;
   std::map<Domain, SmallVector<DeviceChunk>> cuts;
@@ -662,8 +667,8 @@ class PlacementSearch {
             bool localFold =
                 !hasGpu && candidate->outputs.size() == 1 &&
                 candidate->domain.back().order == KernelAxis::Reduction &&
-                candidate->operands().back().reads && canStageBand(*candidate) &&
-                projectedAxis(*candidate) >= 0;
+                candidate->operands().back().reads &&
+                canStageBand(*candidate) && projectedAxis(*candidate) >= 0;
             if (isPointwiseBand(*candidate) || localFold)
               projectedBands.insert(&op);
           }
@@ -959,7 +964,7 @@ class PlacementSearch {
     auto [it, first] = acquired->try_emplace(base, snapshots.size());
     if (first)
       snapshots.push_back(
-          {count * policy.messageWork * (1 + transferBytes(type) / 32768.0)});
+          {count * messageWork() * (1 + transferBytes(type) / 32768.0)});
     if (t.snapshots.insert(it->second))
       ++snapshots[it->second].readers;
   }
@@ -1031,7 +1036,7 @@ class PlacementSearch {
       auto type = cast<MemRefType>(copy.getSource().getType());
       unsigned id = snapshots.size();
       snapshots.push_back(
-          {policy.messageWork * (1 + transferBytes(type) / 32768.0)});
+          {messageWork() * (1 + transferBytes(type) / 32768.0)});
       for (unsigned i : consumers)
         trials[i].snapshots.insert(id);
     }
@@ -1347,7 +1352,8 @@ class PlacementSearch {
       if (!writer.axes || writer.execution != Place::Split)
         return false;
       const auto &other = writer.kernel.domain.front();
-      return other.lower && other.upper && getConstantIntValue(other.step) == 1 &&
+      return other.lower && other.upper &&
+             getConstantIntValue(other.step) == 1 &&
              equalIndexExpressions(axis.lower, other.lower).isProven() &&
              equalIndexExpressions(axis.upper, other.upper).isProven() &&
              llvm::any_of(writer.kernel.accesses, [&](const KernelAccess &a) {
@@ -1596,12 +1602,12 @@ class PlacementSearch {
       }
       double bytes = transferBytes(dyn_cast<MemRefType>(v.part.view.getType()));
       if (auto faces = windowCost(v, bytes)) {
-        cost.work += t.multiplicity * policy.messageWork * *faces;
+        cost.work += t.multiplicity * messageWork() * *faces;
         continue;
       }
       if (p.execution == Place::Split)
         bytes -= bytes / devices.size();
-      cost.work += (t.multiplicity / t.retainedTrips) * policy.messageWork *
+      cost.work += (t.multiplicity / t.retainedTrips) * messageWork() *
                    (1 + bytes / 32768.0);
     }
     return cost;
@@ -1647,7 +1653,7 @@ class PlacementSearch {
     // one message startup. Even then, giving up a split must win at half
     // the uncalibrated entry rate. This also wins at full cost since the
     // move can only remove snapshots. Shared snapshots still in use cancel.
-    bool tiny = groupWork < policy.messageWork;
+    bool tiny = groupWork < messageWork();
     if (sharedEntryOnly && !tiny)
       return false;
     auto discountedEntryWork = [&]() {
@@ -1977,7 +1983,7 @@ class PlacementSearch {
               if (!bytes)
                 cost.unknown = true;
               cost.bytes += bytes;
-              cost.work += messageWeight() *
+              cost.work += networkScale * messageWeight() *
                            (1 + bytes * (1 - 1.0 / devices.size()) / 32768.0);
             }
           return cost;
@@ -2013,6 +2019,21 @@ class PlacementSearch {
     std::vector<Score> messages;
     for (unsigned i = 0; i < trials.size(); ++i)
       messages.push_back(transfers(i));
+    refine(messages);
+    if (!policy.messageWork)
+      return;
+    // Moving one chain to root can leave the same demand at each boundary.
+    // Price all remaining movable splits together, then let individual
+    // kernels and chains earn their splits back under that assignment.
+    SmallVector<unsigned> split;
+    for (auto [i, t] : llvm::enumerate(trials))
+      if (t.root && t.plan->execution == Place::Split)
+        split.push_back(i);
+    if (split.size() > 1 && improve(split, Place::NodeZero, messages))
+      refine(messages);
+  }
+
+  void refine(std::vector<Score> &messages) {
     // An opt-in fallback can duplicate only an independent payload with
     // common inputs. A serial reader alone does not establish that proof.
     auto canDuplicate = [&](unsigned i) {
@@ -2107,6 +2128,8 @@ public:
       slowness.push_back(cost ? cost.getValueAsDouble() : 1.0);
       hasGpu |= deviceHasGpus(device);
     }
+    if (hasGpu && llvm::all_of(devices, deviceHasGpus))
+      networkScale = 32;
     findProjections();
     SmallVector<memref::CopyOp> copies;
     auto result = scope->walk<WalkOrder::PreOrder>([&](Operation *op) {
@@ -2175,6 +2198,8 @@ public:
                      << " work=" << (t ? t->work : 0)
                      << " cost-known=" << (t && t->known)
                      << " message-work=" << policy.messageWork;
+        if (networkScale != 1)
+          llvm::errs() << " mpi-work=" << messageWork();
         if (t && devices.size() > 1) {
           if (t->unavailable)
             llvm::errs() << " unavailable-input=" << t->unavailable.getLoc();

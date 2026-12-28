@@ -1,8 +1,8 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: gpu-device-access
 // dhir-to-mpi runs dhir-check-device-access after outlining GPU kernels. GPU
-// task bodies run as kernels, so the staged device buffers are used only by
-// copies, the launch and frees. Without task-parallel-loops, a GPU task's
+// task bodies run as kernels, so the device memory from the runtime library is
+// used only by the launch. Without task-parallel-loops, a GPU task's
 // loops would run on the host over device memory: an error.
 
 // RUN: %dhir_opt %s %config_1_gpu --linalg-to-dhir --std-to-dhir --dhir-to-mpi --dump-pass-pipeline -o /dev/null 2>&1 | FileCheck %s --check-prefix=PIPE

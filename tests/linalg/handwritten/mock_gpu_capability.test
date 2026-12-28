@@ -1,0 +1,18 @@
+# REQUIRES: tier1, mpi
+# DHIR-CATEGORY: GPU tasks under the mock GPU runtime
+# Before any task runs, a rank on a GPU node checks that its GPU can run the
+# kernels, which are for the config's architecture. The ranks on CPU nodes do
+# not ask the CUDA driver: with a malformed capability, only rank 0 stops.
+# RUN: env DHIR_MOCK_GPU_CAPABILITY=5.2 %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 3 --config %config_3_hetero --mock-gpu --gpu-ranks 1 --expect-fail 2>&1 | FileCheck %s -DARCH=%gpu_arch --check-prefix=OLDER --implicit-check-not='rank 0: alloc' --implicit-check-not=module_load
+# OLDER: dhir_gpu: the program's GPU kernels were built for [[ARCH]], but this GPU is an sm_52, which cannot run them
+# OLDER: dhir: rank 0, on node node0, cannot run its GPU tasks
+
+# RUN: env DHIR_MOCK_GPU_CAPABILITY=GTX %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 3 --config %config_3_hetero --mock-gpu --gpu-ranks 1 --expect-fail 2>&1 | FileCheck %s --check-prefix=CPURANKS
+# CPURANKS-COUNT-1: mock GPU: error: DHIR_MOCK_GPU_CAPABILITY is 'GTX', but must be like 6.1
+# CPURANKS-NOT:     mock GPU: error: DHIR_MOCK_GPU_CAPABILITY
+
+# The same GPU, and a later one, as the kernels are embedded as PTX.
+# RUN: bash -c 'a=%gpu_arch; a=${a#sm_}; export DHIR_MOCK_GPU_CAPABILITY=${a:0:-1}.${a: -1}; exec "$@"' bash %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 3 --config %config_3_hetero --mock-gpu --gpu-ranks 1 | FileCheck %s
+# RUN: env DHIR_MOCK_GPU_CAPABILITY=12.1 %run_mpi %S/matmul_odd.mlir --driver %S/matmul_odd_driver.c --np 3 --config %config_3_hetero --mock-gpu --gpu-ranks 1 | FileCheck %s
+# CHECK: MOCK-GPU-DONE
+# CHECK: mock-gpu rank 0: launch matmul_odd_kernel

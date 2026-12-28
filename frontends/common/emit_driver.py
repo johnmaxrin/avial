@@ -22,11 +22,13 @@ then W more calls warm up; then every rank meets at a barrier, the profiler's
 counters are reset (if libdhir_profile is linked, see tests/tools/driver_utils.h)
 and ITERS calls are timed. Rank 0 prints the profile, then one DHIR_BENCH line
 per rank (first call, per-call mean/min/max in ms) and DHIR_BENCH_MAX (the
-largest of each over the ranks).
+largest of each over the ranks). A last call, not timed, is checked as the first
+was: data that stays on a GPU between calls must not be out of date.
 """
 import argparse
 import json
 import math
+import os
 import pathlib
 import re
 import sys
@@ -275,16 +277,18 @@ def emit(name, inputs, results, compare_on, rtol, atol, bench=None, warmup=0):
         ]
     guard = "rank == 0" if compare_on == "root" else "1"
     lines.append(f"  if ({guard}) {{")
+    compares = []
     for j, t in enumerate(results):
         if t.kind == "float":
             fn = "dh_compare" if t.ctype == "float" else "dh_compare_f64"
             tols = f"{c_literal(rtol, t.ctype)}, {c_literal(atol, t.ctype)}"
-            lines.append(f"    bad += {fn}(out{j}, want{j}, {t.numel}, {tols});")
-            lines.append(f"    dh_report_max_diff({j}, out{j}, want{j}, {t.numel}, "
-                         f"sizeof({t.ctype}));")
+            compare = f"    bad += {fn}(out{j}, want{j}, {t.numel}, {tols});"
+            lines += [compare, f"    dh_report_max_diff({j}, out{j}, want{j}, {t.numel}, "
+                      f"sizeof({t.ctype}));"]
         else:
-            lines.append(f"    bad += dh_compare_exact(out{j}, want{j}, sizeof({t.ctype}), "
-                         f"{t.numel});")
+            compare = f"    bad += dh_compare_exact(out{j}, want{j}, sizeof({t.ctype}), {t.numel});"
+            lines.append(compare)
+        compares.append(compare)
     lines.append("  }")
     if bench is not None:
         if warmup:
@@ -298,6 +302,14 @@ def emit(name, inputs, results, compare_on, rtol, atol, bench=None, warmup=0):
             "    dh_bench_add(&bench, (MPI_Wtime() - start) * 1e3);",
             "  }",
             "  dh_bench_end(rank, &bench);",
+            *[f"  memset(out{j}, 0xff, sizeof({t.ctype}) * {t.numel});" for j, t in enumerate(results)],
+            f"  {call}",
+            f"  if ({guard}) {{",
+            "    int first_bad = bad;",
+            *compares,
+            "    if (bad != first_bad)",
+            '      printf("the mismatches above are of the call after the timed ones\\n");',
+            "  }",
         ]
     for i in range(len(inputs)):
         lines.append(f"  free(in{i});")
@@ -313,6 +325,21 @@ def c_literal(x, ctype):
     suffix: "0f" does not compile. A tolerance read from NAME.json may be an int."""
     x = float(x)
     return f"{x!r}f" if ctype == "float" else repr(x)
+
+
+def write_whole(path, text):
+    """Writes a file so that nobody sees a part of it: runs that share a directory may write and compile the same driver
+    at the same time."""
+    if path.exists() and not path.is_file():  # /dev/stdout
+        path.write_text(text)
+        return
+    path = path.resolve()  # a link stays one
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def main():
@@ -356,7 +383,7 @@ def main():
     if args.output == "-":
         sys.stdout.write(src)
     else:
-        pathlib.Path(args.output).write_text(src)
+        write_whole(pathlib.Path(args.output), src)
 
 
 if __name__ == "__main__":

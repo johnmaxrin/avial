@@ -124,7 +124,8 @@ class RankAgreement {
       // shape, static maps, and explicit dynamic index operands.
       // Uniform reinterpretation operands prove shape agreement only.
       // They confer no containment or alias facts about the source span.
-      if (isa<memref::CastOp, memref::ReinterpretCastOp, memref::SubViewOp,
+      if (isa<memref::CastOp, memref::ViewOp, memref::ReinterpretCastOp,
+              memref::SubViewOp,
               memref::ExpandShapeOp, memref::CollapseShapeOp,
               memref::TransposeOp>(op))
         return all(op->getOperands());

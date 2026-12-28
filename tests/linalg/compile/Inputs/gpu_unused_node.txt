@@ -1,0 +1,41 @@
+//--- small.mlir
+// CHECK-NOT: dhir_gpu
+// CHECK:     func.func @small(
+// CHECK-NOT: dhir_gpu
+// CHECK:     scf.if
+// CHECK-NOT: dhir_gpu
+func.func @small(%a: memref<8xf32>, %b: memref<8xf32>) {
+  linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%b : memref<8xf32>)
+  return
+}
+
+//--- cpu_node_first.json
+{
+  "cluster": {
+    "world_size": 3,
+    "node_ids": [
+      "node0",
+      "node1",
+      "node2"
+    ]
+  },
+  "nodes": {
+    "node0": {
+      "cpu_arch": "x86_64",
+      "gpus": []
+    },
+    "node1": {
+      "cpu_arch": "x86_64",
+      "gpus": []
+    },
+    "node2": {
+      "cpu_arch": "x86_64",
+      "gpus": [
+        {
+          "id": 0,
+          "arch": "sm_61"
+        }
+      ]
+    }
+  }
+}

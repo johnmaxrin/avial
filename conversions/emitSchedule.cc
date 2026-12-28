@@ -255,12 +255,15 @@ LogicalResult mlir::dhir::emitSchedule(
     ConversionPatternRewriter &rewriter, IRMapping &mapping,
     const ClusterValues &cluster, Value rankNode, bool printOwnership,
     ScalarBindings &bindings) {
+  GpuMemory &gpu = bindings.gpu;
   GpuPayloads payloads;
   if (failed(payloads.prepare(order)))
     return failure();
   const auto &regions = observations.regions;
   SmallVector<TaskInputs *> invariants;
   auto broadcast = [&](Location loc, Value v) {
+    if (cluster.numNodes > 1)
+      gpu.beforeExchange(rewriter, loc, v, 0, rankNode, true);
     return emitRegionExchange(rewriter, loc, cluster, {v, 0, true});
   };
   auto complete = [&](size_t id, unsigned slot, bool strict,
@@ -277,13 +280,12 @@ LogicalResult mlir::dhir::emitSchedule(
         actual = OutputDelivery::EveryNode;
       for (auto &task : members) {
         llvm::errs() << "[ownership] repId=" << task.repId << " out#" << slot
-                     << " -> " << ownershipKindName(actual)
-                     << " (" << action.reason << ")\n";
+                     << " -> " << ownershipKindName(actual) << " ("
+                     << action.reason << ")\n";
         llvm::errs() << "[transfer] group=" << leader.group
                      << " version=" << task.repId << " out=" << slot
-                     << " guards=" << action.guardDepth << " proposed="
-                     << ownershipKindName(actual)
-                     << " reason=";
+                     << " guards=" << action.guardDepth
+                     << " proposed=" << ownershipKindName(actual) << " reason=";
         if (strict && action.broadcastOnAlias)
           llvm::errs() << "strict-alias";
         else if (action.reader && action.refreshReason == "task-alias")
@@ -310,15 +312,28 @@ LogicalResult mlir::dhir::emitSchedule(
     bool refresh = action.publishes(strict);
     if (action.exactViews) {
       trace(refresh ? "refresh" : "gather");
-      return emitPlannedExchange(rewriter, loc, cluster,
-                                 strict && action.broadcastOnAlias
-                                     ? action.strictTransfers
-                                     : action.transfers,
-                                 mapping);
+      const auto &transfers = strict && action.broadcastOnAlias
+                                  ? action.strictTransfers
+                                  : action.transfers;
+      // Notify the runtime of each actual owner before coalesced MPI. The
+      // merged destination is not a single writer's device allocation.
+      for (const auto &transfer : transfers)
+        for (unsigned i : transfer.sources) {
+          const auto &owner = members[i];
+          gpu.beforeExchange(rewriter, loc, mapping.lookup(owner.writes[slot]),
+                             owner.node, rankNode, refresh);
+        }
+      return emitPlannedExchange(rewriter, loc, cluster, transfers, mapping);
     }
     Value field = mapping.lookup(leader.actualBuffer[slot]);
     Value tag = arith::ConstantIntOp::create(rewriter, loc, 0, 32);
+    // Non-exact assembly includes strided receives, dynamic slabs, and
+    // seeded reductions. Make the old complement current and invalidate
+    // every byte a host-side combine may change, including on loop exits.
+    gpu.write(rewriter, loc, field);
     if (action.reduction) {
+      for (Value partial : action.reduction->partials)
+        gpu.read(rewriter, loc, mapping.lookup(partial));
       trace(refresh ? "reduce-refresh" : "reduce");
       if (failed(emitReductionCompletion(rewriter, loc, cluster, tag,
                                          *action.reduction, mapping, field)))
@@ -364,7 +379,7 @@ LogicalResult mlir::dhir::emitSchedule(
     return refresh ? broadcast(loc, field) : success();
   };
 
-  TaskInputs inputs;
+  TaskInputs inputs(gpu);
   auto emitLevel = [&](ArrayRef<size_t> level, bool strict) -> LogicalResult {
     // Validate the original descriptors on every rank before rebinding
     // inputs. The root and peer layouts may differ. A snapshot must not
@@ -381,8 +396,8 @@ LogicalResult mlir::dhir::emitSchedule(
         Value ptr = guards.i64(memref::ExtractAlignedPointerAsIndexOp::create(
             rewriter, loc, mapping.lookup(region.view)));
         auto address = [&](int64_t offset) {
-          return guards.add(ptr, arith::ConstantIntOp::create(
-                                     rewriter, loc, offset, 64));
+          return guards.add(
+              ptr, arith::ConstantIntOp::create(rewriter, loc, offset, 64));
         };
         return std::make_pair(address(region.begin), address(region.end));
       };
@@ -400,8 +415,9 @@ LogicalResult mlir::dhir::emitSchedule(
         ok = arith::AndIOp::create(rewriter, loc, valid, ok);
       valid = ok;
       if (printOwnership)
-        llvm::errs() << "[entry] task=" << id << " checked-linear-accesses="
-                     << checks.size() << " reason=payload-backedge\n";
+        llvm::errs() << "[entry] task=" << id
+                     << " checked-linear-accesses=" << checks.size()
+                     << " reason=payload-backedge\n";
     }
     if (valid) {
       auto loc = order.tasks[level.front()].op->getLoc();
@@ -431,9 +447,11 @@ LogicalResult mlir::dhir::emitSchedule(
         checkTransferEndpoints(rewriter, loc, mapping.lookup(r.logical), r.axis,
                                lo, hi);
       }
-      for (const auto &halo : plan.inputHalos(task.op))
+      for (const auto &halo : plan.inputHalos(task.op)) {
+        gpu.write(rewriter, loc, mapping.lookup(halo.base));
         if (failed(emitInputExchange(rewriter, loc, cluster, mapping, halo)))
           return failure();
+      }
     }
     for (size_t id : level) {
       const auto &task = order.tasks[id];
@@ -521,11 +539,17 @@ LogicalResult mlir::dhir::emitSchedule(
         SmallVector<Value, 2> host;
         for (const auto &r : outputs)
           host.push_back(local.lookup(r.written));
-        if (device && failed(scope.stage(rewriter, loc, *device, local)))
-          return failure();
-        cloneTaskBody(rewriter, payloads.lookup(op), local, bindings);
-        if (device)
-          scope.finish(rewriter, loc, *device);
+        auto emitBody = [&] {
+          cloneTaskBody(rewriter, payloads.lookup(op), local, bindings);
+        };
+        if (device) {
+          if (failed(gpu.emitGpuTask(rewriter, loc, *device, scope, local,
+                                     emitBody)))
+            return failure();
+        } else {
+          gpu.beforeHostOp(rewriter, *task.op, local);
+          emitBody();
+        }
         for (auto [r, from] : llvm::zip_equal(outputs, host)) {
           Value to = prepared.lookup(r.written);
           if (from == to)
@@ -537,7 +561,7 @@ LogicalResult mlir::dhir::emitSchedule(
             from = axisSlab(rewriter, loc, from, r.axis, lo, len);
             to = axisSlab(rewriter, loc, to, r.axis, lo, len);
           }
-          memref::CopyOp::create(rewriter, loc, from, to);
+          gpu.emitCopy(rewriter, loc, from, to, /*isPart=*/true);
         }
         if (!device || !device->next)
           break;
@@ -571,8 +595,10 @@ LogicalResult mlir::dhir::emitSchedule(
           auto dense = MemRefType::get(type.getShape(), type.getElementType());
           Value packed = memref::AllocOp::create(rewriter, loc, dense);
           if (failed(broadcastInput(rewriter, loc, cluster, rankNode,
-                                    mapping.lookup(copy.getSource()), packed)))
+                                    mapping.lookup(copy.getSource()), packed,
+                                    gpu)))
             return failure();
+          gpu.write(rewriter, loc, mapping.lookup(copy.getTarget()));
           memref::CopyOp::create(rewriter, loc, packed,
                                  mapping.lookup(copy.getTarget()));
           memref::DeallocOp::create(rewriter, loc, packed);
@@ -601,9 +627,11 @@ LogicalResult mlir::dhir::emitSchedule(
                               rewriter.getIndexAttr(start),
                               rewriter.getIndexAttr(size));
             };
-            Value src = action->component ? slice(copy.getSource())
-                                          : mapping.lookup(part.written);
-            memref::CopyOp::create(rewriter, loc, src, slice(copy.getTarget()));
+            Value src = action->component || action->readerCuts
+                            ? slice(copy.getSource())
+                            : mapping.lookup(part.written);
+            gpu.emitCopy(rewriter, loc, src, slice(copy.getTarget()),
+                         /*isPart=*/true);
             if (printOwnership)
               llvm::errs() << "[ownership] owner-local memref.copy group="
                            << action->group << " out=" << action->slot
@@ -620,7 +648,7 @@ LogicalResult mlir::dhir::emitSchedule(
           auto branch = scf::IfOp::create(rewriter, loc, root, false);
           OpBuilder::InsertionGuard guard(rewriter);
           rewriter.setInsertionPoint(branch.thenYield());
-          rewriter.clone(*op, mapping);
+          gpu.cloneHostOp(rewriter, *op, mapping);
           if (printOwnership)
             llvm::errs() << "[ownership] private memref.copy on node 0 at "
                          << loc << "\n";
@@ -659,7 +687,7 @@ LogicalResult mlir::dhir::emitSchedule(
             return failure();
         continue;
       }
-      TaskInputs copies;
+      TaskInputs copies(gpu);
       Value active;
       auto initial = plan.initialPublications(op);
       auto exits = plan.exitsAt(op);
@@ -709,6 +737,8 @@ LogicalResult mlir::dhir::emitSchedule(
         rewriter.setInsertionPointToStart(dst);
         if (failed(visit(src)))
           return failure();
+        if (isa<scf::ForOp>(op))
+          gpu.beforeHostOp(rewriter, *src.getTerminator(), mapping);
         rewriter.clone(*src.getTerminator(), mapping);
       }
       if (!copies.empty())

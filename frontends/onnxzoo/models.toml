@@ -1,0 +1,265 @@
+# The ONNX files of the onnxzoo frontend and their tests; frontends/common/manifest.py describes the fields.
+# The files are from https://huggingface.co/onnxmodelzoo, each pinned to a commit and a checksum; export.py fetches them.
+# Where the file fixes the batch at 1, the ranks share the work along other dimensions, such as the channels.
+
+[[model]]
+name = "mnist_12"
+source = "ONNX Model Zoo mnist-12.onnx (CNTK 2.5.1, opset 12), batch fixed at 1"
+upstream = "https://github.com/onnx/models"
+tier = 2
+np = [4]
+peak_rss_gb = 0.36
+seconds = 6
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/classification/mnist/model/mnist-12.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd"
+size_mb = 0.0261
+inputs = [{ name = "Input3", low = 0, high = 1 }]
+
+[[model]]
+name = "squeezenet1_1_7"
+source = "ONNX Model Zoo squeezenet1.1-7.onnx (producer not recorded, opset 7), batch fixed at 1"
+upstream = "https://github.com/onnx/models"
+tier = 3
+np = [4]
+peak_rss_gb = 0.53
+seconds = 16
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/classification/squeezenet/model/squeezenet1.1-7.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "1eeff551a67ae8d565ca33b572fc4b66e3ef357b0eb2863bb9ff47a918cc4088"
+size_mb = 4.96
+inputs = [{ name = "data", low = -2, high = 2 }]
+
+[[model]]
+name = "super_resolution_10"
+source = "ONNX Model Zoo super-resolution-10.onnx (pytorch 1.1, opset 10)"
+upstream = "https://github.com/onnx/models"
+tier = 3
+np = [4]
+peak_rss_gb = 0.57
+seconds = 16
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/super_resolution/sub_pixel_cnn_2016/model/super-resolution-10.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "85f36ff88cc504a24af5e0602148bc56a8aa09a58eca8c0da2756f3e8186035e"
+size_mb = 0.24
+inputs = [{ name = "input", shape = [6, 1, 224, 224], low = 0, high = 1 }]
+
+[[model]]
+name = "mobilenetv2_12"
+source = "ONNX Model Zoo mobilenetv2-12.onnx (pytorch 1.8, opset 12)"
+upstream = "https://github.com/onnx/models"
+tier = 4
+np = [4]
+bench = true
+hetero = true
+peak_rss_gb = 1.27
+seconds = 36
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/classification/mobilenet/model/mobilenetv2-12.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "c0c3f76d93fa3fd6580652a45618618a220fced18babf65774ed169de0432ad5"
+size_mb = 14
+inputs = [{ name = "input", shape = [6, 3, 224, 224], low = -2, high = 2 }]
+
+[[model]]
+name = "shufflenet_v2_12"
+source = "ONNX Model Zoo shufflenet-v2-12.onnx (pytorch 1.6, opset 12), batch fixed at 1"
+upstream = "https://github.com/onnx/models"
+tier = 4
+np = [4]
+peak_rss_gb = 0.86
+seconds = 45
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/classification/shufflenet/model/shufflenet-v2-12.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "ea69821b4dd374ae2f33f9710dd1229ac263d0ee5b5a46ca3521f6483e1ba035"
+size_mb = 9.22
+inputs = [{ name = "input", low = -2, high = 2 }]
+
+[[model]]
+name = "resnet18_v1_7"
+source = "ONNX Model Zoo resnet18-v1-7.onnx (producer not recorded, opset 8)"
+upstream = "https://github.com/onnx/models"
+tier = 4
+np = [4]
+bench = true
+hetero = true
+peak_rss_gb = 2.32
+seconds = 76
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/classification/resnet/model/resnet18-v1-7.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "4e8f8653e7a2222b3904cc3fe8e304cd8b339ce1d05fd24688162f86fb6df52c"
+size_mb = 46.8
+inputs = [{ name = "data", shape = [6, 3, 224, 224], low = -2, high = 2 }]
+
+[[model]]
+name = "densenet_12"
+source = "ONNX Model Zoo densenet-12.onnx (onnx-caffe2, opset 12), batch fixed at 1"
+upstream = "https://github.com/onnx/models"
+tier = 4
+np = [4]
+local = false
+peak_rss_gb = 3.18
+seconds = 195
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/classification/densenet-121/model/densenet-12.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "0294e7e88e5b3360de9b0fdc321baf9e6ef18b7f058c4536caae3b9f18ed9ed5"
+size_mb = 32.7
+inputs = [{ name = "data_0", low = -2, high = 2 }]
+
+[[model]]
+name = "googlenet_12"
+source = "ONNX Model Zoo googlenet-12.onnx (onnx-caffe2, opset 12), batch fixed at 1"
+upstream = "https://github.com/onnx/models"
+tier = 4
+np = [4]
+peak_rss_gb = 2.12
+seconds = 58
+checks = { atol = 1e-5, reason = "the output is a softmax over 1000 classes, whose median value is 1.2e-4" }
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/classification/inception_and_googlenet/googlenet/model/googlenet-12.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "c99c507058eaf41de8723408fdda7db8325cb57f0a89f2ee07a716d6e963e14e"
+size_mb = 28
+inputs = [{ name = "data_0", low = -120, high = 130 }]
+
+[[model]]
+name = "efficientnet_lite4_11"
+source = "ONNX Model Zoo efficientnet-lite4-11.onnx (tf2onnx 1.7.0, opset 11), batch fixed at 1"
+upstream = "https://github.com/onnx/models"
+tier = 4
+np = [4]
+local = false
+peak_rss_gb = 4.06
+seconds = 141
+checks = { atol = 1e-5, reason = "the output is a softmax over 1000 classes, whose median value is 3.3e-4" }
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/classification/efficientnet-lite4/model/efficientnet-lite4-11.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "d111689907c06eea7c82e4833ddef758da6453b9d4cf60b7e99ca05c7cbd9c12"
+size_mb = 51.9
+inputs = [{ name = "images:0", low = -1, high = 1 }]
+
+[[model]]
+name = "emotion_ferplus_8"
+source = "ONNX Model Zoo emotion-ferplus-8.onnx (CNTK 2.5.1, opset 8), batch fixed at 1"
+upstream = "https://github.com/onnx/models"
+tier = 4
+np = [4]
+peak_rss_gb = 1.58
+seconds = 47
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-8.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "a2a2ba6a335a3b29c21acb6272f962bd3d47f84952aaffa03b60986e04efa61c"
+size_mb = 35
+inputs = [{ name = "Input3", low = 0, high = 255 }]
+
+[[model]]
+name = "tinyyolov2_8"
+source = "ONNX Model Zoo tinyyolov2-8.onnx (OnnxMLTools 1.5.2, opset 8)"
+upstream = "https://github.com/onnx/models"
+tier = 4
+np = [4]
+local = false
+peak_rss_gb = 3.57
+seconds = 98
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/object_detection_segmentation/tiny-yolov2/model/tinyyolov2-8.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "583fb7fdc948435ceac9fa82efc7708701efe8382a859a3dd46526b155f5f2ae"
+size_mb = 63.5
+inputs = [{ name = "image", shape = [4, 3, 416, 416], low = 0, high = 255 }]
+
+[[model]]
+name = "deit_tiny_patch16_224_17"
+source = "ONNX Model Zoo deit_tiny_patch16_224_Opset17.onnx (pytorch 2.1.0, opset 17), batch fixed at 1"
+upstream = "https://huggingface.co/onnxmodelzoo/deit_tiny_patch16_224_Opset17"
+tier = 4
+np = [4]
+peak_rss_gb = 1.01
+seconds = 63
+url = "https://huggingface.co/onnxmodelzoo/deit_tiny_patch16_224_Opset17/resolve/fd53e91afac52ce0e9e9932e90b899dfb8ef75ff/deit_tiny_patch16_224_Opset17.onnx"
+revision = "fd53e91afac52ce0e9e9932e90b899dfb8ef75ff"
+sha256 = "b44b1eecf4e773c20bf110b268af304dad5b07daa34dc7721afc5325cd06dcdc"
+size_mb = 23
+inputs = [{ name = "x", low = -2, high = 2 }]
+
+[[model]]
+name = "efficientnet_b0_17"
+source = "ONNX Model Zoo efficientnet_b0_Opset17.onnx (pytorch 2.1.0, opset 17), batch fixed at 1"
+upstream = "https://huggingface.co/onnxmodelzoo/efficientnet_b0_Opset17"
+tier = 4
+np = [4]
+peak_rss_gb = 1.93
+seconds = 64
+url = "https://huggingface.co/onnxmodelzoo/efficientnet_b0_Opset17/resolve/e85fe4e72d83bebd0dacee53869c8822a5093aec/efficientnet_b0_Opset17.onnx"
+revision = "e85fe4e72d83bebd0dacee53869c8822a5093aec"
+sha256 = "e76596a2b9e27c7c734c38550859105b43fec926f13447a84dad175eb994068a"
+size_mb = 21.1
+inputs = [{ name = "x", low = -2, high = 2 }]
+
+[[model]]
+name = "mobilenet_v3_small_18"
+source = "ONNX Model Zoo mobilenet_v3_small_Opset18.onnx (pytorch 2.1.0, opset 18), batch fixed at 1"
+upstream = "https://huggingface.co/onnxmodelzoo/mobilenet_v3_small_Opset18"
+tier = 4
+np = [4]
+peak_rss_gb = 0.78
+seconds = 35
+url = "https://huggingface.co/onnxmodelzoo/mobilenet_v3_small_Opset18/resolve/107b86a7fffcf777f550bdfb05cd95d80b99fca2/mobilenet_v3_small_Opset18.onnx"
+revision = "107b86a7fffcf777f550bdfb05cd95d80b99fca2"
+sha256 = "8d051ebb02109052aa035022d075e77283a4168737f03a320bdc05a79c8e12ac"
+size_mb = 10.2
+inputs = [{ name = "x", low = -2, high = 2 }]
+
+[[model]]
+name = "regnet_y_400mf_18"
+source = "ONNX Model Zoo regnet_y_400mf_Opset18.onnx (pytorch 2.1.0, opset 18), batch fixed at 1"
+upstream = "https://huggingface.co/onnxmodelzoo/regnet_y_400mf_Opset18"
+tier = 4
+np = [4]
+peak_rss_gb = 1.82
+seconds = 55
+url = "https://huggingface.co/onnxmodelzoo/regnet_y_400mf_Opset18/resolve/f6721309793bb4b56d7535fc113148f44b395111/regnet_y_400mf_Opset18.onnx"
+revision = "f6721309793bb4b56d7535fc113148f44b395111"
+sha256 = "877e826ba6ad1ce21284e5abf8f460246b37b3ebde4c5f19277e73b8441b7452"
+size_mb = 17.4
+inputs = [{ name = "x", low = -2, high = 2 }]
+
+[[model]]
+name = "xcit_nano_12_p16_224_18"
+source = "ONNX Model Zoo xcit_nano_12_p16_224_Opset18.onnx (pytorch 2.1.0, opset 18), batch fixed at 1"
+upstream = "https://huggingface.co/onnxmodelzoo/xcit_nano_12_p16_224_Opset18"
+tier = 4
+np = [4]
+peak_rss_gb = 2.38
+seconds = 143
+url = "https://huggingface.co/onnxmodelzoo/xcit_nano_12_p16_224_Opset18/resolve/0175bfd902f95ce8065be7cd06c352e8344b76ab/xcit_nano_12_p16_224_Opset18.onnx"
+revision = "0175bfd902f95ce8065be7cd06c352e8344b76ab"
+sha256 = "0be6c3d98781b46296168da39a9ae58c0fc90d94529056cc1c9ff25706b71376"
+size_mb = 12.4
+inputs = [{ name = "x", low = -2, high = 2 }]
+
+[[model]]
+name = "resnet50_v1_12"
+source = "ONNX Model Zoo resnet50-v1-12.onnx (opset 12)"
+upstream = "https://github.com/onnx/models"
+tier = 5
+np = [4]
+local = false
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/classification/resnet/model/resnet50-v1-12.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "3f03fdef724b22947eed826f1eef1dc5c34151bb4c37d634f1db89dfa2dd1526"
+size_mb = 103
+inputs = [{ name = "data", shape = [6, 3, 224, 224], low = -2, high = 2 }]
+
+[[model]]
+name = "resnet50_v1_12_int8"
+source = "ONNX Model Zoo resnet50-v1-12-int8.onnx (opset 12)"
+upstream = "https://github.com/onnx/models"
+tier = 5
+np = [4]
+local = false
+url = "https://huggingface.co/onnxmodelzoo/legacy_models/resolve/2f03d3e550ae8957f90908f4ab3507eecd0e84ea/validated/vision/classification/resnet/model/resnet50-v1-12-int8.onnx"
+revision = "2f03d3e550ae8957f90908f4ab3507eecd0e84ea"
+sha256 = "c234f30975989788b4405f25253275aae247ab6dbdd34aaa69ab0a59ff76f6d0"
+size_mb = 25.8
+inputs = [{ name = "data", shape = [6, 3, 224, 224], low = -2, high = 2 }]
+status = "unsupported"
+stage = "export"
+diagnostic = "failed to legalize operation 'torch.operator' that was explicitly marked illegal"

@@ -11,7 +11,8 @@ def AttachTopologyPass : Pass<"dhir-attach-topology", "::mlir::ModuleOp"> {
     Reads a system config JSON (see tests/configs) and stores the nodes listed
     in its cluster.node_ids, in that order, as the `dhir.target_devices` module
     attribute (replacing any it had), which the DHIR conversions use to
-    partition work. `mpi-impl` sets the "MPI:Implementation" DLTI entry that
+    partition work. A node with several GPUs becomes one entry per GPU, named
+    <node>:gpu<i>. `mpi-impl` sets the "MPI:Implementation" DLTI entry that
     selects the MPI ABI during lowering; without it an existing entry is kept.
   }];
   let options = [
@@ -57,8 +58,9 @@ def ConvertDhirToMPIPass : Pass<"convert-dhir-to-mpi", "::mlir::ModuleOp"> {
   ];
 
   // What the lowered function is built from: scf/arith/memref/func/mpi for
-  // the rank logic, LLVM for the runtime topology, gpu for staging GPU
-  // tasks' buffers (math and cf for the task bodies it clones).
+  // the rank logic, LLVM for the runtime topology and the device memory of GPU
+  // tasks, gpu for mapping the copies that the device makes to threads (math
+  // and cf for the task bodies it clones).
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::gpu::GPUDialect",
                            "mlir::affine::AffineDialect",
                            "mlir::memref::MemRefDialect",
@@ -124,7 +126,9 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
     the messages for what it writes and reads. An op whose rows cannot be sent,
     as its output has gaps, runs on node 0 if they would have to be. Work is
     counted as by dhir-parallelize-tasks. A message costs `min-work`, and as
-    much again for every 32 KiB that a node receives.
+    much again for every 32 KiB that a node receives. On a cluster whose nodes
+    all have GPUs, both count 32 times as much, as a GPU does about that much
+    more work in the same time.
 
     The default comes from measurements on one 2-core machine with
     Open MPI 5, where the ranks share memory: a
@@ -139,8 +143,8 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
 
   let options = [
     Option<"minWork", "min-work", "int64_t", defaultDistributeMinWork,
-           !strconcat("The work that takes as long as one message between the "
-                      "nodes; an op is split if that saves more than its "
+           !strconcat("The work that a CPU node does in the time of one message "
+                      "between the nodes; an op is split if that saves more than its "
                       "messages cost (0: every op that can be split is; "
                       "default: ", defaultDistributeMinWork, ")")>,
     Option<"profitability", "profitability-fallback", "bool", "false", "Keep unprofitable CPU shards local">,
@@ -164,6 +168,35 @@ def FoldConstantTransposesPass
     twice. So are elements that are not a whole number of bytes (i1).
   }];
   let dependentDialects = ["mlir::arith::ArithDialect"];
+}
+
+def FuseElementwisePass : Pass<"dhir-fuse-elementwise", "::mlir::ModuleOp"> {
+  let summary = "Fuse elementwise linalg ops into the op that reads their result";
+  let description = [{
+    Every linalg op becomes tasks of its own, and on a GPU node a kernel of its
+    own with its own copies to and from the device. torch-mlir writes most
+    scalar operations as an op each: a batch norm that is followed by a ReLU
+    subtracts the mean, multiplies twice, adds the bias and takes the maximum in
+    five. This pass, on tensors, moves the body of an elementwise op into the op
+    that reads its result.
+
+    Unlike upstream's linalg-fuse-elementwise-ops, it neither adds work nor
+    changes the dimension along which ops are split over the nodes. It fuses an
+    op only if
+    - nothing else reads its result, and the reader reads each element once: an
+      op fused into a matmul or a broadcast would compute its elements again in
+      each iteration that reads them;
+    - both ops are split along the same dimension of that result, or neither can
+      be split. Otherwise the fused op would need rows of the other nodes that
+      the two ops did not, or run on one node;
+    - its body has only arith and math ops and linalg.index.
+
+    It does not move reshapes past linalg ops to fuse more, as upstream's pass
+    does: that can leave a smaller dimension to split (the batch of an attention
+    op instead of its batch times heads).
+  }];
+  let dependentDialects = ["mlir::linalg::LinalgDialect",
+                           "mlir::tensor::TensorDialect"];
 }
 
 def DeallocateBuffersPass
@@ -311,8 +344,9 @@ def CheckDeviceAccessPass
   let summary = "Check that host code uses device buffers only through GPU "
                 "copies, frees and kernel launches";
   let description = [{
-    Follows every buffer from gpu.alloc, through views of it (ops with
-    ViewLikeOpInterface), outside device code (gpu.launch bodies and
+    Follows every buffer from gpu.alloc or, marked dhir.device_memory, from
+    the runtime library, through views of it (ops with ViewLikeOpInterface),
+    outside device code (gpu.launch bodies and
     gpu.modules). Its uses there must be gpu.memcpy, gpu.memset, gpu.dealloc,
     gpu.launch_func operands or memref.dim; any other op (a load, a store, a
     copy, a linalg op, a call or return the buffer escapes through) would

@@ -11,6 +11,8 @@
 //
 // All but dhir_comm_check_contiguous are collective over MPI_COMM_WORLD: every
 // rank calls them in the same order, also one that wrote nothing.
+#include "endJob.h"
+
 #include <mpi.h>
 
 #include <climits>
@@ -31,7 +33,7 @@ int mpiCount(int64_t elements) {
             "error: a task output's region has %lld elements, more than an MPI "
             "count (int) holds\n",
             (long long)elements);
-    MPI_Abort(MPI_COMM_WORLD, 1);
+    endJob();
   }
   return (int)elements;
 }
@@ -136,7 +138,7 @@ extern "C" void dhir_comm_check_contiguous(int32_t contiguous) {
     return;
   fprintf(stderr, "error: a task output's region is not contiguous in memory, "
                   "as MPI needs\n");
-  MPI_Abort(MPI_COMM_WORLD, 1);
+  endJob();
 }
 
 extern "C" void dhir_comm_allgather_rows(void *data, int64_t bytes,
@@ -147,7 +149,7 @@ extern "C" void dhir_comm_allgather_rows(void *data, int64_t bytes,
   int64_t row = 1;
   for (int d = 1; d < dims; ++d) {
     if (shape[d] < 0 || (row && shape[d] > INT_MAX / row))
-      MPI_Abort(MPI_COMM_WORLD, 1);
+      endJob();
     row *= shape[d];
   }
   std::vector<int64_t> counts(nodes);
@@ -157,7 +159,7 @@ extern "C" void dhir_comm_allgather_rows(void *data, int64_t bytes,
     if (start != end || size < 0 || size > shape[0] - end ||
         (row && size > INT_MAX / row)) {
       fprintf(stderr, "error: invalid allgather row interval\n");
-      MPI_Abort(MPI_COMM_WORLD, 1);
+      endJob();
     }
     counts[n] = size * row;
     end += size;

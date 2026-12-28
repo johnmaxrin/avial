@@ -49,7 +49,8 @@ struct AttachGpuTargetPass
     // The one architecture of the GPU nodes, and where it was first seen. The
     // errors are at the module's location, not on the module, which would print
     // all of it after them.
-    StringRef chip, chipNode;
+    StringRef chip;
+    std::string chipPlace;
     for (TargetDeviceSpecAttr device : *devices) {
       if (!deviceHasGpus(device))
         continue;
@@ -59,23 +60,30 @@ struct AttachGpuTargetPass
           dyn_cast_or_null<ArrayAttr>(getDeviceAttribute(device, "gpu_arch"));
       if (!archs)
         continue;
-      for (auto arch : archs.getAsValueRange<StringAttr>()) {
+      for (auto [i, arch] :
+           llvm::enumerate(archs.getAsValueRange<StringAttr>())) {
+        // Each GPU of a node with several is a device, <node>:gpu<i>, that
+        // lists the architectures of all of them.
+        std::string place = ("node '" + node + "'").str();
+        if (archs.size() > 1)
+          place = ("GPU " + Twine(i) + " of node '" +
+                   node.rsplit(":gpu").first + "'")
+                      .str();
         if (!isNvidiaArch(arch)) {
           emitError(module.getLoc())
-              << "GPU architecture '" << arch << "' of node '" << node
-              << "' is not an NVIDIA one (sm_<number>)";
+              << "GPU architecture '" << arch << "' of " << place
+              << " is not an NVIDIA one (sm_<number>)";
           return signalPassFailure();
         }
         if (chip.empty()) {
           chip = arch;
-          chipNode = node;
+          chipPlace = place;
         } else if (arch != chip) {
           emitError(module.getLoc())
               << "the GPUs of the cluster config have different "
                  "architectures ("
-              << chip << " on node '" << chipNode << "', " << arch
-              << " on node '" << node
-              << "'), but a program embeds one GPU binary";
+              << chip << " on " << chipPlace << ", " << arch << " on " << place
+              << "), but a program embeds one GPU binary";
           return signalPassFailure();
         }
       }

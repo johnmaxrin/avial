@@ -87,6 +87,17 @@ struct ParallelizeTasksPass
         continue;
 
       rewriter.setInsertionPoint(op);
+      // An ordered fold with no parallel iterator still needs a device
+      // launch. Keep its entire recurrence in one thread, in source order.
+      if (plan.kind == LocalExecution::Device && !plan.dimensions) {
+        auto loc = op.getLoc();
+        Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
+        Value one = arith::ConstantIndexOp::create(rewriter, loc, 1);
+        auto single = scf::ParallelOp::create(rewriter, loc, ValueRange{zero},
+                                              ValueRange{one}, ValueRange{one});
+        rewriter.moveOpBefore(op, single.getBody()->getTerminator());
+        rewriter.setInsertionPoint(op);
+      }
       FailureOr<linalg::LinalgLoops> loops =
           linalg::linalgOpToParallelLoops(rewriter, op);
       if (failed(loops)) {

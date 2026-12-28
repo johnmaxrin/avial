@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: test harness (tests/lit.cfg.py: -Dzoo and -Dfrontends)
+# RUN: env "DHIR_TEST_LIT=%lit" %python -B -m unittest discover -s %S -p test_lit_switches.py -v

@@ -1,0 +1,8 @@
+name = "tosa"
+description = "The torch frontend's models through torch-mlir's TOSA backend and MLIR's lowering of TOSA to linalg"
+exporter = "export.py"
+models_from = "torch"
+python = "default"
+requirements = "tests/linalg/requirements-heavy.txt"
+probe = ["torch", "torchvision", "torch_mlir"]
+golden = "torch"

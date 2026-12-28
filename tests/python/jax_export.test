@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: Python tools (frontends/jax: its exporter, on stand-ins for JAX, and its requirements files)
+# RUN: %python -B -m unittest discover -s %S -p test_jax_export.py -v

@@ -1,0 +1,54 @@
+# REQUIRES: tier1
+# DHIR-CATEGORY: GPU runtime (device memory)
+# libdhir_gpu keeps buffers on the GPU between tasks and copies only what the
+# other side does not have. Random tasks, host accesses, copies, fills, exchanges
+# and frees on a small device that computes, whose stream does its work only when
+# the host waits for it: neither a kernel, the host, another node nor the caller
+# ever sees old contents. The same with a device too small for all buffers (400
+# and 250 bytes; the buffers have 480), with less kept on the device, and with
+# tasks of up to four parts of 11 bytes on devices with room for these parts (44
+# bytes), but not for the whole buffers of 48 bytes, or not for all of them.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %cc %S/gpu_memory_random.c %dhir_build/libdhir_gpu.a -o %t/random
+# A carried packed result must fit with the next task's inputs and outputs,
+# even if a larger block is in the pool or placement retries with subranges.
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random --handoff 2>&1 | FileCheck %s --check-prefix=HANDOFF
+# RUN: env DHIR_GPU_RESIDENCY=weights %t/random --handoff 2>&1 | FileCheck %s --check-prefix=HANDOFF
+# RUN: env DHIR_GPU_RESIDENCY=none %t/random --handoff | FileCheck %s --check-prefix=HANDOFF
+# HANDOFF: linked launches fit in 64 bytes
+# HANDOFF-NEXT: at exit: 0 bytes of device memory, 0 streams, 0 waiting
+
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 1 0 | FileCheck %s --check-prefixes=CHECK,ALL
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 2 400 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,ALL
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 3 250 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,ALL
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 4 44 11 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 5 60 11 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 6 150 11 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK
+# RUN: env DHIR_GPU_RESIDENCY=weights %t/random 40000 7 0 | FileCheck %s --check-prefixes=CHECK,LESS
+# RUN: env DHIR_GPU_RESIDENCY=weights %t/random 40000 8 250 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,LESS
+# RUN: env DHIR_GPU_RESIDENCY=weights %t/random 40000 9 44 11 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,LESS
+# RUN: env DHIR_GPU_RESIDENCY=none %t/random 40000 10 0 | FileCheck %s --check-prefixes=CHECK,LESS
+# RUN: env DHIR_GPU_RESIDENCY=none %t/random 40000 11 44 11 2>&1 | FileCheck %s --check-prefixes=CHECK,LESS
+# The message comes once.
+# FULL: dhir_gpu: cannot allocate {{[0-9]+}} bytes of GPU memory: freeing data kept on the GPU, which will be copied again when it is needed
+# FULL-NOT: dhir_gpu:
+# CHECK: 40000 steps, copies: some
+# ALL-SAME: , on the device: some, fills: some
+# LESS-SAME: , on the device: none, fills: none
+# CHECK-NEXT: at exit: 0 bytes of device memory, 0 streams, 0 waiting
+
+# RUN: not env DHIR_GPU_RESIDENCY=weight %t/random 10 1 0 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD: dhir_gpu: DHIR_GPU_RESIDENCY is 'weight', but must be none, weights or all
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random 1000 1 20 2>&1 | FileCheck %s --check-prefixes=TOOSMALL,HINT
+# RUN: not --crash env DHIR_GPU_RESIDENCY=none %t/random 1000 1 20 2>&1 | FileCheck %s --check-prefix=TOOSMALL --implicit-check-not=DHIR_GPU_RESIDENCY
+# TOOSMALL: dhir_gpu: cannot allocate the {{[0-9]+}} bytes of GPU memory that a GPU task needs
+# HINT-NEXT: dhir_gpu: if other processes share the GPU, DHIR_GPU_RESIDENCY=none keeps none of its memory between tasks
+
+# An error of the CUDA driver ends the program, which would go on with wrong
+# data: when a copy or a fill is refused, and when the host waits, as errors of
+# kernels show then.
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random 1000 1 0 480 cuMemcpyAsync 2>&1 | FileCheck %s --check-prefix=ERROR -DCALL=cuMemcpyAsync --implicit-check-not=steps
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random 1000 1 0 480 cuMemsetD32Async 2>&1 | FileCheck %s --check-prefix=ERROR -DCALL=cuMemsetD32Async --implicit-check-not=steps
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random 1000 1 0 480 cuStreamSynchronize 2>&1 | FileCheck %s --check-prefix=ERROR -DCALL=cuStreamSynchronize --implicit-check-not=steps
+# RUN: not --crash env DHIR_GPU_RESIDENCY=none %t/random 1000 1 0 480 cuStreamSynchronize 2>&1 | FileCheck %s --check-prefix=ERROR -DCALL=cuStreamSynchronize --implicit-check-not=steps
+# ERROR: dhir_gpu: [[CALL]] failed with CUDA error 719, which an earlier kernel or copy may have caused

@@ -38,8 +38,8 @@ linearEntryCheck(const TaskOpInfo::EntryDependence &edge, Operation *task) {
   auto span = [&](Value v, Operation *op) -> std::optional<EntrySpan> {
     auto view = getStaticViewLayout(v);
     auto access = getAccessOperands(op);
-    if (!view || view->shape.size() != 1 || view->strides[0] != 1 ||
-        !access || !definedOutsideScope(v, task))
+    if (!view || view->shape.size() != 1 || view->strides[0] != 1 || !access ||
+        !definedOutsideScope(v, task))
       return std::nullopt;
     auto type = cast<MemRefType>(v.getType());
     Type element = type.getElementType();
@@ -59,7 +59,8 @@ linearEntryCheck(const TaskOpInfo::EntryDependence &edge, Operation *task) {
       return std::nullopt;
     return EntrySpan{v, start, end};
   };
-  auto write = span(edge.store, edge.writer), read = span(edge.read, edge.reader);
+  auto write = span(edge.store, edge.writer),
+       read = span(edge.read, edge.reader);
   if (!write || !read)
     return std::nullopt;
   bool sameWidth = write->end - write->begin == read->end - read->begin;
@@ -288,16 +289,26 @@ class VerifiedSchedule::Builder {
     return value ? uniqueBufferBase(value) : Value();
   }
 
-  // Keep the serial host effect at its original point. Only a private
-  // staging copy between single-owner root tasks can omit the peer arms.
-  bool canCopyOnRoot(memref::CopyOp copy) const {
+  // Keep the copy at its original point. A private copy consumed solely by
+  // root can also follow a complete distributed GPU producer. The root
+  // demand gathers the other owners' rows while its own stay on the GPU.
+  bool canCopyOnRoot(memref::CopyOp copy, const ShardRegions &regions) const {
     auto found = writers.find(copy.getSource());
     if (found == writers.end())
       return false;
     bool produced = false;
     for (auto [writer, slot] : found->second) {
-      if (writer->node || graph.shards(*writer).size() != 1 ||
-          writer->op->getBlock() != copy->getBlock())
+      if (writer->op->getBlock() != copy->getBlock())
+        return false;
+      auto peers = graph.shards(*writer);
+      if (peers.size() == 1) {
+        if (writer->node)
+          return false;
+      } else if (peers.front().node ||
+                 !llvm::all_of(
+                     peers,
+                     [](const TaskOpInfo &peer) { return peer.isGPU(); }) ||
+                 !completeSlabs(graph, regions, *writer, slot))
         return false;
       produced |= writer->op->isBeforeInBlock(copy);
     }
@@ -358,7 +369,8 @@ class VerifiedSchedule::Builder {
         return;
       if (use.kind == BufferObservation::Read && use.view == dst) {
         auto *next = plan.ownerCopy(use.op);
-        valid = next ? next->component && sameCopyCuts(action, *next, regions)
+        valid = next ? (next->component || next->readerCuts) &&
+                           sameCopyCuts(action, *next, regions)
                      : use.op == forward;
         return;
       }
@@ -387,7 +399,7 @@ class VerifiedSchedule::Builder {
   std::optional<OwnerCopy> projectCopy(memref::CopyOp copy,
                                        const ScheduleObservations &inventory) {
     auto it = writers.find(copy.getSource());
-    if (it == writers.end())
+    if (it == writers.end() || !isFreshAllocation(copy.getSource()))
       return std::nullopt;
     const TaskOpInfo *writer = nullptr;
     unsigned slot = 0;
@@ -465,6 +477,98 @@ class VerifiedSchedule::Builder {
                                    OwnerCopy{writer->group, slot, copy});
     }
     return OwnerCopy{writer->group, slot};
+  }
+
+  // A merged view, a subrange, or a chain of full copies can have different
+  // row coordinates from its producer. Take the actual consumer's cuts and
+  // project them back through each copy, in reverse program order. This is
+  // useful for device copies where a full transfer would stage remote rows.
+  std::optional<OwnerCopy>
+  projectReaderCopy(memref::CopyOp copy,
+                    const ScheduleObservations &inventory) const {
+    Value src = copy.getSource(), dst = copy.getTarget(), base = baseOf(src);
+    auto from = dyn_cast<MemRefType>(src.getType());
+    auto to = dyn_cast<MemRefType>(dst.getType());
+    if (!from || !to || !isFreshAllocation(dst) || !isFreshAllocation(base) ||
+        !supportsSlabExchange(copy, to) || from.getShape() != to.getShape() ||
+        getContiguity(from) != Contiguity::Contiguous ||
+        !containsStaticRegion({base}, {src}) || plan.copyOnRoot(copy) ||
+        plan.stageCopy(copy))
+      return std::nullopt;
+    int64_t axis = 0;
+    while (axis < to.getRank() && to.getDimSize(axis) == 1)
+      ++axis;
+    if (axis == to.getRank())
+      return std::nullopt;
+
+    // A copy of an earlier copy is eligible only when its source was
+    // populated in this block. A host clobber, release, or overlapping
+    // writer through an alternate descriptor keeps the full host event.
+    Operation *source = nullptr;
+    auto it = writers.find(base);
+    if (it != writers.end()) {
+      if (it->second.size() != 1)
+        return std::nullopt;
+      auto [writer, slot] = it->second.front();
+      if (!completeSlabs(graph, inventory.regions, *writer, slot))
+        return std::nullopt;
+      source = writer->op;
+    }
+    bool valid = true;
+    inventory.forPotentialUses(base, [&](const BufferObservation &use) {
+      if (use.base != base || (use.kind != BufferObservation::Write &&
+                               use.kind != BufferObservation::Release))
+        return;
+      auto *at = copy->getBlock()->findAncestorOpInBlock(*use.op);
+      if (at && copy->isBeforeInBlock(at))
+        return;
+      if (!source && isa<memref::CopyOp>(use.op) && use.view == base &&
+          !plan.copyOnRoot(use.op))
+        source = use.op;
+      else
+        valid = false;
+    });
+    if (!valid || !source || source->getBlock() != copy->getBlock() ||
+        !source->isBeforeInBlock(copy))
+      return std::nullopt;
+
+    std::optional<OwnerCopy> action;
+    auto readOnly = [&](Operation *op, Value view) {
+      if (!copy->isBeforeInBlock(op))
+        return false;
+      if (auto *next = plan.ownerCopy(op)) {
+        if (!next->readerCuts || view != dst)
+          return false;
+        action = *next;
+        return true;
+      }
+      auto pos = graph.position.find(op);
+      if (pos == graph.position.end())
+        return false;
+      const auto &task = graph.tasks[pos->second];
+      if (task.touchesUnknownMemory ||
+          !llvm::is_contained(task.memoryReads, view) ||
+          llvm::any_of(task.actualBuffer,
+                       [&](Value v) { return baseOf(v) == dst; }))
+        return false;
+      if (!action)
+        for (auto [i, field] : llvm::enumerate(task.actualBuffer)) {
+          if (inventory.regions.find(op)->second[i].axis == axis &&
+              cast<MemRefType>(field.getType()).getDimSize(axis) ==
+                  to.getDimSize(axis) &&
+              graph.shards(task).size() > 1 &&
+              completeSlabs(graph, inventory.regions, task, i)) {
+            action = OwnerCopy{task.group, unsigned(i), nullptr, true};
+            break;
+          }
+        }
+      return action.has_value();
+    };
+    CopyPath path;
+    if (!hasPrivateCopyReaders(copy, scope, readOnly, &path) || !action ||
+        !copyReadsCovered(copy, *action, inventory))
+      return std::nullopt;
+    return action;
   }
 
   // Placement can only estimate the snapshot demand. Bind it to actual
@@ -588,7 +692,7 @@ public:
       for (const auto &use : inventory.all())
         if (use.kind == BufferObservation::Read)
           if (auto copy = dyn_cast<memref::CopyOp>(use.op)) {
-            if (canCopyOnRoot(copy))
+            if (canCopyOnRoot(copy, regions))
               plan.rootCopies.insert(copy);
             else if (needsEntryCopy(copy))
               plan.stagedCopies.insert(copy);
@@ -598,6 +702,12 @@ public:
       for (auto copy : candidates)
         if (auto action = projectCopy(copy, inventory))
           plan.ownerCopies.try_emplace(copy, *action);
+      if (!plan.devices.empty())
+        for (auto copy : llvm::reverse(candidates))
+          if (!plan.ownerCopy(copy) &&
+              !otherViews.contains(baseOf(copy.getSource())))
+            if (auto action = projectReaderCopy(copy, inventory))
+              plan.ownerCopies.try_emplace(copy, *action);
     }
     inventory.indexReplacements(graph);
     if (failed(plan.residency.build(scope, graph, regions, accesses, inventory,
@@ -803,8 +913,10 @@ public:
     planAllgathers(regions, accesses, aliases);
     if (failed(freeze(regions)))
       return failure();
-    if (!plan.devices.empty())
+    if (!plan.devices.empty()) {
+      planHostAccess(graph, plan.host);
       planDeviceReuse(graph, plan, inventory, scope, plan.devices);
+    }
     return verify(inventory, regions);
   }
 
@@ -862,8 +974,8 @@ public:
         bool completeRows = task.shardGroup && r.axis == 0 && r.sliced() &&
                             entry.refreshReason.empty() && entry.publishes() &&
                             completeSlabs(graph, regions, task, i);
-        bool exact = completeRows ||
-                     (!task.shardGroup && (r.sliced() || r.whole()));
+        bool exact =
+            completeRows || (!task.shardGroup && (r.sliced() || r.whole()));
         SmallVector<Operation *> views;
         if (exact && entry.exitLoop)
           for (const auto &member : graph.shards(task)) {
@@ -973,9 +1085,11 @@ public:
         return true;
       SmallVector<Value> bases;
       collectUnderlyingMemRefs(v, bases);
-      if (llvm::none_of(bases, [&](Value base) {
-            return llvm::is_contained(binding.copies, base);
-          }) || llvm::is_contained(binding.copies, v))
+      if (llvm::none_of(bases,
+                        [&](Value base) {
+                          return llvm::is_contained(binding.copies, base);
+                        }) ||
+          llvm::is_contained(binding.copies, v))
         return true;
       InputProjection step{v, {}};
       if (auto view = v.getDefiningOp<ViewLikeOpInterface>()) {
@@ -1011,8 +1125,8 @@ public:
       binding.projections.push_back(std::move(step));
       return true;
     };
-    for (Value value : llvm::concat<const Value>(
-             task.reads, task.capturedReads, task.writes))
+    for (Value value :
+         llvm::concat<const Value>(task.reads, task.capturedReads, task.writes))
       if (!project(value))
         return task.op->emitOpError("cannot rebuild peer snapshot view ")
                << value;
@@ -1204,6 +1318,12 @@ public:
       auto *op = item.first;
       auto &action = item.second;
       auto copy = cast<memref::CopyOp>(op);
+      if (action.readerCuts) {
+        auto replay = projectReaderCopy(copy, inventory);
+        if (!replay || !sameCopyCuts(action, *replay, regions))
+          return op->emitOpError("unverified reader ranges for private copy");
+        continue;
+      }
       const auto &writer = graph.tasks[action.group];
       auto peers = graph.shards(writer);
       unsigned i = action.slot;
@@ -1235,7 +1355,7 @@ public:
         return op->emitOpError("unverified owner-local copy");
     }
     for (auto *op : plan.rootCopies)
-      if (!canCopyOnRoot(cast<memref::CopyOp>(op)))
+      if (!canCopyOnRoot(cast<memref::CopyOp>(op), regions))
         return op->emitOpError("unverified node-zero copy");
     if (nodes() > 1)
       for (const auto &use : inventory.all())
@@ -1276,7 +1396,8 @@ public:
         return a.view == b.view && a.begin == b.begin && a.end == b.end;
       };
       for (const auto &edge : task.entryDependences) {
-        if (graph.guards.provesSeparated(aliases, task.op, edge.store, edge.read))
+        if (graph.guards.provesSeparated(aliases, task.op, edge.store,
+                                         edge.read))
           continue;
         auto expected = linearEntryCheck(edge, task.op);
         if (!expected || checks.empty() ||

@@ -156,8 +156,10 @@ bool hasPrivateCopyReaders(memref::CopyOp copy, Operation *scope,
   Value src = copy.getSource(), dst = copy.getTarget();
   auto interior = dst.getDefiningOp<memref::SubViewOp>();
   Value base = interior ? interior.getSource() : dst;
-  if (src == base || (interior && !dst.hasOneUse()) ||
-      !isPrivateAllocation(base, scope) || !isPrivateAllocation(src, scope))
+  Value source = projection ? uniqueBufferBase(src) : src;
+  if (source == base || (interior && !dst.hasOneUse()) ||
+      !isPrivateAllocation(base, scope) ||
+      !isPrivateAllocation(source, scope) || !isSameOrSafeViewOf(src, source))
     return false;
   if (projection && interior) {
     projection->assembly = assemblyAt(copy, base);
@@ -592,8 +594,12 @@ OutputDemand ScheduleObservations::demand(Operation *producer, Value output,
     if (copies && use.kind == BufferObservation::Read && base == use.base)
       if (auto *copy = copies->ownerCopy(use.op)) {
         for (const auto &peer : graph.shards(graph.tasks[copy->group])) {
-          auto required =
-              delivery(owned, {peer.writes[copy->slot], -1, {}, {}, peer.node});
+          // A reader's cuts describe the copy operands, not the reader's
+          // output storage. Compare the actual source view with each
+          // reaching writer, preserving remote demand for shifted subviews.
+          auto &part = regions.find(peer.op)->second[copy->slot];
+          auto required = delivery(
+              owned, {use.view, part.axis, part.start, part.end, peer.node});
           if (required > result.readers) {
             result.witness = use.op;
             result.readers = required;
@@ -706,7 +712,8 @@ bool ScheduleObservations::loopInvariant(Value base, Operation *loop,
     if (loop->isAncestor(use.op) &&
         (use.kind == BufferObservation::Opaque ||
          ((use.kind == BufferObservation::Write ||
-           use.kind == BufferObservation::Release) && conflicts(use.view))))
+           use.kind == BufferObservation::Release) &&
+          conflicts(use.view))))
       return false;
   }
   return true;

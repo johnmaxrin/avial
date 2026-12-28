@@ -134,11 +134,29 @@ Value getFirstElementPtr(OpBuilder &b, Location loc, Value buffer,
     if (ShapedType::isDynamic(staticOffset)) {
       Value offset =
           b.create<memref::ExtractStridedMetadataOp>(loc, buffer).getOffset();
+      if (elementBytes > 1) {
+        Value lo =
+            arith::ConstantIndexOp::create(b, loc, INT64_MIN / elementBytes);
+        Value hi =
+            arith::ConstantIndexOp::create(b, loc, INT64_MAX / elementBytes);
+        Value above = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sge,
+                                            offset, lo);
+        Value below = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sle,
+                                            offset, hi);
+        cf::AssertOp::create(b, loc,
+                             arith::AndIOp::create(b, loc, above, below),
+                             "memref byte offset overflows int64");
+      }
       bytes = b.create<arith::MulIOp>(
           loc, offset, b.create<arith::ConstantIndexOp>(loc, elementBytes));
     } else {
-      bytes =
-          b.create<arith::ConstantIndexOp>(loc, staticOffset * elementBytes);
+      int64_t displacement;
+      if (llvm::MulOverflow(staticOffset, elementBytes, displacement)) {
+        cf::AssertOp::create(b, loc, arith::ConstantIntOp::create(b, loc, 0, 1),
+                             "memref byte offset overflows int64");
+        displacement = 0;
+      }
+      bytes = b.create<arith::ConstantIndexOp>(loc, displacement);
     }
     address = b.create<arith::AddIOp>(loc, address, bytes);
   }

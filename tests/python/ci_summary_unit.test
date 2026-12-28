@@ -1,0 +1,3 @@
+# REQUIRES: tier0
+# DHIR-CATEGORY: Python tools (ci_summary.py)
+# RUN: %python -B -m unittest discover -s %S -p test_ci_summary.py -v

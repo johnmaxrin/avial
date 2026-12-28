@@ -7,6 +7,7 @@
 # RUN: %python %frontends/torch/export.py --model transformer_block --out %model_cache/transformer_block
 # RUN: %dhir_opt %model_cache/transformer_block/transformer_block.mlir --dhir-bufferize -o %t.transformer.mlir
 # RUN: %dhir_opt %t.transformer.mlir %configs/system_config_2_cpu.json --linalg-to-dhir | FileCheck %s --check-prefix=BLOCK
+# RUN: %dhir_opt %t.transformer.mlir %config_2_gpu --linalg-to-dhir | FileCheck %s --check-prefix=BLOCK --implicit-check-not='partitioned = false'
 # RUN: %dhir_opt %t.transformer.mlir %configs/system_config_2_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=BLOCK --implicit-check-not='partitioned = false'
 # BLOCK: name = "0", {{.*}}partitioned = true
 # BLOCK: cf.assert
@@ -21,6 +22,7 @@
 # RUN: %python %frontends/torch/export.py --model resnet18 --out %model_cache/resnet18
 # RUN: %dhir_opt %model_cache/resnet18/resnet18.mlir --dhir-bufferize -o %t.resnet.mlir
 # RUN: %dhir_opt %t.resnet.mlir %configs/system_config_2_cpu.json --linalg-to-dhir | FileCheck %s --check-prefix=RESNET
+# RUN: %dhir_opt %t.resnet.mlir %config_2_gpu --linalg-to-dhir | FileCheck %s --check-prefix=RESNET --implicit-check-not='partitioned = false'
 # RUN: %dhir_opt %t.resnet.mlir %configs/system_config_2_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=RESNET --implicit-check-not='partitioned = false'
 # RESNET: name = "0", {{.*}}partitioned = true
 # RESNET: memref.load {{.*}} : memref<64x3x7x7xf32>

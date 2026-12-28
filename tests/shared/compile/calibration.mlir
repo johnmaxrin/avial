@@ -3,6 +3,9 @@
 // RUN: split-file %s %t
 // RUN: %dhir_opt %t/input.mlir %t/calibrated.json -o %t/attached.mlir
 // RUN: FileCheck %s < %t/attached.mlir
+// RUN: %dhir_opt %t/input.mlir %t/gpu.json | FileCheck %s --check-prefix=GPUS
+// GPUS: dhir.node_profiles = [{bandwidth = 2.000000e+00 : f64}, {bandwidth = 2.000000e+00 : f64}, {bandwidth = 3.000000e+00 : f64}]
+// GPUS-SAME: dhir.target_devices
 // RUN: %dhir_opt %t/attached.mlir %config_4_cpu | FileCheck %s --check-prefix=RESET
 // RUN: not %dhir_opt %t/input.mlir %t/conflict.json 2>&1 | FileCheck %s --check-prefix=CONFLICT
 // RUN: not %dhir_opt %t/input.mlir %t/negative.json 2>&1 | FileCheck %s --check-prefix=NEGATIVE
@@ -41,3 +44,11 @@ module {}
 {"cluster":{"world_size":1,"node_ids":["n"]},"nodes":{"n":{"gpus":[],"cpu_arch":"x86_64","network":{"beta_seconds_per_byte":-1}}}}
 //--- unknown.json
 {"cluster":{"world_size":1,"node_ids":["n"]},"nodes":{"n":{"gpus":[],"cpu_arch":"x86_64"}},"machine":{"thread":4}}
+//--- gpu.json
+{
+  "cluster": {"world_size": 2, "node_ids": ["g", "c"]},
+  "nodes": {
+    "g": {"cpu_arch": "x86_64", "bandwidth": 2.0, "gpus": [{"id": 0, "arch": "sm_75"}, {"id": 1, "arch": "sm_75"}]},
+    "c": {"cpu_arch": "x86_64", "bandwidth": 3.0, "gpus": []}
+  }
+}

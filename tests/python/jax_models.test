@@ -1,0 +1,4 @@
+# REQUIRES: tier2, torch
+# DHIR-CATEGORY: Python tools (frontends/jax: how its builders choose weights and inputs)
+# Needs numpy, which comes with the torch packages of tests/linalg/requirements.txt.
+# RUN: %python -B -m unittest discover -s %S -p test_jax_models.py -v

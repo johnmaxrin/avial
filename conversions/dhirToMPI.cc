@@ -1,5 +1,6 @@
 #include "conversions/dhirToMPI.h"
 #include "conversions/emitSchedule.h"
+#include "conversions/gpuStaging.h"
 
 #include "analysis/depGraph.h"
 #include "analysis/ownershipPlan.h"
@@ -42,7 +43,7 @@ namespace dhir {
 
 LogicalResult broadcastInput(OpBuilder &b, Location loc,
                              const ClusterValues &cluster, Value rankNode,
-                             Value source, Value copy) {
+                             Value source, Value copy, GpuMemory &gpu) {
   Value zero = arith::ConstantIntOp::create(b, loc, 0, 32);
   Value root =
       arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, rankNode, zero);
@@ -50,6 +51,7 @@ LogicalResult broadcastInput(OpBuilder &b, Location loc,
   {
     OpBuilder::InsertionGuard insertion(b);
     b.setInsertionPoint(branch.thenYield());
+    gpu.read(b, loc, source);
     memref::CopyOp::create(b, loc, source, copy);
   }
   return emitRegionExchange(b, loc, cluster, {copy, 0, true});
@@ -103,7 +105,7 @@ LogicalResult TaskInputs::snapshot(OpBuilder &b, Location loc,
       auto active = scf::IfOp::create(b, loc, nonempty, false);
       b.setInsertionPoint(active.thenYield());
     }
-    if (failed(broadcastInput(b, loc, cluster, rankNode, source, copy)))
+    if (failed(broadcastInput(b, loc, cluster, rankNode, source, copy, gpu)))
       return failure();
     if (allocation != copy)
       memref::CopyOp::create(b, loc, copy, view);
@@ -120,13 +122,16 @@ Value TaskInputs::lookup(Value field) const {
 }
 
 void TaskInputs::release(OpBuilder &b, Location loc, Value field) {
+  gpu.discard(b, loc, copies.find(field)->second.allocation);
   memref::DeallocOp::create(b, loc, copies.find(field)->second.allocation);
   copies.erase(field);
 }
 
 void TaskInputs::release(OpBuilder &b, Location loc) const {
-  for (auto &item : copies)
+  for (auto &item : copies) {
+    gpu.discard(b, loc, item.second.allocation);
     memref::DeallocOp::create(b, loc, item.second.allocation);
+  }
 }
 
 void cloneTaskBody(OpBuilder &builder, TaskOp task, IRMapping &local,
@@ -162,6 +167,7 @@ static LogicalResult publishScalars(ScalarBindings &bindings, OpBuilder &b,
     b.setInsertionPoint(branch.thenYield());
     if (load) {
       IRMapping local = mapping;
+      bindings.gpu.beforeHostOp(b, *load, local);
       Value result = b.clone(*load, local)->getResult(0);
       memref::StoreOp::create(b, loc, result, slot,
                               ValueRange{indices.front()});
@@ -197,12 +203,12 @@ LogicalResult ScalarBindings::publishArguments(OpBuilder &builder, Location loc,
 LogicalResult ScalarBindings::cloneSerial(OpBuilder &builder, Operation &op,
                                           IRMapping &mapping) {
   if (!plan.snapshots.contains(&op)) {
-    builder.clone(op, mapping);
+    gpu.cloneHostOp(builder, op, mapping);
     return success();
   }
   bool taskOnly = plan.rootLoads.contains(&op);
   if (!taskOnly)
-    builder.clone(op, mapping);
+    gpu.cloneHostOp(builder, op, mapping);
   return publishScalars(*this, builder, op.getLoc(), mapping, {op.getResult(0)},
                         taskOnly ? &op : nullptr);
 }
@@ -401,11 +407,14 @@ namespace {
 struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
   bool emitMpiInit, printOwnership;
   const DenseSet<Value> &unescapedGlobals;
+  SmallVectorImpl<scf::ParallelOp> &copies;
 
   ConvertScheduleOp(MLIRContext *ctx, bool emitMpiInit, bool printOwnership,
-                    const DenseSet<Value> &unescapedGlobals)
+                    const DenseSet<Value> &unescapedGlobals,
+                    SmallVectorImpl<scf::ParallelOp> &copies)
       : OpConversionPattern(ctx), emitMpiInit(emitMpiInit),
-        printOwnership(printOwnership), unescapedGlobals(unescapedGlobals) {}
+        printOwnership(printOwnership), unescapedGlobals(unescapedGlobals),
+        copies(copies) {}
 
   LogicalResult
   matchAndRewrite(mlir::dhir::ScheduleOp op, OpAdaptor adaptor,
@@ -524,7 +533,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     ClusterValues cluster{module,        comm->getResult(0), rank.getResult(0),
                           nodeToRankMap, nodeMapPtr,         numNodes};
 
-    ScalarBindings bindings{*scalars, cluster, rankNode, {}};
+    GpuMemory gpu(module, *plan, copies);
+    ScalarBindings bindings{*scalars, cluster, rankNode, gpu, {}};
     if (failed(bindings.publishArguments(rewriter, loc, mapping)))
       return failure();
 
@@ -566,6 +576,9 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         rewriter.replaceOp(check, decision);
       });
     }
+
+    if (failed(gpu.finish(rewriter, loc)))
+      return failure();
 
     // The final barrier. The results do not need it, but without it a rank that
     // only sends could run any number of calls ahead of node 0's, which would
@@ -634,7 +647,7 @@ struct ConvertDhirToMPIPass
     target.addLegalDialect<mlir::math::MathDialect>();
     target.addLegalDialect<mlir::cf::ControlFlowDialect>();
 
-    // From an LLVM descriptor (getIdentityLayoutView in gpuStaging.cc).
+    // From an LLVM descriptor (GpuMemory::acquire in gpuStaging.cc).
     target.addLegalOp<UnrealizedConversionCastOp>();
 
     target.addIllegalOp<dhir::ScheduleOp, dhir::AllDisjointOp>();
@@ -702,13 +715,14 @@ struct ConvertDhirToMPIPass
 
     RewritePatternSet patterns(context);
     DenseSet<Value> unescapedGlobals = unescapedGlobalBindings(module);
+    SmallVector<scf::ParallelOp> copies;
     patterns.add<ConvertScheduleOp>(context, emitMpiInit, printOwnership,
-                                    unescapedGlobals);
+                                    unescapedGlobals, copies);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
       return signalPassFailure();
     }
-    if (failed(verify(module)))
+    if (failed(mapDeviceCopies(copies)) || failed(verify(module)))
       return signalPassFailure();
     if (commReport)
       reportCommunication(module);

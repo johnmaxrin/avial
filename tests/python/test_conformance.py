@@ -30,6 +30,9 @@ class FirstReason(unittest.TestCase):
         self.assertEqual(conformance.first_reason("a\n\nlast line  \n\n"), "last line")
         self.assertEqual(conformance.first_reason(""), "")
 
+    def test_a_timeout_before_anything_the_step_printed(self):
+        self.assertEqual(conformance.first_reason("timed out after 9s\nerror: x\nUserWarning: y"), "timed out after 9s")
+
     def test_at_most_160_characters(self):
         self.assertEqual(conformance.first_reason("x" * 300), "x" * 160)
         self.assertEqual(conformance.first_reason("error: " + "y" * 300), ("error: " + "y" * 300)[:160])

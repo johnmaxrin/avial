@@ -39,6 +39,12 @@ bool canCheckExtent(affine::AffineForOp loop, Value out);
 bool canShardAxis(affine::AffineForOp loop);
 bool isIntegerScatter(affine::AffineForOp loop);
 bool canExposeIntegerFold(const KernelDescription &kernel);
+// The common projected iterator for the outermost non-unit destination
+// coordinate, or -1 if the operands do not support a common split. Tensor
+// fusion checks this before bufferization. Only the placement search can
+// request a preferred output coordinate or a checked input window.
+int64_t projectedAxis(const KernelDescription &kernel, int64_t preferred = -1,
+                      bool windows = false);
 std::optional<KernelDescription> repeatedPointwiseUpdate(Operation *loop);
 bool hasHalo(Operation *loop);
 std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards);

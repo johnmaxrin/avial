@@ -12,4 +12,13 @@
 
 # RUN: not --crash %t/load fail 2>&1 | FileCheck %s --check-prefix=FAILED --implicit-check-not=load --implicit-check-not=lookup
 # FAILED:      {{^}}load{{$}}
+# FAILED-NEXT: {{^}}free{{$}}
 # FAILED-NEXT: dhir_gpu: cannot load the GPU module with kernel 'main_kernel' (4 bytes of PTX)
+
+# Loading may fail because device memory is full of data that is only kept
+# there: it is freed, and the module loaded once more.
+# RUN: %t/load retry 2>&1 | FileCheck %s --check-prefix=RETRY --implicit-check-not=load --implicit-check-not=free
+# RETRY:      {{^}}load{{$}}
+# RETRY-NEXT: {{^}}free{{$}}
+# RETRY-NEXT: {{^}}load{{$}}
+# RETRY-NEXT: {{^}}2 load(s) for 11 lookups

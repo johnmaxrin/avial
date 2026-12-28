@@ -18,13 +18,15 @@ driver's tolerance (artifacts.check_golden).
 import argparse
 import pathlib
 import sys
+import traceback
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "common"))
+sys.path[:0] = [str(HERE), str(HERE.parent / "common")]
 import artifacts  # noqa: E402
+import exporting  # noqa: E402
 
 OUTPUT_TYPES = ("linalg-on-tensors",)  # DHIR takes linalg, not the TOSA or StableHLO torch-mlir can also write
-PACKAGES = ("torch", "torchvision", "torch-mlir")
+PACKAGES = ("torch", "torchvision", "torch-mlir")  # and those exporting.py names for the model
 
 
 def main():
@@ -38,28 +40,33 @@ def main():
     args = ap.parse_args()
 
     name, out = args.model, args.out
-    scripts = (HERE / "export.py", HERE / "models.py", HERE.parent / "common" / "artifacts.py")
-    key = artifacts.cache_key(scripts, name, args.output_type, args.seed, packages=PACKAGES)
+    scripts = (HERE / "export.py", HERE / "exporting.py", HERE / "models.py", HERE.parent / "common" / "artifacts.py")
+    key = artifacts.cache_key(scripts, name, args.output_type, args.seed,
+                              packages=exporting.packages(name, PACKAGES))
     if artifacts.is_current(out, name, key):
         return
 
-    sys.path.insert(0, str(HERE))
     import torch
     from torch_mlir import fx
     import models
 
     if name not in models.MODELS:
         sys.exit(f"export.py: error: unknown model {name!r}; known: {', '.join(models.MODELS)}")
-    model, inputs, outputs = models.run(name, args.seed)
-    module = fx.export_and_import(model, *inputs, output_type=args.output_type, func_name=name)
-    out.mkdir(parents=True, exist_ok=True)
     try:
+        model, inputs, outputs = models.run(name, args.seed)
+        exporting.check_packages(name)
+        # {}: no decompositions, which export_program has run already (None would run the default ones again)
+        module = fx.export_and_import(exporting.export_program(model, inputs), output_type=args.output_type,
+                                      func_name=name, decomposition_table={})
+        out.mkdir(parents=True, exist_ok=True)
         artifacts.write(out, name, module.operation.get_asm(), [x.numpy() for x in inputs],
                         [y.numpy() for y in outputs], key, frontend="torch",
                         output_type=args.output_type, seed=args.seed, torch=torch.__version__,
                         **models.declared_checks(name, model, inputs, outputs))
-    except ValueError as e:
-        sys.exit(f"export.py: error: {e}")
+    except Exception as e:  # one line for the reports, then where it comes from
+        print(f"export.py: error: {type(e).__name__}: {exporting.first_error(str(e))}", file=sys.stderr)
+        traceback.print_exc()
+        sys.exit(1)
 
 
 if __name__ == "__main__":

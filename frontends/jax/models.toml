@@ -1,0 +1,474 @@
+# The models of the jax frontend and their tests; frontends/common/manifest.py describes the fields.
+# The builders are in models.py; the inputs are random, and the expected outputs are those of jax.jit on the CPU.
+
+[[model]]
+name = "jax_mlp"
+source = "two dense layers in plain jax.numpy, through jax.export"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.32
+seconds = 3
+
+[[model]]
+name = "nnx_cnn"
+source = "the CNN of the Flax NNX MNIST tutorial, in inference mode"
+upstream = "https://github.com/google/flax"
+tier = 3
+np = [4]
+peak_rss_gb = 0.43
+seconds = 10
+
+[[model]]
+name = "nnx_mixer"
+source = "an MLP-Mixer in Flax NNX, written by hand"
+upstream = "https://github.com/google/flax"
+tier = 4
+np = [4]
+peak_rss_gb = 0.39
+seconds = 15
+
+[[model]]
+name = "nnx_autoencoder"
+source = "a convolutional autoencoder with GroupNorm in Flax NNX, written by hand"
+upstream = "https://github.com/google/flax"
+tier = 4
+np = [4]
+peak_rss_gb = 0.39
+seconds = 14
+
+[[model]]
+name = "keras_mobilenet_v2"
+source = "keras.applications.MobileNetV2(input_shape=(96, 96, 3), alpha=0.35, weights=None, classifier_activation=None)"
+upstream = "https://github.com/keras-team/keras"
+tier = 3
+np = [4]
+bench = true
+hetero = true
+peak_rss_gb = 0.96
+seconds = 98
+
+[[model]]
+name = "keras_mobilenet_v3_small"
+source = "keras.applications.MobileNetV3Small(input_shape=(96, 96, 3), weights=None, classifier_activation=None)"
+upstream = "https://github.com/keras-team/keras"
+tier = 4
+np = [4]
+peak_rss_gb = 1.17
+seconds = 125
+
+[[model]]
+name = "keras_efficientnet_b0"
+source = "keras.applications.EfficientNetB0(input_shape=(128, 128, 3), weights=None, classifier_activation=None)"
+upstream = "https://github.com/keras-team/keras"
+tier = 4
+np = [4]
+peak_rss_gb = 1.49
+seconds = 183
+
+[[model]]
+name = "keras_densenet121"
+source = "keras.applications.DenseNet121(input_shape=(96, 96, 3), weights=None, classifier_activation=None)"
+upstream = "https://github.com/keras-team/keras"
+tier = 4
+np = [4]
+local = false
+peak_rss_gb = 3.1
+seconds = 352
+
+[[model]]
+name = "keras_nasnet_mobile"
+source = "keras.applications.NASNetMobile(input_shape=(96, 96, 3), weights=None, classifier_activation=None)"
+upstream = "https://github.com/keras-team/keras"
+tier = 4
+np = [4]
+local = false
+status = "unsupported"
+stage = "lower-to-llvm"
+# With its address space limited to 6 GB. Without that limit, dhir-opt was killed at 4 GB of RAM plus 3 GB of swap.
+diagnostic = "LLVM ERROR: out of memory"
+
+[[model]]
+name = "keras_lstm"
+source = "a bidirectional LSTM and a GRU over embedded tokens, 12 unrolled steps"
+upstream = "https://github.com/keras-team/keras"
+tier = 4
+np = [4]
+peak_rss_gb = 1.33
+seconds = 62
+
+[[model]]
+name = "keras_unet"
+source = "the U-Net with residual connections of the Keras example on image segmentation, with fewer levels"
+upstream = "https://keras.io/examples/vision/oxford_pets_image_segmentation/"
+tier = 4
+np = [4]
+peak_rss_gb = 0.58
+seconds = 35
+
+[[model]]
+name = "keras_convlstm"
+source = "keras.layers.ConvLSTM2D over 4 frames, unrolled, and a convolution"
+upstream = "https://github.com/keras-team/keras"
+tier = 4
+np = [4]
+peak_rss_gb = 0.46
+seconds = 18
+
+[[model]]
+name = "kh_bert_tiny"
+source = "keras_hub.models.BertBackbone, 2 layers of width 128, 128 tokens with a padding mask"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+bench = true
+hetero = true
+peak_rss_gb = 0.53
+seconds = 18
+
+[[model]]
+name = "kh_gpt2_tiny"
+source = "keras_hub.models.GPT2Backbone, 2 layers of width 128, 64 tokens with a padding mask"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+bench = true
+peak_rss_gb = 0.53
+seconds = 18
+
+[[model]]
+name = "kh_gemma_tiny"
+source = "keras_hub.models.GemmaBackbone, 2 layers of width 128, 64 tokens with a padding mask"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+peak_rss_gb = 0.53
+seconds = 18
+
+[[model]]
+name = "kh_vit_tiny"
+source = "keras_hub.models.ViTBackbone, 4 layers of width 192, 64 x 64 images in patches of 8 x 8"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+peak_rss_gb = 0.58
+seconds = 51
+
+[[model]]
+name = "kh_swin_tiny"
+source = "keras_hub.models.SwinTransformerBackbone, 2 stages of 2 blocks, 56 x 56 images"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+peak_rss_gb = 0.69
+seconds = 61
+
+[[model]]
+name = "kh_t5_tiny"
+source = "keras_hub.models.T5Backbone, 2 encoder and 2 decoder layers of width 128"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+peak_rss_gb = 0.55
+seconds = 36
+
+[[model]]
+name = "kh_whisper_tiny"
+source = "keras_hub.models.WhisperBackbone, 2 encoder and 2 decoder layers of width 64"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+peak_rss_gb = 1.16
+seconds = 80
+
+[[model]]
+name = "kh_llama_tiny"
+source = "keras_hub.models.LlamaBackbone, 2 layers of width 128, grouped-query attention"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+peak_rss_gb = 0.53
+seconds = 20
+
+[[model]]
+name = "kh_bloom_tiny"
+source = "keras_hub.models.BloomBackbone, 2 layers of width 128, ALiBi attention"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+peak_rss_gb = 0.51
+seconds = 19
+
+[[model]]
+name = "kh_mit_tiny"
+source = "keras_hub.models.MiTBackbone, SegFormer's encoder, two stages of one block"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+peak_rss_gb = 0.55
+seconds = 31
+
+[[model]]
+name = "kh_mixtral_tiny"
+source = "keras_hub.models.MixtralBackbone, 2 layers of width 64, 4 experts"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "no lowering to linalg for stablehlo.sort"
+
+[[model]]
+name = "kh_fnet_tiny"
+source = "keras_hub.models.FNetBackbone, 2 layers of width 64"
+upstream = "https://github.com/keras-team/keras-hub"
+tier = 4
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "no lowering to linalg for stablehlo.fft"
+
+# Small tests of one kind of operation each: which ones StableHLO's lowering to linalg, and then DHIR, can take.
+
+[[model]]
+name = "jax_ops_pool"
+source = "jax.lax.reduce_window: max and average pooling"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.29
+seconds = 3
+
+[[model]]
+name = "jax_ops_cumsum"
+source = "jax.numpy.cumsum along both dimensions of a matrix"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.29
+seconds = 3
+
+[[model]]
+name = "jax_ops_grouped_conv"
+source = "jax.lax.conv_general_dilated with feature_group_count: grouped and depthwise"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.28
+seconds = 3
+
+[[model]]
+name = "jax_ops_einsum"
+source = "jax.numpy.einsum: matrix products with one and with two batch dimensions"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.27
+seconds = 3
+
+[[model]]
+name = "jax_ops_gather"
+source = "jax.numpy.take of rows"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.29
+seconds = 3
+
+[[model]]
+name = "jax_ops_conv_1d_3d"
+source = "jax.lax.conv_general_dilated over one and three dimensions, and max pooling over three"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.3
+seconds = 3
+
+[[model]]
+name = "jax_ops_conv_dilated"
+source = "jax.lax.conv_transpose, and a convolution with a dilated kernel"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.3
+seconds = 3
+
+[[model]]
+name = "jax_ops_reduce"
+source = "argmax, max, product, variance and any of jax.numpy"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.3
+seconds = 3
+
+[[model]]
+name = "jax_ops_slice"
+source = "dynamic_slice, dynamic_update_slice, flip, roll and pad between rows"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.3
+seconds = 3
+
+[[model]]
+name = "jax_ops_integer"
+source = "division, remainder, shifts and xor of signed integers"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.3
+seconds = 3
+
+[[model]]
+name = "jax_ops_resize"
+source = "jax.image.resize, bilinear and nearest"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.3
+seconds = 3
+
+[[model]]
+name = "jax_ops_select"
+source = "where, clip, sign, floor, round, isfinite and comparisons of jax.numpy"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.29
+seconds = 5
+
+[[model]]
+name = "jax_ops_math"
+source = "sin, cos, arctan2, log1p, expm1, cbrt, lgamma and arcsinh"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.3
+seconds = 8
+
+[[model]]
+name = "jax_ops_cummax"
+source = "jax.lax.cummax and cumprod"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.29
+seconds = 3
+
+[[model]]
+name = "jax_ops_softmax"
+source = "jax.nn.softmax over the rows and logsumexp along them"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.3
+seconds = 3
+
+[[model]]
+name = "jax_ops_concat"
+source = "concatenate, split, tile, repeat and tril of jax.numpy"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.3
+seconds = 3
+
+[[model]]
+name = "jax_ops_int8"
+source = "jax.numpy.matmul of int8 matrices with an int32 result"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+peak_rss_gb = 0.27
+seconds = 3
+
+[[model]]
+name = "jax_ops_bfloat16"
+source = "a dense layer in bfloat16 between float32 inputs and outputs"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "compare"
+# linalg.matmul rounds its sum to bfloat16 at every step, XLA only at the end.
+diagnostic = "output 0: max abs diff 0.0625"
+
+[[model]]
+name = "jax_ops_cond"
+source = "jax.lax.cond"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "no lowering to linalg for stablehlo.case"
+
+[[model]]
+name = "jax_ops_scatter"
+source = "x.at[i].add(u), an addition to rows"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "no lowering to linalg for stablehlo.scatter"
+
+[[model]]
+name = "jax_ops_topk"
+source = "jax.lax.top_k"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "no lowering to linalg for stablehlo.sort"
+
+[[model]]
+name = "jax_ops_sort"
+source = "jax.numpy.sort"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "no lowering to linalg for stablehlo.sort"
+
+[[model]]
+name = "jax_ops_while"
+source = "jax.lax.fori_loop"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "no lowering to linalg for stablehlo.while"
+
+[[model]]
+name = "jax_ops_random"
+source = "jax.random.uniform"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "no lowering to linalg for stablehlo.while"
+
+[[model]]
+name = "jax_ops_fft"
+source = "jax.numpy.fft.rfft"
+upstream = "https://github.com/jax-ml/jax"
+tier = 2
+np = [4]
+status = "unsupported"
+stage = "export"
+diagnostic = "no lowering to linalg for stablehlo.fft"
+
+# At its real size.
+[[model]]
+name = "keras_resnet50"
+source = "keras.applications.ResNet50(input_shape=(224, 224, 3), weights=None, classifier_activation=None)"
+upstream = "https://github.com/keras-team/keras"
+tier = 5
+np = [4]
+local = false

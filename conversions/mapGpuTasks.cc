@@ -104,6 +104,8 @@ static LogicalResult checkGrid(scf::ParallelOp outer) {
   return failure(result.wasInterrupted());
 }
 
+} // namespace
+
 /// Prepares the outermost parallel loop nest `op` of a GPU task for
 /// convert-parallel-loops-to-gpu: collapses it to at most three dimensions
 /// (the outer ones fold together) with lower bounds 0 and steps 1, tiles it
@@ -115,7 +117,7 @@ static LogicalResult checkGrid(scf::ParallelOp outer) {
 /// z, innermost first. Parallel loops nested in the body (between reductions)
 /// stay sequential in each thread. A nest that is already mapped (by the
 /// input, or by an earlier run of this pass) is left as it is.
-static LogicalResult tileAndMapForGpu(TaskOp task, scf::ParallelOp op) {
+LogicalResult tileAndMapForGpu(scf::ParallelOp op, Operation *scope) {
   // scf::tileParallelLoop cannot tile a loop with reductions: it builds the
   // new loops without their init values and leaves the old results in use.
   if (op.getNumReductions() != 0)
@@ -178,7 +180,7 @@ static LogicalResult tileAndMapForGpu(TaskOp task, scf::ParallelOp op) {
     mlir::Operation *def = v.getDefiningOp();
     // Captured bounds may depend on arbitrary schedule operations. Folding
     // a producer outside this clone would mutate the verified schedule.
-    if (!def || !task->isProperAncestor(def))
+    if (!def || !scope->isProperAncestor(def))
       return;
     for (mlir::Value operand : def->getOperands())
       foldValue(operand);
@@ -289,6 +291,7 @@ static LogicalResult tileAndMapForGpu(TaskOp task, scf::ParallelOp op) {
   return checkGrid(tiles);
 }
 
+namespace {
 static LogicalResult mapPayload(TaskOp source, TaskOp payload) {
   // The GPU conversion cannot move cf.assert directly. The device lowering
   // inlines the wrapper and lowers the assertion in the kernel.
@@ -307,7 +310,7 @@ static LogicalResult mapPayload(TaskOp source, TaskOp payload) {
   for (auto check : asserts)
     wrapAssertInExecuteRegion(check);
   for (auto nest : nests)
-    if (failed(tileAndMapForGpu(payload, nest)))
+    if (failed(tileAndMapForGpu(nest, payload)))
       return failure();
 
   // Binding by position must still supply every task argument. A folded

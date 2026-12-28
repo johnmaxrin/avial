@@ -115,6 +115,21 @@ class CheckMargin(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "row 0: the top candidates are within 1 of each other"):
             self.check(np.argmax(scores, 0), 1.5, scores, dim=0)
 
+    def test_indices_of_other_scores(self):
+        """A wrong direction, dimension or output in the declaration."""
+        scores = np.array([[9.0, 5.0, 0.0], [1.0, 2.0, 4.0], [3.0, 8.0, 6.0]])
+        argmax = np.argmax(scores, 1)
+        for y, kwargs, message in ((argmax, {"largest": False}, "indices of the smallest of the declared scores"),
+                                   (argmax, {"dim": 0}, "indices of the largest of the declared scores along dim 0"),
+                                   (np.argsort(-scores, 1)[:, 1::-1], {}, "indices of the largest"),  # second, first
+                                   (scores[:, 0], {}, "does not hold indices into"),
+                                   (argmax[:2], {}, "does not hold indices into"),
+                                   (argmax + 1, {}, "does not hold indices into")):
+            with self.subTest(y=y.tolist(), **kwargs), self.assertRaisesRegex(ValueError, message):
+                self.check(y, 0.5, scores, **kwargs)
+        for y in (argmax, argmax[:, None], np.argsort(-scores, 1)[:, :2], np.argsort(-scores, 1)):
+            self.check(y, 0.5, scores)
+
 
 class Files(unittest.TestCase):
     def setUp(self):

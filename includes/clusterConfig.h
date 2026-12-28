@@ -12,7 +12,10 @@
 
 /// The module attribute that holds the cluster's devices: an array with one
 /// #dlti.target_device_spec per node, in the order of the config's
-/// cluster.node_ids. DhirDialect::verifyOperationAttribute checks its shape.
+/// cluster.node_ids, but one per GPU of a node that has several, whose
+/// "node_id" is then <node>:gpu<i>. One MPI rank runs each; the passes and the
+/// runtime library call each of them a node.
+/// DhirDialect::verifyOperationAttribute checks the array's shape.
 inline constexpr llvm::StringLiteral kTargetDevicesAttrName =
     "dhir.target_devices";
 

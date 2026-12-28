@@ -1,0 +1,20 @@
+# REQUIRES: tier4, torch
+# DHIR-CATEGORY: model
+# Start before fusion. The all-GPU MPI estimate must keep both owners on
+# each QKV projection. Six pairs of kernels read the shared weight matrix.
+# RUN: %python %frontends/torch/export.py --model vit_tiny --out %model_cache/vit_tiny
+# RUN: %dhir_opt %model_cache/vit_tiny/vit_tiny.mlir --dhir-bufferize -o %t.buf
+# RUN: %dhir_opt %t.buf %config_2_gpu --linalg-to-dhir --print-distribution-decisions -o %t.tasks 2> %t.log
+# RUN: FileCheck %s --input-file=%t.log --check-prefix=CUT --implicit-check-not='-> ROOT'
+# RUN: FileCheck %s --input-file=%t.tasks --check-prefix=WORK --implicit-check-not='partitioned = false'
+# RUN: %dhir_opt %t.tasks %config_2_gpu --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=GPU --implicit-check-not='call @dhir_comm_'
+# RUN: %dhir_opt %t.buf %configs/system_config_2_cpu.json --linalg-to-dhir --std-to-dhir --dhir-to-mpi | FileCheck %s --check-prefix=CPU --implicit-check-not='call @dhir_comm_'
+# CUT-COUNT-6: [axis-trial] {{.*}}selected=1
+# CUT: -> DISTRIBUTE {{.*}}chunks=2 {{.*}}mpi-work=
+# WORK: name = "0", {{.*}}outRanges = array<i64: 0, 6>{{.*}}partitioned = true
+# WORK: name = "1", {{.*}}outRanges = array<i64: 6, 12>{{.*}}partitioned = true
+# WORK-COUNT-12: memref<65x6x192xf32, {{.*}}memref<192x576xf32>, memref<65x6x576xf32, {{.*}} -> !dhir.taskref
+# GPU: call @dhir_comm_bcast(
+# GPU-COUNT-19: call @dhir_comm_allgather(
+# CPU: call @dhir_comm_bcast(
+# CPU-COUNT-13: call @dhir_comm_allgather(
