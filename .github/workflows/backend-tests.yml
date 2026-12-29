@@ -58,11 +58,12 @@ jobs:
       - name: TPACF reference
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 tests/legality/run.py --stages 4 --tpacf-only
-      - name: Check per-kernel CPU plans and default translations
+      - name: Check default translations and CPU plan invariants
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python3 tests/bench/check_lowering.py --output "$DHIR_TEST_OUTPUT/translation"
-          python3 tests/bench/check_cpu_plans.py "$DHIR_TEST_OUTPUT/translation"
+          # Bash runs with pipefail. The checker reports policy decisions and fails on broken plans.
+          python3 tests/bench/check_cpu_plans.py "$DHIR_TEST_OUTPUT/translation" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Bounded native reference comparisons
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -88,5 +89,6 @@ jobs:
             ${{ runner.temp }}/results/**/*.stderr
             ${{ runner.temp }}/results/**/run.out
             ${{ runner.temp }}/results/**/log
+            ${{ runner.temp }}/results/**/*.log
             ${{ runner.temp }}/results/**/*.mlir
           retention-days: 7

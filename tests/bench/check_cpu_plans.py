@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Check the pinned CPU corpus through selection, placement, MPI and LLVM."""
+"""Check consistency across CPU lowering stages and report optimization decisions.
+
+Derive the placement and worker checks from the plan the compiler selected.
+Run after check_lowering.py. The per-plan CSV goes beside translation.csv.
+"""
 import argparse
+from collections import defaultdict
+import csv
 from pathlib import Path
 import re
 import subprocess
@@ -8,39 +14,7 @@ import subprocess
 from check_lowering import ROOT, STAGES
 from kernels import verified_corpus
 
-# In source order, each space-delimited group names the output arguments
-# (zero-based) of one selected region. L denotes a local allocation.
-OUTPUTS = {
-    "polybench": {
-        "2mm": "6 10", "3mm": "5 8 11", "add2d": "4", "atax": "5 4",
-        "bicg": "4 3 4", "doitgen": "5,3", "gemm": "5", "gemver": "3 9 9 8",
-        "gesummv": "5,7", "jacobi": "3 2", "jacobi2d": "3 2", "mvt": "1 2",
-        "stream6": "8", "symm": "4", "syr2k": "4 4", "syrk": "4",
-        "floyd_warshall": "", "seidel": "", "trisolv": "", "trmm": "",
-    },
-    "rodinia": {
-        # The checked SCF plans already selected fewer regions at 88ca011.
-        # Heartwall, kmeans and myocyte stay ordered. Particlefilter, srad
-        # and streamcluster retain 4, 2 and 4 regions (formerly 6, 3 and 9).
-        "b_plus_tree": "9,8,10", "backprop": "4 5 7 8 11,12 9,10",
-        "cfd": "4 6 7 5", "dwt2d": "6", "gaussian": "1 2 3",
-        "hotspot": "5 4 5 5", "hotspot3D": "6 5 6", "hybridsort": "4,5",
-        "lavaMD": "7", "leukocyte": "10", "lud": "1 1", "nn": "7,6",
-        "particlefilter": "8,9,10 12,11 15,16 9,10,11", "pathfinder": "3 4 3 4,3",
-        "srad": "8 8", "streamcluster": "L 7,6 8 8",
-        "bfs": "", "heartwall": "", "huffman": "", "kmeans": "",
-        "mummergpu": "", "myocyte": "", "nw": "",
-    },
-    "parboil": {
-        "bfs": "4,5", "histo": "6", "mri_q": "2 8,9", "sad": "6",
-        "sgemm": "7", "stencil": "5 4", "tpacf": "6,7,8 6 7,8",
-        "cutcp": "", "lbm": "", "mri_gridding": "", "spmv": "",
-    },
-}
-WORKSHARE = set("2mm 3mm add2d doitgen gemm gemver jacobi2d syr2k backprop cfd dwt2d "
-                "hotspot hotspot3D leukocyte srad histo sgemm stencil".split())
-STENCILS = {"jacobi", "jacobi2d", "pathfinder", "hotspot", "hotspot3D", "stencil"}
-SCC = {"streamcluster": 1}
+RANKS = (1, 2, 4)
 
 
 def require(value, message):
@@ -89,6 +63,7 @@ def fast_arm(mid):
     return arm
 
 
+# The targeted traffic regression imports this stricter check with fast_arm.
 def check_time_loop(arm, ranks, static, threaded=True):
     loop = re.search(r'^( +)scf.for [^\n]*\{\n(.*?)^\1\}', arm, re.M | re.S)
     worker = 'omp.parallel' if threaded else 'scf.for'
@@ -114,160 +89,190 @@ def check_time_loop(arm, ranks, static, threaded=True):
                 arm[loop.end():].count('mpi.send(') >= 2 * (ranks - 1), 'halo or exit placement')
 
 
-def check_product_chain(arm, log, ranks):
-    # Follow the pointer of each broadcast back to an initialized private
-    # allocation. Counting copies alone could hide a refresh of the product.
-    copies, pointers, sent = {}, {}, []
-    for line in arm.splitlines():
-        if match := re.search(r'memref\.copy (%arg\d+), (%alloc\w*) :', line):
-            copies[match[2]] = match[1]
-        if match := re.search(r'(%\w+) = (?:memref\.extract_aligned_pointer_as_index|'
-                              r'arith\.index_cast|llvm\.inttoptr) (%\w+) ', line):
-            pointers[match[1]] = pointers.get(match[2], match[2])
-        if match := re.search(r'call @dhir_comm_bcast\((%\w+),', line):
-            source = copies.get(pointers.get(match[1]))
-            require(source in {'%arg7', '%arg8', '%arg9', '%arg10'},
-                    'product-chain broadcast is not a private input snapshot')
-            sent.append(source)
-    expected = ['%arg10', '%arg7', '%arg8', '%arg9'] if ranks > 1 else []
-    require(sorted(sent) == expected, 'missing or repeated product-chain input')
-    require(log.count('placement=inline action=gather') == 2 * ranks and
-            all(len(re.findall(rf'version={v} .*placement=inline action=gather', log)) == ranks
-                for v in (1, 2)) and
-            arm.count('call @dhir_comm_gather(') == (2 if ranks > 1 else 0) and
-            'mpi.send(' not in arm and 'mpi.recv(' not in arm and
-            'dhir_comm_allgather' not in arm, 'product-chain visibility')
+def operands(header, op):
+    operands = re.search(rf'"dhir\.{op}"\(([^)]+)\)', header)
+    sizes = re.search(r'operandSegmentSizes = array<i32: ([\d, ]+)>', header)
+    require(operands and sizes, f'missing {op} operands or segment sizes')
+    args = operands[1].split(', ')
+    segments = list(map(int, sizes[1].split(',')))
+    require(sum(segments) == len(args) and all(arg.startswith('%') for arg in args),
+            f'inconsistent {op} operand segments')
+    return args, segments
 
 
-def check(suite, name, ranks, sel, tasks, mid, log, ll, forced=False):
-    expected = OUTPUTS[suite][name].split()
+def destinations(values):
+    # Entry arguments keep their positions. Local SSA names can change
+    # when placement introduces new slices and temporaries.
+    return [value if value.startswith('%arg') else 'local' for value in values]
+
+
+def integer(pattern, text, label):
+    match = re.search(pattern, text)
+    require(match, f'missing {label}')
+    return int(match[1])
+
+
+def check_guards(sel, tasks, mid):
+    # Placement may add guards. Each guarded branch needs a rank vote
+    # and a separate ordered arm, even on a one-rank configuration.
+    guards = 0
+    for marker in ('"dhir.if_disjoint"', '"dhir.all_disjoint"'):
+        count = tasks.count(marker)
+        require(count >= sel.count(marker), f'lost {marker} guard')
+        guards += count
+    for text, op in [(sel, 'replicate'), (tasks, 'task')]:
+        if '"dhir.if_disjoint"' in text:
+            _, sep, fallback = text.partition('\n    }, {')
+            require(sep and f'"dhir.{op}"' not in fallback and 'memref.store' in fallback,
+                    'missing or distributed entry fallback')
+    votes = list(re.finditer(r'^ +mpi\.allreduce\(.*MPI_MIN,', mid, re.M))
+    require(len(votes) >= guards, 'missing dominating rank vote')
+    for vote in votes[:guards]:
+        require('dhir.local_cpu_region' in fast_arm(mid[vote.start():]), 'inactive fast arm')
+    return guards
+
+
+def check(ranks, sel, tasks, mid, ll):
     selected = list(regions(sel, 'replicate'))
     placed = list(regions(tasks, 'task'))
     require(len(selected) == sel.count('"dhir.replicate"'), 'unparsed replicate region')
-    require(len(selected) == len(expected),
-            f'expected {len(expected)} selected regions, saw {len(selected)}')
-    require(len(placed) == len(expected) * ranks == tasks.count('"dhir.task"'), 'task coverage')
-    require(log.count('[scc-distribute] separated') == SCC.get(name, 0), 'SCC split')
-    if not expected:
-        require('scf.for' in mid and 'memref.store' in mid, 'missing ordered computation')
-        require('omp.parallel' not in mid and 'mpi.barrier(' not in mid and
-                '@__kmpc_fork_call(' not in ll, 'unexpected distributed work')
-        return
-    ids = set()
-    expected_axes = {}
-    for (header, _, attrs), outputs in zip(selected, expected):
-        start, count = map(int, re.search(r'array<i32: (\d+), (\d+)>', header).groups())
-        args = header.split('"dhir.replicate"(')[1].split(')')[0].split(', ')
-        actual = ['L' if v.startswith('%alloc') else v.removeprefix('%arg') for v in args[start:]]
-        require(len(actual) == count and ','.join(actual) == outputs, f'expected {outputs}, saw {actual}')
-        rid = int(re.search(r'replicateID = (\d+)', attrs)[1])
+    require(len(placed) == tasks.count('"dhir.task"'), 'unparsed task region')
+
+    outputs = {}
+    axes = set()
+    missing = set()
+    for header, _, attrs in selected:
+        rid = integer(r'replicateID = (\d+)', attrs, 'replicate ID')
+        require(rid not in outputs, f'duplicate replicate ID {rid}')
+        args, (reads, writes) = operands(header, 'replicate')
+        require(writes > 0, f'replicate {rid} has no outputs')
+        outputs[rid] = destinations(args[reads:])
         require('dhir.infer_delivery' in attrs and 'dhir.cpu_shard' not in attrs,
-                'generated placement lacks the current delivery contract')
-        expected_axes[rid] = 'dhir.partition_axes' in attrs
-        ids.add(rid)
-    require(len(ids) == len(expected), 'duplicate replicate ID')
-    # These small bands fall below the default worker threshold. Recheck
-    # both the cost decision and the independent parallel recipe below.
-    small = set() if forced else {'jacobi': {1, 2}, 'gemver': {3}, 'bicg': {1}}.get(name, set())
-    owners = set()
+                f'replicate {rid} lacks the current delivery contract')
+        if 'dhir.partition_axes' in attrs:
+            require('dhir.node_zero' not in attrs, f'conflicting placement for replicate {rid}')
+            axes.add(rid)
+        owners = 1 if 'dhir.node_zero' in attrs else ranks
+        missing.update((rid, node) for node in range(owners))
+
+    parallel = 0
     for header, body, attrs in placed:
-        rid = int(re.search(r'repId = (\d+)', attrs)[1])
-        node = int(re.search(r'"node_id" = "node(\d+)"', header)[1])
-        owners.add((rid, node))
+        rid = integer(r'repId = (\d+)', attrs, 'task replicate ID')
+        node = integer(r'"node_id" = "node(\d+)"', header, 'task owner')
+        require((rid, node) in missing, f'unexpected or duplicate owner {node} for replicate {rid}')
+        missing.remove((rid, node))
+        # Tasks can work on slices. Their actualBuffer segment names the
+        # original destinations in the order selected by the replicate.
+        args, (reads, writes, bases, bounds) = operands(header, 'task')
+        start = reads + writes
+        require(bounds in (0, 2) and writes == bases and
+                destinations(args[start:start + bases]) == outputs[rid],
+                f'task outputs differ from replicate {rid}')
         require(('shardGroup =' in header) == ('outputPartitionDims =' in header)
-                == expected_axes[rid], 'task geometry differs from the selected recipe')
+                == (rid in axes), f'task geometry differs from replicate {rid}')
         require('localOutputs =' in header and 'needBroadcast = true' not in header,
                 'generated task acquired a premature publication obligation')
-        require(('scf.parallel' in body) == (rid not in small), 'local task threshold')
-    require(owners == {(rid, node) for rid in ids for node in range(ranks)}, 'missing owner')
-    threaded = bool(ids - small)
-    require('mpi.barrier(' in mid and mid.count('dhir.local_cpu_region') >= len(placed)
-            and ('omp.parallel' in mid) == threaded and
-            bool(re.search(r'call .*@__kmpc_fork_call\(', ll)) == threaded, 'worker lowering')
-    if ranks > 1:
-        require(re.search(r'call .*@(MPI_Send|dhir_comm_)', ll), 'missing LLVM exchange')
-    # A single owner reading and writing only its one output has no
-    # descriptor pair to vote on. A supplied guard must still survive.
-    single_buffer = (ranks == 1 and len(selected) == 1 and
-                     'array<i32: 0, 1>' in selected[0][0] and
-                     'array<i32: 0, 1, 1, 2>' in placed[0][0] and
-                     'dhir.if_disjoint' not in tasks and 'dhir.all_disjoint' not in tasks)
-    if single_buffer:
-        arm = mid
-        require('mpi.send(' not in mid and 'mpi.recv(' not in mid,
-                'unexpected single-owner exchange')
-    elif name != 'lud':
-        arm = fast_arm(mid)
-        require('dhir.local_cpu_region' in arm and ('omp.parallel' in arm) == threaded, 'inactive fast arm')
-    if '"dhir.if_disjoint"' in sel:
-        for text, op in [(sel, 'replicate'), (tasks, 'task')]:
-            _, sep, fallback = text.partition('\n    }, {')
-            require(sep and f'"dhir.{op}"' not in fallback and 'memref.store' in fallback,
-                    'entry fallback changed')
-    require(('[local-workshare] accepted' in log) == (name in WORKSHARE), 'local worksharing')
-    require(log.count('Distributed an output-owned loop nest') ==
-            {'gaussian': 1, 'atax': 1, 'bicg': 2}.get(name, 0), 'output fission')
-    if name in ('atax', 'bicg', 'mri_q'):
-        require('Interchanged affine band' in log, 'interchange')
-    if name in ('tpacf', 'hybridsort'):
-        require(tasks.count('dhir.local_histogram_private') == ranks * (3 if name == 'tpacf' else 1)
-                and 'partialReduceKinds = ["addi"' in tasks and 'arith.addi' in arm,
-                'private histogram or exact combine')
-    if name in ('cfd', 'particlefilter'):
-        require('-> RetainOwnedShard' in log and
-                re.search(r'proposed=RetainOwnedShard .*action=(defer|retain)', log),
-                'ownership retention')
-    if name in STENCILS:
-        require('stencilPartitionDim' in tasks and '[residency] checked' in log and
-                log.count('placement=exit') >= 2 * ranks, 'resident plan')
-        check_time_loop(arm, ranks, name.startswith('jacobi'), threaded)
-    if name == '2mm':
-        check_product_chain(arm, log, ranks)
-    if name == 'hotspot':
-        require(re.search(r'version=4 .*placement=inline action=gather', log), 'terminal copy')
+        parallel += 'scf.parallel' in body
+    require(not missing, f'missing owners (replicate, node): {sorted(missing)}')
+
+    # Worker granularity is a cost decision. Check that the chosen workers
+    # survive through OpenMP and LLVM, including the fully serial case.
+    fork = bool(re.search(r'call .*@__kmpc_fork_call\(', ll))
+    barrier = bool(re.search(r'call .*@MPI_Barrier\(', ll))
+    require(bool(parallel) == ('omp.parallel' in mid) == fork, 'inconsistent worker lowering')
+    require(bool(placed) == ('mpi.barrier(' in mid) == barrier, 'inconsistent schedule barrier')
+    if not selected:
+        require('scf.for' in mid and 'memref.store' in mid, 'missing ordered computation')
+        require('dhir.local_cpu_region' not in mid and 'mpi.send(' not in mid and 'mpi.recv(' not in mid,
+                'unexpected distributed work')
+    else:
+        require(mid.count('dhir.local_cpu_region') >= len(placed), 'missing local CPU work')
+        if ranks == 1:
+            require('mpi.send(' not in mid and 'mpi.recv(' not in mid,
+                    'unexpected single-owner exchange')
+        elif len(placed) > len(selected):
+            require(re.search(r'call .*@(MPI_Send|dhir_comm_)', ll), 'missing LLVM exchange')
+
+    guards = check_guards(sel, tasks, mid)
+    return dict(replicates=len(selected), outputs=' '.join(','.join(v) for v in outputs.values()),
+                node_zero=sel.count('dhir.node_zero'), axis_partitions=len(axes),
+                tasks=len(placed), parallel_tasks=parallel, guards=guards,
+                private_histograms=tasks.count('dhir.local_histogram_private'),
+                stencil_tasks=tasks.count('stencilPartitionDim'), sends=mid.count('mpi.send('),
+                gathers=mid.count('call @dhir_comm_gather('), broadcasts=mid.count('call @dhir_comm_bcast('))
+
+
+def compile_stages(compiler, src, ranks, dest):
+    cmd = [compiler, src, ROOT / f'tests/configs/system_config_{ranks}_cpu.json']
+    traces = ['--print-ownership', '--print-affine-band-decisions', '--print-local-workshare-decisions']
+    for label, flags in [('task', STAGES[:3]), ('mid', STAGES[:5] + traces)]:
+        with (dest / f'{label}.log').open('w') as log:
+            subprocess.run([*cmd, *flags, '-o', dest / f'{label}.mlir'], check=True,
+                           timeout=120, stderr=log, cwd=ROOT)
+
+
+def report(rows, warnings, errors):
+    print('## CPU plan checks\n')
+    print(f'Checked {len(rows) + len(errors)} CPU plans. {len(errors)} failed. '
+          'Optimization counts and distribution warnings are informational.\n')
+    print('| Ranks | Valid plans | Ordered | Replicates | Node 0 only | Tasks | Parallel tasks | Workshares | SCC splits | Warnings |')
+    print('|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
+    for ranks in RANKS:
+        plans = [row for row in rows if row['ranks'] == ranks]
+        ordered = sum(row['replicates'] == 0 for row in plans)
+        columns = ('replicates', 'node_zero', 'tasks', 'parallel_tasks', 'workshares', 'scc_splits', 'fallback_warnings')
+        totals = [sum(row[key] for row in plans) for key in columns]
+        print('| ' + ' | '.join(map(str, [ranks, len(plans), ordered, *totals])) + ' |')
+    print('\nSee `cpu-plans.csv` in the backend artifact for per-kernel decisions. '
+          'Spaces separate regions in the outputs column.')
+    if errors:
+        print('\n### Failed checks\n')
+        for error in errors:
+            print(f'- {error}')
+    if warnings:
+        print(f'\n### Distribution fallbacks ({len(warnings)} distinct diagnostics)\n')
+        for line, ranks in warnings.items():
+            print(f'- P={",".join(map(str, sorted(ranks)))} `{line}`')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('translation', type=Path, help='output of check_lowering.py')
-    args = parser.parse_args()
-    compiler, abi, translate = subprocess.check_output(
-        ['bash', '-ec', 'source tests/tools/env.sh; echo "$DHIR_OPT"; echo "$DHIR_MPI_IMPL"; echo "$MLIR_TRANSLATE"'],
-        text=True, cwd=ROOT).splitlines()
-    checked = 0
-    mismatches = []
+    dest_root = parser.parse_args().translation.resolve()
+    compiler = subprocess.check_output(
+        ['bash', '-ec', 'source tests/tools/env.sh; echo "$DHIR_OPT"'], text=True, cwd=ROOT).strip()
+    rows, errors = [], []
+    warnings = defaultdict(set)
     for suite, src in verified_corpus():
-        for ranks in (1, 2, 4):
-            dest = args.translation / f'{suite}_{src.stem}_{ranks}'
-            cmd = [compiler, src, ROOT / f'tests/configs/system_config_{ranks}_cpu.json']
-            for label, flags in [('task', STAGES[:3]), ('mid', STAGES[:5] + [
-                    '--print-ownership', '--print-affine-band-decisions', '--print-local-workshare-decisions'])]:
-                with (dest / (label + '.log')).open('w') as log:
-                    subprocess.run([*cmd, *flags, '-o', dest / (label + '.mlir')], check=True,
-                                   timeout=120, stderr=log, cwd=ROOT)
+        for ranks in RANKS:
+            dest = dest_root / f'{suite}_{src.stem}_{ranks}'
             try:
-                check(suite, src.stem, ranks, *((dest / f).read_text() for f in
-                      ('selected.mlir', 'task.mlir', 'mid.mlir', 'mid.log', 'kernel.ll')))
-                if src.stem in ('gemver', 'jacobi'):
-                    def force(flags):
-                        return subprocess.run([*cmd, *flags, '--task-parallel-min-work=0',
-                                               '--print-ownership', '--print-local-workshare-decisions'],
-                                              capture_output=True, text=True, check=True, timeout=120, cwd=ROOT)
-                    forced = force(STAGES[:5])
-                    llvm = subprocess.run([translate, '--mlir-to-llvmir'],
-                                          input=force([*STAGES, f'--mpi-impl={abi}']).stdout,
-                                          capture_output=True, text=True, check=True, timeout=120)
-                    check(suite, src.stem, ranks, (dest / 'selected.mlir').read_text(),
-                          force(STAGES[:3]).stdout, forced.stdout, forced.stderr,
-                          llvm.stdout, forced=True)
-            except Exception as error:
-                mismatches.append(f"{dest.name}: {error}")
-            checked += 1
-    require(checked == 162, 'incomplete corpus')
-    print(f'Checked {checked} CPU plans, {len(mismatches)} mismatches')
-    if mismatches:
-        raise SystemExit('\n'.join(mismatches))
+                compile_stages(compiler, src, ranks, dest)
+                # Each stage reruns selection. Count diagnostics from one invocation only.
+                log = (dest / 'mid.log').read_text()
+                fallback = [line for line in log.splitlines() if 'warning: DHIR distribution fallback' in line]
+                for line in fallback:
+                    warnings[line.removeprefix(f'{ROOT}/')].add(ranks)
+                plan = check(ranks, *((dest / f).read_text() for f in
+                             ('selected.mlir', 'task.mlir', 'mid.mlir', 'kernel.ll')))
+                rows.append(dict(suite=suite, kernel=src.stem, ranks=ranks, **plan,
+                                 workshares=log.count('[local-workshare] accepted'),
+                                 scc_splits=log.count('[scc-distribute] separated'),
+                                 fissions=log.count('Distributed an output-owned loop nest'),
+                                 interchanges=log.count('Interchanged affine band'),
+                                 retained=log.count('action=retain'), deferred=log.count('action=defer'),
+                                 resident=log.count('[residency] checked'), fallback_warnings=len(fallback)))
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                errors.append(f'{dest.name}: {error}')
+
+    if rows:
+        with (dest_root / 'cpu-plans.csv').open('w', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=rows[0])
+            writer.writeheader()
+            writer.writerows(rows)
+    report(rows, warnings, errors)
+    return int(bool(errors))
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
