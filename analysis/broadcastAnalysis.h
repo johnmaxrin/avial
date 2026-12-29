@@ -2,6 +2,7 @@
 
 #include "includes/dhirOps.h"
 
+#include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/IR/OpDefinition.h"
 
 #include <optional>
@@ -9,9 +10,16 @@
 namespace mlir {
 namespace dhir {
 
-// After a replicated loop, each node has only the rows it computed and node 0
-// has all of them. Every node must get all of them (a broadcast) unless
-// whatever uses the output later needs only the rows its own node computed.
+// After a replicated loop, each node has only the rows it computed: it owns
+// them. What must be sent depends on whatever uses the output later, and is, of
+// these, the least that suffices:
+//   - nothing, if each node uses only rows it owns;
+//   - the rows a node uses that others own, such as the rows next to its own
+//     that a stencil reads (its halo): RowMessage;
+//   - all rows to node 0, which has the results when the program returns;
+//   - all rows to every node, if something may use any of them there.
+// The rows sent to node 0 can wait until after a time loop if nothing in the
+// loop needs them there.
 
 // The loop a dhir.replicate splits over the nodes. Which rows each node gets
 // may depend only on its bounds and step and on the schedule's devices, both in
@@ -42,8 +50,29 @@ Value getRowIndex(Operation *op, Value memref);
 // traced (a call result, a loop's iter_arg) may point into any buffer.
 bool mayAlias(Value v, ArrayRef<Value> bases);
 
-// Whether every node needs all of what `producer` writes to `outputMemref`.
-bool doesOutputNeedBroadcast(Operation *producer, Value outputMemref);
+// Node `from` owns the rows [start, end) of a buffer and node `to` uses them.
+// Nodes are indices into the cluster's devices.
+struct RowMessage {
+  int from, to;
+  int64_t start, end;
+};
+
+// Which nodes need what a replicated loop wrote to one of its outputs.
+struct OutputNeeds {
+  // Every node needs all rows, or else node 0 does, or neither.
+  bool everyNode = false;
+  bool nodeZero = true;
+  // The above holds only after the time loop around the replicate; in the loop,
+  // `messages` are enough.
+  bool afterLoop = false;
+  // What nodes need right after the replicate; empty if they get all rows then.
+  SmallVector<RowMessage> messages;
+};
+
+// Finds them for `out`, one of the `writes` of `producer`. The iterations are
+// divided over `devices`.
+OutputNeeds getOutputNeeds(ReplicateOp producer, Value out,
+                           ArrayRef<TargetDeviceSpecAttr> devices);
 
 } // namespace dhir
 } // namespace mlir

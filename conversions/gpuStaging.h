@@ -60,6 +60,10 @@ public:
   void beforeExchange(OpBuilder &b, Location loc, Value region, int owner,
                       Value node, bool toAllNodes);
 
+  /// Announces that node `from` is about to send `rows` to node `to` alone.
+  void beforeSend(OpBuilder &b, Location loc, Value rows, int from, int to,
+                  Value node);
+
   /// At the end of the schedule: gives the host everything that is newer on the
   /// device. Failure if an error was reported since the start.
   LogicalResult finish(OpBuilder &b, Location loc);

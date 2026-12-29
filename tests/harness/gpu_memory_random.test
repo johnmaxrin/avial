@@ -1,8 +1,8 @@
 # REQUIRES: tier1
 # DHIR-CATEGORY: GPU runtime (device memory)
 # libdhir_gpu keeps buffers on the GPU between tasks and copies only what the
-# other side does not have. Random tasks, host accesses, copies, fills, exchanges
-# and frees on a small device that computes, whose stream does its work only when
+# other side does not have. Random tasks, host accesses, copies, fills, exchanges,
+# sends and frees on a small device that computes, whose stream does its work only when
 # the host waits for it: neither a kernel, the host, another node nor the caller
 # ever sees old contents. The same with a device too small for all buffers (400
 # and 250 bytes; the buffers have 480), with less kept on the device, and with

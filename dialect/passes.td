@@ -279,6 +279,21 @@ def LowerReplicateOpPass : Pass<"dhir-lower-replicate", "::mlir::ModuleOp">
 {
   let summary = "Lower dhir.replicate to one dhir.task per node, sized by "
                 "cost";
+  let description = [{
+    What a loop writes is sent on only to the nodes that need more of it than
+    they wrote themselves:
+
+    - If the later loops that use a buffer do so in rows a fixed distance from
+      their own (`iv + c`), as stencils do, each node gets just the rows it uses
+      and does not have (`sendRows`: a halo exchange).
+    - What a time loop overwrites in each step is collected on node 0, and on
+      every node where needed, once after the last step (`deferredOutputs`).
+    - A buffer that only these loops see is never collected (`localOutputs`).
+
+    The rows are known only for loops with constant bounds and for buffers
+    without gaps. In all other cases every node gets the whole output. Each node
+    still allocates all of each buffer.
+  }];
   let dependentDialects = ["mlir::dhir::DhirDialect"];
 }
 

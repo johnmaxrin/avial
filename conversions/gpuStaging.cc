@@ -769,6 +769,22 @@ void GpuMemory::beforeExchange(OpBuilder &b, Location loc, Value region,
         makeI32(b, loc, toAllNodes)});
 }
 
+void GpuMemory::beforeSend(OpBuilder &b, Location loc, Value rows, int from,
+                           int to, Value node) {
+  if (!enabled)
+    return;
+  std::optional<int64_t> elementBytes =
+      getElementSize(module, cast<MemRefType>(rows.getType()));
+  if (!elementBytes) {
+    syncHost(b, loc);
+    return;
+  }
+  Span span = getSpan(b, loc, rows, *elementBytes);
+  call(
+      b, loc, "dhir_gpu_before_send",
+      {span.ptr, span.bytes, makeI32(b, loc, from), makeI32(b, loc, to), node});
+}
+
 Value makeHasWork(OpBuilder &b, Location loc, const TaskOpInfo &task,
                   const IRMapping &mapping) {
   if (!task.isGPU() || !task.capturedWrites.empty() ||

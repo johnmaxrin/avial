@@ -811,6 +811,15 @@ void dhir_gpu_before_exchange(void *host, int64_t bytes, int32_t owner,
   }
 }
 
+void dhir_gpu_before_send(void *host, int64_t bytes, int32_t from, int32_t to,
+                          int32_t me) {
+  assert(!inTask && "between a GPU task's first and last call");
+  if (from == me)
+    dhir_gpu_host_access(host, bytes, DHIR_GPU_READ);
+  else if (to == me)
+    dhir_gpu_host_access(host, bytes, DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE);
+}
+
 void dhir_gpu_copy(void *dstBase, int64_t dstBaseBytes, void *dst, void *src,
                    int64_t bytes) {
   assert(!inTask && "between a GPU task's first and last call");

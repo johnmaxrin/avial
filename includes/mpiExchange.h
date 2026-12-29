@@ -16,6 +16,12 @@ mlir::FailureOr<mlir::Value>
 getTaskOutputRegion(mlir::OpBuilder &b, mlir::Location loc, mlir::Value written,
                     llvm::ArrayRef<int64_t> outRanges);
 
+/// The rows [start, end) of `buffer`, whose rank is not 0, as a view of it. An
+/// error if its type shows that it does not have them.
+mlir::FailureOr<mlir::Value> getRowsOf(mlir::OpBuilder &b, mlir::Location loc,
+                                       mlir::Value buffer, int64_t start,
+                                       int64_t end);
+
 /// The declaration of the runtime library's function `name`, made once per
 /// module. An error if another symbol has that name.
 mlir::FailureOr<mlir::func::FuncOp>
@@ -72,3 +78,19 @@ mlir::LogicalResult emitRegionExchange(
     mlir::OpBuilder &b, mlir::Location loc, const ClusterValues &cluster,
     llvm::ArrayRef<TaskOutputRegion> regions,
     llvm::function_ref<void(const TaskOutputRegion &)> beforeExchange);
+
+/// Rows [start, end) of `buffer` that node `from` wrote and node `to` needs.
+struct RowTransfer {
+  mlir::Value buffer;
+  int from, to;
+  int64_t start, end;
+};
+
+/// Emits the exchange of single rows between nodes, one call of the runtime
+/// library for each buffer. Every rank runs the same calls in the same order,
+/// but only the two nodes of a message take part in it. `beforeSend` is called
+/// first for each message, with a view of its rows.
+mlir::LogicalResult emitRowExchange(
+    mlir::OpBuilder &b, mlir::Location loc, const ClusterValues &cluster,
+    llvm::ArrayRef<RowTransfer> transfers,
+    llvm::function_ref<void(const RowTransfer &, mlir::Value rows)> beforeSend);

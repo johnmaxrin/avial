@@ -383,6 +383,19 @@ static void exchange(void) {
   }
 }
 
+// One node sends another one rows. The third does nothing.
+static void sendRows(void) {
+  Region r = pickRegion(0, BUFFERS);
+  int me = pick(3), from = pick(3), to = (from + 1 + pick(2)) % 3;
+  dhir_gpu_before_send(host(r), r.bytes, from, to, me);
+  if (from == me) {
+    check(r, "a node sends old rows");
+  } else if (to == me) {
+    for (int k = 0; k < r.bytes; k++) // Receive
+      host(r)[k] = model(r)[k] = (unsigned char)pick(256);
+  }
+}
+
 // The host frees a buffer, or a part of what the program took for one, and
 // another one with other contents takes its place.
 static void replaceBuffer(void) {
@@ -421,7 +434,7 @@ int main(int argc, char **argv) {
       memory[i][k] = expected[i][k] = (unsigned char)pick(256);
 
   for (; step < steps; step++) {
-    int kind = pick(42);
+    int kind = pick(44);
     if (kind < 20) {
       runTask();
     } else if (kind < 25) {
@@ -445,8 +458,10 @@ int main(int argc, char **argv) {
       endCall();
     } else if (kind < 40) {
       dhir_gpu_drop_constants();
-    } else {
+    } else if (kind < 42) {
       fillRegion();
+    } else {
+      sendRows();
     }
   }
   endCall();

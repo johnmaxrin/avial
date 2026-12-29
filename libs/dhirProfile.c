@@ -3,7 +3,8 @@
 // Each wrapper calls the PMPI_ entry point, adds the call's time to its
 // function's counter and the bytes it moves on this rank:
 // - point to point: count x type size (MPI_Recv: the count received, which
-//   can be less than the count requested);
+//   can be less than the count requested; MPI_Irecv: the count requested, and
+//   the time the message takes is mostly MPI_Waitall's);
 // - collectives: the bytes of this rank's send buffer (none for MPI_IN_PLACE)
 //   and of its receive buffer (MPI_Gather and MPI_Gatherv: at the root only;
 //   MPI_Bcast: sent at the root, received elsewhere);
@@ -32,6 +33,9 @@ enum {
   P_GATHER,
   P_GATHERV,
   P_BCAST,
+  P_ISEND,
+  P_IRECV,
+  P_WAITALL,
   P_COMM_RANK,
   P_COMM_SIZE,
   P_COMM_SPLIT,
@@ -51,6 +55,9 @@ static const char *const kNames[P_COUNT] = {"MPI_Send",
                                             "MPI_Gather",
                                             "MPI_Gatherv",
                                             "MPI_Bcast",
+                                            "MPI_Isend",
+                                            "MPI_Irecv",
+                                            "MPI_Waitall",
                                             "MPI_Comm_rank",
                                             "MPI_Comm_size",
                                             "MPI_Comm_split",
@@ -195,6 +202,29 @@ int MPI_Recv(void *buf, int count, MPI_Datatype datatype, int source, int tag,
        received == MPI_UNDEFINED))
     received = count;
   record(P_RECV, t, 0, bytes(received, datatype));
+  return rc;
+}
+
+int MPI_Isend(const void *buf, int count, MPI_Datatype datatype, int dest,
+              int tag, MPI_Comm comm, MPI_Request *request) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Isend(buf, count, datatype, dest, tag, comm, request);
+  record(P_ISEND, t, bytes(count, datatype), 0);
+  return rc;
+}
+
+int MPI_Irecv(void *buf, int count, MPI_Datatype datatype, int source, int tag,
+              MPI_Comm comm, MPI_Request *request) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Irecv(buf, count, datatype, source, tag, comm, request);
+  record(P_IRECV, t, 0, bytes(count, datatype));
+  return rc;
+}
+
+int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[]) {
+  double t = PMPI_Wtime();
+  int rc = PMPI_Waitall(count, requests, statuses);
+  record(P_WAITALL, t, 0, 0);
   return rc;
 }
 

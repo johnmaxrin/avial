@@ -64,7 +64,9 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
     nodes receive the region `outRanges` = [start, end) of them, one range
     that all the outputs share: rows of dimension 0 of the buffer, unless the
     output is a memref.subview, which is then the region. `actualBuffer` lists
-    the memrefs the outputs are views of; the lowering does not read them.
+    the memrefs the outputs are views of; the lowering reads them only for
+    `deferredOutputs` and `sendRows`, which need one for each output, in the
+    same order.
 
     The body may have no arguments, using the values defined above it, or one
     argument per input and output, in that order and of the same types, which
@@ -80,6 +82,17 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
     - `localOutputs`: the outputs that are not communicated, whatever
       `needBroadcast` says, each once, as indices into `outputs`: nothing reads
       them after the task, or each node reads only what it wrote itself.
+    - `deferredOutputs`: outputs of a task in a time loop that are communicated
+      once, after the loop, instead of in each iteration, each once, as indices
+      into `outputs`. What is sent then are the rows `outRanges` of the output's
+      `actualBuffer`, which is defined outside the loop.
+    - `sendRows`: rows that single nodes need right after the task, such as the
+      halo of a stencil. Four numbers for each message: the output, as an index
+      into `outputs`; the node that gets the rows, as an index into
+      `dhir.target_devices`; the first row and the one after the last, which are
+      rows of the output's `actualBuffer` and in `outRanges`. Whatever the
+      attributes above say about the output is done as well, but nothing is sent
+      twice if every node gets all of it right away.
     - `partitioned`: false if the other nodes receive all of each output, and
       `outRanges` is not read; true, the default, if they receive only the
       region `outRanges` gives.
@@ -100,6 +113,8 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
                    OptionalAttr<VerifiedAttr<BoolAttr>>:$partitioned,
                    OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$localOutputs,
                    OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$broadcastOutputs,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$deferredOutputs,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$sendRows,
                    OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$overwrittenOutputs
                    );
   let hasVerifier = 1;

@@ -8,6 +8,7 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
+#include "llvm/ADT/MapVector.h"
 
 #include <optional>
 
@@ -96,32 +97,36 @@ FailureOr<Value> getTaskOutputRegion(OpBuilder &b, Location loc, Value written,
     return emitError(loc) << "task output is not a memref";
   if (type.getRank() == 0)
     return written;
-  // TaskOp's verifier checks the shape of outRanges; these checks only guard
-  // the subview below.
-  if (outRanges.size() != 2 || outRanges[0] < 0 || outRanges[0] > outRanges[1])
+  // TaskOp's verifier checks the shape of outRanges; this check only guards
+  // the subview.
+  if (outRanges.size() != 2)
     return emitError(loc) << "task has malformed outRanges";
-  if (!type.isDynamicDim(0) && outRanges[1] > type.getDimSize(0))
-    return emitError(loc) << "task's outRanges [" << outRanges[0] << ", "
-                          << outRanges[1] << ") exceed dimension 0 of its "
-                          << "output " << type;
+  return getRowsOf(b, loc, written, outRanges[0], outRanges[1]);
+}
 
-  SmallVector<OpFoldResult> offsets, sizes, strides;
-  for (int64_t d = 0; d < type.getRank(); ++d) {
-    strides.push_back(b.getIndexAttr(1));
-    if (d == 0) {
-      offsets.push_back(b.getIndexAttr(outRanges[0]));
-      sizes.push_back(b.getIndexAttr(outRanges[1] - outRanges[0]));
-    } else {
-      offsets.push_back(b.getIndexAttr(0));
-      if (type.isDynamicDim(d))
-        sizes.push_back(
-            OpFoldResult(b.create<memref::DimOp>(loc, written, d).getResult()));
-      else
-        sizes.push_back(b.getIndexAttr(type.getDimSize(d)));
-    }
+FailureOr<Value> getRowsOf(OpBuilder &b, Location loc, Value buffer,
+                           int64_t start, int64_t end) {
+  auto type = cast<MemRefType>(buffer.getType());
+  if (start < 0 || start > end)
+    return emitError(loc) << "task has malformed outRanges";
+  if (!type.isDynamicDim(0) && end > type.getDimSize(0))
+    return emitError(loc) << "task's outRanges [" << start << ", " << end
+                          << ") exceed dimension 0 of its output " << type;
+
+  SmallVector<OpFoldResult> offsets(type.getRank(), b.getIndexAttr(0));
+  SmallVector<OpFoldResult> strides(type.getRank(), b.getIndexAttr(1));
+  SmallVector<OpFoldResult> sizes;
+  offsets[0] = b.getIndexAttr(start);
+  sizes.push_back(b.getIndexAttr(end - start));
+  for (int64_t d = 1; d < type.getRank(); ++d) {
+    if (type.isDynamicDim(d))
+      sizes.push_back(
+          OpFoldResult(b.create<memref::DimOp>(loc, buffer, d).getResult()));
+    else
+      sizes.push_back(b.getIndexAttr(type.getDimSize(d)));
   }
   return Value(
-      b.create<memref::SubViewOp>(loc, written, offsets, sizes, strides));
+      b.create<memref::SubViewOp>(loc, buffer, offsets, sizes, strides));
 }
 
 FailureOr<func::FuncOp> getOrDeclareRuntimeFunction(ModuleOp module,
@@ -493,6 +498,71 @@ LogicalResult emitRegionExchange(
                                        elementBytes)
                        : emitGatherOfParts(b, loc, cluster, transfer, data,
                                            elementBytes)))
+      return failure();
+  }
+  return success();
+}
+
+LogicalResult emitRowExchange(
+    OpBuilder &b, Location loc, const ClusterValues &cluster,
+    ArrayRef<RowTransfer> transfers,
+    function_ref<void(const RowTransfer &, Value rows)> beforeSend) {
+  // Buffer by buffer, in the order they first occur.
+  llvm::MapVector<Value, SmallVector<RowTransfer>> byBuffer;
+  for (const RowTransfer &transfer : transfers)
+    if (transfer.from != transfer.to && transfer.start < transfer.end)
+      byBuffer[transfer.buffer].push_back(transfer);
+
+  for (auto &[buffer, messages] : byBuffer) {
+    auto type = cast<MemRefType>(buffer.getType());
+    if (type.getRank() == 0 || getContiguity(type) != Contiguity::Contiguous)
+      return emitError(loc) << "cannot send single rows of " << type
+                            << ", which may have gaps between them";
+    FailureOr<int64_t> bytes =
+        getElementBytes(cluster.module, loc, type.getElementType());
+    if (failed(bytes))
+      return failure();
+
+    // Four numbers for each message, as dhir_comm_send_rows takes them.
+    SmallVector<int64_t> table;
+    std::string name = "__dhir_row_messages";
+    for (const RowTransfer &message : messages) {
+      if (message.from >= cluster.numNodes || message.to >= cluster.numNodes)
+        return emitError(loc)
+               << "a task sends rows to node " << message.to
+               << ", but the cluster has " << cluster.numNodes << " nodes";
+      FailureOr<Value> rows =
+          getRowsOf(b, loc, buffer, message.start, message.end);
+      if (failed(rows))
+        return failure();
+      beforeSend(message, *rows);
+      for (int64_t value :
+           {static_cast<int64_t>(message.from),
+            static_cast<int64_t>(message.to), message.start, message.end}) {
+        table.push_back(value);
+        name += "_" + std::to_string(value);
+      }
+    }
+    FailureOr<LLVM::GlobalOp> global = getOrCreateConstantGlobal(
+        cluster.module, b, loc, name,
+        LLVM::LLVMArrayType::get(b.getI64Type(), table.size()),
+        b.getI64TensorAttr(table), "the rows that nodes send each other");
+    if (failed(global))
+      return failure();
+
+    Value rowElements = b.create<arith::ConstantIndexOp>(loc, 1);
+    for (int64_t d = 1; d < type.getRank(); ++d)
+      rowElements = b.create<arith::MulIOp>(
+          loc, rowElements, b.create<memref::DimOp>(loc, buffer, d));
+    rowElements =
+        b.create<arith::IndexCastOp>(loc, b.getI64Type(), rowElements);
+    Value data = getFirstElementPtr(b, loc, buffer, *bytes);
+    Value elementBytes = b.create<arith::ConstantIntOp>(loc, *bytes, 64);
+    Value count = b.create<arith::ConstantIntOp>(loc, messages.size(), 32);
+    Value tablePtr = b.create<LLVM::AddressOfOp>(loc, *global);
+    if (failed(callRuntime(b, loc, cluster, "dhir_comm_send_rows",
+                           {data, elementBytes, rowElements, tablePtr, count,
+                            cluster.nodeToRankPtr})))
       return failure();
   }
   return success();

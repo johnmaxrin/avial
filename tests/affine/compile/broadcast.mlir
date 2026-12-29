@@ -1,14 +1,18 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: gather, then broadcast
-// Which loops' results lower-replicate marks for a broadcast: exactly those that something later needs on a node that
-// did not compute them. runtime/broadcast.mlir runs the same kernels and checks the results.
+// Which loops' results lower-replicate marks for a broadcast: exactly those of which something later may need any row on
+// any node. Where the compiler knows which rows a node needs of another one's, only these are sent (sendRows; see
+// halo_exchange.mlir). runtime/broadcast.mlir runs the same kernels and checks the results.
 // RUN: %dhir_opt %S/../runtime/broadcast.mlir %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate | FileCheck %s
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate | FileCheck %s --check-prefix=OWN
 // RUN: %dhir_opt %S/../runtime/run_time_bounds.mlir %config_4_cpu --affine-to-dhir --std-to-dhir --lower-replicate | FileCheck %s --check-prefix=RUNTIME
 
 // CHECK-LABEL: scheduleName = "shifted_range"
-// CHECK-COUNT-4: needBroadcast = true
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK-NOT: needBroadcast = true
+// CHECK: sendRows = array<i64: 0, 0, 6, 7>
+// CHECK: sendRows = array<i64: 0, 0, 7, 8, 0, 1, 8, 10>
+// CHECK: sendRows = array<i64: 0, 2, 10, 12>
+// CHECK-NOT: sendRows
 // CHECK-LABEL: scheduleName = "serial_between"
 // CHECK-COUNT-4: needBroadcast = true
 // CHECK-COUNT-4: needBroadcast = false
@@ -17,18 +21,31 @@
 // CHECK-COUNT-4: needBroadcast = false
 // CHECK-COUNT-4: needBroadcast = false
 // CHECK-LABEL: scheduleName = "in_place"
-// CHECK-COUNT-4: needBroadcast = true
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK-NOT: needBroadcast = true
+// CHECK: sendRows = array<i64: 0, 0, 6, 7>
+// CHECK: sendRows = array<i64: 0, 0, 7, 8, 0, 1, 8, 10>
+// CHECK: sendRows = array<i64: 0, 2, 10, 12>
+// CHECK-NOT: sendRows
 // CHECK-LABEL: scheduleName = "part_of_row"
-// CHECK-COUNT-4: needBroadcast = true
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK-NOT: needBroadcast = true
+// CHECK: sendRows = array<i64: 0, 0, 6, 7>
+// CHECK: sendRows = array<i64: 0, 0, 7, 8, 0, 1, 8, 10>
+// CHECK: sendRows = array<i64: 0, 2, 10, 12>
+// CHECK-NOT: sendRows
 // CHECK-LABEL: scheduleName = "next_row"
-// CHECK-COUNT-4: needBroadcast = true
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK-NOT: needBroadcast = true
+// CHECK: sendRows = array<i64: 0, 0, 4, 5>
+// CHECK: sendRows = array<i64: 0, 1, 7, 8>
+// CHECK: sendRows = array<i64: 0, 2, 10, 11>
+// CHECK-NOT: sendRows
 // CHECK-LABEL: scheduleName = "next_iteration"
-// CHECK-COUNT-4: needBroadcast = false
-// CHECK-COUNT-4: needBroadcast = true
-// CHECK-COUNT-4: needBroadcast = false
+// CHECK-NOT: needBroadcast = true
+// CHECK-COUNT-4: deferredOutputs = array<i64: 0>
+// CHECK: sendRows = array<i64: 0, 1, 4, 5>
+// CHECK: sendRows = array<i64: 0, 0, 5, 6, 0, 2, 7, 8>
+// CHECK: sendRows = array<i64: 0, 1, 8, 9, 0, 3, 10, 11>
+// CHECK: sendRows = array<i64: 0, 2, 11, 12>
+// CHECK-COUNT-4: deferredOutputs = array<i64: 0>
 // CHECK-LABEL: scheduleName = "through_select"
 // CHECK-COUNT-4: needBroadcast = true
 // CHECK-COUNT-4: needBroadcast = false

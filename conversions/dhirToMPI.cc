@@ -19,6 +19,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/OpenMP/OpenMPDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Transforms/DialectConversion.h"
 
@@ -226,14 +227,30 @@ private:
   llvm::DenseSet<Operation *> pending;
 };
 
+// Whether `list`, one of a task's lists of outputs, has output `index`.
+static bool isInList(Attribute list, size_t index) {
+  return list && llvm::is_contained(cast<DenseI64ArrayAttr>(list).asArrayRef(),
+                                    static_cast<int64_t>(index));
+}
+
+// Whether every node gets output `index` of `task`, not only node 0.
+static bool goesToAllNodes(dhir::TaskOp task, size_t index) {
+  auto broadcast = task->getAttrOfType<BoolAttr>("needBroadcast");
+  return (broadcast && broadcast.getValue()) ||
+         isInList(task.getBroadcastOutputsAttr(), index);
+}
+
 // Emits the communication after the tasks of `level`: what they wrote goes to
-// node 0, or to every node if a later task needs it there.
+// node 0, or to every node if a later task needs it there, and the rows that a
+// task sends to single nodes go there. In a task loop (`inLoop`), outputs in
+// deferredOutputs wait for emitDeferredCommunication.
 static LogicalResult emitLevelCommunication(
     ConversionPatternRewriter &rewriter, Location loc,
     const ClusterValues &cluster, GpuMemory &gpuMemory, Value rankNode,
-    ArrayRef<TaskOpInfo *> level, const IRMapping &mapping,
+    ArrayRef<TaskOpInfo *> level, const IRMapping &mapping, bool inLoop,
     function_ref<FailureOr<int>(dhir::TaskOp)> resolveNodeIndex) {
   SmallVector<TaskOutputRegion> regions;
+  SmallVector<RowTransfer> rows;
   for (const TaskOpInfo *task : level) {
     // Memory ops never communicate.
     if (task->isMemoryOp)
@@ -246,19 +263,14 @@ static LogicalResult emitLevelCommunication(
 
     auto partAttr = taskOp->getAttrOfType<BoolAttr>("partitioned");
     bool isPartitioned = !partAttr || partAttr.getValue();
-    auto broadcastAttr = taskOp->getAttrOfType<BoolAttr>("needBroadcast");
-    bool toAllNodes = broadcastAttr && broadcastAttr.getValue();
+    auto waits = [&](size_t index) {
+      return inLoop && isInList(taskOp.getDeferredOutputsAttr(), index);
+    };
 
     // The region the task wrote of each of its outputs, in output order. Every
-    // one is communicated, except those of which linalg-to-dhir found that each
-    // node has what it needs.
-    auto isIn = [](Attribute list, size_t index) {
-      return list &&
-             llvm::is_contained(cast<DenseI64ArrayAttr>(list).asArrayRef(),
-                                static_cast<int64_t>(index));
-    };
+    // one is communicated, except those of which each node has what it needs.
     for (auto [index, write] : llvm::enumerate(task->writes)) {
-      if (isIn(taskOp.getLocalOutputsAttr(), index))
+      if (isInList(taskOp.getLocalOutputsAttr(), index) || waits(index))
         continue;
       Value buffer = mapping.lookupOrNull(write);
       if (!buffer)
@@ -270,10 +282,107 @@ static LogicalResult emitLevelCommunication(
           return failure();
         buffer = *region;
       }
-      regions.push_back(
-          {buffer, *node,
-           toAllNodes || isIn(taskOp.getBroadcastOutputsAttr(), index)});
+      regions.push_back({buffer, *node, goesToAllNodes(taskOp, index)});
     }
+
+    auto sendRows =
+        cast_or_null<DenseI64ArrayAttr>(Attribute(taskOp.getSendRowsAttr()));
+    ArrayRef<int64_t> messages =
+        sendRows ? sendRows.asArrayRef() : ArrayRef<int64_t>();
+    for (; !messages.empty(); messages = messages.drop_front(4)) {
+      int64_t index = messages[0];
+      // Every node gets all of the output already.
+      if (goesToAllNodes(taskOp, index) && !waits(index) &&
+          !isInList(taskOp.getLocalOutputsAttr(), index))
+        continue;
+      if (messages[1] >= cluster.numNodes)
+        return taskOp.emitError("sends rows to node ")
+               << messages[1] << ", but the cluster has " << cluster.numNodes
+               << " nodes";
+      rows.push_back({mapping.lookupOrDefault(taskOp.getActualBuffer()[index]),
+                      *node, static_cast<int>(messages[1]), messages[2],
+                      messages[3]});
+    }
+  }
+  if (failed(emitRegionExchange(
+          rewriter, loc, cluster, regions, [&](const TaskOutputRegion &region) {
+            gpuMemory.beforeExchange(rewriter, loc, region.buffer, region.node,
+                                     rankNode, region.toAllNodes);
+          })))
+    return failure();
+  return emitRowExchange(rewriter, loc, cluster, rows,
+                         [&](const RowTransfer &transfer, Value view) {
+                           gpuMemory.beforeSend(rewriter, loc, view,
+                                                transfer.from, transfer.to,
+                                                rankNode);
+                         });
+}
+
+// Emits the communication of the outputs that the tasks of `loop`, a task loop,
+// have in deferredOutputs, after `newLoop`, which was emitted for it. If the
+// loop had no iteration, nobody wrote them, and what the other nodes have may
+// be older than what node 0 has.
+static LogicalResult emitDeferredCommunication(
+    ConversionPatternRewriter &rewriter, Location loc,
+    const ClusterValues &cluster, GpuMemory &gpuMemory, Value rankNode,
+    scf::ForOp loop, scf::ForOp newLoop, const DependencyGraph &graph,
+    const IRMapping &mapping,
+    function_ref<FailureOr<int>(dhir::TaskOp)> resolveNodeIndex) {
+  struct Deferred {
+    dhir::TaskOp task;
+    size_t index;
+    int node;
+  };
+  SmallVector<Deferred> outputs;
+  for (const std::vector<size_t> &level : graph.levels) {
+    for (size_t taskIndex : level) {
+      auto task = dyn_cast<dhir::TaskOp>(graph.tasks[taskIndex].op);
+      if (!task)
+        continue;
+      for (size_t index = 0; index < task.getOutputs().size(); ++index) {
+        if (!isInList(task.getDeferredOutputsAttr(), index))
+          continue;
+        Value buffer = task.getActualBuffer()[index];
+        if (loop->isAncestor(buffer.getParentRegion()->getParentOp()) ||
+            cast<MemRefType>(buffer.getType()).getRank() == 0)
+          return task.emitError("has output ")
+                 << index
+                 << " in 'deferredOutputs', but its 'actualBuffer' has no rows "
+                    "or is defined in the loop";
+        FailureOr<int> node = resolveNodeIndex(task);
+        if (failed(node))
+          return failure();
+        outputs.push_back({task, index, *node});
+      }
+    }
+  }
+  if (outputs.empty() || cluster.numNodes == 1)
+    return success();
+
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointAfter(newLoop);
+  std::optional<int64_t> lb = getConstantIntValue(newLoop.getLowerBound());
+  std::optional<int64_t> ub = getConstantIntValue(newLoop.getUpperBound());
+  if (!lb || !ub || *lb >= *ub) {
+    Value runs = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                                newLoop.getLowerBound(),
+                                                newLoop.getUpperBound());
+    auto ifOp = rewriter.create<scf::IfOp>(loc, runs, /*withElseRegion=*/false);
+    rewriter.setInsertionPoint(ifOp.thenBlock()->getTerminator());
+  }
+
+  SmallVector<TaskOutputRegion> regions;
+  for (const Deferred &output : outputs) {
+    dhir::TaskOp task = output.task;
+    ArrayRef<int64_t> range = task.getOutRanges();
+    FailureOr<Value> region =
+        getRowsOf(rewriter, loc,
+                  mapping.lookupOrDefault(task.getActualBuffer()[output.index]),
+                  range[0], range[1]);
+    if (failed(region))
+      return failure();
+    regions.push_back(
+        {*region, output.node, goesToAllNodes(task, output.index)});
   }
   return emitRegionExchange(
       rewriter, loc, cluster, regions, [&](const TaskOutputRegion &region) {
@@ -420,7 +529,8 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
     GpuMemory gpuMemory(module, hasGpuTask, rankNode);
     DeferredAllocations deferred(gpuMemory);
     // Lowers the tasks and memory ops of a stage at the insertion point.
-    auto emitLevels = [&](DependencyGraph &graph) -> LogicalResult {
+    auto emitLevels = [&](DependencyGraph &graph,
+                          bool inLoop) -> LogicalResult {
       DHIR_DEPGRAPH_LOG(llvm::errs()
                         << "Size: " << graph.levels.size() << "\n");
       for (const std::vector<size_t> &levelIndices : graph.levels) {
@@ -500,7 +610,7 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
         }
 
         if (failed(emitLevelCommunication(rewriter, loc, cluster, gpuMemory,
-                                          rankNode, level, mapping,
+                                          rankNode, level, mapping, inLoop,
                                           resolveNodeIndex)))
           return failure();
       }
@@ -530,13 +640,14 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       for (Operation *o : stage.ops)
         if (!scheduled.contains(o) && !deferred.take(*o))
           gpuMemory.cloneHostOp(rewriter, *o, mapping);
-      return emitLevels(graph);
+      return emitLevels(graph, /*inLoop=*/false);
     };
 
     // A task loop. In each iteration, the ops of its body (subviews, constants,
     // allocations, ...) come before the tasks, except those from the first one
     // with memory effects after the last task on, which come after the last
-    // level.
+    // level. After the loop, node 0 or every node gets the outputs that waited
+    // for its end.
     auto emitTaskLoop = [&](scf::ForOp loop,
                             DependencyGraph &graph) -> LogicalResult {
       // In the loop, a buffer would be another one in each iteration.
@@ -552,12 +663,14 @@ struct ConvertScheduleOp : public OpConversionPattern<mlir::dhir::ScheduleOp> {
       for (Operation &o : loop.getBody()->without_terminator())
         if (!isa<dhir::TaskOp>(o) && !graph.inLoopEpilogue(&o))
           gpuMemory.cloneHostOp(rewriter, o, mapping);
-      if (failed(emitLevels(graph)))
+      if (failed(emitLevels(graph, /*inLoop=*/true)))
         return failure();
       for (Operation &o : loop.getBody()->without_terminator())
         if (graph.inLoopEpilogue(&o))
           gpuMemory.cloneHostOp(rewriter, o, mapping);
-      return success();
+      return emitDeferredCommunication(rewriter, loc, cluster, gpuMemory,
+                                       rankNode, loop, newLoop, graph, mapping,
+                                       resolveNodeIndex);
     };
 
     for (auto [stage, graph] : llvm::zip_equal(stages, graphs))

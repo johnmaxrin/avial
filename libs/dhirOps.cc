@@ -119,6 +119,7 @@ LogicalResult mlir::dhir::TaskOp::verify() {
   for (auto [name, attr] :
        {std::pair<StringRef, Attribute>{"localOutputs", getLocalOutputsAttr()},
         {"broadcastOutputs", getBroadcastOutputsAttr()},
+        {"deferredOutputs", getDeferredOutputsAttr()},
         {"overwrittenOutputs", getOverwrittenOutputsAttr()}}) {
     if (!attr)
       continue;
@@ -144,6 +145,52 @@ LogicalResult mlir::dhir::TaskOp::verify() {
         return emitOpError() << "has output " << index
                              << " in both 'localOutputs' and "
                                 "'broadcastOutputs'";
+
+  auto deferredOutputs =
+      cast_or_null<DenseI64ArrayAttr>(Attribute(getDeferredOutputsAttr()));
+  auto sendRows = cast_or_null<DenseI64ArrayAttr>(Attribute(getSendRowsAttr()));
+  if (deferredOutputs || sendRows) {
+    StringRef name = deferredOutputs ? "deferredOutputs" : "sendRows";
+    auto partitioned = cast_or_null<BoolAttr>(Attribute(getPartitionedAttr()));
+    if (partitioned && !partitioned.getValue())
+      return emitOpError() << "has '" << name
+                           << "', which name rows of its 'outRanges', but is "
+                              "not partitioned";
+    if (getActualBuffer().size() != getOutputs().size())
+      return emitOpError()
+             << "has '" << name
+             << "', which need one 'actualBuffer' for each of its "
+             << getOutputs().size() << " outputs, not "
+             << getActualBuffer().size();
+  }
+  if (localOutputs && deferredOutputs)
+    for (int64_t index : localOutputs.asArrayRef())
+      if (llvm::is_contained(deferredOutputs.asArrayRef(), index))
+        return emitOpError() << "has output " << index
+                             << " in both 'localOutputs' and "
+                                "'deferredOutputs'";
+  if (sendRows) {
+    ArrayRef<int64_t> messages = sendRows.asArrayRef();
+    if (messages.size() % 4 != 0)
+      return emitOpError() << "needs four numbers for each message of "
+                              "'sendRows': output, node, first row, end";
+    for (; !messages.empty(); messages = messages.drop_front(4)) {
+      if (messages[0] < 0 ||
+          messages[0] >= static_cast<int64_t>(getOutputs().size()))
+        return emitOpError() << "'sendRows' entry " << messages[0]
+                             << " is not the index of one of its "
+                             << getOutputs().size() << " outputs";
+      if (messages[1] < 0)
+        return emitOpError()
+               << "'sendRows' names a node " << messages[1] << " below 0";
+      if (messages[2] < outRanges[0] || messages[2] > messages[3] ||
+          messages[3] > outRanges[1])
+        return emitOpError()
+               << "'sendRows' has the rows [" << messages[2] << ", "
+               << messages[3] << "), which are not in 'outRanges' ["
+               << outRanges[0] << ", " << outRanges[1] << ")";
+    }
+  }
 
   // Read with getSignlessIntValue by the passes.
   if (Attribute repId = (*this)->getAttr("repId"))

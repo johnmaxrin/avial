@@ -84,6 +84,11 @@ void dhir_gpu_host_access(void *host, int64_t bytes, int32_t access);
 void dhir_gpu_before_exchange(void *host, int64_t bytes, int32_t owner,
                               int32_t me, int32_t toAllNodes);
 
+// Before node `from` sends a region that it wrote to node `to` alone, on node
+// `me`. The region has no gaps.
+void dhir_gpu_before_send(void *host, int64_t bytes, int32_t from, int32_t to,
+                          int32_t me);
+
 // Copies `bytes` bytes from `src` to `dst`, which is part of the buffer
 // [dstBase, dstBase + dstBaseBytes), on the device where the device has the
 // newer contents.

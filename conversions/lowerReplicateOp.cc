@@ -217,12 +217,47 @@ static std::pair<Value, Value> makeRowsAtRunTime(OpBuilder &b, Location loc,
           first};
 }
 
+// The OutputNeeds of each of a replicate's `writes`.
+using OutputNeedsMap =
+    llvm::DenseMap<Operation *, SmallVector<mlir::dhir::OutputNeeds>>;
+
+// Tells dhir-to-mpi what to send of the outputs of `task`, the share of the
+// device `device`.
+static void setCommunication(mlir::dhir::TaskOp task, int device,
+                             ArrayRef<mlir::dhir::OutputNeeds> needs) {
+  SmallVector<int64_t> local, toAllNodes, deferred, messages;
+  for (auto [i, output] : llvm::enumerate(needs)) {
+    int64_t index = i;
+    if (output.everyNode)
+      toAllNodes.push_back(index);
+    else if (!output.nodeZero)
+      local.push_back(index);
+    if (output.afterLoop && (output.everyNode || output.nodeZero))
+      deferred.push_back(index);
+    for (const mlir::dhir::RowMessage &message : output.messages)
+      if (message.from == device)
+        messages.append({index, message.to, message.start, message.end});
+  }
+  Builder b(task.getContext());
+  auto set = [&](StringRef name, ArrayRef<int64_t> values) {
+    if (!values.empty())
+      task->setAttr(name, b.getDenseI64ArrayAttr(values));
+  };
+  // needBroadcast stands for all outputs.
+  bool all = !needs.empty() && toAllNodes.size() == needs.size();
+  task->setAttr("needBroadcast", b.getBoolAttr(all));
+  if (!all)
+    set("broadcastOutputs", toAllNodes);
+  set("localOutputs", local);
+  set("deferredOutputs", deferred);
+  set("sendRows", messages);
+}
+
 struct ConvertReplicateOp
     : public OpConversionPattern<mlir::dhir::ReplicateOp> {
-  // `broadcast` holds the replicates whose outputs every node needs.
-  ConvertReplicateOp(MLIRContext *context,
-                     const llvm::DenseSet<Operation *> &broadcast)
-      : OpConversionPattern(context), broadcast(broadcast) {}
+  // `needs` has, for each replicate, which nodes need its outputs.
+  ConvertReplicateOp(MLIRContext *context, const OutputNeedsMap &needs)
+      : OpConversionPattern(context), needs(needs) {}
 
   LogicalResult
   matchAndRewrite(mlir::dhir::ReplicateOp op, OpAdaptor adaptor,
@@ -323,8 +358,6 @@ struct ConvertReplicateOp
                             "buffer it writes than the ones its index picks");
     }
 
-    bool needBroadcast = broadcast.contains(op);
-
     // Becomes the tasks' repId, which dhir.task verifies the same way.
     // checkReplicateIds has given every replicate an ID.
     Attribute id = op->getAttr("replicateID");
@@ -353,7 +386,6 @@ struct ConvertReplicateOp
         spec.partitioned = false;
       }
       spec.repId = repIdAttr;
-      spec.needBroadcast = needBroadcast;
       spec.name = std::to_string(share.deviceIndex);
 
       // The slices, as the body names them, and the row each starts at.
@@ -387,6 +419,7 @@ struct ConvertReplicateOp
       spec.bases = outsVec;
 
       auto task = createTaskShell(rewriter, loc, spec);
+      setCommunication(task, share.deviceIndex, needs.find(op)->second);
       rewriter.setInsertionPoint(task.getRegion().front().getTerminator());
 
       for (Operation &inner : body.without_terminator()) {
@@ -452,7 +485,7 @@ struct ConvertReplicateOp
   }
 
 private:
-  const llvm::DenseSet<Operation *> &broadcast;
+  const OutputNeedsMap &needs;
 };
 
 // Takes the memref.dims of the buffers outside `op` out of it: its tasks may
@@ -564,8 +597,13 @@ struct LowerReplicateOpPass
     bool hasReplicate =
         module.walk([](dhir::ReplicateOp) { return WalkResult::interrupt(); })
             .wasInterrupted();
-    if (hasReplicate && failed(getTargetDevices(module)))
-      return signalPassFailure();
+    SmallVector<TargetDeviceSpecAttr> devices;
+    if (hasReplicate) {
+      auto devicesOr = getTargetDevices(module);
+      if (failed(devicesOr))
+        return signalPassFailure();
+      devices = *devicesOr;
+    }
 
     if (failed(checkReplicateIds(module)))
       return signalPassFailure();
@@ -577,12 +615,11 @@ struct LowerReplicateOpPass
 
     // Decide this for all of them before lowering any: it depends on what the
     // other replicates access, including earlier ones in the same loop.
-    llvm::DenseSet<Operation *> broadcast;
+    OutputNeedsMap needs;
     module.walk([&](dhir::ReplicateOp op) {
-      if (llvm::any_of(op.getWrites(), [&](Value out) {
-            return dhir::doesOutputNeedBroadcast(op, out);
-          }))
-        broadcast.insert(op);
+      needs[op] = llvm::map_to_vector(op.getWrites(), [&](Value out) {
+        return dhir::getOutputNeeds(op, out, devices);
+      });
     });
 
     ConversionTarget target(getContext());
@@ -596,7 +633,7 @@ struct LowerReplicateOpPass
     target.addLegalDialect<mlir::memref::MemRefDialect>();
 
     RewritePatternSet patterns(context);
-    patterns.add<ConvertReplicateOp>(context, broadcast);
+    patterns.add<ConvertReplicateOp>(context, needs);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();

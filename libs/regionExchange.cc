@@ -9,8 +9,9 @@
 // the rank that runs the node (from buildRankNodeMaps, which has checked that
 // there is one rank per node).
 //
-// All but dhir_comm_check_contiguous are collective over MPI_COMM_WORLD: every
-// rank calls them in the same order, also one that wrote nothing.
+// All but dhir_comm_check_contiguous and dhir_comm_send_rows are collective
+// over MPI_COMM_WORLD. Every rank calls all of them in the same order, also one
+// that wrote nothing.
 #include "endJob.h"
 
 #include <mpi.h>
@@ -125,6 +126,41 @@ extern "C" void dhir_comm_bcast(void *data, int64_t elemBytes, int64_t count,
                                 int32_t root) {
   ElementType type(elemBytes);
   MPI_Bcast(data, mpiCount(count), type, root, MPI_COMM_WORLD);
+}
+
+// Sends single rows of a buffer from node to node. A row has `rowElements`
+// elements, and `data` points to row 0. Each of the `numMessages` messages is
+// four numbers: the node that sends, the one that receives, the first row and
+// the one after the last. A rank waits only for the nodes that it exchanges
+// rows with, and for all of them at once, so that a chain of neighbours does
+// not wait for each other in turn.
+extern "C" void dhir_comm_send_rows(void *data, int64_t elemBytes,
+                                    int64_t rowElements,
+                                    const int64_t *messages,
+                                    int32_t numMessages,
+                                    const int32_t *nodeToRank) {
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  ElementType type(elemBytes);
+  std::vector<MPI_Request> requests;
+  // Receive first, so that no message has to be buffered.
+  for (bool sending : {false, true}) {
+    for (int32_t i = 0; i < numMessages; i++) {
+      const int64_t *message = messages + 4 * i;
+      int from = nodeToRank[message[0]], to = nodeToRank[message[1]];
+      if (rank != (sending ? from : to))
+        continue;
+      char *rows = (char *)data + message[2] * rowElements * elemBytes;
+      int count = mpiCount((message[3] - message[2]) * rowElements);
+      requests.emplace_back();
+      if (sending)
+        MPI_Isend(rows, count, type, to, 0, MPI_COMM_WORLD, &requests.back());
+      else
+        MPI_Irecv(rows, count, type, from, 0, MPI_COMM_WORLD, &requests.back());
+    }
+  }
+  if (!requests.empty())
+    MPI_Waitall((int)requests.size(), requests.data(), MPI_STATUSES_IGNORE);
 }
 
 // Ends the job unless `contiguous`: whether a region whose layout is only known

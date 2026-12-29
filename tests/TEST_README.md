@@ -178,6 +178,8 @@ The full pipeline consists of these passes:
 
 3. **`--lower-replicate`**: Lower Replicate operations
    - Converts ReplicateOp to TaskOp
+   - Decides what the nodes send each other: only the rows next to a node's own that stencils read (`sendRows`), what a
+     time loop computes only once after it (`deferredOutputs`), or whole outputs (`needBroadcast`, `broadcastOutputs`)
 
 4. **`--lower-converge`**: Lower Converge operations
    - Sets needBroadcast flags
