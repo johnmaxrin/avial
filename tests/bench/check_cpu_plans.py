@@ -19,14 +19,17 @@ OUTPUTS = {
         "floyd_warshall": "", "seidel": "", "trisolv": "", "trmm": "",
     },
     "rodinia": {
+        # The checked SCF plans already selected fewer regions at 88ca011.
+        # Heartwall, kmeans and myocyte stay ordered. Particlefilter, srad
+        # and streamcluster retain 4, 2 and 4 regions (formerly 6, 3 and 9).
         "b_plus_tree": "9,8,10", "backprop": "4 5 7 8 11,12 9,10",
-        "cfd": "4 6 7 5", "dwt2d": "6", "gaussian": "1 2 3", "heartwall": "36,L,L",
+        "cfd": "4 6 7 5", "dwt2d": "6", "gaussian": "1 2 3",
         "hotspot": "5 4 5 5", "hotspot3D": "6 5 6", "hybridsort": "4,5",
-        "kmeans": "8,7 6,L,L 5,L", "lavaMD": "7", "leukocyte": "10", "lud": "1 1",
-        "myocyte": "8,7,L", "nn": "7,6", "particlefilter": "8,9,10 12,11 11 14 15,16 9,10,11",
-        "pathfinder": "3 4 3 4,3", "srad": "10,11,12,13,9 8 8",
-        "streamcluster": "L 7,6 7,6 7,6 13 8 L,L,L,L 4 8",
-        "bfs": "", "huffman": "", "mummergpu": "", "nw": "",
+        "lavaMD": "7", "leukocyte": "10", "lud": "1 1", "nn": "7,6",
+        "particlefilter": "8,9,10 12,11 15,16 9,10,11", "pathfinder": "3 4 3 4,3",
+        "srad": "8 8", "streamcluster": "L 7,6 8 8",
+        "bfs": "", "heartwall": "", "huffman": "", "kmeans": "",
+        "mummergpu": "", "myocyte": "", "nw": "",
     },
     "parboil": {
         "bfs": "4,5", "histo": "6", "mri_q": "2 8,9", "sad": "6",
@@ -37,7 +40,7 @@ OUTPUTS = {
 WORKSHARE = set("2mm 3mm add2d doitgen gemm gemver jacobi2d syr2k backprop cfd dwt2d "
                 "hotspot hotspot3D leukocyte srad histo sgemm stencil".split())
 STENCILS = {"jacobi", "jacobi2d", "pathfinder", "hotspot", "hotspot3D", "stencil"}
-SCC = {"heartwall": 1, "kmeans": 2, "myocyte": 1, "streamcluster": 2}
+SCC = {"streamcluster": 1}
 
 
 def require(value, message):
@@ -140,9 +143,13 @@ def check(suite, name, ranks, sel, tasks, mid, log, ll, forced=False):
     expected = OUTPUTS[suite][name].split()
     selected = list(regions(sel, 'replicate'))
     placed = list(regions(tasks, 'task'))
-    require(len(selected) == len(expected) == sel.count('"dhir.replicate"'), 'selected regions')
+    require(len(selected) == sel.count('"dhir.replicate"'), 'unparsed replicate region')
+    require(len(selected) == len(expected),
+            f'expected {len(expected)} selected regions, saw {len(selected)}')
     require(len(placed) == len(expected) * ranks == tasks.count('"dhir.task"'), 'task coverage')
+    require(log.count('[scc-distribute] separated') == SCC.get(name, 0), 'SCC split')
     if not expected:
+        require('scf.for' in mid and 'memref.store' in mid, 'missing ordered computation')
         require('omp.parallel' not in mid and 'mpi.barrier(' not in mid and
                 '@__kmpc_fork_call(' not in ll, 'unexpected distributed work')
         return
@@ -198,7 +205,6 @@ def check(suite, name, ranks, sel, tasks, mid, log, ll, forced=False):
             require(sep and f'"dhir.{op}"' not in fallback and 'memref.store' in fallback,
                     'entry fallback changed')
     require(('[local-workshare] accepted' in log) == (name in WORKSHARE), 'local worksharing')
-    require(log.count('[scc-distribute] separated') == SCC.get(name, 0), 'SCC split')
     require(log.count('Distributed an output-owned loop nest') ==
             {'gaussian': 1, 'atax': 1, 'bicg': 2}.get(name, 0), 'output fission')
     if name in ('atax', 'bicg', 'mri_q'):

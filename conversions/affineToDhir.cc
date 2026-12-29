@@ -519,8 +519,8 @@ struct Selection {
     for (auto &time : timeLoops) {
       auto boundary = describeKernel(time.loop);
       auto observe = convergenceObservations(boundary, placements);
-      auto region = wrapLoop<ConvergeOp>(time.loop, "ConvergeID", convergeId++,
-                                         boundary);
+      auto region =
+          wrapLoop<ConvergeOp>(time.loop, "ConvergeID", convergeId++, boundary);
       if (llvm::is_contained(observe, false))
         region->setAttr("dhir.observe_exit",
                         DenseBoolArrayAttr::get(func.getContext(), observe));

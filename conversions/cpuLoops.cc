@@ -595,9 +595,10 @@ struct CpuLoops {
       // Pairs in this set have already been deduplicated, including reversals.
       bool sameVote(const GuardPairs &other) const {
         return pairs.size() == other.size() && llvm::all_of(pairs, [&](auto p) {
-          return llvm::is_contained(other, p) ||
-                 llvm::is_contained(other, std::make_pair(p.second, p.first));
-        });
+                 return llvm::is_contained(other, p) ||
+                        llvm::is_contained(other,
+                                           std::make_pair(p.second, p.first));
+               });
       }
     };
     llvm::MapVector<Operation *, GuardSet> hoistedGuards;

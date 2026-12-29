@@ -12,7 +12,8 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/PatternMatch.h"
-#include "llvm/ADT/MapVector.h"
+#include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/DenseMap.h"
 
 namespace mlir {
 namespace dhir {
@@ -21,6 +22,39 @@ namespace dhir {
 #include "dialect/Passes.h.inc"
 
 namespace {
+
+// Linalg-to-loops can fold a memref.cast into a load or store while the
+// task still declares the cast result. Bind each operand by position so
+// an in-place destination stays distinct from its input occurrences.
+static void bindCastViews(TaskOp task, Operation *payload,
+                          ArrayRef<KernelAccess> accesses) {
+  auto args = task.getBody().front().getArguments();
+  llvm::SmallDenseMap<Value, BlockArgument> casts;
+  for (BlockArgument arg : args) {
+    Value view = task->getOperand(arg.getArgNumber());
+    if (view.getDefiningOp<memref::CastOp>())
+      casts[view] = arg;
+  }
+  if (casts.empty())
+    return;
+
+  unsigned input = 0, output = task.getInputs().size();
+  for (auto [operand, access] :
+       llvm::zip_equal(payload->getOpOperands(), accesses)) {
+    if (!access.reads && !access.writes)
+      continue;
+    unsigned slot = access.writes ? output++ : input++;
+    if (casts.contains(operand.get()))
+      operand.set(args[slot]);
+  }
+
+  // Scalar captures have no operand position. Outputs follow inputs in
+  // the task signature, so the last binding covers any captured side write.
+  visitUsedValuesDefinedAbove(payload->getRegions(), [&](OpOperand *use) {
+    if (auto arg = casts.lookup(use->get()))
+      use->set(arg);
+  });
+}
 
 // linalg.index is tile-relative after slicing; shift it back to the global
 // index.
@@ -103,6 +137,7 @@ LogicalResult materializeMapped(const KernelPlacement &tiles,
     auto task = *built;
     markOutputs(task);
     rw.moveOpBefore(raw, task.getRegion().front().getTerminator());
+    bindCastViews(task, raw, tiles.kernel.operands());
     return success();
   }
 
@@ -149,6 +184,7 @@ LogicalResult materializeMapped(const KernelPlacement &tiles,
     Operation *tiled = rw.clone(*raw);
     for (auto [i, v] : llvm::enumerate(views))
       tiled->setOperand(i, v);
+    bindCastViews(task, tiled, tiles.kernel.operands());
     if (tiles.broadcastRhs) {
       auto matmul = cast<linalg::BatchMatmulOp>(tiled);
       auto maps = matmul.getIndexingMapsArray();

@@ -466,7 +466,8 @@ module {
     func.func @exchange(%a: memref<7x4xf32>, %b: memref<7x?xf32>, %n: index) {
       return
     }
-  })mlir", &context);
+  })mlir",
+                                           &context);
   if (!world)
     return 1;
   auto exchange = world->lookupSymbol<func::FuncOp>("exchange");

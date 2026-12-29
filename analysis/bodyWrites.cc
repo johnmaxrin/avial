@@ -133,8 +133,8 @@ void collectTaskReads(TaskOp task, TaskOpInfo &info) {
       if (!reaches)
         continue;
       if (!sameBase) {
-        info.entryDependences.push_back({store.view, load.view, store.op,
-                                         load.op});
+        info.entryDependences.push_back(
+            {store.view, load.view, store.op, load.op});
         continue;
       }
       // Internal views of a single binding share its device allocation.

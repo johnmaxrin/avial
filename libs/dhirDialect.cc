@@ -34,8 +34,8 @@ LogicalResult DhirDialect::verifyOperationAttribute(Operation *op,
   if (key == "dhir.observe_exit") {
     if (!isa<ConvergeOp>(op) ||
         !isa<UnitAttr, DenseBoolArrayAttr>(attr.getValue()))
-      return op->emitOpError(
-          "dhir.observe_exit requires a unit or boolean array on dhir.converge");
+      return op->emitOpError("dhir.observe_exit requires a unit or boolean "
+                             "array on dhir.converge");
     return success();
   }
   if (key == "dhir.partition_axes" || key == "dhir.cpu_shard" ||

@@ -79,7 +79,9 @@ analyzeIntegerScatter(scf::ForOp loop,
       !loop.getInitArgs().empty() ||
       !matchPattern(loop.getStep(), m_Constant(&step)) || step.getInt() != 1)
     return {{ProofStatus::Unknown, "unsupported-scatter-step-or-carry"},
-            {}, {}, {}};
+            {},
+            {},
+            {}};
   return checkUpdates(loop, loop.getInductionVar(), summarizeScfAccesses(loop),
                       histograms);
 }
@@ -89,7 +91,9 @@ analyzeIntegerScatter(affine::AffineForOp loop,
                       const llvm::SmallPtrSetImpl<Value> &histograms) {
   if (loop.getStepAsInt() != 1 || loop.getNumRegionIterArgs())
     return {{ProofStatus::Unknown, "unsupported-scatter-step-or-carry"},
-            {}, {}, {}};
+            {},
+            {},
+            {}};
   auto summary = summarizeScalarAccesses(loop, [](Operation *op) {
     return isa<affine::AffineForOp, scf::ForOp, scf::IfOp, scf::WhileOp>(op);
   });

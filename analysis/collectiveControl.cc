@@ -125,8 +125,7 @@ class RankAgreement {
       // Uniform reinterpretation operands prove shape agreement only.
       // They confer no containment or alias facts about the source span.
       if (isa<memref::CastOp, memref::ViewOp, memref::ReinterpretCastOp,
-              memref::SubViewOp,
-              memref::ExpandShapeOp, memref::CollapseShapeOp,
+              memref::SubViewOp, memref::ExpandShapeOp, memref::CollapseShapeOp,
               memref::TransposeOp>(op))
         return all(op->getOperands());
       if (auto alloc = dyn_cast<memref::AllocOp>(op))
