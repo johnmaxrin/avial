@@ -2,7 +2,12 @@
 // DHIR-CATEGORY: linalg-partitioning (buffers written only in an op's body)
 // What an op's body writes is an output of its task, or the other nodes would not receive it; and since the part each
 // node would write is unknown, the op is not distributed.
-// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s
+// RUN: %dhir_opt %s %configs/system_config_4_cpu.json --linalg-to-dhir --distribute-min-work=0 --verify-diagnostics | FileCheck %s
+// RUN: sed '/expected-/d' %s > %t.gpu
+// RUN: %dhir_opt %t.gpu %config_2_gpu --linalg-to-dhir --distribute-min-work=0 -o /dev/null 2>&1 | FileCheck %s --check-prefix=GPU --implicit-check-not='warning:'
+// GPU: warning: DHIR distribution fallback to logical node 0 for 'linalg.generic' in @store
+// GPU: warning: DHIR distribution fallback to ordered execution for 'linalg.generic' in @traced (cannot establish scalar sources for a root GPU task)
+// GPU: warning: DHIR distribution fallback to ordered execution for 'linalg.generic' in @none (cannot establish scalar sources for a root GPU task)
 
 #id = affine_map<(i) -> (i)>
 
@@ -18,6 +23,7 @@ func.func private @scalar(f32) -> f32
 // CHECK:           memref.store
 // CHECK-COUNT-4: partitioned = true
 func.func @store(%a: memref<8xf32>, %o: memref<8xf32>, %side: memref<8xf32>, %p: memref<8xf32>) {
+  // expected-warning @below {{fallback to logical node 0 for 'linalg.generic' in @store (cannot partition side writes in the payload)}}
   linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
       ins(%a : memref<8xf32>) outs(%o : memref<8xf32>) {
   ^bb0(%x: f32, %y: f32):
@@ -42,6 +48,7 @@ func.func @store(%a: memref<8xf32>, %o: memref<8xf32>, %side: memref<8xf32>, %p:
 func.func @traced(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>, %t: memref<8xf32>, %u: memref<8xf32>,
                   %c: i1) {
   %c0 = arith.constant 0 : index
+  // expected-warning @below {{fallback to logical node 0 for 'linalg.generic' in @traced (cannot establish scalar sources for distributed execution)}}
   linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
       ins(%a : memref<8xf32>) outs(%o : memref<8xf32>) {
   ^bb0(%x: f32, %y: f32):
@@ -65,6 +72,7 @@ func.func @traced(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>, %t: m
 func.func @none(%a: memref<8xf32>, %o: memref<8xf32>, %s: memref<8xf32>) {
   %c8 = arith.constant 8 : index
   %c0 = arith.constant 0 : index
+  // expected-warning @below {{fallback to logical node 0 for 'linalg.generic' in @none (cannot establish scalar sources for distributed execution)}}
   linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
       ins(%a : memref<8xf32>) outs(%o : memref<8xf32>) {
   ^bb0(%x: f32, %y: f32):

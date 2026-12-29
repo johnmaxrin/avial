@@ -163,8 +163,10 @@ SplitCheck checkSplit(affine::AffineForOp loop, bool singleCPU) {
     return cannot("its step is not positive");
   bool constantBounds = loop.hasConstantBounds();
   if (constantBounds &&
-      loop.getConstantUpperBound() <= loop.getConstantLowerBound())
+      loop.getConstantUpperBound() <= loop.getConstantLowerBound()) {
+    check.noWork = true;
     return cannot("it has no iterations");
+  }
 
   Value iv = loop.getInductionVar();
   bool writes = false;
@@ -206,8 +208,10 @@ SplitCheck checkSplit(affine::AffineForOp loop, bool singleCPU) {
       return cannot("its bounds are not constant and it uses more than its "
                     "own rows of a buffer it writes");
   }
-  if (!writes)
+  if (!writes) {
+    check.noWork = true;
     return cannot("it writes no buffer");
+  }
   check.canSplit = true;
   return check;
 }
@@ -276,17 +280,27 @@ bool canShardAxis(affine::AffineForOp loop) {
   return column || !loop.hasConstantLowerBound();
 }
 
-std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards) {
-  if (!hasUniformDistributionDomain(loop) || !hasSupportedScalarSources(loop))
+std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards,
+                                        StringRef *reason) {
+  auto refuse = [&](StringRef why) {
+    if (reason)
+      *reason = why;
     return std::nullopt;
-  auto plan = analyzeScfShard(loop);
-  if (!plan || (!allowGuards &&
-                (!plan->runtimeDisjoint.empty() || !plan->extents.empty())))
+  };
+  if (!hasUniformDistributionDomain(loop))
+    return refuse("cannot prove uniform control, bounds and buffer shapes");
+  if (!hasSupportedScalarSources(loop))
+    return refuse("cannot establish scalar sources for distributed execution");
+  auto plan = analyzeScfShard(loop, reason);
+  if (!plan)
     return std::nullopt;
+  if (!allowGuards &&
+      (!plan->runtimeDisjoint.empty() || !plan->extents.empty()))
+    return refuse("partitioning requires runtime alias or extent checks");
   for (auto [a, b] : plan->runtimeDisjoint)
     if (!supportsRuntimeDisjointMemRef(a, loop) ||
         !supportsRuntimeDisjointMemRef(b, loop))
-      return std::nullopt;
+      return refuse("cannot check buffer disjointness at runtime");
   return plan;
 }
 
@@ -359,8 +373,15 @@ std::optional<KernelDescription> repeatedPointwiseUpdate(Operation *loop) {
 // Prove every operand occurrence can be realized independently. Before
 // bufferization we know tensor shapes and maps, but no storage layout.
 int64_t projectedAxis(const KernelDescription &kernel, int64_t preferred,
-                      bool windows) {
-  if (kernel.sideWrites || kernel.outputs.empty())
+                      bool windows, std::string *reason) {
+  auto reject = [&](const Twine &why) -> int64_t {
+    if (reason)
+      *reason = why.str();
+    return -1;
+  };
+  if (kernel.sideWrites)
+    return reject("cannot partition side writes in the payload");
+  if (kernel.outputs.empty())
     return -1;
   auto outermost = [](Value value) -> int64_t {
     auto type = dyn_cast<ShapedType>(value.getType());
@@ -373,32 +394,41 @@ int64_t projectedAxis(const KernelDescription &kernel, int64_t preferred,
   auto first = llvm::find_if(kernel.operands(),
                              [](const KernelAccess &op) { return op.writes; });
   if (first == kernel.operands().end() || !first->map)
-    return -1;
+    return reject("missing output indexing map");
   int64_t axis = preferred >= 0 ? preferred : outermost(first->value);
-  if (axis < 0 || axis >= first->map.getNumResults())
-    return -1;
+  if (axis < 0 || axis >= first->map.getNumResults()) {
+    if (llvm::all_of(kernel.domain,
+                     [](const KernelAxis &axis) { return axis.trips == 1; }))
+      return -1; // A single point has no parallel work to lose.
+    return reject("no non-unit output dimension to partition");
+  }
   auto projected = dyn_cast<AffineDimExpr>(first->map.getResult(axis));
   if (!projected)
-    return -1;
+    return reject("output index does not project a single iterator");
   unsigned dim = projected.getPosition();
   if (dim >= kernel.domain.size() ||
-      kernel.domain[dim].order != KernelAxis::Parallel ||
-      kernel.domain[dim].trips < 2)
+      kernel.domain[dim].order != KernelAxis::Parallel)
+    return reject("output iterator is not known to be parallel");
+  if (kernel.domain[dim].trips < 0)
+    return reject("cannot prove a static trip count for the split");
+  if (kernel.domain[dim].trips < 2)
     return -1;
-  for (const KernelAccess &operand : kernel.operands()) {
+  for (auto [i, operand] : llvm::enumerate(kernel.operands())) {
     Type type = operand.value.getType();
     auto slice = projectAccess(kernel, operand, dim, windows);
     if (!slice || (preferred >= 0 && isa<TensorType>(type)))
-      return -1;
+      return reject("cannot project operand " + Twine(i) + " along iterator " +
+                    Twine(dim));
     if (auto memref = dyn_cast<MemRefType>(type);
         memref && slice->axis >= 0 && !memref.isStrided())
-      return -1;
+      return reject("cannot slice the layout of operand " + Twine(i));
     if (operand.writes &&
         (slice->axis < 0 ||
          (preferred < 0 && slice->axis != outermost(operand.value)) ||
          (preferred >= 0 &&
           !supportsSlabExchange(kernel.source, cast<MemRefType>(type)))))
-      return -1;
+      return reject("output operand " + Twine(i) +
+                    " does not support the common split");
   }
   return dim;
 }
@@ -466,7 +496,6 @@ struct Version {
 };
 struct Trial {
   Place *plan;
-  Value unavailable;
   SmallVector<Footprint, 4> reads;
   SmallVector<unsigned, 2> produced;
   llvm::SmallSetVector<unsigned, 4> sources;
@@ -714,8 +743,12 @@ class PlacementSearch {
     bool root = devices.empty() || !deviceHasGpus(devices.front()) ||
                 supported ||
                 hasSupportedScalarSources(op, PayloadPlacement::RootGPU);
-    if (!uniform || !root)
+    if (!uniform || !root) {
+      p.fallbackReason =
+          !uniform ? "cannot prove uniform control, bounds and buffer shapes"
+                   : "cannot establish scalar sources for a root GPU task";
       return success();
+    }
     p.execution = Place::NodeZero;
     if (recipe) {
       p.dim = 0;
@@ -728,7 +761,10 @@ class PlacementSearch {
     } else if (supported) {
       auto axis = preferred.find(op);
       p.dim = projectedAxis(k, axis == preferred.end() ? -1 : axis->second,
-                            axis != preferred.end());
+                            axis != preferred.end(), &p.fallbackReason);
+    } else {
+      p.fallbackReason =
+          "cannot establish scalar sources for distributed execution";
     }
     if (p.dim >= 0)
       p.execution = Place::Split;
@@ -1405,7 +1441,11 @@ class PlacementSearch {
     if (p.execution == Place::Split)
       for (auto use : t.reads)
         if (!supplied(use)) {
-          t.unavailable = use.view;
+          p.unavailableInput = use.view;
+          p.fallbackReason =
+              use.preserveHoles
+                  ? "cannot supply the previous output contents to peers"
+                  : "cannot prove input availability on peer nodes";
           p.execution = t.root ? Place::NodeZero : Place::Ordered;
           p.dim = -1;
           break;
@@ -1665,12 +1705,12 @@ class PlacementSearch {
           work += snapshots[id].work;
       return work / 2;
     };
-    SmallVector<Assignment> best;
+    SmallVector<Assignment> initial;
     SmallVector<Score> bestMessages;
     Score least;
     least.work = discountedEntryWork();
     for (unsigned i : group) {
-      best.push_back(trials[i].plan->execution);
+      initial.push_back(trials[i].plan->execution);
       least.add(compute(i));
     }
     for (unsigned i : affected) {
@@ -1680,7 +1720,8 @@ class PlacementSearch {
     if (!least.impossible &&
         llvm::any_of(group, [&](unsigned i) { return !trials[i].known; }))
       return false;
-    bool changed = false;
+    const unsigned initialImpossible = least.impossible;
+    std::optional<Assignment> winner;
     bool common =
         llvm::is_contained(choices, Place::EveryNode) && hasCommonInputs(group);
     for (auto choice : choices) {
@@ -1699,16 +1740,26 @@ class PlacementSearch {
       }
       if (!cost.preferredTo(least, choice))
         continue;
-      changed = true;
+      winner = choice;
       least = cost;
-      best.assign(group.size(), choice);
       bestMessages = std::move(pending);
     }
-    for (auto [i, place] : llvm::zip_equal(group, best))
+    for (auto [i, before] : llvm::zip_equal(group, initial)) {
+      auto place = winner.value_or(before);
       assign(i, place);
+      // Compare against the incumbent, not the last trial. A group move
+      // cannot explain an operation that was already on node zero.
+      if (before == place)
+        continue;
+      if (place == Place::NodeZero && least.impossible < initialImpossible)
+        trials[i].plan->fallbackReason =
+            "the split requires an unsupported buffer transfer";
+      else
+        trials[i].plan->fallbackReason.clear();
+    }
     for (auto [i, cost] : llvm::zip_equal(affected, bestMessages))
       messages[i] = cost;
-    return changed;
+    return winner.has_value();
   }
 
   // Check the incumbent before changing any reader. A candidate must not
@@ -2201,8 +2252,9 @@ public:
         if (networkScale != 1)
           llvm::errs() << " mpi-work=" << messageWork();
         if (t && devices.size() > 1) {
-          if (t->unavailable)
-            llvm::errs() << " unavailable-input=" << t->unavailable.getLoc();
+          if (p.unavailableInput)
+            llvm::errs() << " unavailable-input="
+                         << p.unavailableInput.getLoc();
           if (p.execution == Place::EveryNode && !t->deliveries.empty())
             llvm::errs() << " common-inputs=delivered";
           auto computeCost = compute(it->second);

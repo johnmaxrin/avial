@@ -21,6 +21,7 @@
 #include "includes/dhirOps.h"
 #include "includes/memrefLayout.h"
 #include "includes/taskBuilder.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Verifier.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -48,6 +49,54 @@ struct Selection {
   const KernelPolicy &policy;
   bool printBands, hostOnly;
   int64_t repId, convergeId = 1;
+
+  // Selection runs on a clone. Keep only locations and text across rewrites,
+  // and report the committed decisions once the entire module verifies.
+  SmallVector<Diagnostic> diagnostics = {};
+
+  Diagnostic &
+  fallback(Operation *op, StringRef reason,
+           KernelPlacement::Execution execution = KernelPlacement::Ordered) {
+    StringRef outcome = execution == KernelPlacement::NodeZero
+                            ? "logical node 0"
+                            : "ordered execution";
+    auto &diag =
+        diagnostics.emplace_back(op->getLoc(), DiagnosticSeverity::Warning);
+    diag << "DHIR distribution fallback to " << outcome;
+    if (auto scope = dyn_cast<func::FuncOp>(op))
+      diag << " for transformed loops in @" << scope.getName();
+    else {
+      diag << " for '" << op->getName() << "'";
+      if (auto func = op->getParentOfType<func::FuncOp>())
+        diag << " in @" << func.getName();
+      else if (auto schedule = op->getParentOfType<ScheduleOp>())
+        diag << " in @" << schedule.getScheduleName();
+    }
+    return diag << " (" << reason << ")";
+  }
+
+  void recordPlacements(const KernelPlacements &placements,
+                        bool retryMapped = false) {
+    if (devices.size() <= 1)
+      return;
+    for (auto &[op, p] : placements) {
+      // On a failed entry guard only the loops are final. Mapped kernels
+      // are replanned against their now-ordered producers.
+      if (retryMapped && isa<linalg::LinalgOp>(op))
+        continue;
+      if (retryMapped && p.becomesTasks()) {
+        fallback(op, "argument disjointness cannot be checked safely");
+        continue;
+      }
+      if (p.fallbackReason.empty() || p.execution == KernelPlacement::Split ||
+          p.execution == KernelPlacement::EveryNode)
+        continue;
+      auto &diag = fallback(op, p.fallbackReason, p.execution);
+      if (p.unavailableInput)
+        diag.attachNote(p.unavailableInput.getLoc())
+            << "required buffer is defined here";
+    }
+  }
 
   static void guardExtents(affine::AffineForOp root,
                            ArrayRef<affine::AffineForOp> loops,
@@ -92,6 +141,8 @@ struct Selection {
   struct UnsplitLoop {
     Operation *loop;
     std::string reason;
+    bool remark = false;
+    SmallVector<std::pair<Location, std::string>, 0> notes = {};
   };
 
   // Dependence and extent proofs belong to each candidate. A serial sibling
@@ -116,7 +167,7 @@ struct Selection {
       auto check = checkSplit(inner);
       if (!check.canSplit) {
         if (!hostOnly || check.carriesDependence || !canShardAxis(inner)) {
-          unsplit.push_back({inner, std::move(check.reason)});
+          unsplit.push_back({inner, std::move(check.reason), check.noWork});
           continue;
         }
         axes.insert(inner);
@@ -142,10 +193,8 @@ struct Selection {
     return wrapper;
   }
 
-  static InFlightDiagnostic reportUnsplit(Operation *loop,
-                                          const Twine &reason) {
-    // Not loop->emitRemark(), which would print the loop as well.
-    return mlir::emitRemark(loop->getLoc())
+  Diagnostic &reportUnsplit(Operation *loop, const Twine &reason) {
+    return diagnostics.emplace_back(loop->getLoc(), DiagnosticSeverity::Remark)
            << "affine-to-dhir: every node runs this whole loop: " << reason;
   }
 
@@ -160,15 +209,19 @@ struct Selection {
       if (isa_and_nonnull<DhirDialect>(op->getDialect()))
         return WalkResult::skip();
       if (isa<affine::AffineParallelOp>(op)) {
-        unsplit.push_back({op, "it is an affine.parallel, and only an "
-                               "affine.for can be split"});
+        unsplit.push_back({op,
+                           "it is an affine.parallel, and only an "
+                           "affine.for can be split",
+                           true});
         return WalkResult::skip();
       }
       if (!isa<affine::AffineForOp>(op))
         return WalkResult::advance();
       if (!skipBlock || op->getBlock() != skipBlock)
-        unsplit.push_back({op, "it is inside another op or in a later block of "
-                               "the function"});
+        unsplit.push_back({op,
+                           "it is inside another op or in a later block of "
+                           "the function",
+                           true});
       return WalkResult::skip();
     });
   }
@@ -234,6 +287,7 @@ struct Selection {
         llvm::append_range(writes, p.kernel.outputs);
     if (devices.size() > 1 && !writes.empty() && isa<func::FuncOp>(scope))
       guardArgumentAliases(scope, false, {}, writes);
+    recordPlacements(*placements);
     IRRewriter rw(scope->getContext());
     for (auto &[op, p] : *placements)
       if (p.becomesTasks() &&
@@ -278,8 +332,8 @@ struct Selection {
       SmallVector<affine::AffineForOp> inner;
     };
     foldLoopBounds(func);
-    SmallVector<UnsplitLoop> nested;
-    collectNestedLoops(func, nested, &func.getBody().front());
+    SmallVector<UnsplitLoop> unsplitLoops;
+    collectNestedLoops(func, unsplitLoops, &func.getBody().front());
     SmallVector<affine::AffineForOp> toReplicate;
     SmallVector<TimeLoop> timeLoops;
     struct Band {
@@ -293,7 +347,7 @@ struct Selection {
     DenseSet<Operation *> axes;
     for (auto loop : func.getBody().front().getOps<affine::AffineForOp>()) {
       if (!hasUniformDistributionDomain(loop)) {
-        reportUnsplit(loop, "its domain may differ between ranks");
+        unsplitLoops.push_back({loop, "its domain may differ between ranks"});
         continue;
       }
       hoistGlobals(loop);
@@ -305,7 +359,8 @@ struct Selection {
       // independent children still have a valid scalar source proof.
       bool supported = hasSupportedScalarSources(loop);
       if (!supported && !check.carriesDependence) {
-        reportUnsplit(loop, "its scalar sources may differ between ranks");
+        unsplitLoops.push_back(
+            {loop, "its scalar sources may differ between ranks"});
         continue;
       }
       if (supported && hostOnly && !check.canSplit &&
@@ -359,15 +414,13 @@ struct Selection {
       if (check.carriesDependence)
         inner = getInnerLoopsToSplit(loop, unsplit, hostOnly, axes);
       if (inner.empty()) {
-        InFlightDiagnostic remark = reportUnsplit(loop, check.reason);
-        for (const UnsplitLoop &innerLoop : unsplit)
-          remark.attachNote(innerLoop.loop->getLoc())
-              << "this loop inside it is not split either: "
-              << innerLoop.reason;
+        unsplitLoops.push_back({loop, std::move(check.reason), check.noWork});
+        for (auto &child : unsplit)
+          unsplitLoops.back().notes.emplace_back(child.loop->getLoc(),
+                                                 std::move(child.reason));
         continue;
       }
-      for (const UnsplitLoop &innerLoop : unsplit)
-        reportUnsplit(innerLoop.loop, innerLoop.reason);
+      llvm::append_range(unsplitLoops, unsplit);
       timeLoops.push_back({loop, std::move(inner)});
     }
 
@@ -378,7 +431,7 @@ struct Selection {
         llvm::erase_if(toReplicate, [&](affine::AffineForOp loop) {
           if (axes.contains(loop) || !loop->isBeforeInBlock(&op))
             return false;
-          reportUnsplit(loop, "a later read has unknown storage");
+          unsplitLoops.push_back({loop, "a later read has unknown storage"});
           return true;
         });
         break;
@@ -444,19 +497,15 @@ struct Selection {
       for (auto loop : time.inner)
         consider(loop);
     ScfCandidates candidates;
+    ScfRejections rejected;
     if (!devices.empty())
-      candidates = describeScfLoops(func, recipes, hostOnly);
+      candidates = describeScfLoops(func, recipes, hostOnly, rejected);
     KernelPolicy selectionPolicy = policy;
     selectionPolicy.projectLoops = true;
     auto result = placeKernels(func, devices, recipes, selectionPolicy);
     if (failed(result))
       return failure();
     auto &placements = *result;
-    for (const UnsplitLoop &loop : nested) {
-      auto it = placements.find(loop.loop);
-      if (it == placements.end() || !it->second.becomesTasks())
-        reportUnsplit(loop.loop, loop.reason);
-    }
     auto selected = [&](Operation *op) {
       auto it = placements.find(op);
       return it != placements.end() && it->second.becomesTasks() &&
@@ -479,20 +528,41 @@ struct Selection {
         entry = true;
       llvm::append_range(writes, p.kernel.outputs);
     }
-    if (entry &&
-        guardArgumentAliases(func, needsLayoutGuard || bool(original), original,
-                             writes) == AliasDecision::Unsupported) {
-      // Keep previously supplied task payloads intact. Without a source
-      // guard a guarded transformation must restore its original body.
-      if (original) {
-        func.getBody().takeBody(original.getBody());
-        return policy.mapped ? mappedOnly(func) : success();
+    bool retry = entry && guardArgumentAliases(
+                              func, needsLayoutGuard || bool(original),
+                              original, writes) == AliasDecision::Unsupported;
+    if (retry && original) {
+      // No operation in the transformed body survives the rollback.
+      if (devices.size() > 1)
+        fallback(func, "argument disjointness cannot be checked safely");
+      func.getBody().takeBody(original.getBody());
+      return policy.mapped ? mappedOnly(func) : success();
+    }
+    recordPlacements(placements, retry);
+    for (const UnsplitLoop &loop : unsplitLoops) {
+      if (placements.contains(loop.loop))
+        continue; // A projected band superseded the ordinary loop proof.
+      auto &diag = loop.remark || devices.size() <= 1
+                       ? reportUnsplit(loop.loop, loop.reason)
+                       : fallback(loop.loop, loop.reason);
+      for (const auto &[loc, reason] : loop.notes)
+        diag.attachNote(loc)
+            << "this loop inside it is not split either: " << reason;
+    }
+    // Do not diagnose a failed outer SCF cut if an inner computation was
+    // selected, or a failed inner cut covered by a projected band.
+    if (!rejected.empty())
+      for (auto &[op, p] : placements) {
+        for (auto *parent = op; parent != func; parent = parent->getParentOp())
+          rejected.erase(parent);
+        if (p.projectedLoop)
+          op->walk([&](scf::ForOp loop) { rejected.erase(loop); });
       }
-      for (auto loop : toReplicate)
-        reportUnsplit(loop, "argument disjointness cannot be checked safely");
+    if (retry) {
       // Removing a loop producer invalidates its consumers' supply proofs.
       // Start from the still intact body so mapped users see the ordered
       // writes and cannot consume a rank-local temporary as a shared input.
+      reportScfRejections(func, rejected);
       return policy.mapped ? mappedOnly(func) : success();
     }
     // Save all ordered arms before rewriting any sibling inside them.
@@ -544,8 +614,21 @@ struct Selection {
       distributeSCCs(func, repId,
                      policy.messageWork
                          ? policy.messageWork
-                         : ConvertLinalgToDhirPassOptions().minWork);
+                         : ConvertLinalgToDhirPassOptions().minWork,
+                     rejected);
+    reportScfRejections(func, rejected);
     return success();
+  }
+
+  void reportScfRejections(func::FuncOp func, const ScfRejections &rejected) {
+    if (devices.size() > 1 && !rejected.empty())
+      func.walk<WalkOrder::PreOrder>([&](scf::ForOp loop) {
+        auto it = rejected.find(loop);
+        if (it == rejected.end())
+          return WalkResult::advance();
+        fallback(loop, it->second);
+        return WalkResult::skip();
+      });
   }
 
   LogicalResult run(ModuleOp module, PrepareBands prepare) {
@@ -641,6 +724,8 @@ LogicalResult selectSourceKernels(ModuleOp module, const KernelPolicy &policy,
   if (failed(selection.run(*trial, prepare)) || failed(verify(*trial)))
     return failure();
   module.getBodyRegion().takeBody(trial->getBodyRegion());
+  for (auto &diag : selection.diagnostics)
+    module.getContext()->getDiagEngine().emit(std::move(diag));
   return success();
 }
 

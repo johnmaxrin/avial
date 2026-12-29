@@ -38,7 +38,8 @@ struct ScfShardPlan {
   bool hasReduction = false;
   SmallVector<PartitionExtent> extents;
 };
-std::optional<ScfShardPlan> analyzeScfShard(scf::ForOp loop);
+std::optional<ScfShardPlan> analyzeScfShard(scf::ForOp loop,
+                                            StringRef *reason = nullptr);
 
 struct ScalarAccess;
 // Same output ownership proof for a subset of a loop selected by SCC splitting.

@@ -202,7 +202,7 @@ void ShardWrites::record(std::optional<std::pair<int, int64_t>> address) {
   seen = true;
 }
 
-static bool
+static AccessProof
 checkShardAccesses(scf::ForOp loop, ArrayRef<ScalarAccess> accesses,
                    llvm::MapVector<Value, ShardWrites> &axes,
                    llvm::SmallPtrSetImpl<Value> &reductions,
@@ -210,31 +210,33 @@ checkShardAccesses(scf::ForOp loop, ArrayRef<ScalarAccess> accesses,
   Value iv = loop.getInductionVar();
   auto lower = getConstantIntValue(loop.getLowerBound());
   if (lower && *lower < 0)
-    return false;
+    return {ProofStatus::Disproven, "negative partition origin"};
   for (const ScalarAccess &access : accesses) {
     if (!isa<memref::LoadOp, memref::StoreOp, affine::AffineLoadOp>(access.op))
-      return false;
+      return {ProofStatus::Unknown, "unsupported memory access"};
     if (!access.writes)
       continue;
     auto output = cast<MemRefType>(access.memref.getType());
-    if (!supportsPartitionTransfer(output) ||
-        !output.getLayout().isIdentity() ||
-        !loop.isDefinedOutsideOfLoop(access.memref))
-      return false;
+    if (!supportsPartitionTransfer(output) || !output.getLayout().isIdentity())
+      return {ProofStatus::Unknown, "unsupported output shape or layout"};
+    if (!loop.isDefinedOutsideOfLoop(access.memref))
+      return {ProofStatus::Unknown, "output is defined inside the loop"};
     auto addr = ArrayPartitioningAnalysis::getUnitStrideDimensionAndOffset(
         access.op, iv);
     if (!addr) {
       auto type = dyn_cast<IntegerType>(output.getElementType());
       if (!type || (type.getWidth() != 8 && type.getWidth() != 16 &&
                     type.getWidth() != 32 && type.getWidth() != 64))
-        return false;
+        return {
+            ProofStatus::Unknown,
+            "cannot prove independent stores or an exact integer reduction"};
       reductions.insert(access.memref);
       continue;
     }
     auto &writes = axes[access.memref];
     writes.record(addr);
     if (!writes.axis)
-      return false;
+      return {ProofStatus::Unknown, "stores do not share a partition axis"};
   }
 
   for (auto &[buffer, writes] : axes) {
@@ -246,7 +248,7 @@ checkShardAccesses(scf::ForOp loop, ArrayRef<ScalarAccess> accesses,
     Value upper = loop.getUpperBound();
     auto type = cast<MemRefType>(buffer.getType());
     if (!pending || (getConstantIntValue(upper) && !type.isDynamicDim(axis)))
-      return false;
+      return {ProofStatus::Unknown, "cannot prove partition bounds"};
     pending->push_back(
         {lower ? Value{} : loop.getLowerBound(), upper, buffer, axis});
   }
@@ -262,38 +264,52 @@ checkShardAccesses(scf::ForOp loop, ArrayRef<ScalarAccess> accesses,
       continue;
     unsigned dim = *axis->second.axis;
     if (accessIVOffset(access.op, access.memref, dim, iv) != 0)
-      return false;
+      return {ProofStatus::Unknown,
+              "a read may depend on another iteration's write"};
   }
 
-  return true;
+  return {ProofStatus::Proven, "partitioned accesses"};
 }
 
 bool hasLocalShardAccesses(scf::ForOp loop, ArrayRef<ScalarAccess> accesses) {
   llvm::MapVector<Value, ShardWrites> axes;
   llvm::SmallPtrSet<Value, 4> reductions;
-  return checkShardAccesses(loop, accesses, axes, reductions) &&
+  return checkShardAccesses(loop, accesses, axes, reductions).isProven() &&
          reductions.empty();
 }
 
-std::optional<ScfShardPlan> analyzeScfShard(scf::ForOp loop) {
-  Value iv = loop.getInductionVar();
-  if (!iv.getType().isIndex() || loop.getUnsignedCmp() || iv.use_empty() ||
-      !loop.getInitArgs().empty() || getConstantIntValue(loop.getStep()) != 1)
+std::optional<ScfShardPlan> analyzeScfShard(scf::ForOp loop,
+                                            StringRef *reason) {
+  auto refuse = [&](StringRef why) {
+    if (reason)
+      *reason = why;
     return std::nullopt;
+  };
+  Value iv = loop.getInductionVar();
+  if (!iv.getType().isIndex() || loop.getUnsignedCmp() ||
+      getConstantIntValue(loop.getStep()) != 1)
+    return refuse("partitioning requires a signed unit-step index loop");
+  if (iv.use_empty())
+    return refuse("the induction variable is unused");
+  if (!loop.getInitArgs().empty())
+    return refuse("the loop carries values (iter_args)");
 
   auto summary = summarizeScfAccesses(loop);
-  if (!summary.proof.isProven() || summary.writes.empty())
-    return std::nullopt;
+  if (!summary.proof.isProven())
+    return refuse(summary.proof.reason);
+  if (summary.writes.empty())
+    return std::nullopt; // No output to distribute.
   llvm::MapVector<Value, ShardWrites> axes;
   llvm::SmallPtrSet<Value, 4> reductions;
   ScfShardPlan plan;
-  if (!checkShardAccesses(loop, summary.accesses, axes, reductions,
-                          &plan.extents))
-    return std::nullopt;
+  auto accesses = checkShardAccesses(loop, summary.accesses, axes, reductions,
+                                     &plan.extents);
+  if (!accesses.isProven())
+    return refuse(accesses.reason);
   if (!reductions.empty()) {
     auto scatter = analyzeIntegerScatter(loop, reductions);
     if (!scatter.proof.isProven())
-      return std::nullopt;
+      return refuse(scatter.proof.reason);
     plan.hasReduction = true;
     plan.runtimeDisjoint = std::move(scatter.runtimeDisjoint);
     return plan;
@@ -309,7 +325,7 @@ std::optional<ScfShardPlan> analyzeScfShard(scf::ForOp loop) {
     for (Value other : ArrayRef<Value>(buffers).drop_front(i + 1)) {
       auto separation = disjointStorage(aliases, output, other);
       if (separation.status == ProofStatus::Disproven)
-        return std::nullopt;
+        return refuse(separation.reason);
       if (!separation.isProven()) {
         if (axes.count(other))
           plan.runtimeDisjoint.emplace_back(output, other);

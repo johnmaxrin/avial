@@ -371,7 +371,7 @@ struct CpuLoops {
   }
 
   bool trySCCSplitLoop(mlir::scf::ForOp loop, int64_t &repId,
-                       bool canEmitMpiGuard) {
+                       bool canEmitMpiGuard, ScfRejections &rejected) {
     for (Operation *p = loop; p; p = p->getParentOp())
       if (p->hasAttr("dhir.serialReplicated") ||
           isa<TaskOp, ReplicateOp, ConvergeOp, linalg::LinalgOp>(p) ||
@@ -397,8 +397,10 @@ struct CpuLoops {
     // Fission creates a new distributed map, temporary buffers and a
     // serial consumer on every invocation. Only the independent work
     // amortizes communication, even inside a large enclosing loop.
-    if (getLoopWork(loop, plan.independentOps) < messageWork)
+    if (getLoopWork(loop, plan.independentOps) < messageWork) {
+      rejected.erase(loop);
       return false;
+    }
 
     for (auto [a, b] : plan.runtimeDisjoint)
       if (!supportsRuntimeDisjointLayout(a) ||
@@ -534,6 +536,11 @@ struct CpuLoops {
       rewriter.create<scf::YieldOp>(loc, fallback.getResults());
       loop.replaceAllUsesWith(branch.getResults());
     }
+    // The ordered fold is part of a successful distribution.
+    loop.walk([&](scf::ForOp nested) { rejected.erase(nested); });
+    for (auto *parent = loop->getParentOp(); parent;
+         parent = parent->getParentOp())
+      rejected.erase(parent);
     loop.erase();
     llvm::errs() << "[scc-distribute] separated acyclic work from cyclic loop"
                  << (plan.runtimeDisjoint.empty()
@@ -543,23 +550,18 @@ struct CpuLoops {
   }
 
   void sccDistributeLoops(mlir::Operation *module, int64_t &repId,
-                          ArrayRef<mlir::Operation *> skipAncestors) {
+                          ScfRejections &rejected) {
     auto devices =
         module->getParentOfType<ModuleOp>()->getAttrOfType<ArrayAttr>(
             "dhir.target_devices");
     bool canEmitMpiGuard = devices && !devices.empty();
     for (unsigned round = 0; round < 8; ++round) {
       llvm::SmallVector<mlir::scf::ForOp> loops;
-      module->walk<mlir::WalkOrder::PreOrder>([&](mlir::scf::ForOp l) {
-        for (Operation *parent = l->getParentOp(); parent;
-             parent = parent->getParentOp())
-          if (llvm::is_contained(skipAncestors, parent))
-            return;
-        loops.push_back(l);
-      });
+      module->walk<mlir::WalkOrder::PreOrder>(
+          [&](mlir::scf::ForOp l) { loops.push_back(l); });
       bool changed = false;
       for (mlir::scf::ForOp l : loops) {
-        if (trySCCSplitLoop(l, repId, canEmitMpiGuard)) {
+        if (trySCCSplitLoop(l, repId, canEmitMpiGuard, rejected)) {
           changed = true;
           break;
         }
@@ -784,7 +786,7 @@ struct CpuLoops {
 } // namespace
 
 ScfCandidates describeScfLoops(func::FuncOp func, LoopRecipes &recipes,
-                               bool hostOnly) {
+                               bool hostOnly, ScfRejections &rejected) {
   ScfCandidates candidates;
   func.walk<WalkOrder::PreOrder>([&](Operation *op) {
     if (recipes.contains(op) || op->hasAttr("dhir.serialReplicated") ||
@@ -797,14 +799,23 @@ ScfCandidates describeScfLoops(func::FuncOp func, LoopRecipes &recipes,
     if (!loop)
       return WalkResult::advance();
     // A loop carrying a descriptor may change its storage generation.
-    if (!loop.getInitArgs().empty())
+    if (!loop.getInitArgs().empty()) {
+      rejected[loop] = "the loop carries values (iter_args)";
       return WalkResult::skip();
-    auto proof = planScfLoop(loop, /*allowGuards=*/true);
-    if (!proof)
+    }
+    StringRef reason;
+    auto proof = planScfLoop(loop, /*allowGuards=*/true, &reason);
+    if (!proof) {
+      if (!reason.empty())
+        rejected[loop] = reason;
       return WalkResult::advance();
+    }
     bool rows = canBuildRows(loop, *proof);
-    if (!hostOnly && !rows)
+    if (!hostOnly && !rows) {
+      rejected[loop] =
+          "the target requires a row split but only a CPU axis split is proven";
       return WalkResult::advance();
+    }
     if (proof->hasReduction)
       llvm::errs() << "Exact integer reduction loop is independent\n";
     recipes[loop] = {rows, hostOnly, proof->hasReduction,
@@ -818,8 +829,9 @@ void materializeScf(func::FuncOp func, ArrayRef<ScfCandidate> candidates,
                     const KernelPlacements &placements, int64_t &repId) {
   CpuLoops{}.materialize(func, repId, candidates, placements);
 }
-void distributeSCCs(func::FuncOp func, int64_t &repId, int64_t messageWork) {
-  CpuLoops{messageWork}.sccDistributeLoops(func, repId, {});
+void distributeSCCs(func::FuncOp func, int64_t &repId, int64_t messageWork,
+                    ScfRejections &rejected) {
+  CpuLoops{messageWork}.sccDistributeLoops(func, repId, rejected);
 }
 bool splitCpuOutputs(func::FuncOp func) {
   return CpuLoops{}.distributeOutputOwnedNests(func);

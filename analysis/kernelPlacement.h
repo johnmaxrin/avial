@@ -32,6 +32,7 @@ struct SplitCheck {
   bool canSplit = false;
   bool needsLayoutGuard = false;
   bool carriesDependence = false;
+  bool noWork = false;
   std::string reason;
 };
 SplitCheck checkSplit(affine::AffineForOp loop, bool singleCPU = false);
@@ -44,15 +45,20 @@ bool canExposeIntegerFold(const KernelDescription &kernel);
 // fusion checks this before bufferization. Only the placement search can
 // request a preferred output coordinate or a checked input window.
 int64_t projectedAxis(const KernelDescription &kernel, int64_t preferred = -1,
-                      bool windows = false);
+                      bool windows = false, std::string *reason = nullptr);
 std::optional<KernelDescription> repeatedPointwiseUpdate(Operation *loop);
 bool hasHalo(Operation *loop);
-std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards);
+std::optional<ScfShardPlan> planScfLoop(scf::ForOp loop, bool allowGuards,
+                                        StringRef *reason = nullptr);
 bool canBuildRows(scf::ForOp loop, const ScfShardPlan &proof);
 
 struct KernelPlacement {
   enum Execution { Ordered, Split, NodeZero, EveryNode } execution = Ordered;
   KernelDescription kernel;
+  // Only a failed distribution proof supplies a reason. A legal split can
+  // also lose on cost, and a later placement trial can supersede either.
+  std::string fallbackReason;
+  Value unavailableInput;
   int64_t dim = -1;
   // One entry per operand position, including duplicates with different maps.
   SmallVector<int64_t> sliceDims, sliceExtra, overwrites;
