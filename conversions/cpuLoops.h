@@ -1,6 +1,7 @@
 #pragma once
 
 #include "analysis/kernelPlacement.h"
+#include "analysis/scheduleControl.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 
 namespace mlir::dhir {
@@ -20,6 +21,7 @@ void materializeScf(func::FuncOp func, ArrayRef<ScfCandidate> candidates,
                     const KernelPlacements &placements, int64_t &repId);
 void distributeSCCs(func::FuncOp func, int64_t &repId, int64_t messageWork,
                     ScfRejections &rejected);
-bool splitCpuOutputs(func::FuncOp func);
+// Every returned pair must be checked even if neither loop becomes a task.
+GuardPairs splitCpuOutputs(func::FuncOp func);
 
 } // namespace mlir::dhir

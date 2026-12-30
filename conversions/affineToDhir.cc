@@ -296,8 +296,15 @@ struct Selection {
     return success();
   }
 
+  // Fission and interchange can survive even when placement leaves the
+  // rewritten loops serial. Preserve their proof obligations with the source.
+  struct Reordering {
+    OwningOpRef<func::FuncOp> original;
+    GuardPairs pairs;
+  };
+
   LogicalResult convertFunction(func::FuncOp func, const IRMapping &scratch,
-                                func::FuncOp original) {
+                                Reordering &reordering) {
     // The joint pipeline has a loop partition stage. Preserve mapped-only
     // entry points, which stop at tasks without running lower-replicate.
     if (policy.mapped && hostOnly) {
@@ -395,6 +402,12 @@ struct Selection {
                 hasSupportedScalarSources(plan.loops[root]) &&
                 checkSplit(plan.loops[root]).canSplit) {
               bool guarded = !plan.runtimeDisjoint.empty();
+              // The band was analyzed on the scratch clone. The vote must
+              // name the corresponding arguments of the live function.
+              for (auto [a, b] : plan.runtimeDisjoint)
+                reordering.pairs.emplace_back(
+                    func.getArgument(cast<BlockArgument>(a).getArgNumber()),
+                    func.getArgument(cast<BlockArgument>(b).getArgNumber()));
               needsLayoutGuard |= guarded;
               bands.push_back(
                   {std::move(original), std::move(plan.permutation), guarded});
@@ -440,11 +453,9 @@ struct Selection {
     // Preserve the source before applying the first transformed band. All
     // subsequent facts, including maps of unchanged siblings, are read from
     // this same tentative revision.
-    OwningOpRef<func::FuncOp> saved;
-    if (!original && needsLayoutGuard && !bands.empty()) {
-      saved = func.clone();
-      original = *saved;
-    }
+    if (!reordering.original && needsLayoutGuard && !bands.empty())
+      reordering.original = func.clone();
+    auto original = *reordering.original;
     for (auto &band : bands) {
       unsigned root = affine::permuteLoops(band.loops, band.permutation);
       if (printBands)
@@ -528,9 +539,10 @@ struct Selection {
         entry = true;
       llvm::append_range(writes, p.kernel.outputs);
     }
-    bool retry = entry && guardArgumentAliases(
-                              func, needsLayoutGuard || bool(original),
-                              original, writes) == AliasDecision::Unsupported;
+    bool retry =
+        entry && guardArgumentAliases(func, needsLayoutGuard || bool(original),
+                                      original, writes, reordering.pairs) ==
+                     AliasDecision::Unsupported;
     if (retry && original) {
       // No operation in the transformed body survives the rollback.
       if (devices.size() > 1)
@@ -636,7 +648,7 @@ struct Selection {
     SymbolUserMap users(symbolTables, module);
     IRMapping scratch;
     OwningOpRef<ModuleOp> copy;
-    DenseMap<Operation *, OwningOpRef<func::FuncOp>> originals;
+    DenseMap<Operation *, Reordering> reorderings;
     auto entry = [&](func::FuncOp f) {
       return !f.isDeclaration() && f.getBody().hasOneBlock() &&
              !f.getNumResults() && users.useEmpty(f);
@@ -648,8 +660,9 @@ struct Selection {
           continue;
         raise = true;
         OwningOpRef<func::FuncOp> original(func.clone());
-        if (splitCpuOutputs(func))
-          originals.try_emplace(func, std::move(original));
+        GuardPairs pairs = splitCpuOutputs(func);
+        if (!pairs.empty())
+          reorderings[func] = {std::move(original), std::move(pairs)};
       }
     }
     if (raise) {
@@ -662,9 +675,7 @@ struct Selection {
         continue;
       if (entry(func)) {
         if (prepare) {
-          if (failed(convertFunction(func, scratch,
-                                     originals.count(func) ? *originals[func]
-                                                           : func::FuncOp())))
+          if (failed(convertFunction(func, scratch, reorderings[func])))
             return failure();
         } else if (failed(mappedOnly(func)))
           return failure();

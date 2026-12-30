@@ -13,9 +13,10 @@
 
 namespace mlir::dhir {
 // Snapshot the ordered computation before introducing any parallelism.
-AliasDecision guardArgumentAliases(Operation *scope, bool requireLayoutGuard,
-                                   func::FuncOp original,
-                                   ArrayRef<Value> splitOutputs) {
+AliasDecision
+guardArgumentAliases(Operation *scope, bool requireLayoutGuard,
+                     func::FuncOp original, ArrayRef<Value> splitOutputs,
+                     ArrayRef<std::pair<Value, Value>> requiredPairs) {
   using D = AliasDecision;
   auto func = dyn_cast<func::FuncOp>(scope);
   if ((!func && !isa<ScheduleOp>(scope)) ||
@@ -49,7 +50,8 @@ AliasDecision guardArgumentAliases(Operation *scope, bool requireLayoutGuard,
     if (isa<BaseMemRefType>(arg.getType()) && !arg.use_empty())
       args.push_back(arg);
   if (args.size() < 2)
-    return requireLayoutGuard ? D::Unsupported : D::Independent;
+    return requireLayoutGuard || !requiredPairs.empty() ? D::Unsupported
+                                                        : D::Independent;
 
   DenseSet<Value> written;
   bool unknown = false;
@@ -80,9 +82,15 @@ AliasDecision guardArgumentAliases(Operation *scope, bool requireLayoutGuard,
   }
 
   SmallVector<Value> pairs;
+  // One vote per unordered pair, even when several rewrites need the same
+  // check. A required pair outside the live entry descriptors forces rollback.
+  DenseSet<std::pair<Value, Value>> pending(requiredPairs.begin(),
+                                            requiredPairs.end());
   for (auto [i, a] : llvm::enumerate(args))
     for (Value b : ArrayRef<Value>(args).drop_front(i + 1)) {
-      if (!unknown && !written.contains(a) && !written.contains(b))
+      bool required = pending.erase({a, b});
+      required |= pending.erase({b, a});
+      if (!required && !unknown && !written.contains(a) && !written.contains(b))
         continue;
       if (!supportsRuntimeDisjointLayout(a) ||
           !supportsRuntimeDisjointLayout(b))
@@ -90,6 +98,8 @@ AliasDecision guardArgumentAliases(Operation *scope, bool requireLayoutGuard,
       pairs.push_back(a);
       pairs.push_back(b);
     }
+  if (!pending.empty())
+    return D::Unsupported;
   if (pairs.empty())
     return requireLayoutGuard ? D::Unsupported : D::Independent;
 

@@ -3,6 +3,7 @@
 #define I32_MEMREF int32_t *, int32_t *, int64_t, int64_t, int64_t
 typedef void Kernel(I32_MEMREF, I32_MEMREF);
 extern Kernel adjacent, separated, shifted;
+extern void serial_fission(I32_MEMREF, I32_MEMREF, I32_MEMREF);
 
 static int run(int rank, Kernel *kernel, const char *name, int offset) {
   int32_t buf[16] = {0}, ref[16] = {0};
@@ -50,6 +51,20 @@ int main(int argc, char **argv) {
   }
   bad |= run(rank, shifted, "shifted", 1);
   bad |= run(rank, shifted, "shifted", 8);
+  for (int alias = 0; alias <= 1; ++alias) {
+    int32_t a = 0, b = 1, c[8] = {0};
+    serial_fission(MR1(&a, 1), MR1(alias ? &a : &b, 1), MR1(c, 8));
+    // With overlap, three repetitions of (a + 1) * 2 yield 14. Running
+    // all increments before all multiplies would yield 24.
+    if (a != (alias ? 14 : 3) || b != (alias ? 1 : 8)) {
+      fprintf(stderr, "rank %d serial_fission alias=%d got %d,%d\n", rank,
+              alias, a, b);
+      bad = 1;
+    }
+    if (rank == 0)
+      for (int i = 0; i < 8; ++i)
+        bad |= c[i] != i;
+  }
   // A disagreement is possible even with identical input values. Only the
   // last rank aliases. Every rank must run its complete, ordered copy.
   int n;

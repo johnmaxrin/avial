@@ -134,11 +134,8 @@ struct CpuLoops {
 
   // Attempts to fission outer into one loop per output group; records MayAlias
   // guards.
-  bool tryDistributeOutputOwnedNest(
-      mlir::affine::AffineForOp outer, bool canEmitMpiGuard,
-      llvm::SmallVectorImpl<mlir::affine::AffineForOp> *createdOut = nullptr,
-      llvm::SmallVectorImpl<std::pair<mlir::Value, mlir::Value>> *guardsOut =
-          nullptr) {
+  bool tryDistributeOutputOwnedNest(affine::AffineForOp outer,
+                                    GuardPairs &guards) {
     if (outer.getStepAsInt() != 1 || outer.getNumRegionIterArgs() != 0)
       return false;
     for (Operation *p = outer; p; p = p->getParentOp())
@@ -240,7 +237,7 @@ struct CpuLoops {
     // Reject definite aliases; defer unresolved cross-group MayAlias pairs to
     // runtime guards.
     mlir::AliasAnalysis aliases(outer->getParentOp());
-    llvm::SmallVector<std::pair<mlir::Value, mlir::Value>> neededGuards;
+    GuardPairs neededGuards;
     auto accessItems = accesses.getArrayRef();
     for (unsigned i = 0; i < accessItems.size(); ++i)
       for (unsigned j = i + 1; j < accessItems.size(); ++j) {
@@ -255,7 +252,6 @@ struct CpuLoops {
         if (sep.isProven())
           continue;
         if (sep.status == mlir::dhir::ProofStatus::Disproven ||
-            !canEmitMpiGuard ||
             !mlir::dhir::supportsRuntimeDisjointMemRef(a, top) ||
             !mlir::dhir::supportsRuntimeDisjointMemRef(b, top))
           return false;
@@ -263,11 +259,7 @@ struct CpuLoops {
             cast<BlockArgument>(a).getOwner() != top->getBlock() ||
             cast<BlockArgument>(b).getOwner() != top->getBlock())
           return false;
-        auto pair = std::make_pair(a, b);
-        auto rev = std::make_pair(b, a);
-        if (!llvm::is_contained(neededGuards, pair) &&
-            !llvm::is_contained(neededGuards, rev))
-          neededGuards.push_back(pair);
+        neededGuards.emplace_back(a, b);
       }
 
     // Legality: Fission is valid if shared written buffers are indexed
@@ -312,17 +304,8 @@ struct CpuLoops {
           dead.push_back(&op);
       for (mlir::Operation *op : llvm::reverse(dead))
         op->erase();
-      if (createdOut)
-        createdOut->push_back(clone);
     }
-    if (guardsOut) {
-      for (auto pair : neededGuards) {
-        auto rev = std::make_pair(pair.second, pair.first);
-        if (!llvm::is_contained(*guardsOut, pair) &&
-            !llvm::is_contained(*guardsOut, rev))
-          guardsOut->push_back(pair);
-      }
-    }
+    llvm::append_range(guards, neededGuards);
     outer.erase();
     llvm::errs() << "Distributed an output-owned loop nest into "
                  << groups.size() << " per-output nests\n";
@@ -331,8 +314,8 @@ struct CpuLoops {
 
   // Recompute proofs on each new nest. The entry guard preserves one
   // ordered copy, including all rounds of fission and band permutation.
-  bool distributeOutputOwnedNests(func::FuncOp func) {
-    bool guarded = false;
+  GuardPairs distributeOutputOwnedNests(func::FuncOp func) {
+    GuardPairs guards;
     for (unsigned round = 0; round < 16; ++round) {
       SmallVector<affine::AffineForOp> loops;
       func.walk<WalkOrder::PostOrder>(
@@ -348,17 +331,15 @@ struct CpuLoops {
                        })
                         .wasInterrupted())
           continue;
-        SmallVector<std::pair<Value, Value>> pairs;
-        if (!tryDistributeOutputOwnedNest(loop, true, nullptr, &pairs))
+        if (!tryDistributeOutputOwnedNest(loop, guards))
           continue;
-        guarded |= !pairs.empty();
         changed = true;
         break;
       }
       if (!changed)
         break;
     }
-    return guarded;
+    return guards;
   }
   // Preserve the predicate and its exact SSA subjects across checkpointing.
   // Lower the collective only after the schedule owns MPI setup.
@@ -833,7 +814,7 @@ void distributeSCCs(func::FuncOp func, int64_t &repId, int64_t messageWork,
                     ScfRejections &rejected) {
   CpuLoops{messageWork}.sccDistributeLoops(func, repId, rejected);
 }
-bool splitCpuOutputs(func::FuncOp func) {
+GuardPairs splitCpuOutputs(func::FuncOp func) {
   return CpuLoops{}.distributeOutputOwnedNests(func);
 }
 } // namespace mlir::dhir

@@ -1,4 +1,5 @@
 // REQUIRES: tier1, mpi
+// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --affine-to-dhir --distribute-min-work=0 | FileCheck %s
 // Aliasing can change the producer of a row even when each loop uses a single
 // subscript. Exercise both sides of a cut and a loop-carried dependence.
 // RUN: env OMP_NUM_THREADS=1 "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/argument_alias_driver.c --np 1 --config %configs/system_config_1_cpu.json
@@ -43,6 +44,38 @@ module {
       %v = affine.load %a[%i] : memref<8xi32>
       %w = arith.addi %v, %c1 : i32
       affine.store %w, %b[%i] : memref<8xi32>
+    }
+    return
+  }
+
+  // Both fissioned recurrences stay serial. Only %c becomes a task, but
+  // reordering the updates to %a and %b still requires their own check.
+  // CHECK-LABEL: func.func @serial_fission(
+  // CHECK: "dhir.if_disjoint"(%arg0, %arg1, %arg0, %arg2, %arg1, %arg2)
+  // CHECK: scf.for
+  // CHECK: memref.store {{.*}}, %arg0[
+  // CHECK: scf.for
+  // CHECK: memref.store {{.*}}, %arg1[
+  // CHECK: "dhir.replicate"(%arg2)
+  // CHECK: }, {
+  // CHECK: scf.for
+  // CHECK: memref.store {{.*}}, %arg0[
+  // CHECK-NOT: scf.for
+  // CHECK: memref.store {{.*}}, %arg1[
+  func.func @serial_fission(%a: memref<1xi32>, %b: memref<1xi32>, %c: memref<8xi32>) {
+    %one = arith.constant 1 : i32
+    %two = arith.constant 2 : i32
+    affine.for %i = 0 to 3 {
+      %x = affine.load %a[0] : memref<1xi32>
+      %inc = arith.addi %x, %one : i32
+      affine.store %inc, %a[0] : memref<1xi32>
+      %y = affine.load %b[0] : memref<1xi32>
+      %dbl = arith.muli %y, %two : i32
+      affine.store %dbl, %b[0] : memref<1xi32>
+    }
+    affine.for %i = 0 to 8 {
+      %idx = arith.index_cast %i : index to i32
+      affine.store %idx, %c[%i] : memref<8xi32>
     }
     return
   }
