@@ -10,8 +10,8 @@ a memref descriptor (allocated and aligned pointers, offset, sizes, strides),
 results as trailing out-params.
 
 The driver takes a data prefix P (`prog P`), reads input i from P.in<i>.bin,
-calls the function, and compares result j with P.expected<j>.bin, on rank 0
-(--compare-on root, where DHIR gathers results) or on every rank. It prints
+calls the function, and compares result j with P.expected<j>.bin on the rank
+hosting logical node zero (--compare-on root) or on every rank. It prints
 each result's largest absolute difference and exits non-zero on a mismatch.
 Only static shapes are supported. The tolerances are --rtol and --atol, else those
 the exporter wrote to MODEL.json, else 1e-4.
@@ -275,7 +275,7 @@ def emit(name, inputs, results, compare_on, rtol, atol, bench=None, warmup=0):
             "",
             "  int bad = 0;",
         ]
-    guard = "rank == 0" if compare_on == "root" else "1"
+    guard = "dh_is_result_root(rank)" if compare_on == "root" else "1"
     lines.append(f"  if ({guard}) {{")
     compares = []
     for j, t in enumerate(results):
@@ -349,7 +349,7 @@ def main():
     ap.add_argument("--function", help="entry function (default: the only public one)")
     ap.add_argument("-o", "--output", default="-", help="driver source (default: stdout)")
     ap.add_argument("--compare-on", choices=("root", "all"), default="root",
-                    help="ranks that check the results (default: root)")
+                    help="check results on logical node zero (default) or on every rank")
     ap.add_argument("--rtol", type=float, help="default: the model's, see above")
     ap.add_argument("--atol", type=float, help="default: the model's, see above")
     ap.add_argument("--bench", type=int, metavar="ITERS",

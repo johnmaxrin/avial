@@ -279,14 +279,14 @@ class Emit(unittest.TestCase):
         self.assertIn("bad += dh_compare(out0, want0, 4, 0.0001f, 0.0f);", src)
         self.assertIn("bad += dh_compare_f64(out1, want1, 2, 0.0001, 0.0);", src)
         self.assertIn("bad += dh_compare_exact(out2, want2, sizeof(int64_t), 3);", src)
-        self.assertIn("if (rank == 0) {", src)
+        self.assertIn("if (dh_is_result_root(rank)) {", src)
         self.assertIn("return dh_finish(rank, bad);", src)
         self.assertNotIn("MPI_Wtime", src)
 
     def test_compare_on_every_rank(self):
         src = emit_driver.emit("m", [], [self.T("2xf32")], "all", 0, 0)
         self.assertIn("if (1) {", src)
-        self.assertNotIn("rank == 0", src)
+        self.assertNotIn("dh_is_result_root", src)
 
     def test_bench(self):
         src = emit_driver.emit("m", [self.T("2xf32")], [self.T("2xf32")], "root", 1e-4, 1e-4, bench=5, warmup=2)
@@ -306,7 +306,7 @@ class Emit(unittest.TestCase):
         self.assertEqual(lines[:2], ["  memset(out0, 0xff, sizeof(float) * 2);",
                                      "  memset(out1, 0xff, sizeof(int32_t) * 3);"])
         self.assertTrue(lines[2].startswith("  m("))
-        self.assertEqual(lines[3:7], ["  if (rank == 0) {", "    int first_bad = bad;", *compares])
+        self.assertEqual(lines[3:7], ["  if (dh_is_result_root(rank)) {", "    int first_bad = bad;", *compares])
         # A mismatch says which call it is from.
         self.assertEqual(lines[7:10], ["    if (bad != first_bad)",
                                        '      printf("the mismatches above are of the call after the timed ones\\n");',

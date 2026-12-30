@@ -168,6 +168,18 @@ static void dh_report_max_diff(int index, const void *got, const void *want,
   printf("output %d: max abs diff %g\n", index, max_diff);
 }
 
+// Query after the call, once the schedule has built its rank map. A model
+// with no distributed schedule runs locally and may link without the runtime.
+int dhir_runtime_rank_node(int rank, const char **nodeId, int *gpuCount)
+    __attribute__((weak));
+static int dh_is_result_root(int rank) {
+  const char *id;
+  int gpus;
+  int node =
+      dhir_runtime_rank_node ? dhir_runtime_rank_node(rank, &id, &gpus) : -1;
+  return node < 0 ? rank == 0 : node == 0;
+}
+
 // Benchmarking, for emit_driver.py --bench and hand-written drivers. The PMPI
 // profiler (libs/dhirProfile.h, linked by build_and_run_mpi.sh --profile) is
 // optional: these weak declarations are null when it is not linked.
