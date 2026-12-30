@@ -201,10 +201,13 @@ static struct {
   Operand *items;
   size_t count, capacity;
 } operands;
+// Retained slots indexed by the preceding launch's operands. A nonempty
+// slot with a null device was managed by the cache, which can evict it
+// after copying back any newer bytes. A zero-size slot was not retained.
 static struct {
   Block *items;
   size_t count, capacity;
-} carried; // Non-cached slots, indexed by the preceding launch's operands
+} carried;
 static struct {
   Write *items;
   size_t count, capacity;
@@ -595,20 +598,27 @@ static char *acquireConstant(char *host, size_t bytes) {
 // Tasks
 //===----------------------------------------------------------------------===//
 
-// Gives an operand of the current task device memory, current if the task reads
-// it: with `keep`, the device copy of its whole buffer.
 // A failed placement may retry with smaller allocations. A carried tile
 // belongs to the previous launch until placement succeeds on either path.
 static Block inherited(const Operand *o) {
-  return o->previous >= 0 && (size_t)o->previous < carried.count
-             ? carried.items[o->previous]
-             : (Block){0};
+  if (o->previous < 0 || !o->bytes)
+    return (Block){0};
+  // A discharged local result may never have reached host memory.
+  if ((size_t)o->previous >= carried.count ||
+      carried.items[o->previous].bytes != o->bytes) {
+    fprintf(stderr,
+            "dhir_gpu: previous operand %d has no retained %zu-byte tile\n",
+            o->previous, o->bytes);
+    abort();
+  }
+  return carried.items[o->previous];
 }
 
+// Gives an operand of the current task device memory, current if the task reads
+// it: with `keep`, the device copy of its whole buffer.
 static bool placeOperand(Operand *o, bool keep) {
   o->local = inherited(o);
   if (o->local.device) {
-    assert(o->local.bytes == o->bytes);
     o->device = o->local.device;
     return true;
   }
@@ -760,12 +770,20 @@ void dhir_gpu_task_done(void) {
   }
   writes.count = 0;
 
-  // Every carried slot has exactly one verified consumer. Cached dense
-  // buffers are handled above. Only non-cached allocations need a handoff.
+  // Record the logical size even for cached tiles. Only local allocations
+  // transfer ownership of a device pointer to the next launch.
   carried.count = 0;
   bool wait = false;
   for (size_t i = 0; i < operands.count; i++) {
     Operand *o = &operands.items[i];
+    if (o->retain && o->device) {
+      while (carried.count <= i) {
+        carried.items = growArray(carried.items, carried.count,
+                                  &carried.capacity, sizeof(Block));
+        carried.items[carried.count++] = (Block){0};
+      }
+      carried.items[i] = o->local.device ? o->local : (Block){NULL, o->bytes};
+    }
     if (!o->local.device)
       continue;
     if ((o->access & DHIR_GPU_WRITE) && !o->discharge) {
@@ -773,14 +791,6 @@ void dhir_gpu_task_done(void) {
                            DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE);
       copyOnStream(o->host, o->device, o->bytes);
       wait = true;
-    }
-    if (o->retain) {
-      while (carried.count <= i) {
-        carried.items = growArray(carried.items, carried.count,
-                                  &carried.capacity, sizeof(Block));
-        carried.items[carried.count++] = (Block){0};
-      }
-      carried.items[i] = o->local;
     }
     // A temporary host packing buffer can be released after this call.
     wait |= !o->retain && (o->access & DHIR_GPU_READ);

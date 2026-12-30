@@ -68,9 +68,10 @@ void dhir_gpu_task_uses(void *base, int64_t baseBytes, void *host,
 
 // Optional lifetime of the preceding operand. The compiler has verified the
 // same physical tile in consecutive launches in one rank arm. previous is
-// the preceding launch's acquisition index (-1 for a fresh binding). A
-// discharged private result need never reach host memory. The runtime cache
-// can already carry dense bindings in all mode, including through eviction.
+// the preceding launch's acquisition index (-1 for a fresh binding). For a
+// nonempty tile it must name a retained slot of the same size. A discharged
+// private result need never reach host memory. Cached constants and, in all
+// mode, dense buffers can satisfy a link even after eviction.
 void dhir_gpu_task_link(int32_t previous, int32_t retain, int32_t discharge);
 
 // The device copy of what the task's dhir_gpu_task_uses number `index`, from 0,

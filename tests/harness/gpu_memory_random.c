@@ -9,7 +9,7 @@
 // Arguments: number of steps, seed, bytes of device memory (0: no limit), the
 // most bytes a region has (default: a whole buffer), and the function of the
 // CUDA driver that returns an error, if any. Or --handoff for the bounded
-// two-launch case below.
+// two-launch cases below, --bad-link or --bad-size for a malformed handoff.
 #include "../../libs/dhirGpuMemory.h"
 
 #include <stdbool.h>
@@ -313,6 +313,41 @@ static void checkHandoff(void) {
   puts("linked launches fit in 64 bytes");
 }
 
+// A dense tile and a constant can both be cached. In all mode the cache
+// occupies all 64 bytes, so adding the output forces a retry with just the
+// 16-byte input tile. Eviction must write the private result back first.
+static void checkCachedLinks(void) {
+  deviceLimit = 64;
+  const int write = DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE;
+  const int weight = DHIR_GPU_READ | DHIR_GPU_CONSTANT;
+  for (int i = 0; i < 2; i++) {
+    int access = i ? DHIR_GPU_READ : write;
+    dhir_gpu_task_uses(memory[3], SIZE, memory[3], 16, access);
+    dhir_gpu_task_link(i ? 0 : -1, !i, !i);
+    dhir_gpu_task_uses(memory[BUFFERS], 16, memory[BUFFERS], 16, weight);
+    dhir_gpu_task_link(i ? 1 : -1, !i, 0);
+    dhir_gpu_task_uses(memory[4], SIZE, memory[4], 0, DHIR_GPU_READ);
+    dhir_gpu_task_link(i ? 2 : -1, !i, 0);
+    if (i)
+      dhir_gpu_task_uses(memory[5], 16, memory[5], 16, write);
+    if (dhir_gpu_acquire(2))
+      fail("device memory for an empty linked tile");
+    Operand plain[MAX_OPERANDS] = {{expected[3], 16, access},
+                                   {expected[BUFFERS], 16, weight},
+                                   {expected[5], 16, write}};
+    Operand device[MAX_OPERANDS] = {{dhir_gpu_acquire(0), 16, access},
+                                    {dhir_gpu_acquire(1), 16, weight}};
+    if (i)
+      device[2] = (Operand){dhir_gpu_acquire(3), 16, write};
+    launch(device, 2 + i, 21 + i);
+    dhir_gpu_task_done();
+    runKernel(plain, 2 + i, 21 + i);
+  }
+  dhir_gpu_sync_host();
+  check((Region){5, 0, 16}, "wrong result after cached handoff");
+  puts("linked dense, constant and empty tiles");
+}
+
 static void runTask(void) {
   Operand device[MAX_OPERANDS] = {{0}}, plain[MAX_OPERANDS] = {{0}};
   Region region[MAX_OPERANDS];
@@ -452,6 +487,20 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "--handoff")) {
     atexit(atEnd);
     checkHandoff();
+    checkCachedLinks();
+    return 0;
+  }
+  if (argc == 2 &&
+      (!strcmp(argv[1], "--bad-link") || !strcmp(argv[1], "--bad-size"))) {
+    if (!strcmp(argv[1], "--bad-size")) {
+      dhir_gpu_task_uses(memory[0], SIZE, memory[0], 16, DHIR_GPU_READ);
+      dhir_gpu_task_link(-1, 1, 0);
+      dhir_gpu_acquire(0);
+      dhir_gpu_task_done();
+    }
+    dhir_gpu_task_uses(memory[0], SIZE, memory[0], SIZE, DHIR_GPU_READ);
+    dhir_gpu_task_link(0, 0, 0);
+    dhir_gpu_acquire(0);
     return 0;
   }
   if (argc < 4 || argc > 6)

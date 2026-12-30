@@ -16,7 +16,15 @@
 # RUN: env DHIR_GPU_RESIDENCY=weights %t/random --handoff 2>&1 | FileCheck %s --check-prefix=HANDOFF
 # RUN: env DHIR_GPU_RESIDENCY=none %t/random --handoff | FileCheck %s --check-prefix=HANDOFF
 # HANDOFF: linked launches fit in 64 bytes
+# HANDOFF: linked dense, constant and empty tiles
 # HANDOFF-NEXT: at exit: 0 bytes of device memory, 0 streams, 0 waiting
+
+# A missing predecessor is an error even when the operand could be cached.
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random --bad-link 2>&1 | FileCheck %s --check-prefix=LINK
+# RUN: not --crash env DHIR_GPU_RESIDENCY=none %t/random --bad-link 2>&1 | FileCheck %s --check-prefix=LINK
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random --bad-size 2>&1 | FileCheck %s --check-prefix=LINK
+# RUN: not --crash env DHIR_GPU_RESIDENCY=none %t/random --bad-size 2>&1 | FileCheck %s --check-prefix=LINK
+# LINK: dhir_gpu: previous operand 0 has no retained 48-byte tile
 
 # RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 1 0 | FileCheck %s --check-prefixes=CHECK,ALL
 # RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 2 400 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,ALL
