@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "tests" / "bench"))
 
-from run_parallel_calibrate import calibration_node_block
+from run_parallel_calibrate import calibration_node_block, load_fit
 from calibrate import (
     config_machine_block,
     config_node_block,
@@ -30,6 +30,7 @@ from calibrate import (
     predict,
     spearman,
     STRIDED_FLOP_THRESHOLD,
+    write_profile,
 )
 
 def test_omp_ir_extraction():
@@ -188,9 +189,15 @@ def test_generalization_and_serial_stencil(fit):
 
 def test_profile_round_trip():
     profile = ROOT / "calibration/compute/profiles/machine_profile.json"
-    fit = json.loads(profile.read_text())["representative_machine"]
+    sample = json.loads(profile.read_text())
+    assert sample["raw_csv"] == Path(sample["raw_csv"]).name
     topology = ROOT / "tests/configs/system_config_2_cpu.json"
     with tempfile.TemporaryDirectory() as tmp:
+        saved = Path(tmp) / "machine_profile.json"
+        write_profile(saved, {**sample, "raw_csv": str(Path(tmp) / "custom.csv")})
+        assert json.loads(saved.read_text())["raw_csv"] == "custom.csv"
+        fit = load_fit(saved)
+        assert fit == sample["representative_machine"]
         config = Path(tmp) / "calibrated.json"
         for writer in (config_node_block, calibration_node_block):
             data = json.loads(topology.read_text())

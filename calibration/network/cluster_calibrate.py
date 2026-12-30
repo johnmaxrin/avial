@@ -410,7 +410,7 @@ def main():
     profile = {
         "schema_version": 2,
         "scope": "pure network calibration of cluster interconnect and collectives",
-        "config": str(config_path.resolve()),
+        "config": config_path.name,
         "world_size": world,
         "node_ids": node_ids,
         "ranks": ranks,
@@ -426,7 +426,7 @@ def main():
         },
         "gates": checks,
         "passed": passed_star,
-        "raw_csv": str(Path(args.raw).resolve())
+        "raw_csv": Path(args.raw).name
     }
     Path(args.profile).parent.mkdir(parents=True, exist_ok=True)
     Path(args.profile).write_text(json.dumps(profile, indent=2) + "\n")

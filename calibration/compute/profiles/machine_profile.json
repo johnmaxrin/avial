@@ -1603,5 +1603,5 @@
     },
     "passed": true
   },
-  "raw_csv": "/home/deadshot/mtp/avial1/calibration/compute/profiles/calibration_raw.csv"
+  "raw_csv": "calibration_raw.csv"
 }

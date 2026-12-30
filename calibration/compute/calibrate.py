@@ -360,8 +360,7 @@ def derive_direct_rates(rows, h_empirical=3.06e-6, c_empirical=None, c_floor=Non
     return res
 
 
-# Configuration attributes parsed by `includes/system_config.h`, allowing calibrated
-# metrics to be written directly into system JSON descriptors for IR cost estimation.
+# System config names accepted by libs/clusterConfig.cc for the OpenMP report.
 CONFIG_MACHINE_RATE_KEY = {"dram": "R_strided", "llc": "R_llc", "l1": "R_l1",
                            "contiguous": "R_contiguous"}
 CONFIG_NODE_RATE_KEY = {"dram": "compute_rate_strided",
@@ -410,12 +409,7 @@ def config_node_block(fit):
 
 
 def update_system_config(path, fit):
-    """Updates a system configuration file in place with newly calibrated hardware parameters.
-
-    Exposes the calibration data to downstream compilation passes: `dhir-opt` maps
-    the `machine` entry into the `dhir.machine` DLTI dictionary, enabling `analysis/costModel.cc`
-    to evaluate IR cost directly so transformation passes can evaluate candidates autonomously.
-    """
+    """Update machine defaults and every node in an existing config for the OpenMP report."""
     path = Path(path)
     config = json.loads(path.read_text())
     machine = config.setdefault("machine", {})
@@ -806,6 +800,15 @@ def derive_overheads(anchor_rows, fit=None, h_default=3.06e-6):
     return max(1e-9, c), max(0.0, h_first), max(0.0, h)
 
 
+def write_profile(path, profile):
+    # Keep only the filename, including when --only-validate rewrites an old profile.
+    if profile.get("raw_csv"):
+        profile = {**profile, "raw_csv": Path(profile["raw_csv"]).name}
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(profile, indent=2, default=str) + "\n")
+
+
 def run_validation(fit, val_kernels, val_sizing_plan, args, km, profile=None):
     """Profiles benchmark kernels across target dimensions and verifies analytical model accuracy."""
     val_rows = []
@@ -911,7 +914,7 @@ def run_validation(fit, val_kernels, val_sizing_plan, args, km, profile=None):
         merged = [k for k in profile.get("kernels", []) if k["kernel"] not in names]
         merged.extend(val_rows)
         profile["kernels"] = merged
-        Path(args.profile).write_text(json.dumps(profile, indent=2, default=str) + "\n")
+        write_profile(args.profile, profile)
         print(f"Updated profile with validation results: {args.profile}")
 
     return 0 if passed else 1
@@ -1329,10 +1332,9 @@ def finish_calibration(fit, anchor_rows, val_kernels, val_plan, args, km):
         "out_of_model_kernels": [],
         "parameter_checks": checks,
         "validation": None,
-        "raw_csv": str(Path(args.raw_csv).resolve()),
+        "raw_csv": args.raw_csv,
     }
-    Path(args.profile).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.profile).write_text(json.dumps(profile, indent=2, default=str) + "\n")
+    write_profile(args.profile, profile)
     print(f"Calibrated machine profile saved to: {args.profile} (raw={args.raw_csv})")
     if args.update_config:
         written = update_system_config(args.update_config, fit)
