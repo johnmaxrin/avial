@@ -88,10 +88,15 @@ static LogicalResult checkContiguousMemRef(Operation *op, MemRefType type) {
     return op->emitError(
         "non-contiguous strided memref is not supported in MPI lowering");
   // A dynamic shape is checked when the program runs (getMPIBuffer).
-  if (type.hasStaticShape() &&
-      type.getNumElements() > std::numeric_limits<int32_t>::max())
-    return op->emitError(
-        "memref has more elements than an MPI count (int32) can hold");
+  if (type.hasStaticShape() && !llvm::is_contained(type.getShape(), 0)) {
+    int64_t count = 1;
+    for (int64_t size : type.getShape()) {
+      if (size > std::numeric_limits<int32_t>::max() / count)
+        return op->emitError(
+            "memref has more elements than an MPI count (int32) can hold");
+      count *= size;
+    }
+  }
   return success();
 }
 
@@ -1230,23 +1235,62 @@ static MPIBuffer getMPIBuffer(Location loc, ConversionPatternRewriter &rewriter,
 // SendOpLowering
 //===----------------------------------------------------------------------===//
 
+// Pass a live descriptor to the runtime compiled against the selected MPI.
+// Its sizes and strides follow the two pointers and the element offset.
+static LogicalResult
+lowerStridedTransfer(Operation *op, ConversionPatternRewriter &rewriter,
+                     const LLVMTypeConverter &converter, MPIImplTraits &traits,
+                     MemRefType type, Value descriptor, Value peer, Value tag,
+                     Value comm, bool receive) {
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (type.getMemorySpaceAsInt() != 0 ||
+      converter.getIndexTypeBitwidth() != 64 ||
+      failed(type.getStridesAndOffset(strides, offset)))
+    return op->emitError(
+        "strided MPI needs a ranked host buffer with 64-bit indices");
+  auto transfer = getTransferType(op, type.getElementType(), converter);
+  if (failed(transfer))
+    return failure();
+  Location loc = op->getLoc();
+  auto slot = allocateOutParam(loc, rewriter, descriptor.getType());
+  rewriter.create<LLVM::StoreOp>(loc, descriptor, slot.ptr);
+  Value width = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI64Type(), transfer->getIntOrFloatBitWidth() / 8);
+  Value rank = rewriter.create<LLVM::ConstantOp>(loc, rewriter.getI32Type(),
+                                                 type.getRank());
+  Value direction = rewriter.create<LLVM::ConstantOp>(
+      loc, rewriter.getI32Type(), receive ? 1 : 0);
+  Value datatype = traits.getDataType(loc, rewriter, *transfer);
+  replaceWithMPICall(
+      op, rewriter, "dhir_comm_strided",
+      {slot.ptr, rank, width, datatype, peer, tag, comm, direction});
+  releaseOutParam(loc, rewriter, slot);
+  return success();
+}
+
 struct SendOpLowering : public MPIOpLowering<mpi::SendOp> {
   using MPIOpLowering::MPIOpLowering;
 
   LogicalResult
   matchAndRewrite(mpi::SendOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    FailureOr<Type> transferType =
-        checkMPIBuffer(op, op.getRef().getType(), *getTypeConverter());
-    if (failed(transferType))
+    auto type = op.getRef().getType();
+    auto *traits = getTraits(op);
+    if (!traits)
       return failure();
-
     Location loc = op.getLoc();
     auto moduleOp = op->getParentOfType<ModuleOp>();
-    MPIImplTraits *mpiTraits = getTraits(op);
-    if (!mpiTraits)
+    Value comm = traits->castComm(loc, rewriter, adaptor.getComm());
+    if (op->hasAttrOfType<UnitAttr>("dhir.strided") &&
+        getContiguity(type) != Contiguity::Contiguous)
+      return lowerStridedTransfer(op, rewriter, *getTypeConverter(), *traits,
+                                  type, adaptor.getRef(), adaptor.getDest(),
+                                  adaptor.getTag(), comm, false);
+    auto transferType = checkMPIBuffer(op, type, *getTypeConverter());
+    if (failed(transferType))
       return failure();
-    Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    auto *mpiTraits = traits;
     MPIBuffer buf =
         getMPIBuffer(loc, rewriter, *getTypeConverter(), moduleOp, comm,
                      op.getRef(), adaptor.getRef(), "mpi.send buffer");
@@ -1271,17 +1315,22 @@ struct RecvOpLowering : public MPIOpLowering<mpi::RecvOp> {
   LogicalResult
   matchAndRewrite(mpi::RecvOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    FailureOr<Type> transferType =
-        checkMPIBuffer(op, op.getRef().getType(), *getTypeConverter());
-    if (failed(transferType))
+    auto type = op.getRef().getType();
+    auto *traits = getTraits(op);
+    if (!traits)
       return failure();
-
     Location loc = op.getLoc();
     auto moduleOp = op->getParentOfType<ModuleOp>();
-    MPIImplTraits *mpiTraits = getTraits(op);
-    if (!mpiTraits)
+    Value comm = traits->castComm(loc, rewriter, adaptor.getComm());
+    if (op->hasAttrOfType<UnitAttr>("dhir.strided") &&
+        getContiguity(type) != Contiguity::Contiguous)
+      return lowerStridedTransfer(op, rewriter, *getTypeConverter(), *traits,
+                                  type, adaptor.getRef(), adaptor.getSource(),
+                                  adaptor.getTag(), comm, true);
+    auto transferType = checkMPIBuffer(op, type, *getTypeConverter());
+    if (failed(transferType))
       return failure();
-    Value comm = mpiTraits->castComm(loc, rewriter, adaptor.getComm());
+    auto *mpiTraits = traits;
     MPIBuffer buf =
         getMPIBuffer(loc, rewriter, *getTypeConverter(), moduleOp, comm,
                      op.getRef(), adaptor.getRef(), "mpi.recv buffer");

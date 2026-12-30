@@ -27,7 +27,7 @@
 // CHECK-DAG: float *want0 = (float *)dh_read_raw(argv[1], ".expected0.bin", sizeof(float), 1);
 // CHECK-DAG: uint8_t *want1 = (uint8_t *)dh_read_raw(argv[1], ".expected1.bin", sizeof(uint8_t), 6);
 // CHECK: two_io(in0, in0, 0, 4, 3, 3, 1, in1, in1, 0, 5, 1, out0, out0, 0, out1, out1, 0, 2, 3, 3, 1);
-// CHECK: if (rank == 0) {
+// CHECK: if (dh_is_result_root(rank)) {
 // CHECK-NEXT: bad += dh_compare(out0, want0, 1, 0.0001f, 0.0001f);
 // CHECK-NEXT: dh_report_max_diff(0, out0, want0, 1, sizeof(float));
 // CHECK-NEXT: bad += dh_compare_exact(out1, want1, sizeof(uint8_t), 6);

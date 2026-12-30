@@ -1,14 +1,19 @@
 // REQUIRES: tier0
-// DHIR-CATEGORY: negative-check
-// convert-dhir-to-mpi rebuilds a schedule's task loop without iter_args, so it
-// rejects a task loop that carries values, before it builds anything. (The
-// dependence graph already rejects one whose results are used.) Before, the
-// loop body's ops kept using the erased loop's arguments ("null operand
-// found").
-// RUN: not %dhir_opt %s --dhir-attach-topology=config=%configs/system_config_1_cpu.json --dhir-pipeline="linalg-to-dhir std-to-dhir dhir-to-mpi" 2>&1 | FileCheck %s --implicit-check-not="null operand"
+// DHIR-CATEGORY: depgraph-regression
+// RUN: %dhir_opt %s --dhir-attach-topology=config=%configs/system_config_1_cpu.json --dhir-pipeline="linalg-to-dhir std-to-dhir dhir-to-mpi" | FileCheck %s --implicit-check-not=dhir.task
 
-// CHECK: error: 'scf.for' op is the task loop of a dhir.schedule and carries values (iter_args), which convert-dhir-to-mpi does not support
-// The check covers every task loop, not just the first.
+// CHECK-LABEL: func.func @f(
+// CHECK: scf.for
+// CHECK: %[[V0:.*]] = memref.subview %arg0
+// CHECK: memref.store {{.*}}, %[[V0]]
+// CHECK: %[[RES:.*]] = scf.for {{.*}} iter_args(%[[ACC:.*]] = %c0) -> (index)
+// CHECK: %[[V1:.*]] = memref.subview %arg1
+// CHECK: memref.store {{.*}}, %[[V1]]
+// CHECK: %[[INC:.*]] = arith.addi %[[ACC]], %c1
+// CHECK: scf.yield %[[INC]] : index
+// CHECK: memref.load %arg1[%[[RES]]]
+// CHECK: mpi.barrier
+
 func.func @f(%a: memref<8xf32>, %b: memref<8xf32>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
@@ -21,5 +26,7 @@ func.func @f(%a: memref<8xf32>, %b: memref<8xf32>) {
     %n = arith.addi %acc, %c1 : index
     scf.yield %n : index
   }
+  %v = memref.load %b[%r] : memref<8xf32>
+  memref.store %v, %a[%r] : memref<8xf32>
   return
 }

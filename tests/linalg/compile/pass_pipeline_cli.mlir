@@ -12,7 +12,9 @@
 // RUN: diff %t.legacy.mlir %t.pipeline.mlir
 // RUN: %dhir_opt %t.buf.mlir --dhir-attach-topology="config=%config_4_cpu mpi-impl=openmpi" --convert-linalg-to-dhir --dhir-parallelize-tasks --convert-linalg-to-loops --convert-std-to-dhir --dhir-pipeline="dhir-to-mpi emit-mpi-init=false lower-to-llvm" -o %t.passes.mlir
 // RUN: diff %t.legacy.mlir %t.passes.mlir
-// RUN: FileCheck %s --check-prefix=LLVM --input-file=%t.legacy.mlir
+// RUN: FileCheck %s --check-prefixes=LLVM,ROOT --input-file=%t.legacy.mlir --implicit-check-not=dhir_comm_allgather
+// RUN: %dhir_opt %t.buf.mlir %config_4_cpu --mpi-impl=openmpi --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --dhir-to-mpi --skip-mpi-init --lower-to-llvm -o %t.split.mlir
+// RUN: FileCheck %s --check-prefixes=LLVM,SPLIT --input-file=%t.split.mlir
 // RUN: FileCheck %s --check-prefix=NO_INIT --input-file=%t.legacy.mlir
 // NO_INIT-NOT: MPI_Init
 
@@ -61,7 +63,8 @@
 // POSITIONAL: error: no cluster config 'linalg-to-dhir' (the second positional argument is read as one; give pass options as --name=value)
 
 // LLVM-DAG: llvm.func @MPI_Barrier(
-// LLVM-DAG: llvm.func @dhir_comm_allgather(
+// ROOT-DAG: llvm.func @dhir_comm_bcast(
+// SPLIT-DAG: llvm.func @dhir_comm_allgather(
 // LLVM: llvm.func @mm(
 
 // TENSOR: dhir.target_devices

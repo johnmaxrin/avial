@@ -1,0 +1,4 @@
+# REQUIRES: tier0
+# Compare every edge against the known addresses, including overlapping aliases
+# and independent pairs of ordinary and axis tasks inside nested control.
+# RUN: %python %S/dependency_scale.py %dhir_opt

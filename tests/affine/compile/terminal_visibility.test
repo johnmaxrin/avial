@@ -1,0 +1,25 @@
+# REQUIRES: tier0
+# RUN: %dhir_opt %S/../../rodinia/hotspot.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi --print-ownership -o %t 2>&1 | FileCheck %s
+# The paired updates still feed an odd tail or an even copy. Nested boundary
+# loads in the earlier serial fallback cannot read the final copy's result.
+# CHECK: [residency] checked single-field loop
+# CHECK: version=2 {{.*}}placement=exit action=refresh
+# CHECK-COUNT-2: version=4 {{.*}}placement=inline action=gather
+
+# The ordered copy of CFD is mutually exclusive with its selected sweeps.
+# Its reads cannot justify a profitability decline in the guarded arm.
+# RUN: %dhir_opt %S/../../rodinia/cfd.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --profitability-fallback --print-distribution-decisions -o %t.cfd 2>&1 | FileCheck %s --check-prefix=CFD --implicit-check-not=DECLINE
+# CFD-COUNT-4: -> DISTRIBUTE
+
+# The saved vote's SSA operands are the only source of guard facts. An
+# unrelated instruction between the vote and branch preserves residency.
+# Replacing an actual pair by a self-pair loses that disjointness proof.
+# RUN: %dhir_opt %S/../../rodinia/pathfinder.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate -o %t.tasks
+# RUN: sed '0,/"dhir.all_disjoint"/s/.*"dhir.all_disjoint".*/&\n    %unused = arith.constant 9 : i32/' %t.tasks > %t.padded
+# RUN: %dhir_opt %t.padded %configs/system_config_2_cpu.json --lower-converge --dhir-to-mpi --print-ownership -o %t.good 2>&1 | FileCheck %s --check-prefix=VALID
+# RUN: sed '0,/"dhir.all_disjoint"/s/(%arg4, %arg3,/(%arg3, %arg3,/' %t.tasks > %t.forged
+# The forged pair already invalidates same-group parallelism, before transfer placement.
+# RUN: not %dhir_opt %t.forged %configs/system_config_2_cpu.json --lower-converge --dhir-to-mpi --print-ownership -o %t.strict 2>&1 | FileCheck %s --check-prefix=STRICT --implicit-check-not='[residency] checked'
+# VALID: [residency] checked single-field loop
+# VALID-COUNT-2: version=1 out=0 guards=1 {{.*}}placement=exit action=refresh
+# STRICT: cannot prove independence from peer writes to shard output 0

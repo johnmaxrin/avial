@@ -10,39 +10,51 @@
 
 // The fill runs in the loop, after the last node's task (whose output it
 // overwrites, so there is nothing to send): its two loops close, then the task
-// loop, then the function ends.
+// loop, then the distributed arm ends.
 // FILL-LABEL: func.func @fill_after_task(
 // FILL:         scf.for
+// The old accumulator can be read on a peer before the epilogue fill.
+// FILL:           memref.copy %arg2,
+// FILL:           call @dhir_comm_bcast(
 // FILL-COUNT-4:   scf.if
 // FILL-NOT:       {{scf.if|call @dhir_comm}}
 // FILL:           memref.store %cst, %arg2
 // FILL-NEXT:    }
 // FILL-NEXT:    }
 // FILL-NEXT:    }
-// FILL-NEXT:    mpi.barrier
+// FILL-NEXT:    } else {
+// FILL-NOT:     call @dhir_comm
+// FILL:         memref.store %cst, %arg2
+// FILL:         mpi.barrier
 // FILL-NEXT:    return
 
 // The dealloc is the last op of the loop body, or comes after the loop, right
-// before the final barrier.
+// before leaving the distributed arm. Each ordered path has its own free.
 // CHECK-LABEL: func.func @alloc_in_loop(
 // CHECK:         scf.for
-// CHECK-NEXT:      %[[T:.*]] = memref.alloc()
+// CHECK:           %[[T:.*]] = memref.alloc()
 // CHECK-COUNT-8:   scf.if
 // CHECK:           call @dhir_comm_gather(
 // CHECK:           memref.dealloc %[[T]]
 // CHECK-NEXT:    }
-// CHECK-NEXT:    mpi.barrier
+// CHECK-NEXT:    } else {
+// CHECK-NOT:     call @dhir_comm
+// CHECK:         memref.dealloc
+// CHECK:         mpi.barrier
 // CHECK-NEXT:    return
 
 // CHECK-LABEL: func.func @alloc_before_loop(
 // CHECK:         %[[T2:.*]] = memref.alloc()
-// CHECK-NEXT:    scf.for
-// CHECK-NOT:     memref.dealloc
-// CHECK:         memref.dealloc %[[T2]]
-// CHECK-NEXT:    mpi.barrier
+// CHECK:         scf.for
+// CHECK-NOT:     memref.dealloc %[[T2]] :
+// CHECK:         memref.dealloc %[[T2]] :
+// CHECK-NEXT:    } else {
+// CHECK-NOT:     call @dhir_comm
+// CHECK:         memref.dealloc
+// CHECK:         mpi.barrier
 // CHECK-NEXT:    return
 
-func.func @fill_after_task(%a: memref<8x8xf32>, %b: memref<8x8xf32>, %c: memref<8x8xf32>) {
+func.func @fill_after_task(%a: memref<8x8xf32> {dhir.replicated}, %b: memref<8x8xf32> {dhir.replicated}, %c: memref<8x8xf32> {dhir.replicated}) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index
@@ -54,7 +66,7 @@ func.func @fill_after_task(%a: memref<8x8xf32>, %b: memref<8x8xf32>, %c: memref<
   return
 }
 
-func.func @alloc_in_loop(%a: memref<16x16xf32>, %b: memref<16x16xf32>) {
+func.func @alloc_in_loop(%a: memref<16x16xf32> {dhir.replicated}, %b: memref<16x16xf32> {dhir.replicated}) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index
@@ -66,7 +78,7 @@ func.func @alloc_in_loop(%a: memref<16x16xf32>, %b: memref<16x16xf32>) {
   return
 }
 
-func.func @alloc_before_loop(%a: memref<16x16xf32>, %b: memref<16x16xf32>) {
+func.func @alloc_before_loop(%a: memref<16x16xf32> {dhir.replicated}, %b: memref<16x16xf32> {dhir.replicated}) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index

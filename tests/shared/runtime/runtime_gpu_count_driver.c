@@ -48,6 +48,10 @@ static int check(int rank, const char *what, int g0, int g1, float cost,
   if (bad && rank == 0)
     fprintf(stderr, "%s: ranks on nodes %d,%d, expected %d,%d\n", what,
             rankToNode[0], rankToNode[1], want[0], want[1]);
+  if (dh_is_result_root(rank) != (want[rank] == 0)) {
+    fprintf(stderr, "%s: rank %d selected the wrong result root\n", what, rank);
+    bad = 1;
+  }
   return bad;
 }
 
@@ -64,7 +68,8 @@ int main(int argc, char **argv) {
     return dh_finish(rank, check(rank, "env", 1, 0, 1.0f, want));
   }
 
-  int bad = 0;
+  // A local model has no rank map. Its driver checks on rank zero.
+  int bad = dh_is_result_root(rank) != (rank == 0);
   const int inOrder[2] = {0, 1}, swapped[2] = {1, 0};
 
   // A GPU rank next to a CPU rank on a host with one GPU.

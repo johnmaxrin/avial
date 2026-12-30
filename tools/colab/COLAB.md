@@ -147,7 +147,7 @@ capability (7.5 on a T4) and sets `DHIR_GPU_ARCH=sm_75` in `colab_env.sh`, so th
 compile for the T4; the report header then says "GPU configs retargeted to sm_75". `run_gpu_checks.sh --gpu-arch
 sm_NN` overrides it.
 
-A program keeps nothing on the GPU between tasks unless `DHIR_GPU_RESIDENCY` says so. All checks but (g) set it to
+Adjacent kernels can share verified device tiles. Additional caching depends on `DHIR_GPU_RESIDENCY`. All checks but (g) set it to
 `all`, which tests the most of `libdhir_gpu`; to run them with another setting, set the variable before
 `run_gpu_checks.sh`. The report's header names it. Each rank gets its share of the host's cores as
 `OMP_NUM_THREADS`, unless that is set.

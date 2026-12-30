@@ -8,6 +8,8 @@
 
 // CHECK-LABEL: func.func @chain(
 // CHECK:         call @buildRankNodeMaps
+// CHECK:         mpi.allreduce
+// CHECK:         scf.if
 // CHECK-NOT:     scf.if
 // CHECK:         %[[T1:.*]] = memref.alloc() : memref<64x64xf32>
 // CHECK-NOT:     memref.alloc()
@@ -20,7 +22,7 @@
 // CHECK:         memref.dealloc %[[T1]]
 // CHECK-COUNT-2: scf.if
 // CHECK:         memref.dealloc %[[T2]]
-func.func @chain(%a: memref<64x64xf32>, %out: memref<64x64xf32>) {
+func.func @chain(%a: memref<64x64xf32> {dhir.replicated}, %out: memref<64x64xf32> {dhir.replicated}) {
   %t1 = memref.alloc() : memref<64x64xf32>
   linalg.add ins(%a, %a : memref<64x64xf32>, memref<64x64xf32>) outs(%t1 : memref<64x64xf32>)
   %t2 = memref.alloc() : memref<64x64xf32>
@@ -32,14 +34,26 @@ func.func @chain(%a: memref<64x64xf32>, %out: memref<64x64xf32>) {
 }
 
 // %t1 is freed in the level that is the first to use %t3: first the free, then
-// the allocation. %t2's first use is a copy, which every rank runs, and %t3's
-// is through a view, which is made after it.
+// the allocation. Each owner copies its slice into the newly allocated %t2.
+// The view of %t3 is created only after freeing %t1.
 // CHECK-LABEL: func.func @copy_and_view(
 // CHECK:         %[[T1:.*]] = memref.alloc() : memref<6x4xf32>
+// CHECK-NEXT:    %[[SRC0:.*]] = memref.subview %[[T1]][0, 0] [3, 4]
+// CHECK-NEXT:    %[[SRC1:.*]] = memref.subview %[[T1]][3, 0] [3, 4]
 // CHECK-NOT:     memref.alloc()
 // CHECK-COUNT-2: scf.if
+// CHECK-NOT:     {{memref.alloc|call @dhir_comm}}
 // CHECK:         %[[T2:.*]] = memref.alloc() : memref<6x4xf32>
-// CHECK-NEXT:    memref.copy %[[T1]], %[[T2]]
+// CHECK-NOT:     {{memref.alloc|memref.dealloc|call @dhir_comm}}
+// CHECK:         scf.if
+// CHECK-NEXT:    %[[DST0:.*]] = memref.subview %[[T2]][0, 0] [3, 4]
+// CHECK-NEXT:    memref.copy %[[SRC0]], %[[DST0]]
+// CHECK-NEXT:    }
+// CHECK-NOT:     {{memref.alloc|memref.dealloc|call @dhir_comm}}
+// CHECK:         scf.if
+// CHECK-NEXT:    %[[DST1:.*]] = memref.subview %[[T2]][3, 0] [3, 4]
+// CHECK-NEXT:    memref.copy %[[SRC1]], %[[DST1]]
+// CHECK-NEXT:    }
 // CHECK-NEXT:    memref.dealloc %[[T1]]
 // CHECK-NOT:     scf.if
 // CHECK:         %[[T3:.*]] = memref.alloc() : memref<8x4xf32>
@@ -47,7 +61,7 @@ func.func @chain(%a: memref<64x64xf32>, %out: memref<64x64xf32>) {
 // CHECK:         scf.if
 // CHECK:         memref.dealloc %[[T2]]
 // CHECK:         memref.dealloc %[[T3]]
-func.func @copy_and_view(%a: memref<6x4xf32>, %out: memref<6x4xf32>) {
+func.func @copy_and_view(%a: memref<6x4xf32> {dhir.replicated}, %out: memref<6x4xf32> {dhir.replicated}) {
   %t1 = memref.alloc() : memref<6x4xf32>
   linalg.add ins(%a, %a : memref<6x4xf32>, memref<6x4xf32>) outs(%t1 : memref<6x4xf32>)
   %t2 = memref.alloc() : memref<6x4xf32>
@@ -62,12 +76,14 @@ func.func @copy_and_view(%a: memref<6x4xf32>, %out: memref<6x4xf32>) {
   return
 }
 
-// Stack buffers stay in the function's entry block.
+// Both stack buffers precede the rank guards in the distributed arm.
 // CHECK-LABEL: func.func @stack(
 // CHECK:         memref.alloca() : memref<8xf32>
 // CHECK:         memref.alloca() : memref<8xf32>
 // CHECK:         scf.if
 // CHECK-NOT:     memref.alloca()
+// CHECK:         } else {
+// CHECK-COUNT-2: memref.alloca() : memref<8xf32>
 // CHECK:         return
 func.func @stack(%a: memref<8xf32>, %out: memref<8xf32>) {
   %t1 = memref.alloca() : memref<8xf32>
@@ -78,13 +94,18 @@ func.func @stack(%a: memref<8xf32>, %out: memref<8xf32>) {
   return
 }
 
-// Tasks in a loop share one allocation, made before the loop.
+// The intermediate outlives the task loop. A nonempty preheader seeds the
+// loop-carried output. Its owners retain their updates until exit.
 // CHECK-LABEL: func.func @loop(
 // CHECK:         %[[T:.*]] = memref.alloc() : memref<8xf32>
+// CHECK:         call @dhir_comm_bcast(
 // CHECK:         scf.for
+// CHECK-NOT:     call @dhir_comm
+// CHECK-NOT:     memref.alloc()
+// CHECK:         call @dhir_comm_gather(
 // CHECK-NOT:     memref.alloc()
 // CHECK:         memref.dealloc %[[T]]
-func.func @loop(%a: memref<8xf32>, %out: memref<8xf32>) {
+func.func @loop(%a: memref<8xf32> {dhir.replicated}, %out: memref<8xf32> {dhir.replicated}) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index
@@ -103,8 +124,15 @@ func.func @loop(%a: memref<8xf32>, %out: memref<8xf32>) {
 // CHECK:         memref.alloc() : memref<8xf32>
 // CHECK:         scf.for
 // CHECK-NOT:     memref.alloc()
+// CHECK:         } else {
+// CHECK:         memref.alloc() : memref<8xf32>
+// CHECK:         scf.for
+// CHECK-NOT:     memref.alloc()
 // CHECK:         return
-func.func @loop_without_dealloc(%a: memref<8xf32>, %out: memref<8xf32>) {
+func.func @loop_without_dealloc(%src: memref<8xf32>, %out: memref<8xf32>) {
+  // The next stage uses both input and output. Keep their storage distinct.
+  %a = memref.alloca() : memref<8xf32>
+  memref.copy %src, %a : memref<8xf32> to memref<8xf32>
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index
@@ -123,7 +151,10 @@ func.func @loop_without_dealloc(%a: memref<8xf32>, %out: memref<8xf32>) {
 // CHECK:         scf.for
 // CHECK:         memref.alloc() : memref<8xf32>
 // CHECK:         memref.dealloc
-func.func @used_after_loop(%a: memref<8xf32>, %out: memref<8xf32>) {
+func.func @used_after_loop(%src: memref<8xf32>, %out: memref<8xf32>) {
+  // The next stage uses both input and output. Keep their storage distinct.
+  %a = memref.alloca() : memref<8xf32>
+  memref.copy %src, %a : memref<8xf32> to memref<8xf32>
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index

@@ -16,6 +16,9 @@
 #include <mpi.h>
 
 #include <climits>
+#include <cstring>
+#include <cstdlib>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -25,7 +28,7 @@ namespace {
 // `elements` as an MPI count or displacement, or the end of the job if it does
 // not fit one.
 int mpiCount(int64_t elements) {
-  if (elements > INT_MAX) {
+  if (elements < 0 || elements > INT_MAX) {
     fprintf(stderr,
             "error: a task output's region has %lld elements, more than an MPI "
             "count (int) holds\n",
@@ -136,4 +139,103 @@ extern "C" void dhir_comm_check_contiguous(int32_t contiguous) {
   fprintf(stderr, "error: a task output's region is not contiguous in memory, "
                   "as MPI needs\n");
   endJob();
+}
+
+extern "C" void dhir_comm_allgather_rows(void *data, int64_t bytes,
+                                         const int64_t *bounds,
+                                         const int32_t *map, int32_t nodes,
+                                         int32_t dims) {
+  const auto *shape = bounds + 2 * nodes;
+  int64_t row = 1;
+  for (int d = 1; d < dims; ++d) {
+    if (shape[d] < 0 || (row && shape[d] > INT_MAX / row))
+      endJob();
+    row *= shape[d];
+  }
+  std::vector<int64_t> counts(nodes);
+  int64_t end = 0;
+  for (int n = 0; n < nodes; ++n) {
+    auto start = bounds[2 * n], size = bounds[2 * n + 1];
+    if (start != end || size < 0 || size > shape[0] - end ||
+        (row && size > INT_MAX / row)) {
+      fprintf(stderr, "error: invalid allgather row interval\n");
+      endJob();
+    }
+    counts[n] = size * row;
+    end += size;
+  }
+  dhir_comm_allgather(data, bytes, counts.data(), map, nodes);
+}
+
+// The compiler passes a ranked, 64-bit-index host descriptor for a blocking
+// transfer. Preserve the basic MPI datatype so a dense peer can receive it.
+extern "C" int dhir_comm_strided(const void *descriptor, int rank,
+                                 int64_t width, MPI_Datatype element, int peer,
+                                 int tag, MPI_Comm comm, int receive) {
+  auto invalid = [&] {
+    fprintf(stderr, "error: invalid or overflowing strided MPI buffer\n");
+    MPI_Abort(comm, 1);
+    std::abort();
+  };
+  struct Header {
+    void *allocated;
+    void *aligned;
+    int64_t offset;
+  };
+  Header header;
+  std::memcpy(&header, descriptor, sizeof(header));
+  auto sizes = reinterpret_cast<const int64_t *>(
+      static_cast<const char *>(descriptor) + sizeof(header));
+  auto strides = sizes + rank;
+  const auto limit = std::numeric_limits<MPI_Aint>::max();
+  bool empty = false;
+  for (int d = 0; d < rank; ++d) {
+    if (sizes[d] < 0 || sizes[d] > INT_MAX)
+      invalid();
+    empty |= sizes[d] == 0;
+  }
+  MPI_Datatype type = element;
+  void *data = header.aligned;
+  if (!empty) {
+    if (!data || width <= 0 || header.offset < 0 ||
+        header.offset > limit / width)
+      invalid();
+    int64_t span = width, total = 1;
+    for (int d = rank - 1; d >= 0; --d) {
+      if (sizes[d] == 1)
+        continue;
+      if (strides[d] <= 0 || strides[d] > limit / width ||
+          total > INT_MAX / sizes[d])
+        invalid();
+      total *= sizes[d];
+      int64_t stride = strides[d] * width;
+      if (stride > (limit - span) / (sizes[d] - 1))
+        invalid();
+      span += stride * (sizes[d] - 1);
+    }
+    auto offset = header.offset * width;
+    if (offset > limit - span ||
+        reinterpret_cast<uintptr_t>(data) > UINTPTR_MAX - (offset + span))
+      invalid();
+    data = static_cast<char *>(data) + offset;
+    for (int d = rank - 1; d >= 0; --d) {
+      if (sizes[d] == 1)
+        continue;
+      MPI_Datatype next;
+      if (MPI_Type_create_hvector(int(sizes[d]), 1, strides[d] * width, type,
+                                  &next) != MPI_SUCCESS)
+        invalid();
+      if (type != element)
+        MPI_Type_free(&type);
+      type = next;
+    }
+    if (type != element && MPI_Type_commit(&type) != MPI_SUCCESS)
+      invalid();
+  }
+  int result =
+      receive ? MPI_Recv(data, !empty, type, peer, tag, comm, MPI_STATUS_IGNORE)
+              : MPI_Send(data, !empty, type, peer, tag, comm);
+  if (type != element)
+    MPI_Type_free(&type);
+  return result;
 }

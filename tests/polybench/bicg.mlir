@@ -1,11 +1,13 @@
 // REQUIRES: tier1, mpi
 // DHIR-CATEGORY: Polybench
-// s += A^T r and q = A p in one loop nest over the rows of A. Each iteration adds to all of s, so nothing is split.
+// Fission separates initialization and the two independent reductions.
 // RUN: %run_mpi %s --driver %S/bicg_driver.c --np 1
 // RUN: %run_mpi %s --driver %S/bicg_driver.c --np 3
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir 2>/dev/null | FileCheck %s
 
-// CHECK-NOT: "dhir.
+// CHECK: "dhir.if_disjoint"
+// CHECK-COUNT-3: "dhir.replicate"
+// CHECK-NOT: "dhir.replicate"
 module {
   func.func @kernel_bicg(%arg0: i32, %arg1: i32, %arg2: memref<?x9xf32>, %arg3: memref<?xf32>, %arg4: memref<?xf32>, %arg5: memref<?xf32>, %arg6: memref<?xf32>)  {
     %cst = arith.constant 0.000000e+00 : f32

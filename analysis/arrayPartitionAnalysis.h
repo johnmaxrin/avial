@@ -1,8 +1,11 @@
 #pragma once
 
-#include "analysis/broadcastAnalysis.h"
+#include "includes/dhirOps.h"
+#include "includes/workSplit.h"
 
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+
+#include <optional>
 
 // Which rows of its buffers each iteration of a loop accesses. A row is one
 // index of a buffer's first dimension. When a loop is split over the nodes, a
@@ -12,21 +15,33 @@
 namespace mlir {
 namespace dhir {
 
+struct ReplicatedLoop {
+  Value iv;
+  // Index attributes if they are constant.
+  OpFoldResult lb, ub;
+  int64_t step;
+  PartitionRounding rounding;
+
+  bool hasConstantBounds() const {
+    return isa<Attribute>(lb) && isa<Attribute>(ub);
+  }
+};
+
+// Requires signed index iteration. Returns nothing if the step is not
+// constant, or if a bound is neither constant nor an index value (as in
+// an affine.for, where it is a map).
+std::optional<ReplicatedLoop> getReplicatedLoop(ReplicateOp op);
+
 // A read or write of a buffer from outside the loop (or other op) analysed.
 struct BufferAccess {
   Operation *op;
   Value memref; // As `op` names it
   bool isWrite;
-  // The first subscript of a load or store, if it is a value and not an
-  // expression such as i + 1; otherwise null.
-  Value row;
+  bool usesRow(Value iv) const;
 };
 
 // The loop whose index is `iv`.
 Operation *getLoopOf(Value iv);
-
-// Whether `v` is defined outside `root`: neither in it nor as its argument.
-bool isFromOutside(Value v, Operation *root);
 
 // Appends the accesses of the ops nested in `root` to buffers it does not
 // allocate itself. Returns the first op whose accesses cannot all be listed
@@ -43,21 +58,10 @@ bool isSizeFromOutside(memref::DimOp dim, Operation *root);
 // `root`), so that these rows can stand for the whole buffer.
 bool usesOnlyRow(Operation *root, Value memref, Value iv);
 
-// Whether `memref` surely has all the rows from 0 to `lastRow`, the row that
-// a loop's index `iv` picks in its last iteration. A loop may run past the end
-// of a buffer it accesses only under a condition; the rows of such a loop's
-// last iterations can be neither sent nor copied to a GPU.
-bool hasRow(Value iv, int64_t lastRow, Value memref,
-            ArrayRef<BufferAccess> accesses);
-
-// Whether an iteration of `loop`, whose bounds are constant, surely accesses an
-// element that another one writes. `write` writes the row that the loop's index
-// picks, which is `first` in the first iteration and `last` in the last one.
-// Unlike findCarriedDependence, this also understands loops that are no longer
-// affine, but it only finds dependences at the first iteration of the loops
-// inside `loop`: false proves nothing.
-bool surelyDepends(const ReplicatedLoop &loop, int64_t first, int64_t last,
-                   const BufferAccess &write, const BufferAccess &other);
+// Check a same-buffer read against stores known to write the owner row.
+// A constant read of a row outside the iteration set is also safe.
+bool independentOfRowWrites(const ReplicatedLoop &loop,
+                            const BufferAccess &read);
 
 } // namespace dhir
 } // namespace mlir

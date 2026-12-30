@@ -1,6 +1,6 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: cli-dlti
-// Tasks with one repId run in parallel, so affine-to-dhir must not reuse the ID of a dhir.replicate the input has.
+// Preserve source group identity. Affine-to-dhir must not reuse the ID of a dhir.replicate the input has.
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir | FileCheck %s
 
 // CHECK: replicateID = 1 : i64

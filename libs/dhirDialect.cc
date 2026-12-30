@@ -30,6 +30,26 @@ void DhirDialect::initialize() {
 
 LogicalResult DhirDialect::verifyOperationAttribute(Operation *op,
                                                     NamedAttribute attr) {
+  StringRef key = attr.getName().getValue();
+  if (key == "dhir.observe_exit") {
+    if (!isa<ConvergeOp>(op) ||
+        !isa<UnitAttr, DenseBoolArrayAttr>(attr.getValue()))
+      return op->emitOpError("dhir.observe_exit requires a unit or boolean "
+                             "array on dhir.converge");
+    return success();
+  }
+  if (key == "dhir.partition_axes" || key == "dhir.cpu_shard" ||
+      key == "dhir.node_zero" || key == "dhir.infer_delivery") {
+    if (!isa<ReplicateOp>(op) || !isa<UnitAttr>(attr.getValue()))
+      return op->emitOpError()
+             << key << " must be a unit attribute on dhir.replicate";
+    unsigned choices = op->hasAttr("dhir.partition_axes") +
+                       op->hasAttr("dhir.cpu_shard") +
+                       op->hasAttr("dhir.node_zero");
+    if (choices > 1)
+      return op->emitOpError("conflicting partition recipes");
+    return success();
+  }
   if (attr.getName() != kTargetDevicesAttrName)
     return success();
   // Reported at the op's location: Operation::emitError would print the whole

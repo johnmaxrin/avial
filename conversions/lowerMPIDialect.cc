@@ -19,9 +19,15 @@ namespace {
 
 struct LowerMPIDialectToLLVMPass
     : public impl::LowerMPIDialectToLLVMPassBase<LowerMPIDialectToLLVMPass> {
+  using LowerMPIDialectToLLVMPassBase::LowerMPIDialectToLLVMPassBase;
   void runOnOperation() override {
     ModuleOp module = getOperation();
 
+    if (strided)
+      module.walk([](Operation *op) {
+        if (isa<mpi::SendOp, mpi::RecvOp>(op))
+          op->setAttr("dhir.strided", UnitAttr::get(op->getContext()));
+      });
     // Step 1: Set up conversion target
     MLIRContext *context = &getContext();
 

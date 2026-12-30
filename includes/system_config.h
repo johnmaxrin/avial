@@ -1,5 +1,7 @@
 #pragma once
+#include <cstdint>
 #include <map>
+#include <variant>
 #include <string>
 #include <vector>
 
@@ -13,10 +15,14 @@ struct GPUInfo {
   // The config may also give a GPU's "model"; nothing uses it.
 };
 
+// Validated optional measurements keyed by canonical report field.
+using Profile = std::map<std::string, std::variant<double, int64_t, bool>>;
+
 struct NodeInfo {
   std::string cpu_arch;
   std::vector<GPUInfo> gpus;
   float cost;
+  Profile profile, network;
 };
 
 // The config's cluster.world_size must equal node_ids.size(): it counts nodes,
@@ -27,5 +33,6 @@ struct ClusterInfo {
 
 struct SystemTopology {
   ClusterInfo cluster;
+  Profile machine, network;
   std::map<std::string, NodeInfo> nodes;
 };

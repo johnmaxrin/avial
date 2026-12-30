@@ -1,0 +1,36 @@
+# REQUIRES: tier0
+# RUN: %dhir_opt %S/../runtime/steps.mlir %configs/system_config_2_cpu.json --affine-to-dhir | FileCheck %s --implicit-check-not='"dhir.replicate"'
+# RUN: %dhir_opt %S/../runtime/steps.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate -o %t.tasks
+# RUN: %dhir_opt %t.tasks %configs/system_config_2_cpu.json --lower-converge --dhir-to-mpi -o %t.resume
+# RUN: %dhir_opt %S/../runtime/steps.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi -o %t.once
+# RUN: diff -u %t.once %t.resume
+# RUN: FileCheck %s --check-prefix=TASKS --input-file=%t.tasks
+# RUN: %dhir_opt %S/../runtime/steps.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-loops=false | FileCheck %s --check-prefix=OFF --implicit-check-not=scf.parallel
+# RUN: %dhir_opt %S/../runtime/steps.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 | FileCheck %s --check-prefix=ON
+# OFF: scheduleName = "steps"
+# ON-LABEL: scheduleName = "steps"
+# ON-COUNT-4: scf.parallel
+# ON-LABEL: scheduleName = "steps_reversed"
+# ON-COUNT-4: scf.parallel
+# TASKS-LABEL: scheduleName = "steps"
+# TASKS: "dhir.task"{{.*}}outRanges = array<i64: 0, 6>
+# TASKS: "dhir.task"{{.*}}outRanges = array<i64: 6, 10>
+# TASKS: "dhir.task"{{.*}}outRanges = array<i64: 0, 4>, outputPartitionDims = array<i64: 1>, shardGroup
+# TASKS: "dhir.task"{{.*}}outRanges = array<i64: 4, 8>, outputPartitionDims = array<i64: 1>, shardGroup
+# TASKS-LABEL: scheduleName = "steps_reversed"
+# TASKS-COUNT-2: "dhir.task"{{.*}}outputPartitionDims = array<i64: 1>, shardGroup
+# TASKS-COUNT-2: "dhir.task"{{.*}}outRanges = array<i64:
+# CHECK-LABEL: func.func @steps(
+# CHECK: "dhir.if_disjoint"
+# CHECK: "dhir.replicate"(%arg0, %arg1)
+# CHECK-NOT: dhir.partition_axes
+# CHECK: "dhir.replicate"(%arg0, %arg2)
+# CHECK: dhir.partition_axes
+# CHECK: }, {
+# CHECK-LABEL: func.func @steps_reversed(
+# CHECK: "dhir.if_disjoint"
+# CHECK: "dhir.replicate"(%arg0, %arg2)
+# CHECK: dhir.partition_axes
+# CHECK: "dhir.replicate"(%arg0, %arg1)
+# CHECK-NOT: dhir.partition_axes
+# CHECK: }, {

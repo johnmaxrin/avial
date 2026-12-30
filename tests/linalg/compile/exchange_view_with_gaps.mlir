@@ -50,28 +50,28 @@
 // ONE:         mpi.barrier
 
 //--- rows.mlir
-func.func @cols(%a: memref<3x4xf32>, %out: memref<3x8xf32>) {
+func.func @cols(%a: memref<3x4xf32> {dhir.replicated}, %out: memref<3x8xf32>) {
   %v = memref.subview %out[0, 0] [3, 4] [1, 1] : memref<3x8xf32> to memref<3x4xf32, strided<[8, 1]>>
   linalg.add ins(%a, %a : memref<3x4xf32>, memref<3x4xf32>) outs(%v : memref<3x4xf32, strided<[8, 1]>>)
   return
 }
-func.func @cols_everywhere(%a: memref<3x4xf32>, %m: memref<3x3xf32>, %out: memref<3x8xf32>, %p: memref<3x4xf32>) {
+func.func @cols_everywhere(%a: memref<3x4xf32> {dhir.replicated}, %m: memref<3x3xf32> {dhir.replicated}, %out: memref<3x8xf32>, %p: memref<3x4xf32> {dhir.replicated}) {
   %v = memref.subview %out[0, 0] [3, 4] [1, 1] : memref<3x8xf32> to memref<3x4xf32, strided<[8, 1]>>
   linalg.add ins(%a, %a : memref<3x4xf32>, memref<3x4xf32>) outs(%v : memref<3x4xf32, strided<[8, 1]>>)
   linalg.matmul ins(%m, %v : memref<3x3xf32>, memref<3x4xf32, strided<[8, 1]>>) outs(%p : memref<3x4xf32>)
   return
 }
-func.func @dynamic_stride(%a: memref<3x4xf32>, %v: memref<3x4xf32, strided<[?, 1]>>) {
+func.func @dynamic_stride(%a: memref<3x4xf32> {dhir.replicated}, %v: memref<3x4xf32, strided<[?, 1]>>) {
   linalg.add ins(%a, %a : memref<3x4xf32>, memref<3x4xf32>) outs(%v : memref<3x4xf32, strided<[?, 1]>>)
   return
 }
-func.func @large_rows(%a: memref<3x1073741824xi8>, %o: memref<3x1073741824xi8>) {
+func.func @large_rows(%a: memref<3x1073741824xi8> {dhir.replicated}, %o: memref<3x1073741824xi8>) {
   linalg.add ins(%a, %a : memref<3x1073741824xi8>, memref<3x1073741824xi8>) outs(%o : memref<3x1073741824xi8>)
   return
 }
 
 //--- one_node.mlir
-func.func @cols(%a: memref<2x4xf32>, %out: memref<2x8xf32>) {
+func.func @cols(%a: memref<2x4xf32> {dhir.replicated}, %out: memref<2x8xf32>) {
   %v = memref.subview %out[0, 0] [2, 4] [1, 1] : memref<2x8xf32> to memref<2x4xf32, strided<[8, 1]>>
   linalg.add ins(%a, %a : memref<2x4xf32>, memref<2x4xf32>) outs(%v : memref<2x4xf32, strided<[8, 1]>>)
   return

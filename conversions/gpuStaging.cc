@@ -1,7 +1,8 @@
 #include "conversions/gpuStaging.h"
 
-#include "analysis/bodyWrites.h"
-#include "analysis/linalgPartition.h"
+#include "analysis/ownershipPlan.h"
+#include "conversions/runtimeMemoryGuards.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "conversions/mapGpuTasks.h"
 #include "includes/clusterConfig.h"
 #include "includes/memrefLayout.h"
@@ -18,7 +19,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
-#include "llvm/ADT/SetVector.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
 #include <optional>
@@ -48,36 +49,23 @@ static bool isOneBlock(MemRefType type) {
 // block, else `value`. All views of a buffer should find its one device copy.
 static Value getRootBuffer(ModuleOp module, Value value) {
   Value root = value;
-  while (auto view = root.getDefiningOp<ViewLikeOpInterface>())
+  // A reinterpret_cast may extend beyond the logical shape of its source.
+  // Only walk views whose elements must lie in the named source region.
+  while (auto view = root.getDefiningOp<ViewLikeOpInterface>()) {
+    if (!isa<memref::SubViewOp, memref::ViewOp, memref::CastOp,
+             memref::ExpandShapeOp, memref::CollapseShapeOp,
+             memref::TransposeOp>(view.getOperation()))
+      break;
     root = view.getViewSource();
+  }
   auto type = dyn_cast<MemRefType>(root.getType());
   return type && isOneBlock(type) && getElementSize(module, type) ? root
                                                                   : value;
 }
 
-// Whether `value` can only be (a view of) a constant global.
-static bool isConstantData(Value value) {
-  SmallVector<Value> bases;
-  return collectUnderlyingMemRefs(value, bases) &&
-         llvm::all_of(bases, [](Value base) {
-           auto get = base.getDefiningOp<memref::GetGlobalOp>();
-           if (!get)
-             return false;
-           auto global = SymbolTable::lookupNearestSymbolFrom<memref::GlobalOp>(
-               get, get.getNameAttr());
-           return global && global.getConstant();
-         });
-}
-
-// Whether `value` can only be (a view of) a buffer the program allocates.
-static bool isAllocatedHere(Value value) {
-  SmallVector<Value> bases;
-  return collectUnderlyingMemRefs(value, bases) &&
-         llvm::all_of(bases, [](Value base) {
-           return base.getDefiningOp<memref::AllocOp>() ||
-                  base.getDefiningOp<memref::AllocaOp>();
-         });
-}
+GpuMemory::GpuMemory(ModuleOp module, const VerifiedSchedule &plan,
+                     SmallVectorImpl<scf::ParallelOp> &copies)
+    : module(module), enabled(plan.hasGpuTasks()), plan(plan), copies(copies) {}
 
 static Value makeI32(OpBuilder &b, Location loc, int64_t value) {
   return b.create<arith::ConstantIntOp>(loc, value, 32);
@@ -101,62 +89,83 @@ void GpuMemory::call(OpBuilder &b, Location loc, StringRef name,
 GpuMemory::Span GpuMemory::getSpan(OpBuilder &b, Location loc, Value buffer,
                                    int64_t elementBytes) {
   auto type = cast<MemRefType>(buffer.getType());
-  Value first = getFirstElementPtr(b, loc, buffer, elementBytes);
   auto constant = [&](int64_t value) -> Value {
-    return b.create<arith::ConstantIndexOp>(loc, value);
+    return arith::ConstantIntOp::create(b, loc, value, 64);
   };
-  auto toI64 = [&](Value index) -> Value {
-    return b.create<arith::IndexCastOp>(loc, b.getI64Type(), index);
+  auto invalid = [&]() -> Span {
+    emitError(loc, "GPU host byte span overflows int64 for ") << type;
+    failed = true;
+    // The transactional conversion discards the entire replacement.
+    return {LLVM::ZeroOp::create(b, loc,
+                                 LLVM::LLVMPointerType::get(b.getContext())),
+            constant(0)};
   };
-  if (type.hasStaticShape() && type.getNumElements() == 0)
-    return {first, toI64(constant(0))};
+  if (llvm::is_contained(type.getShape(), 0))
+    return {getFirstElementPtr(b, loc, buffer, elementBytes), constant(0)};
 
-  if (getContiguity(type) == Contiguity::Contiguous) {
-    if (type.hasStaticShape())
-      return {first, toI64(constant(type.getNumElements() * elementBytes))};
-    Value bytes = constant(elementBytes);
-    for (int64_t d = 0; d < type.getRank(); ++d)
-      bytes = b.create<arith::MulIOp>(loc, bytes,
-                                      b.create<memref::DimOp>(loc, buffer, d));
-    return {first, toI64(bytes)};
-  }
-
-  // The last element of each dimension lies (size - 1) * stride from its first,
-  // which is before it if the stride is negative.
+  // A packed tile's allocation size says nothing about the distance between
+  // its first and last host elements. Check that distance independently.
   SmallVector<int64_t> strides;
   int64_t offset;
+  if (mlir::failed(type.getStridesAndOffset(strides, offset)))
+    return invalid();
+  int64_t byteOffset;
+  if (!ShapedType::isDynamic(offset) &&
+      llvm::MulOverflow(offset, elementBytes, byteOffset))
+    return invalid();
+  Value first = getFirstElementPtr(b, loc, buffer, elementBytes);
   if (type.hasStaticShape() &&
-      succeeded(type.getStridesAndOffset(strides, offset)) &&
       llvm::all_of(strides, [](int64_t stride) { return stride >= 0; })) {
-    int64_t last = 0;
-    for (auto [size, stride] : llvm::zip_equal(type.getShape(), strides))
-      last += (size - 1) * stride;
-    return {first, toI64(constant((last + 1) * elementBytes))};
+    int64_t span = 1;
+    for (auto [size, stride] : llvm::zip_equal(type.getShape(), strides)) {
+      int64_t distance;
+      if (llvm::MulOverflow(size - 1, stride, distance) ||
+          llvm::AddOverflow(span, distance, span))
+        return invalid();
+    }
+    if (llvm::MulOverflow(span, elementBytes, span))
+      return invalid();
+    return {first, constant(span)};
   }
-  auto metadata = b.create<memref::ExtractStridedMetadataOp>(loc, buffer);
-  Value zero = constant(0), one = constant(1);
-  Value lowest = zero, highest = one;
-  Value isEmpty = b.create<arith::ConstantIntOp>(loc, 0, 1);
-  for (auto [size, stride] :
-       llvm::zip_equal(metadata.getSizes(), metadata.getStrides())) {
-    Value distance = b.create<arith::MulIOp>(
-        loc, b.create<arith::SubIOp>(loc, size, one), stride);
-    lowest = b.create<arith::AddIOp>(
-        loc, lowest, b.create<arith::MinSIOp>(loc, distance, zero));
-    highest = b.create<arith::AddIOp>(
-        loc, highest, b.create<arith::MaxSIOp>(loc, distance, zero));
-    isEmpty = b.create<arith::OrIOp>(
-        loc, isEmpty,
-        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, size, zero));
+
+  RuntimeMemoryGuards guard(b, loc);
+  auto md = memref::ExtractStridedMetadataOp::create(b, loc, buffer);
+  Value nonEmpty = guard.valid;
+  SmallVector<Value> sizes;
+  for (Value size : md.getSizes()) {
+    Value n = guard.i64(size);
+    guard.require(guard.cmp(arith::CmpIPredicate::sge, n, guard.zero));
+    nonEmpty = arith::AndIOp::create(
+        b, loc, nonEmpty, guard.cmp(arith::CmpIPredicate::ne, n, guard.zero));
+    sizes.push_back(n);
+  }
+  // Accumulate unsigned magnitudes separately, including INT64_MIN. An
+  // empty view has no displacement even if other dimensions are large.
+  Value before = guard.zero, after = guard.zero;
+  for (auto [size, stride] : llvm::zip_equal(sizes, md.getStrides())) {
+    Value step = guard.i64(stride);
+    Value count = arith::SubIOp::create(b, loc, size, guard.one);
+    count = arith::SelectOp::create(b, loc, nonEmpty, count, guard.zero);
+    Value neg = arith::MinSIOp::create(b, loc, step, guard.zero);
+    Value pos = arith::MaxSIOp::create(b, loc, step, guard.zero);
+    Value magnitude = arith::SubIOp::create(b, loc, guard.zero, neg);
+    before = guard.add(before, guard.mul(count, magnitude));
+    after = guard.add(after, guard.mul(count, pos));
   }
   Value scale = constant(elementBytes);
-  Value start = toI64(b.create<arith::MulIOp>(loc, lowest, scale));
-  Value bytes = b.create<arith::MulIOp>(
-      loc, b.create<arith::SubIOp>(loc, highest, lowest), scale);
-  bytes = b.create<arith::SelectOp>(loc, isEmpty, zero, bytes);
+  Value backward = guard.mul(before, scale);
+  Value extent = guard.add(guard.add(before, after), guard.one);
+  Value bytes = guard.mul(extent, scale);
+  guard.require(guard.cmp(arith::CmpIPredicate::sge, bytes, guard.zero));
+  bytes = arith::SelectOp::create(b, loc, nonEmpty, bytes, guard.zero);
+  Value address = LLVM::PtrToIntOp::create(b, loc, b.getI64Type(), first);
+  guard.require(guard.cmp(arith::CmpIPredicate::uge, address, backward));
+  guard.add(arith::SubIOp::create(b, loc, address, backward), bytes);
+  cf::AssertOp::create(b, loc, guard.valid, "invalid GPU host byte span");
+  Value start = arith::SubIOp::create(b, loc, guard.zero, backward);
   Value ptr = b.create<LLVM::GEPOp>(loc, first.getType(), b.getI8Type(), first,
                                     ValueRange{start});
-  return {ptr, toI64(bytes)};
+  return {ptr, bytes};
 }
 
 void GpuMemory::hostAccess(OpBuilder &b, Location loc, Value buffer,
@@ -185,120 +194,26 @@ LogicalResult GpuMemory::finish(OpBuilder &b, Location loc) {
   return failure(failed);
 }
 
-// Whether the scf.for nest `op` writes every element of `buffer`, by a store at
-// the nest's induction variables.
-static bool overwritesBuffer(Operation &op, Value buffer) {
-  auto type = dyn_cast<MemRefType>(buffer.getType());
-  if (!isa<scf::ForOp>(op) || !type || !type.hasStaticShape() ||
-      getContiguity(type) != Contiguity::Contiguous)
-    return false;
-  return op
-      .walk([&](memref::StoreOp store) {
-        if (store.getMemRef() != buffer)
-          return WalkResult::advance();
-        // The size of the buffer's dimension each loop runs over.
-        llvm::SmallDenseMap<Value, int64_t> sizes;
-        for (auto [index, size] :
-             llvm::zip_equal(store.getIndices(), type.getShape()))
-          if (!sizes.try_emplace(index, size).second)
-            return WalkResult::advance();
-        for (Operation *parent = store->getParentOp();;
-             parent = parent->getParentOp()) {
-          auto loop = dyn_cast<scf::ForOp>(parent);
-          if (!loop)
-            return WalkResult::advance();
-          std::optional<int64_t> lower =
-              getConstantIntValue(loop.getLowerBound());
-          std::optional<int64_t> upper =
-              getConstantIntValue(loop.getUpperBound());
-          std::optional<int64_t> step = getConstantIntValue(loop.getStep());
-          if (!lower || !upper || !step || *lower >= *upper)
-            return WalkResult::advance();
-          if (auto it = sizes.find(loop.getInductionVar()); it != sizes.end()) {
-            if (*lower != 0 || *upper != it->second || *step != 1)
-              return WalkResult::advance();
-            sizes.erase(it);
-          }
-          if (parent == &op)
-            break;
-        }
-        return sizes.empty() ? WalkResult::interrupt() : WalkResult::advance();
-      })
-      .wasInterrupted();
-}
-
 void GpuMemory::cloneHostOp(OpBuilder &b, Operation &op, IRMapping &mapping) {
-  auto copy = dyn_cast<memref::CopyOp>(op);
-  if (enabled && copy) {
-    if (!emitPartialCopy(b, copy, mapping))
-      emitCopy(b, copy.getLoc(), mapping.lookupOrDefault(copy.getSource()),
-               mapping.lookupOrDefault(copy.getTarget()));
-    return;
-  }
-  if (enabled && emitFill(b, op, mapping))
-    return;
-  if (enabled)
+  if (enabled) {
+    if (auto copy = dyn_cast<memref::CopyOp>(op)) {
+      emitCopy(b, copy.getLoc(), mapping.lookup(copy.getSource()),
+               mapping.lookup(copy.getTarget()));
+      return;
+    }
+    if (auto *host = plan.hostPlan(&op); host && host->fill) {
+      emitFill(b, op, mapping, cast<memref::StoreOp>(host->fill));
+      return;
+    }
     beforeHostOp(b, op, mapping);
+  }
   b.clone(op, mapping);
 }
 
-// The store of a loop nest that writes one value to every element of a buffer
-// and does nothing else; else null.
-static memref::StoreOp getFillStore(Operation &op) {
-  Operation *current = &op;
-  while (auto loop = dyn_cast<scf::ForOp>(current)) {
-    if (loop.getNumResults() != 0 ||
-        !llvm::hasNItems(*loop.getBody(), 2)) // and the scf.yield
-      return nullptr;
-    current = &loop.getBody()->front();
-  }
-  auto store = dyn_cast<memref::StoreOp>(current);
-  return store && current != &op &&
-                 !op.isAncestor(
-                     store.getValue().getParentRegion()->getParentOp()) &&
-                 overwritesBuffer(op, store.getMemRef())
-             ? store
-             : nullptr;
-}
-
-// Whether GPU tasks use `root`, or views of it, and whatever is copied into it
-// comes from a buffer of the program: the caller's data are on the host.
-static bool isFilledForDevice(Value root) {
-  bool usedByTask = false;
-  SmallVector<Value> values{root};
-  while (!values.empty()) {
-    Value value = values.pop_back_val();
-    for (Operation *user : value.getUsers()) {
-      if (auto view = dyn_cast<ViewLikeOpInterface>(user))
-        values.append(view->result_begin(), view->result_end());
-      auto copy = dyn_cast<memref::CopyOp>(user);
-      if (copy && copy.getTarget() == value &&
-          !isAllocatedHere(copy.getSource()))
-        return false;
-      auto task = dyn_cast<TaskOp>(user);
-      if (!task)
-        task = user->getParentOfType<TaskOp>();
-      auto target =
-          task ? task->getAttrOfType<TargetDeviceSpecAttr>("target") : nullptr;
-      usedByTask |= target && deviceHasGpus(target);
-    }
-  }
-  return usedByTask;
-}
-
-// A fill of a buffer that the device uses next: the device makes it where data
-// stays there, rather than get the filled buffer from the host.
-bool GpuMemory::emitFill(OpBuilder &b, Operation &op, IRMapping &mapping) {
-  memref::StoreOp store = getFillStore(op);
-  if (!store)
-    return false;
+void GpuMemory::emitFill(OpBuilder &b, Operation &op, IRMapping &mapping,
+                         memref::StoreOp store) {
   auto type = cast<MemRefType>(store.getMemRef().getType());
   Value root = getRootBuffer(module, store.getMemRef());
-  if (!isOneBlock(type) ||
-      !(type.getElementType().isF32() || type.getElementType().isInteger(32)) ||
-      !isAllocatedHere(root) || !isFilledForDevice(root))
-    return false;
-
   Location loc = op.getLoc();
   Value value = mapping.lookupOrDefault(store.getValue());
   if (type.getElementType().isF32())
@@ -313,7 +228,7 @@ bool GpuMemory::emitFill(OpBuilder &b, Operation &op, IRMapping &mapping) {
        {whole.ptr, whole.bytes, span.ptr, span.bytes, value}, b.getI32Type(),
        &isFilled);
   if (!isFilled)
-    return true; // An error was reported.
+    return; // An error was reported.
   Value onHost = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
                                          isFilled, makeI32(b, loc, 0));
   b.create<scf::IfOp>(loc, onHost, [&](OpBuilder &b, Location loc) {
@@ -322,11 +237,14 @@ bool GpuMemory::emitFill(OpBuilder &b, Operation &op, IRMapping &mapping) {
     b.clone(op, hostMapping);
     b.create<scf::YieldOp>(loc);
   });
-  return true;
 }
 
 void GpuMemory::emitCopy(OpBuilder &b, Location loc, Value source, Value target,
                          bool isPart) {
+  if (!enabled) {
+    memref::CopyOp::create(b, loc, source, target);
+    return;
+  }
   if (!emitBlockCopy(b, loc, source, target) &&
       !emitCopyTask(b, loc, source, target, isPart))
     emitHostCopy(b, loc, source, target);
@@ -334,90 +252,49 @@ void GpuMemory::emitCopy(OpBuilder &b, Location loc, Value source, Value target,
 
 void GpuMemory::emitHostCopy(OpBuilder &b, Location loc, Value source,
                              Value target) {
-  auto copy = b.create<memref::CopyOp>(loc, source, target);
-  OpBuilder::InsertionGuard guard(b);
-  b.setInsertionPoint(copy);
-  beforeHostOp(b, *copy, IRMapping());
+  read(b, loc, source);
+  write(b, loc, target);
+  memref::CopyOp::create(b, loc, source, target);
 }
 
-// A copy of which each node needs only some rows. A GPU has no more of them
-// than its node wrote or received, so a copy of all rows would go through the
-// host.
-bool GpuMemory::emitPartialCopy(OpBuilder &b, memref::CopyOp copy,
-                                const IRMapping &mapping) {
-  auto rows = copy->getAttrOfType<DenseI64ArrayAttr>(kCopyRowsAttrName);
-  int64_t dim = getCopyRowDim(copy);
-  if (!rows || dim < 0)
-    return false;
-  Location loc = copy.getLoc();
-  Value source = mapping.lookupOrDefault(copy.getSource());
-  Value target = mapping.lookupOrDefault(copy.getTarget());
-  ArrayRef<int64_t> shape = cast<MemRefType>(target.getType()).getShape();
-  auto getRows = [&](OpBuilder &b, Value buffer, int64_t first, int64_t end) {
-    SmallVector<OpFoldResult> offsets(shape.size(), b.getIndexAttr(0));
-    SmallVector<OpFoldResult> strides(shape.size(), b.getIndexAttr(1));
-    SmallVector<OpFoldResult> sizes =
-        getAsIndexOpFoldResult(b.getContext(), shape);
-    offsets[dim] = b.getIndexAttr(first);
-    sizes[dim] = b.getIndexAttr(end - first);
-    return b.create<memref::SubViewOp>(loc, buffer, offsets, sizes, strides)
-        .getResult();
-  };
-  for (int64_t node = 0, e = rows.size() / 2; node < e; ++node) {
-    int64_t first = rows[2 * node], end = rows[2 * node + 1];
-    if (first >= end)
-      continue;
-    Value isNode = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                           rankNode, makeI32(b, loc, node));
-    b.create<scf::IfOp>(loc, isNode, [&](OpBuilder &b, Location loc) {
-      Value from = getRows(b, source, first, end);
-      emitCopy(b, loc, from, getRows(b, target, first, end), /*isPart=*/true);
-      b.create<scf::YieldOp>(loc);
-    });
-  }
-  return true;
+void GpuMemory::read(OpBuilder &b, Location loc, Value buffer) {
+  if (enabled)
+    hostAccess(b, loc, buffer, DHIR_GPU_READ);
+}
+
+void GpuMemory::write(OpBuilder &b, Location loc, Value buffer) {
+  // A strided receive, a reduction or a conditional store may preserve gaps.
+  if (enabled)
+    hostAccess(b, loc, buffer, DHIR_GPU_WRITE);
+}
+
+void GpuMemory::discard(OpBuilder &b, Location loc, Value buffer) {
+  if (!enabled)
+    return;
+  auto type = dyn_cast<MemRefType>(buffer.getType());
+  auto bytes = type ? getElementSize(module, type) : std::nullopt;
+  if (!bytes)
+    return syncHost(b, loc);
+  Span span = getSpan(b, loc, buffer, *bytes);
+  call(b, loc, "dhir_gpu_discard", {span.ptr, span.bytes});
 }
 
 void GpuMemory::beforeHostOp(OpBuilder &b, Operation &op,
                              const IRMapping &mapping) {
-  Location loc = op.getLoc();
-  SmallVector<Value> reads, writes;
-  bool touchesUnknown = false;
-  if (!collectMemoryEffects(&op, reads, writes, touchesUnknown))
+  if (!enabled)
     return;
-
-  if (auto dealloc = dyn_cast<memref::DeallocOp>(op)) {
-    Value buffer = mapping.lookupOrDefault(dealloc.getMemref());
-    auto type = dyn_cast<MemRefType>(buffer.getType());
-    if (std::optional<int64_t> elementBytes =
-            type ? getElementSize(module, type) : std::nullopt) {
-      Span span = getSpan(b, loc, buffer, *elementBytes);
-      call(b, loc, "dhir_gpu_discard", {span.ptr, span.bytes});
-      return;
-    }
-    touchesUnknown = true;
-  }
-  if (touchesUnknown) {
-    syncHost(b, loc);
+  auto *host = plan.hostPlan(&op);
+  if (!host) {
+    op.emitOpError("missing verified host access plan");
+    failed = true;
     return;
   }
-
-  llvm::SetVector<Value> used(reads.begin(), reads.end());
-  used.insert(writes.begin(), writes.end());
-  for (Value buffer : used) {
-    int32_t access = 0;
-    if (llvm::is_contained(reads, buffer))
-      access |= DHIR_GPU_READ;
-    if (llvm::is_contained(writes, buffer))
-      access |= DHIR_GPU_WRITE;
-    else if (isConstantData(buffer))
-      continue;
-    if (access == DHIR_GPU_WRITE && overwritesBuffer(op, buffer))
-      access |= DHIR_GPU_OVERWRITE;
-    if ((access & DHIR_GPU_WRITE) && isAllocatedHere(buffer))
-      access |= DHIR_GPU_PAGEABLE;
-    hostAccess(b, loc, mapping.lookupOrDefault(buffer), access);
-  }
+  if (host->sync)
+    return syncHost(b, op.getLoc());
+  if (host->discard)
+    return discard(b, op.getLoc(), mapping.lookup(host->discard));
+  for (auto [view, access] : host->uses)
+    hostAccess(b, op.getLoc(), mapping.lookup(view), access);
 }
 
 // A copy between buffers that are one block each: the runtime makes it, on the
@@ -440,9 +317,6 @@ bool GpuMemory::emitBlockCopy(OpBuilder &b, Location loc, Value source,
   return true;
 }
 
-// Marks the loops of a copy that a GPU task makes.
-static constexpr llvm::StringLiteral kDeviceCopyAttrName = "dhir.device_copy";
-
 // A copy to or from a buffer with gaps, such as the inside of a padded image:
 // if the source is newer on the device, a kernel makes it. It uses the whole
 // buffers, as the next tasks probably do, or of a copy that `isPart` of one
@@ -454,7 +328,9 @@ bool GpuMemory::emitCopyTask(OpBuilder &b, Location loc, Value source,
   auto targetType = dyn_cast<MemRefType>(target.getType());
   if (!sourceType || !targetType || !targetType.hasStaticShape() ||
       !sourceType.hasStaticShape() || targetType.getRank() == 0 ||
-      targetType.getNumElements() == 0)
+      llvm::is_contained(targetType.getShape(), 0) ||
+      !getElementSize(module, sourceType) ||
+      !getElementSize(module, targetType))
     return false;
   Value sourceRoot = getRootBuffer(module, source);
   Value targetRoot = getRootBuffer(module, target);
@@ -508,7 +384,7 @@ bool GpuMemory::emitCopyTask(OpBuilder &b, Location loc, Value source,
           Value element = b.create<memref::LoadOp>(loc, from, indices);
           b.create<memref::StoreOp>(loc, element, to, indices);
         });
-    loop->setAttr(kDeviceCopyAttrName, b.getUnitAttr());
+    copies.push_back(loop);
     call(b, loc, "dhir_gpu_task_done", {});
     b.create<scf::YieldOp>(loc);
   };
@@ -519,78 +395,11 @@ bool GpuMemory::emitCopyTask(OpBuilder &b, Location loc, Value source,
   return true;
 }
 
-LogicalResult mapDeviceCopies(ModuleOp module) {
-  SmallVector<scf::ParallelOp> loops;
-  module.walk([&](scf::ParallelOp loop) {
-    if (loop->removeAttr(kDeviceCopyAttrName))
-      loops.push_back(loop);
-  });
-  for (scf::ParallelOp loop : loops)
-    if (failed(tileAndMapForGpu(loop)))
+LogicalResult mapDeviceCopies(ArrayRef<scf::ParallelOp> copies) {
+  for (auto loop : copies)
+    if (failed(tileAndMapForGpu(loop, loop->getParentOp())))
       return failure();
   return success();
-}
-
-// Whether `task` writes every element of its output `value` without reading any
-// first, so that the device copy need not start with the buffer's contents.
-static bool overwritesOutput(const TaskOpInfo &task, Value value) {
-  if (llvm::is_contained(task.reads, value) ||
-      llvm::is_contained(task.capturedReads, value) ||
-      !llvm::is_contained(task.writes, value))
-    return false;
-  auto attr = task.op->getAttrOfType<DenseI64ArrayAttr>("overwrittenOutputs");
-  if (!attr)
-    return false;
-  for (auto [index, write] : llvm::enumerate(task.writes))
-    if (write == value &&
-        !llvm::is_contained(attr.asArrayRef(), static_cast<int64_t>(index)))
-      return false;
-  return true;
-}
-
-// The buffers `task` uses. capturedReads: those the body uses without taking
-// them as operands, such as a constant table that torch-mlir's embedding lookup
-// loads from. A kernel cannot read them on the host.
-static llvm::SetVector<Value> getTaskBuffers(const TaskOpInfo &task) {
-  llvm::SetVector<Value> buffers;
-  buffers.insert(task.writes.begin(), task.writes.end());
-  buffers.insert(task.reads.begin(), task.reads.end());
-  buffers.insert(task.capturedReads.begin(), task.capturedReads.end());
-  return buffers;
-}
-
-// How `task` uses `buffer`. The body may also write buffers that are not
-// outputs (on one node).
-static int32_t getTaskAccess(const TaskOpInfo &task, Value buffer) {
-  if (overwritesOutput(task, buffer))
-    return DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE;
-  bool isWritten = llvm::is_contained(task.writes, buffer) ||
-                   llvm::is_contained(task.capturedWrites, buffer);
-  return DHIR_GPU_READ | (isWritten ? DHIR_GPU_WRITE : 0);
-}
-
-void GpuMemory::beforeCpuTask(OpBuilder &b, Location loc,
-                              const TaskOpInfo &task,
-                              const IRMapping &mapping) {
-  if (!enabled)
-    return;
-  // What it reads first: an output it overwrites may be the same memory as an
-  // input, whose contents must be copied back before they count as old.
-  llvm::SetVector<Value> buffers = getTaskBuffers(task);
-  SmallVector<Value> ordered(buffers.begin(), buffers.end());
-  std::stable_partition(ordered.begin(), ordered.end(), [&](Value buffer) {
-    return (getTaskAccess(task, buffer) & DHIR_GPU_READ) != 0;
-  });
-  for (Value buffer : ordered) {
-    int32_t access = getTaskAccess(task, buffer);
-    if (!(access & DHIR_GPU_WRITE) && isConstantData(buffer))
-      continue;
-    // The elements between those of a buffer with gaps are not overwritten.
-    auto type = dyn_cast<MemRefType>(buffer.getType());
-    if (!type || getContiguity(type) != Contiguity::Contiguous)
-      access &= ~DHIR_GPU_OVERWRITE;
-    hostAccess(b, loc, mapping.lookupOrDefault(buffer), access);
-  }
 }
 
 // Announces that the next GPU task uses `buffer`, a memref without gaps that is
@@ -690,67 +499,101 @@ Value GpuMemory::acquire(OpBuilder &b, Location loc, Value buffer, int index) {
                                              b.getIndexAttr(0), sizes, strides);
 }
 
-void GpuMemory::emitGpuTask(OpBuilder &b, Location loc, const TaskOpInfo &task,
-                            const IRMapping &mapping,
-                            function_ref<void(IRMapping &)> emitBody) {
-  assert(enabled && "a schedule with GPU tasks keeps track of device memory");
-  SmallVector<Temporary> temporaries;
-  // The task's buffers, and the host memory each is copied from. The library
-  // hears of all of them before it gives any of them device memory, so that it
-  // can tell whether they fit.
-  SmallVector<std::pair<Value, Value>> used;
-  for (Value original : getTaskBuffers(task)) {
-    Value buffer = mapping.lookupOrNull(original);
-    if (!buffer)
-      continue;
-    auto type = cast<MemRefType>(buffer.getType());
-    std::optional<int64_t> elementBytes = getElementSize(module, type);
-    if (!elementBytes) {
-      emitError(loc) << "a GPU task cannot use a buffer of type " << type;
-      failed = true;
-      continue;
-    }
-
-    int32_t access = getTaskAccess(task, original);
-    if (isOneBlock(type)) {
-      if (!(access & DHIR_GPU_WRITE) && isConstantData(original))
-        access |= DHIR_GPU_CONSTANT;
-      taskUses(b, loc, buffer,
-               mapping.lookupOrDefault(getRootBuffer(module, original)),
-               access);
-      used.push_back({original, buffer});
-      continue;
-    }
-
-    SmallVector<Value> dynamicSizes;
-    for (int64_t d = 0; d < type.getRank(); ++d)
-      if (type.isDynamicDim(d))
-        dynamicSizes.push_back(b.create<memref::DimOp>(loc, buffer, d));
-    Value copy = b.create<memref::AllocOp>(
-        loc, MemRefType::get(type.getShape(), type.getElementType()),
-        dynamicSizes);
-    if (access & DHIR_GPU_READ) {
-      hostAccess(b, loc, buffer, DHIR_GPU_READ);
-      b.create<memref::CopyOp>(loc, buffer, copy);
-    }
-    temporaries.push_back({buffer, copy, (access & DHIR_GPU_WRITE) != 0});
-    taskUses(b, loc, copy, copy, access | DHIR_GPU_TEMPORARY);
-    used.push_back({original, copy});
+// Dynamic allocations need the same checked product as the transfer.
+// Check suffixes in descriptor order so an outer empty axis cannot hide
+// an unrepresentable stride in the packed temporary.
+static void checkDeviceSize(OpBuilder &b, Location loc,
+                            const DeviceBinding &binding,
+                            ArrayRef<Value> sizes) {
+  RuntimeMemoryGuards guard(b, loc);
+  Value bytes = arith::ConstantIntOp::create(b, loc, binding.elementBytes, 64);
+  for (int64_t dim : llvm::reverse(binding.deviceType.getShape())) {
+    Value extent;
+    if (ShapedType::isDynamic(dim)) {
+      extent = guard.i64(sizes.back());
+      sizes = sizes.drop_back();
+      guard.require(guard.cmp(arith::CmpIPredicate::sge, extent, guard.zero));
+    } else
+      extent = arith::ConstantIntOp::create(b, loc, dim, 64);
+    bytes = guard.mul(bytes, extent);
+    guard.require(guard.cmp(arith::CmpIPredicate::sge, bytes, guard.zero));
   }
+  cf::AssertOp::create(b, loc, guard.valid, "invalid GPU staging extent");
+}
 
-  IRMapping taskMapping = mapping;
-  for (auto [index, buffer] : llvm::enumerate(used))
-    taskMapping.map(buffer.first, acquire(b, loc, buffer.second, index));
-  emitBody(taskMapping);
-
+LogicalResult GpuMemory::emitGpuTask(OpBuilder &b, Location loc,
+                                     const DevicePlan &device,
+                                     DeviceScope &scope, IRMapping &mapping,
+                                     function_ref<void()> emitBody) {
+  assert(enabled);
+  DeviceScope next;
+  int32_t index = 0;
+  for (const auto &slot : device.buffers) {
+    Value buffer = mapping.lookupOrNull(slot.value);
+    if (!buffer || buffer.getType() != slot.value.getType())
+      return emitError(loc,
+                       "missing or incompatible host binding for GPU staging");
+    if (slot.readAlias) {
+      next.slots.push_back(next.slots[*slot.readAlias]);
+      continue;
+    }
+    int32_t previous = -1;
+    if (slot.fromPrevious)
+      previous = scope.slots[*slot.fromPrevious].index;
+    auto type = slot.deviceType;
+    SmallVector<Value> sizes;
+    for (int64_t i = 0; i < type.getRank(); ++i)
+      if (type.isDynamicDim(i))
+        sizes.push_back(memref::DimOp::create(b, loc, buffer, i));
+    if (!sizes.empty())
+      checkDeviceSize(b, loc, slot, sizes);
+    Value host = buffer;
+    int32_t access = slot.access;
+    if (slot.host == HostTransfer::Pack) {
+      if (slot.fromPrevious) {
+        host = scope.slots[*slot.fromPrevious].host;
+      } else {
+        host = memref::AllocOp::create(b, loc, type, sizes);
+        if (slot.upload) {
+          read(b, loc, buffer);
+          memref::CopyOp::create(b, loc, buffer, host);
+        }
+      }
+      access = (access & ~DHIR_GPU_CONSTANT) | DHIR_GPU_TEMPORARY;
+    }
+    // Resolve the root *after* rebinding. A private peer snapshot has a
+    // different lifetime and address from the caller's original argument.
+    taskUses(b, loc, host, getRootBuffer(module, host), access);
+    if (slot.retain || slot.fromPrevious)
+      call(b, loc, "dhir_gpu_task_link",
+           {makeI32(b, loc, previous), makeI32(b, loc, slot.retain),
+            makeI32(b, loc, (access & DHIR_GPU_WRITE) && !slot.download)});
+    next.slots.push_back({buffer, host, index++});
+  }
+  if (failed)
+    return failure();
+  for (auto [slot, storage] : llvm::zip_equal(device.buffers, next.slots)) {
+    Value ptr = slot.readAlias
+                    ? mapping.lookup(device.buffers[*slot.readAlias].value)
+                    : acquire(b, loc, storage.host, storage.index);
+    if (failed || ptr.getType() != slot.deviceType)
+      return failure();
+    mapping.map(slot.value, ptr);
+  }
+  emitBody();
   call(b, loc, "dhir_gpu_task_done", {});
-  for (const Temporary &temporary : temporaries) {
-    if (temporary.isWritten) {
-      hostAccess(b, loc, temporary.buffer, DHIR_GPU_WRITE);
-      b.create<memref::CopyOp>(loc, temporary.copy, temporary.buffer);
+  for (auto [slot, storage] : llvm::zip_equal(device.buffers, next.slots)) {
+    if (slot.host != HostTransfer::Pack || slot.readAlias)
+      continue;
+    if (slot.download) {
+      write(b, loc, storage.buffer);
+      memref::CopyOp::create(b, loc, storage.host, storage.buffer);
     }
-    b.create<memref::DeallocOp>(loc, temporary.copy);
+    if (!slot.retain)
+      memref::DeallocOp::create(b, loc, storage.host);
   }
+  scope = std::move(next);
+  return failure(failed);
 }
 
 void GpuMemory::beforeExchange(OpBuilder &b, Location loc, Value region,
@@ -769,31 +612,29 @@ void GpuMemory::beforeExchange(OpBuilder &b, Location loc, Value region,
         makeI32(b, loc, toAllNodes)});
 }
 
-Value makeHasWork(OpBuilder &b, Location loc, const TaskOpInfo &task,
+Value makeHasWork(OpBuilder &b, Location loc, const DevicePlan *device,
                   const IRMapping &mapping) {
-  if (!task.isGPU() || !task.capturedWrites.empty() ||
-      llvm::any_of(task.writes, [](Value write) {
-        auto type = dyn_cast<MemRefType>(write.getType());
-        return !type || type.hasStaticShape();
-      }))
-    return nullptr;
+  if (!device)
+    return {};
   Value hasWork;
-  for (Value write : task.writes) {
-    Value buffer = mapping.lookupOrDefault(write);
+  for (Value write : device->work) {
+    Value buffer = mapping.lookup(write);
     auto type = cast<MemRefType>(write.getType());
-    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value zero = arith::ConstantIndexOp::create(b, loc, 0);
     Value hasElements;
+    if (llvm::is_contained(type.getShape(), 0))
+      hasElements = arith::ConstantIntOp::create(b, loc, 0, 1);
     for (int64_t i = 0; i < type.getRank(); ++i) {
       if (!type.isDynamicDim(i))
         continue;
-      Value isPositive = b.create<arith::CmpIOp>(
-          loc, arith::CmpIPredicate::sgt,
-          b.create<memref::DimOp>(loc, buffer, i), zero);
+      Value isPositive =
+          arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sgt,
+                                memref::DimOp::create(b, loc, buffer, i), zero);
       hasElements = hasElements
-                        ? b.create<arith::AndIOp>(loc, hasElements, isPositive)
+                        ? arith::AndIOp::create(b, loc, hasElements, isPositive)
                         : isPositive;
     }
-    hasWork = hasWork ? b.create<arith::OrIOp>(loc, hasWork, hasElements)
+    hasWork = hasWork ? arith::OrIOp::create(b, loc, hasWork, hasElements)
                       : hasElements;
   }
   return hasWork;

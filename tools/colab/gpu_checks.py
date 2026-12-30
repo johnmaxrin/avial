@@ -23,7 +23,8 @@ Checks:
   h/<kernel>       the same on one node with two GPUs: both ranks see both, and the runtime gives each its own. Like the
                    other checks on that config (node2), skipped on a host with fewer GPUs
   d/<model>.<cfg>  mlp, resnet18, transformer_block against the PyTorch goldens, on gpu1, gpu2, node2, hetero, and on
-                   CPU-only configs of 1 and 3 ranks for comparison; dhir-opt decides here what to split
+                   CPU-only configs of 1 and 3 ranks for comparison. Also checks mlp_wide when exported.
+                   dhir-opt decides here what to split.
   e/sanitizer      compute-sanitizer memcheck on a/matmul_odd
   g/<model>.<cfg>  the time per call with less or more kept on the GPU between tasks (DHIR_GPU_RESIDENCY=none, weights,
                    all), and with the programs of an older commit (DIR/baseline, from make_bundle.sh --baseline);
@@ -59,8 +60,8 @@ import threading
 import time
 import zipfile
 
-KERNELS = ["matmul_odd", "conv2d", "pool2d", "matmul_relu", "argmax_rows", "math_exp", "math_erf", "gpu_residency",
-           "copy_rows"]
+KERNELS = ["matmul_odd", "conv2d", "pool2d", "matmul_relu", "gpu_reuse", "argmax_rows", "math_exp", "math_erf",
+           "gpu_residency", "copy_rows"]
 MODELS = ["mlp", "resnet18", "transformer_block"]
 LARGE_MODEL = "resnet18_224_b32"
 # name: (config file, ranks, kind)
@@ -249,7 +250,14 @@ class Runner:
     def program_env(self, cfg, extra_env=None):
         """The environment of a program's run for config cfg: its ranks share the host's cores."""
         threads = os.environ.get("OMP_NUM_THREADS") or str(max(1, (os.cpu_count() or 1) // CONFIGS[cfg][1]))
-        return self.env(**{"DHIR_GPU_RESIDENCY": self.keep_on_gpu, "OMP_NUM_THREADS": threads, **(extra_env or {})})
+        env = self.env(**{"DHIR_GPU_RESIDENCY": self.keep_on_gpu, "OMP_NUM_THREADS": threads, **(extra_env or {})})
+        # --build-only stops before build_and_run_mpi.sh sets ASan's program options.
+        # Keep the compiler's options intact and enable poisoning only for mock GPU runs.
+        if self.args.mock and CONFIGS[cfg][2] != "cpu" and env.get("DHIR_MOCK_GPU_ASAN") == "1":
+            options = env.get("ASAN_OPTIONS", "")
+            env["ASAN_OPTIONS"] = (options + ":" if options else "") + "detect_leaks=0:allow_user_poisoning=1"
+            env["OMPI_MCA_memory"] = "^patcher"
+        return env
 
     # --- building and launching ------------------------------------------------------------
 
@@ -432,7 +440,7 @@ class Runner:
 
     # --- the checks ----------------------------------------------------------------------------
 
-    def kernel(self, name, kernel, cfg, pipeline_extra=""):
+    def kernel(self, name, kernel, cfg, pipeline_extra="", driver_args=()):
         if not self.selected(name):
             return
         check = self.new_check(name)
@@ -442,7 +450,7 @@ class Runner:
         prog = self.build(check, self.handwritten / f"{kernel}.mlir", self.handwritten / f"{kernel}_driver.c", cfg,
                           small=True, pipeline_extra=pipeline_extra)
         if prog:
-            self.run_prog(check, prog, cfg, must_launch=True)
+            self.run_prog(check, prog, cfg, driver_args, must_launch=True)
         check.seconds = time.monotonic() - start
         print(f"{check.status} {name} {check.diff} ({check.seconds:.0f}s)", flush=True)
 
@@ -563,7 +571,14 @@ class Runner:
             self.kernel(f"c/{k}", k, "hetero")
         for k in KERNELS:
             self.kernel(f"h/{k}", k, "node2")
-        for m in MODELS:
+        # The split consumer reads both argmax outputs on every rank. The small-kernel
+        # flags already force this split, including for two GPUs on the same node.
+        for group, cfg in (("b", "gpu2"), ("c", "hetero"), ("h", "node2")):
+            self.kernel(f"{group}/argmax_rows.broadcast", "argmax_rows", cfg, driver_args=("--check-peers",))
+        models = list(MODELS)
+        if (self.models / "mlp_wide" / "mlp_wide.mlir").is_file():
+            models.append("mlp_wide")
+        for m in models:
             for cfg in CONFIGS:
                 self.model(m, cfg)
         for m in MODELS:

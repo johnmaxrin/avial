@@ -4,11 +4,39 @@
 
 #include "mlir/IR/Region.h"
 #include "mlir/IR/Value.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 
 namespace mlir {
 namespace dhir {
+
+class TaskOp;
+struct TaskOpInfo;
+
+// Recompute the actual task boundary effects from the current SSA revision.
+// A full write discharges holes only. Reads before it still need a seed.
+void collectTaskReads(TaskOp task, TaskOpInfo &info);
+
+// Only reads through this particular operand need its initial contents on a
+// separately staged device binding. Views built in the body inherit it.
+bool needsInitialContents(const TaskOpInfo &info, Value binding);
+
+// Freshness concerns the origin of the storage. Privacy additionally requires
+// that every descriptor derived from it stays inside the given boundary.
+bool isFreshAllocation(Value base);
+DenseSet<Value> unescapedGlobalBindings(Operation *symbolTable);
+bool isPrivateAllocation(Value base, Operation *bound);
+
+// A returned descriptor makes the final version observable by the caller,
+// without exposing it to unnamed readers before the return. Unknown covers
+// both nonlocal storage and uses that may capture an address or descriptor.
+enum class AllocationEscape { Private, Returned, Unknown };
+AllocationEscape classifyAllocationEscape(Value base, Operation *bound);
+
+// Storage follows the underlying allocation even across reinterpretation.
+// Contained requires every path to stay within the named logical elements.
+enum class ViewTraversal { Storage, Contained };
 
 // The buffers a memref value may point into. Views are traced to their
 // source, and arith.select, scf.if results and the base buffer of
@@ -23,7 +51,8 @@ namespace dhir {
 bool collectUnderlyingMemRefs(mlir::Value val,
                               llvm::SmallVectorImpl<mlir::Value> &bases,
                               mlir::Region *within = nullptr,
-                              mlir::Value *untraced = nullptr);
+                              mlir::Value *untraced = nullptr,
+                              ViewTraversal views = ViewTraversal::Storage);
 
 // The memrefs defined outside `body` that the ops in it may write, as `body`
 // names them (a view taken outside is not traced to its source), each once and

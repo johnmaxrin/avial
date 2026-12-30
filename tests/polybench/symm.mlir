@@ -1,12 +1,14 @@
 // REQUIRES: tier1, mpi
 // DHIR-CATEGORY: Polybench
-// A product with a symmetric matrix of which half is stored. Each iteration also adds to other rows of C, so nothing is
-// split.
+// The outer rows stay ordered. The inner loop partitions the columns of C.
 // RUN: %run_mpi %s --driver %S/symm_driver.c --np 1
 // RUN: %run_mpi %s --driver %S/symm_driver.c --np 3
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir 2>/dev/null | FileCheck %s
 
-// CHECK-NOT: "dhir.
+// CHECK: "dhir.converge"
+// CHECK: "dhir.replicate"
+// CHECK: dhir.partition_axes
+// CHECK-NOT: "dhir.replicate"
 #map = affine_map<(d0) -> (d0 - 1)>
 module {
   func.func @kernel_symm(%arg0: i32, %arg1: i32, %arg2: f32, %arg3: f32, %arg4: memref<?x9xf32>, %arg5: memref<?x12xf32>, %arg6: memref<?x9xf32>)  {

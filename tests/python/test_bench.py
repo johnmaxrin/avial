@@ -80,7 +80,7 @@ class GitSha(unittest.TestCase):
         git("init", "-q")
         (self.dir / "f").write_text("1\n")
         git("add", "f")
-        git("commit", "-qm", "c")
+        git("commit", "--no-gpg-sign", "-qm", "c")
         with mock.patch.object(bench, "REPO", self.dir):
             sha = bench.git_sha()
             self.assertRegex(sha, r"^[0-9a-f]{4,}$")

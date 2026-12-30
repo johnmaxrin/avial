@@ -1,0 +1,14 @@
+# REQUIRES: tier0
+# Generate a real 14x9 MVT task checkpoint. Every corrupted checkpoint must
+# fail specifically because its written and declared regions disagree.
+# RUN: %dhir_opt %S/../../polybench/mvt.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate -o %t.tasks
+# RUN: %dhir_opt %t.tasks %configs/system_config_2_cpu.json --lower-converge --dhir-to-mpi -o %t.resume
+# RUN: %dhir_opt %S/../../polybench/mvt.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --lower-converge --dhir-to-mpi -o %t.once
+# RUN: diff -u %t.once %t.resume
+# Explicit axis checkpoints bind the destination and exact endpoints. Row
+# subviews carry their own geometry, so neither attribute can redirect them.
+# RUN: %dhir_opt %S/../../polybench/mvt.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir -o %t.source
+# RUN: sed '/dhir.partition_axes/!s/dhir.infer_delivery/dhir.partition_axes, dhir.infer_delivery/g' %t.source > %t.axes
+# RUN: %dhir_opt %t.axes %configs/system_config_2_cpu.json --lower-replicate -o %t.checked
+# RUN: %dhir_opt %t.checked %configs/system_config_2_cpu.json --dhir-to-mpi -o %t.verified
+# RUN: %python %S/mvt_checkpoint.py %dhir_opt %t.checked

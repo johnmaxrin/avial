@@ -6,6 +6,16 @@
 // RUN: env "DHIR_PIPELINE=--mpi-impl=%mpi_impl --affine-to-dhir --linalg-to-dhir --std-to-dhir --lower-replicate --task-parallel-min-work=0 --lower-converge --dhir-to-mpi --lower-to-llvm" %run_mpi %s --driver %S/linalg_beside_time_loop_driver.c --np 3 --config %configs/system_config_3_cpu.json
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir 2>/dev/null | FileCheck %s
 
+// RUN: %dhir_opt %s %configs/system_config_2_cpu.json --affine-to-dhir --linalg-to-dhir --distribute-min-work=0 --std-to-dhir --lower-replicate --task-parallel-min-work=0 | FileCheck %s --check-prefix=ARM
+// ARM: "dhir.if_disjoint"(%arg0, %arg1, %arg0, %arg2, %arg1, %arg2)
+// ARM: "dhir.task"
+// ARM: "dhir.converge"
+// ARM: "dhir.task"
+// ARM: }, {
+// ARM-NOT: "dhir.task"
+// ARM-NOT: scf.parallel
+// ARM-NOT: linalg.
+// ARM: "dhir.yield"
 // CHECK: linalg.add
 // CHECK: "dhir.converge"
 // CHECK-COUNT-2: "dhir.replicate"

@@ -1,0 +1,252 @@
+{
+  "parboil": {
+    "bfs": {
+      "sha256": "fc40c5d4823ee47e64d1eefcd6aa9f97f59634b123e18b7e7f2f5f0336bad052"
+    },
+    "cutcp": {
+      "sha256": "1e6314845f2a708c1c7022501b43123fb4d98a72224b46ab57fcecb6ed00b6c9"
+    },
+    "histo": {
+      "sha256": "5a38ce4144a9884e3dd548f6b8d003a715041be84a682f9a7c9983842460b0b6"
+    },
+    "lbm": {
+      "sha256": "52e5bc8d4f566e4a178bd43ac78fda1f220f7dd547c05ae5a83cb02a409c9ed9"
+    },
+    "mri_gridding": {
+      "sha256": "46ee93c3da419a17f4ccb04e036796e5b8db3f07393ff22a97e121b30f091a8a"
+    },
+    "mri_q": {
+      "sha256": "6d238eeb88b2924c66c9b5ae039daf578a95228c085c7a4d56c8e1bd81183db5"
+    },
+    "sad": {
+      "sha256": "e1281512d176563f0b31bd4adb9719c100f7c0b46ab32d6636036f9a084e9585"
+    },
+    "sgemm": {
+      "sha256": "2817964cd06d74bf49c04d9244254695f6d400dbdf3b837433f663fe4819c903"
+    },
+    "spmv": {
+      "sha256": "92ade7ffe37b08e03b7dcaa2261fa415962019457198fd75b4b56327d8befb37"
+    },
+    "stencil": {
+      "sha256": "1440c66e0904288677ad375125c36204c71d47f428432c527a020b2928f93063"
+    },
+    "tpacf": {
+      "sha256": "f95756b5bf618943e5453c2070656ff7f0f36edd530203b683f38a878322c9a7"
+    }
+  },
+  "polybench": {
+    "2mm": {
+      "dims": {
+        "NI": 800,
+        "NJ": 900,
+        "NK": 1100,
+        "NL": 1200
+      },
+      "sha256": "5ea4a049492ff4ff2ddb00bc99c8eb178e906d5459ee00f8602c3cf44603b9ce"
+    },
+    "3mm": {
+      "dims": {
+        "NI": 800,
+        "NJ": 900,
+        "NK": 1000,
+        "NL": 1100,
+        "NM": 1200
+      },
+      "sha256": "e4ea0e18b6e97dd0dc2bb64af0619867d641e4dc9241a753a427263104a1c02d"
+    },
+    "add2d": {
+      "dims": {
+        "M": 4096,
+        "N": 4096
+      },
+      "sha256": "9f83d3f4f9cbf68e1efe92e443f4a9936d71f2d7f2eb9af459bf37a4ed3097bd"
+    },
+    "atax": {
+      "dims": {
+        "M": 1900,
+        "N": 2100
+      },
+      "sha256": "23318ac5b1496abf5d8a5e96f5c0416f9bec1097f6e83953c5528880e123c44d"
+    },
+    "bicg": {
+      "dims": {
+        "M": 1900,
+        "N": 2100
+      },
+      "sha256": "f3a98cf79f7c7c7ce9a729801ba1a35b80ba7a537c8ecf05a3af66eb6ae327d7"
+    },
+    "doitgen": {
+      "dims": {
+        "NP": 160,
+        "NQ": 140,
+        "NR": 150
+      },
+      "sha256": "710c195b166a147614ed92e5c674feb1137a10f66e47910f55bd530521be4cb2"
+    },
+    "floyd_warshall": {
+      "dims": {
+        "N": 2800
+      },
+      "sha256": "8521085b4234408a971f9914e68af7f5d919cf5adfbc90efdb7c7d1176ab19b1"
+    },
+    "gemm": {
+      "dims": {
+        "K": 1200,
+        "M": 1000,
+        "N": 1100
+      },
+      "sha256": "f0aef2e0588669a18d3bca94c443508c80fe5c614b98e417cd6e17e072b2be2d"
+    },
+    "gemver": {
+      "dims": {
+        "N": 2000
+      },
+      "sha256": "83aaf8532e941faac27396b19ad49c87a255fc51924b8b29adaeb4638a789bc3"
+    },
+    "gesummv": {
+      "dims": {
+        "N": 1300
+      },
+      "sha256": "66e1b2c9f8444357820fd4e06bf063f740e7880fa33860d10c281d38a61e841a"
+    },
+    "jacobi": {
+      "dims": {
+        "N": 2000,
+        "T": 500
+      },
+      "sha256": "f4240e82f8fc09a1e3ec26940b560f0b12bb262415982fecfa0ac86baf637a0b"
+    },
+    "jacobi2d": {
+      "dims": {
+        "N": 1300,
+        "T": 500
+      },
+      "sha256": "21d5fcebf782fb5d7d26b89955dab8f49b471ebec0d28c501f276f654e623f0c"
+    },
+    "mvt": {
+      "dims": {
+        "N": 2000
+      },
+      "sha256": "52059c67fae93c688f3218f91f6958ca4681b19e79cd7c92a2b271d01b4c2ea6"
+    },
+    "seidel": {
+      "dims": {
+        "N": 2000,
+        "T": 500
+      },
+      "sha256": "6acaaf9120e73ab14b1c3d98609a0d43b8d2dccb9bb6a73336ec1a246a1ec637"
+    },
+    "stream6": {
+      "dims": {
+        "M": 4096,
+        "N": 4096
+      },
+      "sha256": "bffd4c0c841b14e1abdd3642af14d4aa23263da186c912aa676bb6f134f74f65"
+    },
+    "symm": {
+      "dims": {
+        "M": 1000,
+        "N": 1000
+      },
+      "sha256": "f92db7bebfb76c5201dad5beb1e60b673fc109674d22ee13cef011681eb49dec"
+    },
+    "syr2k": {
+      "dims": {
+        "M": 1000,
+        "N": 1200
+      },
+      "sha256": "f3cd8590e2cb9aaef70a60e28e8d2328a5df7c6726073166b9eed963d5a6d28f"
+    },
+    "syrk": {
+      "dims": {
+        "M": 1000,
+        "N": 1200
+      },
+      "sha256": "3e8477d9d88e17341909d3ada32a26889bb234b82e659f2bb1cd2da7eb59b968"
+    },
+    "trisolv": {
+      "dims": {
+        "N": 2000
+      },
+      "sha256": "2deab839e936f62a050d36522eadf86fa148ac608582448bd4f202bc1078e5aa"
+    },
+    "trmm": {
+      "dims": {
+        "M": 1000,
+        "N": 1000
+      },
+      "sha256": "ab1a3be9486357776e81c542ac8807ef39042d78e6ef11f4ee72a2e96814717e"
+    }
+  },
+  "rodinia": {
+    "b_plus_tree": {
+      "sha256": "915cd96b640d9770b76438311ce3c46250d63948b39dea3e5ec8882ca5dea4d8"
+    },
+    "backprop": {
+      "sha256": "0ab011e78f45394e3a0dd7769838ce746994773ad789388690c8b2c05f34a43f"
+    },
+    "bfs": {
+      "sha256": "ac240ca303c839df765259938421f137a09db4e5e469005817e4e2758f64934c"
+    },
+    "cfd": {
+      "sha256": "1f56f3692e5dbc1c01ec7271d8200e9c5bc8efcfd23b452fc42ca9329fc78c80"
+    },
+    "dwt2d": {
+      "sha256": "03f4ea44abc3b9cac8ec259805aeb5fa59c98e2f37e3c883529f63cb4deff2ba"
+    },
+    "gaussian": {
+      "sha256": "29b054980b7b7c39723da7a2086231fe9db370956be85d6188e8122b62642acd"
+    },
+    "heartwall": {
+      "sha256": "b3a24ba075ed4d1ddf14d1f6df5eaf318b0b942a0ef7623678bcd4d445661ebb"
+    },
+    "hotspot": {
+      "sha256": "04cee2c0d1274d8b894186d3f689a6b26c8903d1b370d201e9967d42768b1b8c"
+    },
+    "hotspot3D": {
+      "sha256": "ad8c34dfddee0c38f064e5c09d70cabe167bae09fbe3401b71515ea74f352a9e"
+    },
+    "huffman": {
+      "sha256": "9045d38b4d7c02077b4e4a23dba20a3e363080e5a0f68bd809682085d11ecb50"
+    },
+    "hybridsort": {
+      "sha256": "b098d89675e1296abafd7df163a3505b4fc16b59993dcd8d769b701823c1f77c"
+    },
+    "kmeans": {
+      "sha256": "9a25d0ea8628be1014fd4dd36d4393d96cde3ded3e5c56cb1d763aa2a85081f3"
+    },
+    "lavaMD": {
+      "sha256": "ddb90e11c0d99f60b9d397ed5efe2be4f8d3cee29196e44d9609f8de90ecddc4"
+    },
+    "leukocyte": {
+      "sha256": "8d2504e1c53b6f81d486a11e87ed0f7ab27be298e8738ef502ecbfa3da33b728"
+    },
+    "lud": {
+      "sha256": "d988a3af21a1b43240cbb004e0c10a11f5ef0d95b9aad6c0d987c4e4df896bf4"
+    },
+    "mummergpu": {
+      "sha256": "d9816d3ea140722c446a538e09b5d94f55579d2a547d8a3b3c798b76ed07a5a6"
+    },
+    "myocyte": {
+      "sha256": "43ab6e575e8ea3460ee22fb06b702b569bbcab13fd1eb27c61c0a92b5af250f6"
+    },
+    "nn": {
+      "sha256": "3c42cdfa267725e094f1ccb4ce03942b30933ebadf4c5ecace3a59c5e5cf8e72"
+    },
+    "nw": {
+      "sha256": "1aaaec0bcc1b3526f5987efb6bf53f1cf82b10e3f30eb1c29a24993c035492dc"
+    },
+    "particlefilter": {
+      "sha256": "64002716dabbf236b74c8f0d1841443ae1ab3bfc9161ab7a50be92701539e7f2"
+    },
+    "pathfinder": {
+      "sha256": "2fbbfd15f0553aa119cdd9da8acfffe9952012c0427250e291248787fa3fb648"
+    },
+    "srad": {
+      "sha256": "eef536e7611315c19a68b0565f39ef8c3fb7aba81e9a07f073ef514b9b4e8e8a"
+    },
+    "streamcluster": {
+      "sha256": "9d53453ce4fa651bd9d7a6e41f0f273f8fcbee9e96f66097b8f9adc28aa5cf44"
+    }
+  }
+}

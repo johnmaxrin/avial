@@ -26,7 +26,7 @@ func.func @small(%a: memref<1000000xf32>, %b: memref<1000000xf32>, %n: index) {
   %c100000 = arith.constant 100000 : index
   %true = arith.constant true
   %f = arith.constant 1.0 : f32
-  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
+  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       memref.store %f, %b[%i] : memref<1000000xf32>
       scf.reduce
@@ -49,7 +49,7 @@ func.func @nested(%a: memref<1000000xf32>, %b: memref<1000000xf32>, %n: index) {
   %c100000 = arith.constant 100000 : index
   %true = arith.constant true
   %f = arith.constant 1.0 : f32
-  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
+  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       scf.parallel (%j) = (%c0) to (%c4) step (%c1) {
         memref.store %f, %b[%j] : memref<1000000xf32>
@@ -73,7 +73,7 @@ func.func @large_inside(%a: memref<1000000xf32>, %b: memref<1000000xf32>, %n: in
   %c100000 = arith.constant 100000 : index
   %true = arith.constant true
   %f = arith.constant 1.0 : f32
-  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
+  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       scf.for %j = %c0 to %c100000 step %c1 {
         memref.store %f, %b[%j] : memref<1000000xf32>
@@ -96,7 +96,7 @@ func.func @copies(%a: memref<1000000xf32>, %b: memref<1000000xf32>, %n: index) {
   %c100000 = arith.constant 100000 : index
   %true = arith.constant true
   %f = arith.constant 1.0 : f32
-  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
+  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       memref.copy %a, %b : memref<1000000xf32> to memref<1000000xf32>
       scf.reduce
@@ -119,7 +119,7 @@ func.func @small_branch(%a: memref<1000000xf32>, %b: memref<1000000xf32>, %n: in
   %c100000 = arith.constant 100000 : index
   %true = arith.constant true
   %f = arith.constant 1.0 : f32
-  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
+  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       scf.if %true {
         memref.store %f, %b[%i] : memref<1000000xf32>
@@ -142,7 +142,7 @@ func.func @large_branch(%a: memref<1000000xf32>, %b: memref<1000000xf32>, %n: in
   %c100000 = arith.constant 100000 : index
   %true = arith.constant true
   %f = arith.constant 1.0 : f32
-  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
+  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       scf.if %true {
         scf.for %j = %c0 to %c100000 step %c1 {
@@ -167,7 +167,7 @@ func.func @while_loop(%a: memref<1000000xf32>, %b: memref<1000000xf32>, %n: inde
   %c100000 = arith.constant 100000 : index
   %true = arith.constant true
   %f = arith.constant 1.0 : f32
-  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
+  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       scf.while : () -> () {
         scf.condition(%true)
@@ -193,7 +193,7 @@ func.func @dynamic_step(%a: memref<1000000xf32>, %b: memref<1000000xf32>, %n: in
   %c100000 = arith.constant 100000 : index
   %true = arith.constant true
   %f = arith.constant 1.0 : f32
-  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
+  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
     scf.parallel (%i) = (%c0) to (%c4) step (%n) {
       memref.store %f, %b[%i] : memref<1000000xf32>
       scf.reduce
@@ -214,7 +214,7 @@ func.func @call(%a: memref<1000000xf32>, %b: memref<1000000xf32>, %n: index) {
   %c100000 = arith.constant 100000 : index
   %true = arith.constant true
   %f = arith.constant 1.0 : f32
-  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
+  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
     scf.parallel (%i) = (%c0) to (%c4) step (%c1) {
       func.call @f() : () -> ()
       scf.reduce
@@ -236,7 +236,7 @@ func.func @reduction(%a: memref<1000000xf32>, %b: memref<1000000xf32>, %n: index
   %c100000 = arith.constant 100000 : index
   %true = arith.constant true
   %f = arith.constant 1.0 : f32
-  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
+  %ref = "dhir.task"(%a, %b) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, outRanges = array<i64: 0, 1000000>, target = #node0, partitioned = false}> ({
     %sum = scf.parallel (%i) = (%c0) to (%c4) step (%c1) init (%f) -> f32 {
       scf.reduce(%f : f32) {
       ^bb0(%x: f32, %y: f32):

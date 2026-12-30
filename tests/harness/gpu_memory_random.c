@@ -8,7 +8,8 @@
 //
 // Arguments: number of steps, seed, bytes of device memory (0: no limit), the
 // most bytes a region has (default: a whole buffer), and the function of the
-// CUDA driver that returns an error, if any.
+// CUDA driver that returns an error, if any. Or --handoff for the bounded
+// two-launch cases below, --bad-link or --bad-size for a malformed handoff.
 #include "../../libs/dhirGpuMemory.h"
 
 #include <stdbool.h>
@@ -272,6 +273,81 @@ static void launch(Operand *operand, int operands, int salt) {
   __wrap_mgpuStreamDestroy(stream);
 }
 
+// A pooled 48-byte block is usually a good fit for 32 bytes. Carrying the
+// extra 16 bytes into the next task would prevent it from fitting in 64.
+static void checkHandoff(void) {
+  deviceLimit = 64;
+  const int read = DHIR_GPU_READ | DHIR_GPU_TEMPORARY;
+  const int write = DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE;
+  dhir_gpu_task_uses(memory[0], SIZE, memory[0], SIZE, read);
+  dhir_gpu_acquire(0);
+  dhir_gpu_task_done(); // Return a 48-byte temporary to the pool.
+
+  unsigned char packed[32] = {0}, reference[32];
+  dhir_gpu_task_uses(packed, 32, packed, 32, write | DHIR_GPU_TEMPORARY);
+  dhir_gpu_task_link(-1, 1, 1);
+  Operand device[MAX_OPERANDS] = {{dhir_gpu_acquire(0), 32, write}};
+  Operand plain[MAX_OPERANDS] = {{reference, 32, write}};
+  launch(device, 1, 17);
+  dhir_gpu_task_done();
+  runKernel(plain, 1, 17);
+
+  // In all mode, first try the output's whole 24-byte buffer. Retrying
+  // with just its 16 written bytes must preserve the carried input.
+  dhir_gpu_task_uses(memory[1], 24, memory[1], 16, write);
+  dhir_gpu_task_uses(packed, 32, packed, 32, read);
+  dhir_gpu_task_link(0, 0, 0);
+  dhir_gpu_task_uses(memory[2], 16, memory[2], 16, read);
+  plain[0] = (Operand){expected[1], 16, write};
+  plain[1] = (Operand){reference, 32, read};
+  plain[2] = (Operand){expected[2], 16, read};
+  for (int i = 0; i < 3; i++)
+    device[i] = (Operand){dhir_gpu_acquire(i), plain[i].bytes, plain[i].access};
+  launch(device, 3, 19);
+  dhir_gpu_task_done();
+  runKernel(plain, 3, 19);
+  dhir_gpu_sync_host();
+  check((Region){1, 0, SIZE}, "wrong result after handoff");
+  if (copies != 3 || packed[0] != 0)
+    fail("carried tile went through host memory");
+  puts("linked launches fit in 64 bytes");
+}
+
+// A dense tile and a constant can both be cached. In all mode the cache
+// occupies all 64 bytes, so adding the output forces a retry with just the
+// 16-byte input tile. Eviction must write the private result back first.
+static void checkCachedLinks(void) {
+  deviceLimit = 64;
+  const int write = DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE;
+  const int weight = DHIR_GPU_READ | DHIR_GPU_CONSTANT;
+  for (int i = 0; i < 2; i++) {
+    int access = i ? DHIR_GPU_READ : write;
+    dhir_gpu_task_uses(memory[3], SIZE, memory[3], 16, access);
+    dhir_gpu_task_link(i ? 0 : -1, !i, !i);
+    dhir_gpu_task_uses(memory[BUFFERS], 16, memory[BUFFERS], 16, weight);
+    dhir_gpu_task_link(i ? 1 : -1, !i, 0);
+    dhir_gpu_task_uses(memory[4], SIZE, memory[4], 0, DHIR_GPU_READ);
+    dhir_gpu_task_link(i ? 2 : -1, !i, 0);
+    if (i)
+      dhir_gpu_task_uses(memory[5], 16, memory[5], 16, write);
+    if (dhir_gpu_acquire(2))
+      fail("device memory for an empty linked tile");
+    Operand plain[MAX_OPERANDS] = {{expected[3], 16, access},
+                                   {expected[BUFFERS], 16, weight},
+                                   {expected[5], 16, write}};
+    Operand device[MAX_OPERANDS] = {{dhir_gpu_acquire(0), 16, access},
+                                    {dhir_gpu_acquire(1), 16, weight}};
+    if (i)
+      device[2] = (Operand){dhir_gpu_acquire(3), 16, write};
+    launch(device, 2 + i, 21 + i);
+    dhir_gpu_task_done();
+    runKernel(plain, 2 + i, 21 + i);
+  }
+  dhir_gpu_sync_host();
+  check((Region){5, 0, 16}, "wrong result after cached handoff");
+  puts("linked dense, constant and empty tiles");
+}
+
 static void runTask(void) {
   Operand device[MAX_OPERANDS] = {{0}}, plain[MAX_OPERANDS] = {{0}};
   Region region[MAX_OPERANDS];
@@ -408,6 +484,25 @@ static void atEnd(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--handoff")) {
+    atexit(atEnd);
+    checkHandoff();
+    checkCachedLinks();
+    return 0;
+  }
+  if (argc == 2 &&
+      (!strcmp(argv[1], "--bad-link") || !strcmp(argv[1], "--bad-size"))) {
+    if (!strcmp(argv[1], "--bad-size")) {
+      dhir_gpu_task_uses(memory[0], SIZE, memory[0], 16, DHIR_GPU_READ);
+      dhir_gpu_task_link(-1, 1, 0);
+      dhir_gpu_acquire(0);
+      dhir_gpu_task_done();
+    }
+    dhir_gpu_task_uses(memory[0], SIZE, memory[0], SIZE, DHIR_GPU_READ);
+    dhir_gpu_task_link(0, 0, 0);
+    dhir_gpu_acquire(0);
+    return 0;
+  }
   if (argc < 4 || argc > 6)
     return 2;
   int steps = atoi(argv[1]);

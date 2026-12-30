@@ -1,13 +1,13 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: which loops are split
-// affine-to-dhir splits a loop over the nodes only if its iterations are independent and each writes only the row of a
+// affine-to-dhir splits a loop over the nodes only if its iterations are independent and each writes only the row or column of a
 // buffer that the loop's index picks. If a loop's iterations depend on each other, the loops directly inside it may be
-// split instead. Every node runs any other loop whole, and a remark says why. The kernels
-// of runtime/split_loops.mlir and runtime/unsplit_loops.mlir, which check the results, and a few more.
-// RUN: %dhir_opt %S/../runtime/split_loops.mlir %config_4_cpu --affine-to-dhir -o %t.split.mlir 2>&1 | count 0
+// split instead. Failed proofs warn, while empty loops and non-candidates get remarks.
+// The runtime tests check the results of both the split and ordered loops.
+// RUN: %dhir_opt %S/../runtime/split_loops.mlir %config_4_cpu --affine-to-dhir -o %t.split.mlir 2>&1 | FileCheck %s --check-prefix=ROOT --implicit-check-not='warning:'
 // RUN: FileCheck %s --check-prefix=SPLIT --input-file=%t.split.mlir
-// RUN: %dhir_opt %S/../runtime/unsplit_loops.mlir %config_4_cpu --affine-to-dhir -o %t.unsplit.mlir 2> %t.remarks
-// RUN: FileCheck %s --check-prefix=REMARK --input-file=%t.remarks
+// RUN: %dhir_opt %S/../runtime/unsplit_loops.mlir %config_4_cpu --affine-to-dhir -o %t.unsplit.mlir 2> %t.diagnostics
+// RUN: FileCheck %s --check-prefix=WARN --input-file=%t.diagnostics
 // RUN: FileCheck %s --check-prefix=UNSPLIT --input-file=%t.unsplit.mlir
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir --verify-diagnostics | FileCheck %s
 
@@ -21,8 +21,17 @@
 // SPLIT-COUNT-1: "dhir.replicate"
 // SPLIT-LABEL: func.func @sliding_window
 // SPLIT-COUNT-2: "dhir.replicate"
+// Only two cells of each temporary row are initialized. Both loops are
+// wrapped, but neither can rely on the entire row being available on peers.
+// ROOT: warning: DHIR distribution fallback to logical node 0 for 'affine.for' in @reversed_4d (cannot supply the previous output contents to peers)
+// ROOT: note: required buffer is defined here
+// ROOT: warning: DHIR distribution fallback to logical node 0 for 'affine.for' in @reversed_4d (cannot prove input availability on peer nodes)
+// ROOT: note: required buffer is defined here
 // SPLIT-LABEL: func.func @reversed_4d
-// SPLIT-COUNT-2: "dhir.replicate"
+// SPLIT: "dhir.replicate"
+// SPLIT: dhir.node_zero
+// SPLIT: "dhir.replicate"
+// SPLIT: dhir.node_zero
 // SPLIT-LABEL: func.func @fixed_row
 // SPLIT-COUNT-1: "dhir.replicate"
 // SPLIT-LABEL: func.func @triangle
@@ -36,25 +45,23 @@
 // SPLIT-LABEL: func.func @view_of_row
 // SPLIT-COUNT-2: "dhir.replicate"
 
-// REMARK: remark: affine-to-dhir: every node runs this whole loop: it writes a buffer whose first subscript is not the loop's index alone
-// REMARK: remark: affine-to-dhir: every node runs this whole loop: it writes a buffer whose first subscript is not the loop's index alone
-// REMARK: remark: affine-to-dhir: every node runs this whole loop: its iterations may depend on each other through what 'affine.store' writes
-// REMARK: remark: affine-to-dhir: every node runs this whole loop: its iterations may depend on each other through what 'memref.store' writes
-// REMARK: remark: affine-to-dhir: every node runs this whole loop: its iterations may depend on each other through what 'affine.store' writes
-// REMARK: remark: affine-to-dhir: every node runs this whole loop: its iterations may depend on each other through what 'affine.store' writes
-// REMARK: remark: affine-to-dhir: every node runs this whole loop: its index may leave the bounds of a buffer it writes
-// REMARK: remark: affine-to-dhir: every node runs this whole loop: it writes a buffer whose first subscript is not the loop's index alone
-// REMARK-NOT: remark:
+// WARN: warning: DHIR distribution fallback to ordered execution for 'affine.for' in @last_writer (its iterations may depend on each other through what 'affine.store' writes)
+// WARN: warning: DHIR distribution fallback to ordered execution for 'affine.for' in @memref_op_sum (its iterations may depend on each other through what 'memref.store' writes)
+// WARN: warning: DHIR distribution fallback to ordered execution for 'affine.for' in @row_of_outer_loop (its iterations may depend on each other through what 'affine.store' writes)
+// WARN: warning: DHIR distribution fallback to ordered execution for 'affine.for' in @unknown_subscript (its iterations may depend on each other through what 'affine.store' writes)
+// WARN: warning: DHIR distribution fallback to ordered execution for 'affine.for' in @guarded_end (its index may leave the bounds of a buffer it writes)
+// WARN-NOT: warning:
 
+// UNSPLIT-LABEL: func.func @one_row
+// UNSPLIT: "dhir.replicate"
+// UNSPLIT: dhir.partition_axes
+// UNSPLIT-LABEL: func.func @by_columns
+// UNSPLIT: "dhir.replicate"
+// UNSPLIT: dhir.partition_axes
+// UNSPLIT-LABEL: func.func @last_writer
 // UNSPLIT-NOT: "dhir.
 // UNSPLIT-LABEL: func.func @columns_between
-// UNSPLIT: "dhir.replicate"
-// UNSPLIT: scf.for
-// UNSPLIT: "dhir.yield"
-// UNSPLIT-NEXT: }) {replicateID = 1 : i64}
-// UNSPLIT-NOT: "dhir.
-// UNSPLIT: scf.for
-// UNSPLIT: "dhir.replicate"
+// UNSPLIT-COUNT-3: "dhir.replicate"
 // UNSPLIT-NOT: "dhir.replicate"
 
 // A call may read and write anything.
@@ -62,7 +69,7 @@
 // CHECK-NOT: "dhir.
 func.func private @callee(memref<8xf32>)
 func.func @calls(%a: memref<8xf32>, %b: memref<8xf32>) {
-  // expected-remark @below {{every node runs this whole loop: what 'func.call' reads and writes cannot be analysed}}
+  // expected-warning @below {{what 'func.call' reads and writes cannot be analysed}}
   affine.for %i = 0 to 8 {
     func.call @callee(%a) : (memref<8xf32>) -> ()
     %x = affine.load %a[%i] : memref<8xf32>
@@ -75,7 +82,7 @@ func.func @calls(%a: memref<8xf32>, %b: memref<8xf32>) {
 // CHECK-LABEL: func.func @copy_in_loop
 // CHECK-NOT: "dhir.
 func.func @copy_in_loop(%a: memref<8xf32>, %o: memref<8xf32>, %side: memref<8xf32>) {
-  // expected-remark @below {{every node runs this whole loop: what 'memref.copy' reads and writes cannot be analysed}}
+  // expected-warning @below {{what 'memref.copy' reads and writes cannot be analysed}}
   affine.for %i = 0 to 8 {
     %x = affine.load %a[%i] : memref<8xf32>
     affine.store %x, %o[%i] : memref<8xf32>
@@ -90,7 +97,7 @@ func.func @copy_in_loop(%a: memref<8xf32>, %o: memref<8xf32>, %side: memref<8xf3
 // CHECK-NOT: "dhir.
 func.func @carries_sum(%a: memref<8xf32>, %s: memref<f32>) {
   %zero = arith.constant 0.0 : f32
-  // expected-remark @below {{every node runs this whole loop: it carries values (iter_args)}}
+  // expected-warning @below {{it carries values (iter_args)}}
   %sum = affine.for %i = 0 to 8 iter_args(%acc = %zero) -> (f32) {
     %x = affine.load %a[%i] : memref<8xf32>
     %y = arith.addf %acc, %x : f32
@@ -114,7 +121,7 @@ func.func @size_at_run_time(%a: memref<?xf32>, %b: memref<?xf32>, %n: index) {
 // CHECK-LABEL: func.func @other_row_and_run_time_size
 // CHECK-NOT: "dhir.
 func.func @other_row_and_run_time_size(%b: memref<?xf32>, %n: index) {
-  // expected-remark @below {{its bounds are not constant and it uses more than its own rows of a buffer it writes}}
+  // expected-warning @below {{its bounds are not constant and it uses more than its own rows of a buffer it writes}}
   affine.for %i = 0 to min affine_map<()[n] -> (n, 20)>()[%n] {
     %x = affine.load %b[20] : memref<?xf32>
     affine.store %x, %b[%i] : memref<?xf32>
@@ -146,7 +153,7 @@ func.func @bounds_from_time_loop(%a: memref<8x4xf32>, %b: memref<8x4xf32>) {
 // CHECK-NOT: "dhir.
 func.func @two_names(%b: memref<16xf32>) {
   %v = memref.subview %b[4] [8] [1] : memref<16xf32> to memref<8xf32, strided<[1], offset: 4>>
-  // expected-remark @below {{every node runs this whole loop: its iterations may depend on each other through what 'affine.store' writes}}
+  // expected-warning @below {{its iterations may depend on each other through what 'affine.store' writes}}
   affine.for %i = 0 to 8 {
     %x = affine.load %v[%i] : memref<8xf32, strided<[1], offset: 4>>
     affine.store %x, %b[%i] : memref<16xf32>
@@ -162,7 +169,7 @@ func.func @two_names(%b: memref<16xf32>) {
 // CHECK-NOT: "dhir.replicate"
 func.func @one_inner_loop(%a: memref<8xf32>, %b: memref<4x8xf32>) {
   affine.for %t = 0 to 4 {
-    // expected-remark @below {{it writes a buffer whose first subscript is not the loop's index alone}}
+    // expected-warning @below {{it writes a buffer whose first subscript is not the loop's index alone}}
     affine.for %i = 0 to 8 {
       %x = affine.load %a[%i] : memref<8xf32>
       affine.store %x, %b[%t, %i] : memref<4x8xf32>
@@ -175,11 +182,11 @@ func.func @one_inner_loop(%a: memref<8xf32>, %b: memref<4x8xf32>) {
   return
 }
 
-// A store comes between the loops that could be split, so only the larger group of them is: the tasks of one iteration
-// run together.
+// A serial store stays between the first split and the next two splits.
 // CHECK-LABEL: func.func @store_between
 // CHECK: "dhir.converge"
 // CHECK: scf.for
+// CHECK: "dhir.replicate"
 // CHECK: memref.store %{{.*}}, %arg0
 // CHECK: memref.store %{{.*}}, %arg1[]
 // CHECK-COUNT-2: "dhir.replicate"
@@ -187,7 +194,6 @@ func.func @one_inner_loop(%a: memref<8xf32>, %b: memref<4x8xf32>) {
 func.func @store_between(%a: memref<8xf32>, %s: memref<f32>) {
   %one = arith.constant 1.0 : f32
   affine.for %t = 0 to 4 {
-    // expected-remark @below {{other ops come between it and the loops or linalg ops beside it that become tasks}}
     affine.for %i = 0 to 8 {
       affine.store %one, %a[%i] : memref<8xf32>
     }
@@ -214,7 +220,7 @@ func.func @store_between(%a: memref<8xf32>, %s: memref<f32>) {
 // CHECK-NOT: "dhir.replicate"
 func.func @inner_recurrence(%a: memref<8x4xf32>, %s: memref<8xf32>) {
   affine.for %t = 0 to 4 {
-    // expected-remark @below {{its iterations may depend on each other through what 'affine.store' writes}}
+    // expected-warning @below {{its iterations may depend on each other through what 'affine.store' writes}}
     affine.for %i = 1 to 8 {
       %x = affine.load %a[%i - 1, %t] : memref<8x4xf32>
       affine.store %x, %a[%i, %t] : memref<8x4xf32>
@@ -231,7 +237,7 @@ func.func @inner_recurrence(%a: memref<8x4xf32>, %s: memref<8xf32>) {
 // CHECK-LABEL: func.func @in_place_sweep
 // CHECK-NOT: "dhir.
 func.func @in_place_sweep(%a: memref<8xf32>) {
-  // expected-remark @below {{its iterations may depend on each other through what 'affine.store' writes}}
+  // expected-warning @below {{its iterations may depend on each other through what 'affine.store' writes}}
   affine.for %t = 0 to 4 {
     // expected-note @below {{this loop inside it is not split either: its iterations may depend on each other through what 'affine.store' writes}}
     affine.for %i = 1 to 7 {
@@ -248,7 +254,7 @@ func.func @in_place_sweep(%a: memref<8xf32>) {
 // CHECK-LABEL: func.func @shift_down
 // CHECK-NOT: "dhir.
 func.func @shift_down(%a: memref<8xf32>) {
-  // expected-remark @below {{its iterations may depend on each other through what 'affine.store' writes}}
+  // expected-warning @below {{its iterations may depend on each other through what 'affine.store' writes}}
   affine.for %i = 0 to 7 {
     %x = affine.load %a[%i + 1] : memref<8xf32>
     affine.store %x, %a[%i] : memref<8xf32>
@@ -261,7 +267,7 @@ func.func @shift_down(%a: memref<8xf32>) {
 // CHECK-NOT: "dhir.
 func.func @other_row_of_view(%b: memref<16xf32>) {
   %v = memref.subview %b[4] [8] [1] : memref<16xf32> to memref<8xf32, strided<[1], offset: 4>>
-  // expected-remark @below {{it uses more than its own rows of a memref.subview it writes}}
+  // expected-warning @below {{it uses more than its own rows of a memref.subview it writes}}
   affine.for %i = 1 to 8 {
     %x = affine.load %v[0] : memref<8xf32, strided<[1], offset: 4>>
     affine.store %x, %v[%i] : memref<8xf32, strided<[1], offset: 4>>
@@ -290,7 +296,7 @@ func.func @size_of_view(%b: memref<16x?xf32>, %n: index) {
 func.func @rows_with_gaps(%a: memref<8x8xf32>) {
   %one = arith.constant 1.0 : f32
   %v = memref.subview %a[0, 0] [8, 4] [1, 1] : memref<8x8xf32> to memref<8x4xf32, strided<[8, 1]>>
-  // expected-remark @below {{it writes a buffer that is not contiguous in memory, whose rows MPI cannot send}}
+  // expected-warning @below {{it writes a buffer that is not contiguous in memory, whose rows MPI cannot send}}
   affine.for %i = 0 to 8 {
     affine.store %one, %v[%i, 0] : memref<8x4xf32, strided<[8, 1]>>
   }
@@ -345,7 +351,7 @@ func.func @no_iterations(%a: memref<8xf32>) {
 // CHECK-NOT: "dhir.
 func.func @negative_start(%a: memref<8xf32>) {
   %one = arith.constant 1.0 : f32
-  // expected-remark @below {{its index may leave the bounds of a buffer it writes}}
+  // expected-warning @below {{its index may leave the bounds of a buffer it writes}}
   affine.for %i = -2 to 8 {
     affine.if affine_set<(d0) : (d0 >= 0)>(%i) {
       affine.store %one, %a[%i] : memref<8xf32>
@@ -366,7 +372,11 @@ func.func @only_reads(%a: memref<8xf32>) {
 
 // A time loop beside other loops: its inner loops are split all the same.
 // CHECK-LABEL: func.func @beside_scf_for
+// CHECK: "dhir.if_disjoint"
+// CHECK: "dhir.replicate"(%arg0)
 // CHECK: scf.for
+// CHECK: memref.store {{.*}}, %arg0[
+// CHECK: dhir.partition_axes
 // CHECK-NOT: "dhir.
 // CHECK: "dhir.converge"
 // CHECK-COUNT-2: "dhir.replicate"
@@ -415,20 +425,20 @@ func.func @beside_linalg(%a: memref<8xf32>, %b: memref<8xf32>) {
   return
 }
 
-// linalg-to-dhir makes tasks of the linalg.add. The loop after it runs whole, between it and the last loop, so the last
-// loop cannot become tasks as well.
+// A carried recurrence stays ordered between two independently selected operations.
 // CHECK-LABEL: func.func @linalg_in_time_loop
-// CHECK-NOT: "dhir.
+// CHECK: "dhir.converge"
+// CHECK: linalg.add
+// CHECK: scf.for
+// CHECK: "dhir.replicate"
 func.func @linalg_in_time_loop(%a: memref<8xf32>, %b: memref<8xf32>) {
-  // expected-remark @below {{its iterations may depend on each other through what 'linalg.add' writes}}
   affine.for %t = 0 to 3 {
     linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%b : memref<8xf32>)
-    // expected-note @below {{this loop inside it is not split either: its iterations may depend on each other}}
+    // expected-warning @below {{its iterations may depend on each other}}
     affine.for %i = 1 to 8 {
       %x = affine.load %b[%i - 1] : memref<8xf32>
       affine.store %x, %b[%i] : memref<8xf32>
     }
-    // expected-note @below {{other ops come between it and the loops or linalg ops beside it that become tasks}}
     affine.for %i = 0 to 8 {
       %x = affine.load %b[7 - %i] : memref<8xf32>
       affine.store %x, %a[%i] : memref<8xf32>
@@ -437,12 +447,13 @@ func.func @linalg_in_time_loop(%a: memref<8xf32>, %b: memref<8xf32>) {
   return
 }
 
-// Here the loop next to the linalg.add is split, not the larger group after the store.
+// Both groups remain eligible on opposite sides of a serial store.
 // CHECK-LABEL: func.func @linalg_beside_smaller_group
 // CHECK: "dhir.converge"
 // CHECK: "dhir.replicate"
 // CHECK: linalg.add
-// CHECK-NOT: "dhir.replicate"
+// CHECK: memref.store {{.*}}, %arg2[]
+// CHECK-COUNT-2: "dhir.replicate"
 func.func @linalg_beside_smaller_group(%a: memref<8xf32>, %b: memref<8xf32>, %s: memref<f32>) {
   %one = arith.constant 1.0 : f32
   affine.for %t = 0 to 3 {
@@ -452,11 +463,9 @@ func.func @linalg_beside_smaller_group(%a: memref<8xf32>, %b: memref<8xf32>, %s:
     }
     linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%b : memref<8xf32>)
     affine.store %one, %s[] : memref<f32>
-    // expected-remark @below {{other ops come between it and the loops or linalg ops beside it that become tasks}}
     affine.for %i = 0 to 8 {
       affine.store %one, %a[%i] : memref<8xf32>
     }
-    // expected-remark @below {{other ops come between it and the loops or linalg ops beside it that become tasks}}
     affine.for %i = 0 to 8 {
       %x = affine.load %a[7 - %i] : memref<8xf32>
       affine.store %x, %b[%i] : memref<8xf32>
@@ -505,7 +514,7 @@ func.func @constant_op_bounds(%a: memref<8xf32>, %b: memref<?xf32>, %n: index) {
   affine.for %i = 0 to %c8 {
     affine.store %one, %a[%i] : memref<8xf32>
   }
-  // expected-remark @below {{its index may leave the bounds of a buffer it writes}}
+  // expected-warning @below {{its index may leave the bounds of a buffer it writes}}
   affine.for %i = 0 to %c12 {
     affine.if affine_set<(d0)[s0] : (s0 - d0 - 1 >= 0)>(%i)[%n] {
       affine.store %one, %b[%i] : memref<?xf32>
@@ -524,7 +533,7 @@ func.func @constant_op_bounds(%a: memref<8xf32>, %b: memref<?xf32>, %n: index) {
 func.func @may_have_gaps(%a: memref<?x5xf32>, %n: index, %m: index) {
   %one = arith.constant 1.0 : f32
   %v = memref.subview %a[0, 0] [%n, %m] [1, 1] : memref<?x5xf32> to memref<?x?xf32, strided<[5, 1]>>
-  // expected-remark @below {{its bounds are not constant and it writes a buffer that may not be contiguous in memory}}
+  // expected-warning @below {{its bounds are not constant and it writes a buffer that may not be contiguous in memory}}
   affine.for %i = 0 to %n {
     affine.for %j = 0 to %m {
       affine.store %one, %v[%i, %j] : memref<?x?xf32, strided<[5, 1]>>

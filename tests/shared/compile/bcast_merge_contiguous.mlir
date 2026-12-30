@@ -51,7 +51,7 @@ module attributes {dhir.target_devices = [#node0, #node1]} {
     %c4 = arith.constant 4 : index
     %one = arith.constant 1.0 : f32
     %s0 = memref.subview %o[0, 0] [1, 4] [1, 1] : memref<4x8xf32> to memref<1x4xf32, strided<[8, 1]>>
-    %t0 = "dhir.task"(%s0, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 0, 1>, target = #node0}> ({
+    %t0 = "dhir.task"(%s0, %o) <{operandSegmentSizes = array<i32: 0, 1, 1, 0>, outRanges = array<i64: 0, 1>, target = #node0}> ({
     ^bb0(%a: memref<1x4xf32, strided<[8, 1]>>):
       scf.for %i = %c0 to %c4 step %c1 {
         memref.store %one, %s0[%c0, %i] : memref<1x4xf32, strided<[8, 1]>>
@@ -59,7 +59,7 @@ module attributes {dhir.target_devices = [#node0, #node1]} {
       "dhir.yield"() : () -> ()
     }) {name = "0", needBroadcast = true, partitioned = true, repId = 1 : i64} : (memref<1x4xf32, strided<[8, 1]>>, memref<4x8xf32>) -> !dhir.taskref
     %s1 = memref.subview %o[1, 0] [1, 4] [1, 1] : memref<4x8xf32> to memref<1x4xf32, strided<[8, 1], offset: 8>>
-    %t1 = "dhir.task"(%s1, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 1, 2>, target = #node1}> ({
+    %t1 = "dhir.task"(%s1, %o) <{operandSegmentSizes = array<i32: 0, 1, 1, 0>, outRanges = array<i64: 1, 2>, target = #node1}> ({
     ^bb0(%a: memref<1x4xf32, strided<[8, 1], offset: 8>>):
       scf.for %i = %c0 to %c4 step %c1 {
         memref.store %one, %s1[%c0, %i] : memref<1x4xf32, strided<[8, 1], offset: 8>>
@@ -80,7 +80,7 @@ module attributes {dhir.target_devices = [#node0, #node1]} {
     %c4 = arith.constant 4 : index
     %one = arith.constant 1.0 : f32
     %s0 = memref.subview %o[0, 0] [1, 4] [1, 1] : memref<4x8xf32> to memref<1x4xf32, strided<[8, 1]>>
-    %t0 = "dhir.task"(%s0, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 0, 1>, target = #node0}> ({
+    %t0 = "dhir.task"(%s0, %o) <{operandSegmentSizes = array<i32: 0, 1, 1, 0>, outRanges = array<i64: 0, 1>, target = #node0}> ({
     ^bb0(%a: memref<1x4xf32, strided<[8, 1]>>):
       scf.for %i = %c0 to %c4 step %c1 {
         memref.store %one, %s0[%c0, %i] : memref<1x4xf32, strided<[8, 1]>>
@@ -88,7 +88,7 @@ module attributes {dhir.target_devices = [#node0, #node1]} {
       "dhir.yield"() : () -> ()
     }) {name = "0", needBroadcast = true, partitioned = true, repId = 1 : i64} : (memref<1x4xf32, strided<[8, 1]>>, memref<4x8xf32>) -> !dhir.taskref
     %s1 = memref.subview %o[1, 0] [1, 4] [1, 1] : memref<4x8xf32> to memref<1x4xf32, strided<[8, 1], offset: 8>>
-    %t1 = "dhir.task"(%s1, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 1, 2>, target = #node1}> ({
+    %t1 = "dhir.task"(%s1, %o) <{operandSegmentSizes = array<i32: 0, 1, 1, 0>, outRanges = array<i64: 1, 2>, target = #node1}> ({
     ^bb0(%a: memref<1x4xf32, strided<[8, 1], offset: 8>>):
       scf.for %i = %c0 to %c4 step %c1 {
         memref.store %one, %s1[%c0, %i] : memref<1x4xf32, strided<[8, 1], offset: 8>>
@@ -109,7 +109,7 @@ module attributes {dhir.target_devices = [#node0, #node1]} {
     %c4 = arith.constant 4 : index
     %one = arith.constant 1.0 : f32
     %s0 = memref.subview %o[0, 0] [1, 4] [1, 1] : memref<4x8xf32> to memref<1x4xf32, strided<[8, 1]>>
-    %t0 = "dhir.task"(%s0, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 0, 1>, target = #node0}> ({
+    %t0 = "dhir.task"(%s0, %o) <{operandSegmentSizes = array<i32: 0, 1, 1, 0>, outRanges = array<i64: 0, 1>, target = #node0}> ({
     ^bb0(%a: memref<1x4xf32, strided<[8, 1]>>):
       scf.for %i = %c0 to %c4 step %c1 {
         memref.store %one, %s0[%c0, %i] : memref<1x4xf32, strided<[8, 1]>>
@@ -117,7 +117,7 @@ module attributes {dhir.target_devices = [#node0, #node1]} {
       "dhir.yield"() : () -> ()
     }) {name = "0", needBroadcast = true, partitioned = true, repId = 1 : i64} : (memref<1x4xf32, strided<[8, 1]>>, memref<4x8xf32>) -> !dhir.taskref
     %s1 = memref.subview %o[2, 0] [1, 4] [1, 1] : memref<4x8xf32> to memref<1x4xf32, strided<[8, 1], offset: 16>>
-    %t1 = "dhir.task"(%s1, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 2, 3>, target = #node1}> ({
+    %t1 = "dhir.task"(%s1, %o) <{operandSegmentSizes = array<i32: 0, 1, 1, 0>, outRanges = array<i64: 2, 3>, target = #node1}> ({
     ^bb0(%a: memref<1x4xf32, strided<[8, 1], offset: 16>>):
       scf.for %i = %c0 to %c4 step %c1 {
         memref.store %one, %s1[%c0, %i] : memref<1x4xf32, strided<[8, 1], offset: 16>>
@@ -138,7 +138,7 @@ module attributes {dhir.target_devices = [#node0, #node1]} {
     %c4 = arith.constant 8 : index
     %one = arith.constant 1.0 : f32
     %s0 = memref.subview %o[0, 0] [1, 8] [1, 1] : memref<4x8xf32> to memref<1x8xf32, strided<[8, 1]>>
-    %t0 = "dhir.task"(%s0, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 0, 1>, target = #node0}> ({
+    %t0 = "dhir.task"(%s0, %o) <{operandSegmentSizes = array<i32: 0, 1, 1, 0>, outRanges = array<i64: 0, 1>, target = #node0}> ({
     ^bb0(%a: memref<1x8xf32, strided<[8, 1]>>):
       scf.for %i = %c0 to %c4 step %c1 {
         memref.store %one, %s0[%c0, %i] : memref<1x8xf32, strided<[8, 1]>>
@@ -146,7 +146,7 @@ module attributes {dhir.target_devices = [#node0, #node1]} {
       "dhir.yield"() : () -> ()
     }) {name = "0", needBroadcast = true, partitioned = true, repId = 1 : i64} : (memref<1x8xf32, strided<[8, 1]>>, memref<4x8xf32>) -> !dhir.taskref
     %s1 = memref.subview %o[1, 0] [1, 8] [1, 1] : memref<4x8xf32> to memref<1x8xf32, strided<[8, 1], offset: 8>>
-    %t1 = "dhir.task"(%s1, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 1, 2>, target = #node1}> ({
+    %t1 = "dhir.task"(%s1, %o) <{operandSegmentSizes = array<i32: 0, 1, 1, 0>, outRanges = array<i64: 1, 2>, target = #node1}> ({
     ^bb0(%a: memref<1x8xf32, strided<[8, 1], offset: 8>>):
       scf.for %i = %c0 to %c4 step %c1 {
         memref.store %one, %s1[%c0, %i] : memref<1x8xf32, strided<[8, 1], offset: 8>>

@@ -41,5 +41,9 @@
 # TWO-NEXT: mock-gpu rank 1: alloc d3 bytes=120
 # TWO-NEXT: mock-gpu rank 1: memcpy h2d d3+0 bytes=120
 # TWO:      mock-gpu rank 1: launch matmul_odd_kernel grid=1,1,1 block=8,4,1
-# TWO-NEXT: mock-gpu rank 1: memcpy d2h d1+96 bytes=72
-# TWO:      mock-gpu rank 1: summary allocs=3 frees=3 live=0 live_bytes=0 h2d=3 d2h=1 d2d=0 h2h=0 launches=1
+# Rank 1 reads a private snapshot of the root seed, then restores only its
+# owned output bytes to the caller before the gather.
+# TWO-NEXT: mock-gpu rank 1: alloc d4 bytes=168
+# TWO-NEXT: mock-gpu rank 1: memcpy d2d d4+96 <- d1+96 bytes=72
+# TWO-NEXT: mock-gpu rank 1: memcpy d2h d4+96 bytes=72
+# TWO:      mock-gpu rank 1: summary allocs=4 frees=4 live=0 live_bytes=0 h2d=3 d2h=1 d2d=1 h2h=0 launches=1

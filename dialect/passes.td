@@ -50,6 +50,8 @@ def ConvertDhirToMPIPass : Pass<"convert-dhir-to-mpi", "::mlir::ModuleOp"> {
   }];
 
   let options = [
+    Option<"commReport", "comm-report", "bool", "false", "Report communication before LLVM lowering">,
+    Option<"printOwnership", "print-ownership", "bool", "false", "Explain ownership and halo transfers">,
     Option<"emitMpiInit", "emit-mpi-init", "bool", "false",
            "Emit MPI_Init inside lowered schedule functions (by default the "
            "caller initializes MPI)">
@@ -60,6 +62,7 @@ def ConvertDhirToMPIPass : Pass<"convert-dhir-to-mpi", "::mlir::ModuleOp"> {
   // tasks, gpu for mapping the copies that the device makes to threads (math
   // and cf for the task bodies it clones).
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::gpu::GPUDialect",
+                           "mlir::affine::AffineDialect",
                            "mlir::memref::MemRefDialect",
                            "mlir::arith::ArithDialect", "mlir::scf::SCFDialect",
                            "mlir::func::FuncDialect", "mlir::mpi::MPIDialect",
@@ -84,11 +87,22 @@ def ConvertStdToDhirPass : Pass<"convert-std-to-dhir", "::mlir::ModuleOp"> {
 
 
 def ConvertAffineToDhirPass : Pass<"convert-affine-to-dhir", "::mlir::ModuleOp"> {
-  let summary = "Wrap affine loops that can be split over the nodes in "
-                "dhir.replicate, and time loops around them in dhir.converge";
+  let summary = "Select affine and SCF loops for DHIR, optionally with mapped kernels";
+  let description = [{
+    Discover independent bands before lowering affine expressions. When
+    include-mapped is set, rank mapped and explicit loop kernels together.
+    Wrappers preserve the chosen geometry and placement across stage stops.
+  }];
 
   let dependentDialects = ["mlir::dhir::DhirDialect", 
-  "mlir::affine::AffineDialect", "mlir::DLTIDialect"];
+  "mlir::affine::AffineDialect", "mlir::DLTIDialect", "mlir::scf::SCFDialect", "mlir::memref::MemRefDialect", "mlir::mpi::MPIDialect", "mlir::arith::ArithDialect"];
+  let options = [
+    Option<"printBands", "print-band-decisions", "bool", "false", "Explain affine band permutations">,
+    Option<"includeMapped", "include-mapped", "bool", "false", "Include Linalg indexing maps in the same search">,
+    Option<"minWork", "min-work", "int64_t", "0", "Work per inter-node message, zero requests legal splits">,
+    Option<"profitability", "profitability-fallback", "bool", "false", "Keep unprofitable CPU shards local">,
+    Option<"printDistribution", "print-distribution-decisions", "bool", "false", "Explain distribution decisions">
+  ];
 
 }
 
@@ -102,8 +116,9 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
     A task on a GPU node gets the GPU's target; dhir-map-gpu-tasks and
     dhir-to-mpi turn its body into a GPU kernel.
 
-    What an op writes is sent on only to the nodes that need more of it than
-    they wrote themselves: to node 0, or to every node.
+    The shared placement search projects candidate slices to estimate
+    communication. Generated tasks have no completion-time publication
+    request. Schedule import independently reconstructs every read and exit.
 
     An op is split over the nodes, or runs on node 0 alone, or, outside loops
     and if it uses only what every node can compute, on every node (large ops
@@ -131,7 +146,9 @@ def ConvertLinalgToDhirPass : Pass<"convert-linalg-to-dhir", "::mlir::ModuleOp">
            !strconcat("The work that a CPU node does in the time of one message "
                       "between the nodes; an op is split if that saves more than its "
                       "messages cost (0: every op that can be split is; "
-                      "default: ", defaultDistributeMinWork, ")")>
+                      "default: ", defaultDistributeMinWork, ")")>,
+    Option<"profitability", "profitability-fallback", "bool", "false", "Keep unprofitable CPU shards local">,
+    Option<"printDistribution", "print-distribution-decisions", "bool", "false", "Explain distribution decisions">
   ];
   let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::linalg::LinalgDialect"];
 }
@@ -277,16 +294,23 @@ def ParallelizeTasksPass : Pass<"dhir-parallelize-tasks", "::mlir::ModuleOp"> {
 
 def LowerReplicateOpPass : Pass<"dhir-lower-replicate", "::mlir::ModuleOp">
 {
+  let options = [
+    Option<"minimumWork", "min-work", "int64_t", defaultMinWork,
+           "Least local work for a private integer update">,
+    Option<"localHistogram", "local-histogram", "bool", "true", "Privatize exact integer scatters">
+  ];
   let summary = "Lower dhir.replicate to one dhir.task per node, sized by "
                 "cost";
-  let dependentDialects = ["mlir::dhir::DhirDialect"];
+  let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::math::MathDialect",
+                           "mlir::scf::SCFDialect", "mlir::arith::ArithDialect",
+                           "mlir::memref::MemRefDialect"];
 }
 
 
 def LowerConvergeOpPass : Pass<"dhir-lower-converge", "::mlir::ModuleOp">
 {
-  let summary = "Inline dhir.converge, marking the tasks of its last "
-                "replicate to broadcast their outputs";
+  let summary = "Inline dhir.converge and preserve per-output exit observations "
+                "or legacy highest-ID broadcast obligations";
   let dependentDialects = ["mlir::dhir::DhirDialect"];
 }
 
@@ -348,6 +372,7 @@ def CheckLibdevicePass : Pass<"dhir-check-libdevice", "::mlir::ModuleOp"> {
 
 def LowerMPIDialectToLLVMPass
     : Pass<"dhir-convert-mpi-to-llvm", "::mlir::ModuleOp"> {
+  let options = [Option<"strided", "strided-point-to-point", "bool", "false", "Allow checked strided MPI sends and receives">];
   let summary = "Lower the mpi dialect, and memref ops, to LLVM with DHIR's "
                 "MPI lowering";
   let description = [{
@@ -398,4 +423,31 @@ def WrapAssertsPass : Pass<"dhir-wrap-asserts", "::mlir::ModuleOp"> {
     scf-to-cf inlines later. Modules without such asserts are left unchanged.
   }];
   let dependentDialects = ["mlir::scf::SCFDialect"];
+}
+
+def OMPCostModelReportPass : Pass<"dhir-report-omp-cost", "::mlir::ModuleOp"> {
+  let summary = "Report affine CPU workload and cache traffic before lowering";
+  let options = [
+    Option<"threads", "threads", "int", "0", "OpenMP team size">,
+    Option<"l1Bytes", "l1-bytes", "int64_t", "0", "L1 data capacity in bytes">,
+    Option<"llcBytes", "llc-bytes", "int64_t", "0", "Last-level cache capacity in bytes">
+  ];
+  let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::affine::AffineDialect",
+                           "mlir::func::FuncDialect", "mlir::scf::SCFDialect"];
+}
+
+def UpliftWhileToForPass : Pass<"dhir-uplift-while-to-for", "::mlir::ModuleOp"> {
+  let summary = "Raise counted scf.while timestep loops to scf.for";
+  let options = [Option<"printDecisions", "print-decisions", "bool", "false",
+                        "Report loop uplift decisions">];
+  let dependentDialects = ["mlir::affine::AffineDialect", "mlir::arith::ArithDialect",
+                           "mlir::scf::SCFDialect", "mlir::memref::MemRefDialect"];
+}
+
+def LocalWorksharePass : Pass<"dhir-local-workshare", "::mlir::ModuleOp"> {
+  let summary = "Share independent CPU rows within each MPI shard";
+  let options = [Option<"printDecisions", "print-decisions", "bool", "false",
+                        "Report local worksharing decisions">];
+  let dependentDialects = ["mlir::dhir::DhirDialect", "mlir::arith::ArithDialect",
+                           "mlir::scf::SCFDialect", "mlir::memref::MemRefDialect"];
 }

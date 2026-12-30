@@ -5,6 +5,7 @@ What the GPU path of the linalg pipeline does on a real GPU: mlp, resnet18 and t
 with two T4s, next to the same models on the same VM's CPU. Anyone can rerun them: `tools/colab/make_bundle.sh`, then
 the steps in `tools/colab/COLAB.md` (Colab or Kaggle).
 
+These historical timings predate the shared planner’s reuse of exact tiles between adjacent launches.
 The tables name the settings of `DHIR_GPU_RESIDENCY`, which says what stays on the GPU between tasks: nothing (`none`,
 the default), the weights (`weights`), or the weights and, for the rest of a call, the tasks' buffers (`all`). See the
 main README.

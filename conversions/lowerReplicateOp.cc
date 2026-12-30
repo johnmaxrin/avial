@@ -1,7 +1,10 @@
 #include "conversions/lowerReplicateOp.h"
 
+#include "analysis/accessProof.h"
+#include "conversions/localHistogram.h"
+#include "conversions/entryGuard.h"
+#include "analysis/shardPartition.h"
 #include "analysis/arrayPartitionAnalysis.h"
-#include "analysis/broadcastAnalysis.h"
 #include "includes/clusterConfig.h"
 #include "includes/dhirDialect.h"
 #include "includes/dhirOps.h"
@@ -11,13 +14,13 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
 
-#include <cmath>
 #include <functional>
 #include <set>
 
@@ -36,37 +39,8 @@ static Operation *findOuterLoop(Block &body) {
   return nullptr;
 }
 
-// Whether `memref`, which the loop of `iv` writes, may lack the row `lastRow`
-// of the last iteration: its type shows that it does, or every access to the
-// row `iv` picks is under a condition, which may be there to keep the loop
-// inside the buffer. Loops are taken to run: affine-to-dhir, which must be sure
-// (hasRow), evaluates bounds that are harder to evaluate once affine is
-// lowered.
-static bool mayLackRow(Value iv, int64_t lastRow, Value memref,
-                       ArrayRef<mlir::dhir::BufferAccess> accesses) {
-  auto type = cast<MemRefType>(memref.getType());
-  if (!type.isDynamicDim(0))
-    return lastRow >= type.getDimSize(0);
-  Operation *loop = mlir::dhir::getLoopOf(iv);
-  return llvm::none_of(accesses, [&](const mlir::dhir::BufferAccess &access) {
-    if (access.memref != memref || access.row != iv)
-      return false;
-    Operation *parent = access.op->getParentOp();
-    while (parent != loop &&
-           isa<scf::ForOp, scf::ParallelOp, affine::AffineForOp,
-               affine::AffineParallelOp>(parent))
-      parent = parent->getParentOp();
-    return parent == loop;
-  });
-}
-
-// Checks that each node can run its share of `loop`, the one loop of `op`, and
-// send what it wrote: that every write goes to one of the op's outputs, in the
-// row that the loop's index picks, and, if the loop's bounds are constant, that
-// the outputs have the rows `rows`, from its first to its last iteration. Of
-// the iterations it only checks that they do not surely depend on each other:
-// affine-to-dhir has shown that those of its loops do not, and in the input
-// that is up to the user. `accesses` receives what the body accesses.
+// Static rows need full storage coverage. Dynamic rows are clamped to the
+// descriptor and usesOnlyRow is required for each sliced output below.
 static LogicalResult
 checkReplicatedLoop(mlir::dhir::ReplicateOp op,
                     const mlir::dhir::ReplicatedLoop &loop,
@@ -91,7 +65,7 @@ checkReplicatedLoop(mlir::dhir::ReplicateOp op,
       return access.op->emitOpError(
           "in a dhir.replicate writes a buffer that is not one of its "
           "'writes', so the other nodes would not receive it");
-    if (access.row != loop.iv)
+    if (!access.usesRow(loop.iv))
       return access.op->emitOpError(
           "in a dhir.replicate writes a buffer whose first subscript is not "
           "the index of the replicated loop alone, so the rows each node "
@@ -99,114 +73,57 @@ checkReplicatedLoop(mlir::dhir::ReplicateOp op,
     if (!rows)
       continue;
     auto [firstRow, lastRow] = *rows;
-    if (firstRow < 0 || mayLackRow(loop.iv, lastRow, access.memref, accesses))
+    if (!coversPartitionInterval(loop.iv, access.memref, 0))
       return access.op->emitOpError(
                  "in a dhir.replicate writes a buffer that may not have a row "
                  "for every iteration of the replicated loop (")
              << firstRow << " to " << lastRow
              << "), so the nodes would send memory outside it";
-    for (const mlir::dhir::BufferAccess &other : accesses)
-      if (mlir::dhir::surelyDepends(loop, firstRow, lastRow, access, other))
+    for (const BufferAccess &other : accesses)
+      if (other.memref == access.memref && !other.isWrite &&
+          !independentOfRowWrites(loop, other))
         return other.op->emitOpError(
-            "in a dhir.replicate accesses an element that another iteration "
+            "in a dhir.replicate possibly accesses an element that another "
+            "iteration "
             "of the replicated loop writes; its iterations must be "
             "independent");
   }
   return success();
 }
 
-// A node's share of a replicated loop: its iterations are those of the loop in
-// [start, end), index attributes if the loop's bounds are constant. `end` is
-// just after the last iteration then; otherwise it is a multiple of the step
-// after `start`, which may be past the loop's upper bound.
+// A node executes [start, end) with the source loop's step. The final
+// endpoint follows the last executed iteration by exactly one row.
 struct NodeShare {
   OpFoldResult start, end;
   mlir::TargetDeviceSpecAttr device;
   int deviceIndex;
 };
 
-// Computes the nodes' shares of a loop whose bounds are only known when the
-// program runs, by the devices' costs. Rounding differs from that of
-// computeCostBasedChunks, so the same range may be split in another way there.
-// A node may get no iterations; its end is then its start. The shares may
-// depend only on the loop's bounds and step and the devices: see
-// ReplicatedLoop.
-static SmallVector<NodeShare>
-computeSharesAtRunTime(OpBuilder &b, Location loc,
-                       ArrayRef<mlir::TargetDeviceSpecAttr> devices,
-                       const mlir::dhir::ReplicatedLoop &loop) {
-  // Devices 0 to i together get `cumulative[i]` / `total` of the iterations,
-  // rounded to a multiple of 2^-20 unless all costs are equal.
-  SmallVector<double> weights;
-  for (mlir::TargetDeviceSpecAttr device : devices) {
-    auto cost = dyn_cast_or_null<FloatAttr>(getDeviceAttribute(device, "cost"));
-    weights.push_back(cost ? 1.0 / cost.getValueAsDouble() : 1.0);
-  }
-  int64_t total = devices.size();
-  SmallVector<int64_t> cumulative;
-  if (llvm::all_equal(weights)) {
-    llvm::append_range(cumulative, llvm::seq_inclusive<int64_t>(1, total));
-  } else {
-    total = int64_t(1) << 20;
-    double sum = 0.0;
-    for (double weight : weights)
-      sum += weight;
-    double upToHere = 0.0;
-    for (double weight : weights) {
-      upToHere += weight;
-      cumulative.push_back(std::llround(upToHere / sum * total));
-    }
-    cumulative.back() = total;
-  }
-
-  auto constant = [&](int64_t value) -> Value {
-    return b.create<arith::ConstantIndexOp>(loc, value);
-  };
-  Value lb = getValueOrCreateConstantIndexOp(b, loc, loop.lb);
-  Value ub = getValueOrCreateConstantIndexOp(b, loc, loop.ub);
-  Value length = b.create<arith::MaxSIOp>(
-      loc, b.create<arith::SubIOp>(loc, ub, lb), constant(0));
-  Value iterations = length;
-  if (loop.step != 1)
-    iterations = b.create<arith::CeilDivUIOp>(loc, length, constant(loop.step));
-
-  SmallVector<NodeShare> shares;
-  Value start = lb;
-  for (auto [index, device] : llvm::enumerate(devices)) {
-    // The iterations up to this device's last one, rounded to the nearest.
-    Value upToHere = iterations;
-    if (cumulative[index] != total) {
-      upToHere =
-          b.create<arith::MulIOp>(loc, iterations, constant(cumulative[index]));
-      upToHere = b.create<arith::AddIOp>(loc, upToHere, constant(total / 2));
-      upToHere = b.create<arith::DivUIOp>(loc, upToHere, constant(total));
-    }
-    if (loop.step != 1)
-      upToHere = b.create<arith::MulIOp>(loc, upToHere, constant(loop.step));
-    Value end = b.create<arith::AddIOp>(loc, lb, upToHere);
-    shares.push_back({start, end, device, static_cast<int>(index)});
-    start = end;
-  }
-  return shares;
-}
-
 // The rows of `buffer` that the iterations [start, end) of a loop pick, as far
 // as the buffer has them, and the first of them. A loop may run past the end of
 // a buffer (or start before it) under a condition that keeps its body off the
 // buffer there.
-static std::pair<Value, Value> makeRowsAtRunTime(OpBuilder &b, Location loc,
-                                                 Value buffer,
-                                                 const NodeShare &share) {
+static std::pair<Value, Value>
+makeRowsAtRunTime(OpBuilder &b, Location loc, Value buffer,
+                  const NodeShare &share,
+                  DenseMap<std::pair<Value, Value>, Value> &cuts) {
   auto type = cast<MemRefType>(buffer.getType());
-  Value rows = b.create<memref::DimOp>(loc, buffer, 0);
-  auto clamp = [&](OpFoldResult row) -> Value {
+  // Share the actual clamped endpoint between adjacent views. Carry
+  // monotonicity through the SSA graph even for non-adjacent owners.
+  auto cut = [&](OpFoldResult row, Value previous) -> Value {
     Value v = getValueOrCreateConstantIndexOp(b, loc, row);
-    v = b.create<arith::MaxSIOp>(loc, v,
-                                 b.create<arith::ConstantIndexOp>(loc, 0));
-    return b.create<arith::MinSIOp>(loc, v, rows);
+    Value &result = cuts[{buffer, v}];
+    if (!result) {
+      if (!previous)
+        previous = arith::ConstantIndexOp::create(b, loc, 0);
+      Value rows = memref::DimOp::create(b, loc, buffer, 0);
+      Value limit = arith::MinSIOp::create(b, loc, v, rows);
+      result = arith::MaxSIOp::create(b, loc, previous, limit);
+    }
+    return result;
   };
-  Value first = clamp(share.start);
-  Value count = b.create<arith::SubIOp>(loc, clamp(share.end), first);
+  Value first = cut(share.start, {});
+  Value count = arith::SubIOp::create(b, loc, cut(share.end, first), first);
 
   SmallVector<OpFoldResult> offsets(type.getRank(), b.getIndexAttr(0));
   SmallVector<OpFoldResult> strides(type.getRank(), b.getIndexAttr(1));
@@ -217,16 +134,15 @@ static std::pair<Value, Value> makeRowsAtRunTime(OpBuilder &b, Location loc,
           first};
 }
 
-struct ConvertReplicateOp
-    : public OpConversionPattern<mlir::dhir::ReplicateOp> {
-  // `broadcast` holds the replicates whose outputs every node needs.
-  ConvertReplicateOp(MLIRContext *context,
-                     const llvm::DenseSet<Operation *> &broadcast)
-      : OpConversionPattern(context), broadcast(broadcast) {}
+struct ConvertReplicateOp : public OpConversionPattern<ReplicateOp> {
+  using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
   matchAndRewrite(mlir::dhir::ReplicateOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    auto recipe = getPartitionRecipe(op);
+    if (recipe == PartitionRecipe::Axes)
+      return failure();
     if (!op->getParentOfType<mlir::dhir::ScheduleOp>())
       return op.emitError(
           "dhir.replicate lowered before being nested in dhir.schedule");
@@ -234,6 +150,8 @@ struct ConvertReplicateOp
     auto devicesOr = getTargetDevices(op);
     if (failed(devicesOr))
       return failure();
+    if (recipe == PartitionRecipe::NodeZero)
+      devicesOr->resize(1);
 
     Block &body = op.getRegion().front();
     Operation *outerLoop = findOuterLoop(body);
@@ -248,7 +166,7 @@ struct ConvertReplicateOp
           "constants or the index values of an scf.for");
     for (OpFoldResult bound : {loop->lb, loop->ub})
       if (auto value = dyn_cast<Value>(bound);
-          value && !mlir::dhir::isFromOutside(value, op))
+          value && !mlir::dhir::definedOutsideScope(value, op))
         return outerLoop->emitError("dhir.replicate: the loop's bounds must be "
                                     "known before the dhir.replicate");
 
@@ -300,9 +218,7 @@ struct ConvertReplicateOp
     llvm::DenseSet<Value> sliced;
     for (Value memref : insVec)
       if (usesOnlyOwnRow(memref) &&
-          (!rows ||
-           (rows->first >= 0 &&
-            mlir::dhir::hasRow(loop->iv, rows->second, memref, accesses))))
+          (!rows || coversPartitionInterval(loop->iv, memref, 0)))
         sliced.insert(memref);
     for (Value memref : outsVec) {
       if (usesOnlyOwnRow(memref))
@@ -323,26 +239,30 @@ struct ConvertReplicateOp
                             "buffer it writes than the ones its index picks");
     }
 
-    bool needBroadcast = broadcast.contains(op);
-
-    // Becomes the tasks' repId, which dhir.task verifies the same way.
-    // checkReplicateIds has given every replicate an ID.
-    Attribute id = op->getAttr("replicateID");
-    if (!id || !getSignlessIntValue(id))
-      return op.emitError()
-             << "needs a signless integer or index 'replicateID', not " << id;
-    auto repIdAttr = cast<IntegerAttr>(id);
+    auto prototype = TaskSpec::forReplicate(op, /*axisGroup=*/false);
+    if (failed(prototype))
+      return failure();
 
     rewriter.setInsertionPoint(op);
-    if (!rows)
-      shares = computeSharesAtRunTime(rewriter, loc, *devicesOr, *loop);
+    if (!rows) {
+      Value lb = getValueOrCreateConstantIndexOp(rewriter, loc, loop->lb);
+      Value ub = getValueOrCreateConstantIndexOp(rewriter, loc, loop->ub);
+      auto cuts = emitPartitionCuts(rewriter, op, *devicesOr, lb, ub,
+                                    loop->step, loop->rounding);
+      if (failed(cuts))
+        return failure();
+      for (auto [i, device] : llvm::enumerate(*devicesOr))
+        shares.push_back(
+            {(*cuts)[i], (*cuts)[i + 1], device, static_cast<int>(i)});
+    }
 
+    DenseMap<std::pair<Value, Value>, Value> cuts;
     for (const NodeShare &share : shares) {
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPoint(op);
 
       IRMapping mapping;
-      TaskSpec spec;
+      TaskSpec spec = *prototype;
       spec.device = share.device;
       if (rows) {
         spec.outStart = *getConstantIntValue(share.start);
@@ -352,8 +272,6 @@ struct ConvertReplicateOp
         // rows to send.
         spec.partitioned = false;
       }
-      spec.repId = repIdAttr;
-      spec.needBroadcast = needBroadcast;
       spec.name = std::to_string(share.deviceIndex);
 
       // The slices, as the body names them, and the row each starts at.
@@ -373,7 +291,7 @@ struct ConvertReplicateOp
           } else if (sliced.contains(buffer)) {
             Value first;
             std::tie(operand, first) =
-                makeRowsAtRunTime(rewriter, loc, buffer, share);
+                makeRowsAtRunTime(rewriter, loc, buffer, share, cuts);
             slices[operand] = first;
           }
           mapping.map(buffer, operand);
@@ -384,9 +302,11 @@ struct ConvertReplicateOp
       if (failed(addOperands(insVec, spec.reads)) ||
           failed(addOperands(outsVec, spec.writes)))
         return failure();
-      spec.bases = outsVec;
 
-      auto task = createTaskShell(rewriter, loc, spec);
+      auto taskOr = createTaskShell(rewriter, loc, spec);
+      if (failed(taskOr))
+        return failure();
+      TaskOp task = *taskOr;
       rewriter.setInsertionPoint(task.getRegion().front().getTerminator());
 
       for (Operation &inner : body.without_terminator()) {
@@ -412,6 +332,8 @@ struct ConvertReplicateOp
         auto par = rewriter.create<scf::ParallelOp>(
             loc, ValueRange{lbV}, ValueRange{ubV}, ValueRange{stepV},
             ValueRange{});
+        if (!deviceHasGpus(share.device))
+          par->setAttr("dhir.local_cpu_region", rewriter.getUnitAttr());
         {
           OpBuilder::InsertionGuard g(rewriter);
           rewriter.setInsertionPointToStart(par.getBody());
@@ -450,9 +372,6 @@ struct ConvertReplicateOp
     rewriter.eraseOp(op);
     return success();
   }
-
-private:
-  const llvm::DenseSet<Operation *> &broadcast;
 };
 
 // Takes the memref.dims of the buffers outside `op` out of it: its tasks may
@@ -483,13 +402,13 @@ static void hoistBounds(mlir::dhir::ReplicateOp op) {
     return;
   std::function<void(Value)> hoist = [&](Value value) {
     Operation *def = value.getDefiningOp();
-    if (!def || mlir::dhir::isFromOutside(value, op) ||
+    if (!def || mlir::dhir::definedOutsideScope(value, op) ||
         def->getNumRegions() != 0 || !isMemoryEffectFree(def))
       return;
     for (Value operand : def->getOperands())
       hoist(operand);
     if (llvm::all_of(def->getOperands(), [&](Value operand) {
-          return mlir::dhir::isFromOutside(operand, op);
+          return mlir::dhir::definedOutsideScope(operand, op);
         }))
       def->moveBefore(op);
   };
@@ -575,15 +494,12 @@ struct LowerReplicateOpPass
       dropUnwrittenOutputs(op);
     });
 
-    // Decide this for all of them before lowering any: it depends on what the
-    // other replicates access, including earlier ones in the same loop.
-    llvm::DenseSet<Operation *> broadcast;
-    module.walk([&](dhir::ReplicateOp op) {
-      if (llvm::any_of(op.getWrites(), [&](Value out) {
-            return dhir::doesOutputNeedBroadcast(op, out);
-          }))
-        broadcast.insert(op);
-    });
+    // Hand-written schedules can bypass source selection. Preserve an
+    // ordered fallback while the original captured loops still exist.
+    if (hasReplicate && getTargetDevices(module)->size() > 1)
+      for (ScheduleOp schedule : module.getOps<ScheduleOp>())
+        if (!schedule.getBody().front().getOps<ReplicateOp>().empty())
+          guardArgumentAliases(schedule, /*requireLayoutGuard=*/false);
 
     ConversionTarget target(getContext());
 
@@ -594,12 +510,18 @@ struct LowerReplicateOpPass
     target.addIllegalOp<dhir::ReplicateOp>();
     target.addLegalOp<mlir::dhir::YieldOp>();
     target.addLegalDialect<mlir::memref::MemRefDialect>();
+    target.addLegalDialect<mlir::math::MathDialect>();
 
     RewritePatternSet patterns(context);
-    patterns.add<ConvertReplicateOp>(context, broadcast);
+    addShardLowering(patterns);
+    patterns.add<ConvertReplicateOp>(context);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
-      signalPassFailure();
+      return signalPassFailure();
+    // The completed task exposes actual aliases and private storage. Keep
+    // local policy out of both partition builders.
+    if (hasReplicate && localHistogram)
+      materializeLocalHistograms(module, minimumWork);
   }
 };
 

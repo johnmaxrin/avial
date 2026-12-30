@@ -31,7 +31,7 @@ func.func @dyn_out(%a: memref<8x5xf32>, %b: memref<5x6xf32>,
 func.func @one_node(%o: memref<4xf32, strided<[?], offset: ?>>) {
   %c0 = arith.constant 0 : index
   %one = arith.constant 1.0 : f32
-  %t = "dhir.task"(%o, %o) <{operandSegmentSizes = array<i32: 0, 1, 1>, outRanges = array<i64: 0, 0>, target = #node3}> ({
+  %t = "dhir.task"(%o, %o) <{operandSegmentSizes = array<i32: 0, 1, 1, 0>, outRanges = array<i64: 0, 0>, target = #node3}> ({
     memref.store %one, %o[%c0] : memref<4xf32, strided<[?], offset: ?>>
     "dhir.yield"() : () -> ()
   }) {name = "0", partitioned = false} : (memref<4xf32, strided<[?], offset: ?>>, memref<4xf32, strided<[?], offset: ?>>) -> !dhir.taskref

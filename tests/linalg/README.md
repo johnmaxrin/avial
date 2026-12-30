@@ -160,8 +160,8 @@ Useful environment variables (see `tests/lit.cfg.py` and `tests/tools/env.sh` fo
   clusters. Tests whose expected output belongs to one cluster (exact MPI counts, node types, a CPU-side abort, the
   match against PyTorch in `tests/python/conformance.test`) name their config and run on it whatever the kind.
 - `DHIR_MOCK_GPU_ASAN=1`: build the programs for the mock GPU runtime with AddressSanitizer (below).
-- `DHIR_GPU_RESIDENCY`: what programs keep on the GPU between tasks (see the main README). Theirs is nothing by
-  default, but lit sets `all` unless the variable is set, as this tests the most: a forgotten copy shows only if data
+- `DHIR_GPU_RESIDENCY`: what programs keep on the GPU between tasks (see the main README). The default keeps only
+  verified links between adjacent launches. The test suite uses `all` unless the variable is set, as this tests the most: a forgotten copy shows only if data
   stays on the GPU.
 - `DHIR_GPU_RUNTIME`: what the GPU kinds link: `mock` (default; see below) or `cuda`, MLIR's CUDA runtime wrappers
   (`DHIR_GPU_LDFLAGS`), on a machine with a GPU. With `cuda`, the drivers check every result:

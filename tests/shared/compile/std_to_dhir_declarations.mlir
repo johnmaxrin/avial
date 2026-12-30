@@ -21,7 +21,7 @@
 func.func private @ext(memref<4xf32>)
 func.func private @rtclock() -> f64
 func.func @f(%a: memref<4xf32>) {
-  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
     "dhir.yield"() : () -> ()
   }) : () -> !dhir.taskref
   call @ext(%a) : (memref<4xf32>) -> ()

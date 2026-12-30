@@ -1,0 +1,94 @@
+name: CPU backend
+
+on:
+  pull_request:
+    paths-ignore: ["**/*.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mpi: [openmpi, mpich]
+    env:
+      DHIR_EXPECT_MPI_IMPL: ${{ matrix.mpi }}
+      OMP_NUM_THREADS: "2"
+      OMP_DYNAMIC: "FALSE"
+      OMP_WAIT_POLICY: passive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: ./.github/actions/install-mlir
+        with:
+          llvm-version: "23"
+          mpi: ${{ matrix.mpi }}
+      - name: Build compiler, runtime and proofs
+        id: build
+        run: |
+          build="$RUNNER_TEMP/build"
+          mkdir -p "$RUNNER_TEMP/results"
+          echo "DHIR_BUILD_DIR=$build" >> "$GITHUB_ENV"
+          echo "DHIR_TEST_OUTPUT=$RUNNER_TEMP/results" >> "$GITHUB_ENV"
+          CC=clang CXX=clang++ cmake -G Ninja -B "$build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm -DMLIR_DIR=/usr/lib/llvm-23/lib/cmake/mlir
+          ninja -C "$build" -j2 dhir-opt dhir_runtime dhir-analysis-tests dhir-scatter-tests dhir-demand-tests dhir-workshare-tests
+      - name: Check all four proofs
+        run: |
+          ctest --test-dir "$DHIR_BUILD_DIR" --show-only=json-v1 | python3 -c '
+          import json, sys
+          tests = {t["name"] for t in json.load(sys.stdin)["tests"]}
+          required = {"dhir-access-proofs", "dhir-scatter-proofs", "dhir-buffer-demand", "dhir-workshare-proofs"}
+          if required - tests:
+              sys.exit(f"Missing proofs {required - tests}")'
+          ctest --test-dir "$DHIR_BUILD_DIR" --no-tests=error --output-on-failure --output-junit "$DHIR_TEST_OUTPUT/proofs.xml"
+      - name: Small native legality cases and compile-only experimental corpus
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/legality/run.py --stages 1-8 --small-mvt --corpus
+      - name: Check bounded PMPI deliveries and eager exchange
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/legality/run.py --stages 5 --measure-only
+      - name: TPACF reference
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tests/legality/run.py --stages 4 --tpacf-only
+      - name: Check default translations and CPU plan invariants
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 tests/bench/check_lowering.py --output "$DHIR_TEST_OUTPUT/translation"
+          # Bash runs with pipefail. The checker reports policy decisions and fails on broken plans.
+          python3 tests/bench/check_cpu_plans.py "$DHIR_TEST_OUTPUT/translation" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Bounded native reference comparisons
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          for p in 1 2 4; do
+            timeout 180 bash tests/run_bench.sh gemm "$p" --dims M=13,N=7,K=11 --workdir "$DHIR_TEST_OUTPUT/gemm-$p"
+            PATHFINDER_ROWS=17 PATHFINDER_COLS=129 timeout 180 bash tests/rodinia/run_dhir.sh pathfinder "$p" --workdir "$DHIR_TEST_OUTPUT/path-$p"
+            MRI_Q_NUMK=31 MRI_Q_NUMX=129 timeout 180 bash tests/parboil/run_dhir.sh mri_q "$p" --workdir "$DHIR_TEST_OUTPUT/mri-$p"
+            grep -F '[mri_q] synthetic numK=31 numX=129' "$DHIR_TEST_OUTPUT/mri-$p/run.out"
+          done
+      - name: Static cost reports and calibration formulas
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 tests/check_omp_cost_model.py
+          python3 calibration/compute/test_omp_calibration.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cpu-backend-${{ matrix.mpi }}
+          path: |
+            ${{ runner.temp }}/results/**/*.xml
+            ${{ runner.temp }}/results/**/*.csv
+            ${{ runner.temp }}/results/**/*.json
+            ${{ runner.temp }}/results/**/*.stderr
+            ${{ runner.temp }}/results/**/run.out
+            ${{ runner.temp }}/results/**/log
+            ${{ runner.temp }}/results/**/*.log
+            ${{ runner.temp }}/results/**/*.mlir
+          retention-days: 7

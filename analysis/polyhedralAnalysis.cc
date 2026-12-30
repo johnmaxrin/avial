@@ -8,6 +8,14 @@
 namespace mlir {
 namespace dhir {
 
+static bool mayAlias(Value v, ArrayRef<Value> bases) {
+  SmallVector<Value> vBases;
+  if (!collectUnderlyingMemRefs(v, vBases))
+    return true;
+  return llvm::any_of(vBases,
+                      [&](Value b) { return llvm::is_contained(bases, b); });
+}
+
 const BufferAccess *findCarriedDependence(affine::AffineForOp loop,
                                           ArrayRef<BufferAccess> accesses) {
   Value iv = loop.getInductionVar();
@@ -32,7 +40,7 @@ const BufferAccess *findCarriedDependence(affine::AffineForOp loop,
         continue;
       }
       // Different iterations access different rows.
-      if (write.row == iv && other.row == iv)
+      if (write.usesRow(iv) && other.usesRow(iv))
         continue;
       if (!isa<affine::AffineStoreOp>(write.op) ||
           !isa<affine::AffineLoadOp, affine::AffineStoreOp>(other.op) ||

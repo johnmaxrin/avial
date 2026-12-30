@@ -1,13 +1,12 @@
 // REQUIRES: tier1, mpi
 // DHIR-CATEGORY: Polybench
-// tmp += A x and y += A^T tmp in one loop over the rows of A. Each iteration adds to all of y, so the loop is not split,
-// but the one in it that adds to y is.
+// Fission produces tmp before the ordered updates to y.
 // RUN: %run_mpi %s --driver %S/atax_driver.c --np 1
 // RUN: %run_mpi %s --driver %S/atax_driver.c --np 3
 // RUN: %dhir_opt %s %config_4_cpu --affine-to-dhir 2>/dev/null | FileCheck %s
 
-// CHECK: "dhir.converge"
-// CHECK-COUNT-1: "dhir.replicate"
+// CHECK: "dhir.if_disjoint"
+// CHECK-COUNT-2: "dhir.replicate"
 // CHECK-NOT: "dhir.replicate"
 module {
   func.func @kernel_atax(%arg0: i32, %arg1: i32, %arg2: memref<?x9xf32>, %arg3: memref<?xf32>, %arg4: memref<?xf32>, %arg5: memref<?xf32>)  {

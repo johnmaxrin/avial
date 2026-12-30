@@ -165,15 +165,6 @@ typedef struct {
   uint64_t lastTask; // The last task that used it
 } Buffer;
 
-// Device memory of the current task that is not a Buffer's: copied in, and
-// back if the task writes it, as if nothing stayed on the device.
-typedef struct {
-  char *host;
-  size_t bytes;
-  Block block;
-  int32_t access;
-} Private;
-
 // What the current task uses, and where it is on the device.
 typedef struct {
   char *base;
@@ -182,6 +173,9 @@ typedef struct {
   size_t bytes;
   int32_t access;
   char *device;
+  Block local; // Non-cached allocation, possibly carried from the last launch.
+  int32_t previous;
+  bool retain, discharge;
 } Operand;
 
 // What the current task writes of a Buffer.
@@ -207,10 +201,13 @@ static struct {
   Operand *items;
   size_t count, capacity;
 } operands;
+// Retained slots indexed by the preceding launch's operands. A nonempty
+// slot with a null device was managed by the cache, which can evict it
+// after copying back any newer bytes. A zero-size slot was not retained.
 static struct {
-  Private *items;
+  Block *items;
   size_t count, capacity;
-} privates;
+} carried;
 static struct {
   Write *items;
   size_t count, capacity;
@@ -421,10 +418,14 @@ static bool evictFrom(BufferList *list) {
 // Device memory of at least `bytes` bytes; a null pointer if there is none even
 // after freeing what the current task does not use. MLIR's CUDA wrappers print
 // CUDA's error each time an allocation fails.
-static Block allocateBlock(size_t bytes) {
+// A carried local block must match its tile exactly. The next task cannot
+// evict this block even on retry, so excess capacity could make it fail
+// within a budget sufficient for all of its operands.
+static Block allocateBlock(size_t bytes, bool exact) {
   size_t best = pool.count;
   for (size_t i = 0; i < pool.count; i++)
     if (pool.items[i].bytes >= bytes && pool.items[i].bytes / 2 <= bytes &&
+        (!exact || pool.items[i].bytes == bytes) &&
         (best == pool.count || pool.items[i].bytes < pool.items[best].bytes))
       best = i;
   if (best != pool.count) {
@@ -536,7 +537,7 @@ static Buffer *getBuffer(char *base, size_t baseBytes, char *host,
   while (end > first)
     dropBuffer(&buffers, --end);
 
-  Block block = allocateBlock(baseBytes);
+  Block block = allocateBlock(baseBytes, false);
   if (!block.device)
     return NULL;
   // Allocating may have dropped buffers before this one.
@@ -576,7 +577,7 @@ static char *acquireConstant(char *host, size_t bytes) {
   Buffer *b = lo < constants.count ? constants.items[lo] : NULL;
   if (!b || b->host != host || b->bytes != bytes) {
     size_t before = constants.count;
-    Block block = allocateBlock(bytes);
+    Block block = allocateBlock(bytes, false);
     if (!block.device)
       return NULL;
     // Allocating may have dropped others: look for the place again.
@@ -593,28 +594,34 @@ static char *acquireConstant(char *host, size_t bytes) {
   return b->block.device;
 }
 
-// Device memory for the current task alone; null if there is none.
-static char *acquirePrivate(char *host, size_t bytes, int32_t access) {
-  if (access & DHIR_GPU_READ)
-    dhir_gpu_host_access(host, (int64_t)bytes, DHIR_GPU_READ);
-  Block block = allocateBlock(bytes);
-  if (!block.device)
-    return NULL;
-  if (access & DHIR_GPU_READ)
-    copyIn(block.device, host, bytes);
-  privates.items = growArray(privates.items, privates.count, &privates.capacity,
-                             sizeof(Private));
-  privates.items[privates.count++] = (Private){host, bytes, block, access};
-  return block.device;
-}
-
 //===----------------------------------------------------------------------===//
 // Tasks
 //===----------------------------------------------------------------------===//
 
+// A failed placement may retry with smaller allocations. A carried tile
+// belongs to the previous launch until placement succeeds on either path.
+static Block inherited(const Operand *o) {
+  if (o->previous < 0 || !o->bytes)
+    return (Block){0};
+  // A discharged local result may never have reached host memory.
+  if ((size_t)o->previous >= carried.count ||
+      carried.items[o->previous].bytes != o->bytes) {
+    fprintf(stderr,
+            "dhir_gpu: previous operand %d has no retained %zu-byte tile\n",
+            o->previous, o->bytes);
+    abort();
+  }
+  return carried.items[o->previous];
+}
+
 // Gives an operand of the current task device memory, current if the task reads
 // it: with `keep`, the device copy of its whole buffer.
 static bool placeOperand(Operand *o, bool keep) {
+  o->local = inherited(o);
+  if (o->local.device) {
+    o->device = o->local.device;
+    return true;
+  }
   o->device = NULL;
   if (o->bytes == 0)
     return true;
@@ -638,8 +645,14 @@ static bool placeOperand(Operand *o, bool keep) {
       o->device = b->block.device + range.begin;
     }
   }
-  if (!o->device)
-    o->device = acquirePrivate(o->host, o->bytes, o->access);
+  if (!o->device) {
+    if (o->access & DHIR_GPU_READ)
+      dhir_gpu_host_access(o->host, (int64_t)o->bytes, DHIR_GPU_READ);
+    o->local = allocateBlock(o->bytes, o->retain);
+    o->device = o->local.device;
+    if (o->device && (o->access & DHIR_GPU_READ))
+      copyIn(o->device, o->host, o->bytes);
+  }
   return o->device;
 }
 
@@ -661,9 +674,12 @@ static void freeForTask(void) {
     dropBuffer(&buffers, buffers.count - 1);
   while (constants.count)
     dropBuffer(&constants, constants.count - 1);
-  for (size_t i = 0; i < privates.count; i++)
-    freeBlock(privates.items[i].block);
-  privates.count = 0;
+  for (size_t i = 0; i < operands.count; i++) {
+    Operand *o = &operands.items[i];
+    if (o->local.device && !inherited(o).device)
+      freeBlock(o->local);
+    o->local = (Block){0};
+  }
   emptyPool();
 }
 
@@ -722,7 +738,18 @@ void dhir_gpu_task_uses(void *base, int64_t baseBytes, void *host,
   operands.items[operands.count++] =
       (Operand){base,   baseBytes > 0 ? (size_t)baseBytes : 0,
                 host,   bytes > 0 ? (size_t)bytes : 0,
-                access, NULL};
+                access, NULL,
+                {0},    -1,
+                false,  false};
+}
+
+void dhir_gpu_task_link(int32_t previous, int32_t retain, int32_t discharge) {
+  assert(inTask && !placed && operands.count);
+  Operand *o = &operands.items[operands.count - 1];
+  assert(!discharge || (retain && (o->access & DHIR_GPU_WRITE)));
+  o->previous = previous;
+  o->retain = retain;
+  o->discharge = discharge;
 }
 
 void *dhir_gpu_acquire(int32_t index) {
@@ -735,7 +762,6 @@ void *dhir_gpu_acquire(int32_t index) {
 
 void dhir_gpu_task_done(void) {
   inTask = placed = false;
-  operands.count = 0;
   for (size_t i = 0; i < writes.count; i++) {
     Write w = writes.items[i];
     addRange(&w.buffer->current, w.range);
@@ -744,19 +770,37 @@ void dhir_gpu_task_done(void) {
   }
   writes.count = 0;
 
-  for (size_t i = 0; i < privates.count; i++) {
-    Private p = privates.items[i];
-    if (!(p.access & DHIR_GPU_WRITE))
+  // Record the logical size even for cached tiles. Only local allocations
+  // transfer ownership of a device pointer to the next launch.
+  carried.count = 0;
+  bool wait = false;
+  for (size_t i = 0; i < operands.count; i++) {
+    Operand *o = &operands.items[i];
+    if (o->retain && o->device) {
+      while (carried.count <= i) {
+        carried.items = growArray(carried.items, carried.count,
+                                  &carried.capacity, sizeof(Block));
+        carried.items[carried.count++] = (Block){0};
+      }
+      carried.items[i] = o->local.device ? o->local : (Block){NULL, o->bytes};
+    }
+    if (!o->local.device)
       continue;
-    dhir_gpu_host_access(p.host, (int64_t)p.bytes,
-                         DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE);
-    copyOnStream(p.host, p.block.device, p.bytes);
+    if ((o->access & DHIR_GPU_WRITE) && !o->discharge) {
+      dhir_gpu_host_access(o->host, (int64_t)o->bytes,
+                           DHIR_GPU_WRITE | DHIR_GPU_OVERWRITE);
+      copyOnStream(o->host, o->device, o->bytes);
+      wait = true;
+    }
+    // A temporary host packing buffer can be released after this call.
+    wait |= !o->retain && (o->access & DHIR_GPU_READ);
   }
-  if (privates.count)
+  if (wait)
     waitForDevice();
-  for (size_t i = 0; i < privates.count; i++)
-    releaseBlock(privates.items[i].block);
-  privates.count = 0;
+  for (size_t i = 0; i < operands.count; i++)
+    if (operands.items[i].local.device && !operands.items[i].retain)
+      releaseBlock(operands.items[i].local);
+  operands.count = 0;
   if (dhir_mock_gpu_task_writes)
     dhir_mock_gpu_task_writes(NULL, 0);
 }
@@ -933,9 +977,10 @@ static void freeEverything(void) {
   while (buffers.count)
     dropBuffer(&buffers, buffers.count - 1);
   dhir_gpu_drop_constants();
-  for (size_t i = 0; i < privates.count; i++)
-    freeBlock(privates.items[i].block);
-  privates.count = 0;
+  for (size_t i = 0; i < carried.count; i++)
+    if (carried.items[i].device)
+      freeBlock(carried.items[i]);
+  carried.count = 0;
   emptyPool();
   if (stream)
     __real_mgpuStreamDestroy(stream);

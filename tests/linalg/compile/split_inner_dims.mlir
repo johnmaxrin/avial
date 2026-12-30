@@ -20,7 +20,7 @@ func.func @batch_of_one(%a: memref<1x8x4xf32>, %out: memref<1x8x4xf32>) {
 // Each node reads 2 of the input's 8 columns, which no node's rows contain: if a split op wrote the input, every node
 // needs all of it.
 // CHECK-LABEL: func.func @transpose(
-// CHECK-COUNT-3: needBroadcast = true
+// CHECK-COUNT-3: needBroadcast = false
 // CHECK:         memref.subview %{{.*}}[0, 0, 0] [3, 4, 2]
 // CHECK-COUNT-4: needBroadcast = false
 // CHECK-NOT:     "dhir.task"

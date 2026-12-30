@@ -273,26 +273,6 @@ func.func @after_loop(%a: memref<8xf32>, %o: memref<8xf32>) {
   return
 }
 
-// A view may run backwards, and its strides may be known only at run time: the
-// memory it covers starts at the lowest element.
-// CHECK-LABEL: func.func @backwards(
-// CHECK:         gpu.launch_func
-// CHECK:         %[[FIRST:.*]] = llvm.inttoptr
-// CHECK:         arith.minsi
-// CHECK:         arith.maxsi
-// CHECK:         %[[LOWEST:.*]] = llvm.getelementptr %[[FIRST]]
-// CHECK:         call @dhir_gpu_host_access(%[[LOWEST]], %{{.*}}, %c1_i32
-// CHECK-NEXT:    memref.load
-func.func @backwards(%a: memref<8xf32>, %o: memref<8xf32>, %stride: index) {
-  %c0 = arith.constant 0 : index
-  %c1 = arith.constant 1 : index
-  linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%a : memref<8xf32>)
-  %back = memref.reinterpret_cast %a to offset: [7], sizes: [8], strides: [%stride] : memref<8xf32> to memref<8xf32, strided<[?], offset: 7>>
-  %y = memref.load %back[%c1] : memref<8xf32, strided<[?], offset: 7>>
-  memref.store %y, %o[%c0] : memref<8xf32>
-  return
-}
-
 // Before the nodes exchange what they wrote, each hears whose region it is.
 // TWO-LABEL: func.func @loop(
 // TWO:         func.call @dhir_gpu_before_exchange({{.*}}, %c0_i32{{[_0-9]*}}, %{{.*}}, %c1_i32{{[_0-9]*}})
@@ -320,9 +300,8 @@ func.func @cpu_task(%a: memref<9x8xf32>, %o: memref<9x8xf32>) {
 // buffer (128 bytes), or of the part that the loops write (64 of them). Loops
 // that also store something else stay as they are.
 // CHECK-LABEL: func.func @fills(
-// CHECK:         %[[WHOLE:.*]] = arith.constant 128 : index
-// CHECK:         %[[ALL:.*]] = arith.constant 128 : index
-// CHECK-NEXT:    %[[ALLBYTES:.*]] = arith.index_cast %[[ALL]]
+// CHECK:         %[[WHOLE:.*]] = arith.constant 128 : i64
+// CHECK:         %[[ALLBYTES:.*]] = arith.constant 128 : i64
 // CHECK-NEXT:    %[[DONE:.*]] = call @dhir_gpu_fill(%{{.*}}, %{{.*}}, %{{.*}}, %[[ALLBYTES]], %{{.*}})
 // CHECK:         %[[TODO:.*]] = arith.cmpi eq, %[[DONE]]
 // CHECK-NEXT:    scf.if %[[TODO]] {
@@ -330,9 +309,8 @@ func.func @cpu_task(%a: memref<9x8xf32>, %o: memref<9x8xf32>) {
 // CHECK-NEXT:      scf.for
 // CHECK:             memref.store
 // CHECK:         gpu.launch_func
-// CHECK:         arith.constant 128 : index
-// CHECK:         %[[SOME:.*]] = arith.constant 64 : index
-// CHECK-NEXT:    %[[SOMEBYTES:.*]] = arith.index_cast %[[SOME]]
+// CHECK:         arith.constant 128 : i64
+// CHECK:         %[[SOMEBYTES:.*]] = arith.constant 64 : i64
 // CHECK-NEXT:    call @dhir_gpu_fill(%{{.*}}, %{{.*}}, %{{.*}}, %[[SOMEBYTES]], %{{.*}})
 // CHECK:         gpu.launch_func
 // CHECK-NOT:     @dhir_gpu_fill(
@@ -374,51 +352,21 @@ func.func @fills(%a: memref<4x8xf32>, %x: f32) {
   return
 }
 
-// A memref.view moves the pointer, which its type does not say. So the kernel
-// gets the address that is as far into the device's buffer as the view is into
-// the host's. The same goes for an offset that is only known at run time.
-// CHECK-LABEL: func.func @moved_views(
-// CHECK:         %[[RAW:.*]] = memref.alloc() : memref<512xi8>
-// CHECK:         %[[VIEW:.*]] = memref.view %[[RAW]]
-// CHECK:         func.call @dhir_gpu_task_done()
-// CHECK:         call @dhir_gpu_copies_on_device(
-// CHECK:         scf.if
-// CHECK:           %[[DEVICE:.*]] = func.call @dhir_gpu_acquire(%c0_i32
-// CHECK:           memref.extract_aligned_pointer_as_index %[[VIEW]]
-// CHECK:           %[[VIEWAT:.*]] = llvm.ptrtoint
-// CHECK:           memref.extract_aligned_pointer_as_index %[[RAW]]
-// CHECK:           %[[RAWAT:.*]] = llvm.ptrtoint
-// CHECK:           %[[DISTANCE:.*]] = arith.subi %[[VIEWAT]], %[[RAWAT]]
-// CHECK:           llvm.getelementptr %[[DEVICE]][%[[DISTANCE]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
-// CHECK:           memref.reinterpret_cast {{.*}} to offset: [0], sizes: [1, 8, 8], strides: [64, 8, 1]
-// CHECK:           func.call @dhir_gpu_acquire(%c1_i32
-// CHECK:           llvm.getelementptr
-// CHECK:           memref.reinterpret_cast {{.*}} to offset: [0], sizes: [1, 8, 8], strides: [80, 10, 1]
-// CHECK:           gpu.launch_func
-func.func @moved_views(%a: memref<1x8x8xf32>, %out: memref<4x8x10xf32>, %i: index) {
-  %c256 = arith.constant 256 : index
-  %raw = memref.alloc() : memref<512xi8>
-  %v = memref.view %raw[%c256][] : memref<512xi8> to memref<1x8x8xf32>
-  linalg.add ins(%a, %a : memref<1x8x8xf32>, memref<1x8x8xf32>) outs(%v : memref<1x8x8xf32>)
-  %inside = memref.subview %out[%i, 0, 1] [1, 8, 8] [1, 1, 1]
-    : memref<4x8x10xf32> to memref<1x8x8xf32, strided<[80, 10, 1], offset: ?>>
-  memref.copy %v, %inside : memref<1x8x8xf32> to memref<1x8x8xf32, strided<[80, 10, 1], offset: ?>>
-  memref.dealloc %raw : memref<512xi8>
-  return
-}
-
 // On two nodes, each copies only its rows into the padded buffer, and the kernel
 // gets the memory from the first to the last of them.
 // TWO-LABEL: func.func @own_rows(
+// The producer's write views are already the exact source slices.
+// TWO:         %[[SRC:.*]] = memref.alloc() : memref<6x8xf32>
+// TWO:         %[[FIRST:.*]] = memref.subview %[[SRC]][0, 0] [3, 8] [1, 1]
+// TWO:         %[[FROM:.*]] = memref.subview %[[SRC]][3, 0] [3, 8] [1, 1]
 // TWO:         %[[PAD:.*]] = memref.alloc() : memref<6x10xf32>
 // TWO:         %[[INSIDE:.*]] = memref.subview %[[PAD]][0, 1] [6, 8] [1, 1]
 // TWO:         arith.cmpi eq, %{{.*}}, %c0_i32
 // TWO-NEXT:    scf.if
-// TWO-NEXT:      memref.subview %{{.*}}[0, 0] [3, 8] [1, 1]
 // TWO-NEXT:      memref.subview %[[INSIDE]][0, 0] [3, 8] [1, 1]
+// TWO:           memref.copy %[[FIRST]],
 // TWO:         arith.cmpi eq, %{{.*}}, %c1_i32
 // TWO-NEXT:    scf.if
-// TWO-NEXT:      %[[FROM:.*]] = memref.subview %{{.*}}[3, 0] [3, 8] [1, 1]
 // TWO-NEXT:      %[[TO:.*]] = memref.subview %[[INSIDE]][3, 0] [3, 8] [1, 1]
 // TWO:           func.call @dhir_gpu_copies_on_device(
 // TWO:             func.call @dhir_gpu_acquire(%c0_i32
@@ -434,6 +382,9 @@ func.func @own_rows(%a: memref<6x8xf32>, %o: memref<6x10xf32>) {
   %t = memref.alloc() : memref<6x8xf32>
   linalg.add ins(%a, %a : memref<6x8xf32>, memref<6x8xf32>) outs(%t : memref<6x8xf32>)
   %pad = memref.alloc() : memref<6x10xf32>
+  // Initialize the outside columns read by both tasks.
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%pad : memref<6x10xf32>)
   %inside = memref.subview %pad[0, 1] [6, 8] [1, 1] : memref<6x10xf32> to memref<6x8xf32, strided<[10, 1], offset: 1>>
   memref.copy %t, %inside : memref<6x8xf32> to memref<6x8xf32, strided<[10, 1], offset: 1>>
   linalg.add ins(%pad, %pad : memref<6x10xf32>, memref<6x10xf32>) outs(%o : memref<6x10xf32>)

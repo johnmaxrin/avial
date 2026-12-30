@@ -6,13 +6,19 @@
 
 // CHECK-LABEL: func.func @nontask_loop_with_task_loop
 // CHECK-NOT: memref.store %cst, %arg1
+// CHECK: memref.copy %arg0, %[[SNAP:.*]] :
+// CHECK: call @dhir_comm_bcast
 // CHECK: scf.for
-// CHECK: func.call @dhir_comm_gather
-// CHECK-NEXT: }
+// CHECK-NOT: call @dhir_comm
+// CHECK: memref.dealloc %[[SNAP]]
 // CHECK-NEXT: scf.for %[[I:.*]] = %c0 to %c8 step %c1 {
 // CHECK-NEXT: memref.store %cst, %arg1[%[[I]]] : memref<8xf32>
 // CHECK-NEXT: }
+// CHECK-NEXT: } else {
+// CHECK-NOT: call @dhir_comm
+// CHECK: memref.store %cst, %arg1
 // CHECK-NOT: scf.for
+// CHECK: mpi.barrier
 func.func @nontask_loop_with_task_loop(%a: memref<8xf32>, %b: memref<8xf32>) {
   %c0 = arith.constant 0 : index
   %c2 = arith.constant 2 : index

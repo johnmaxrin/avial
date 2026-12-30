@@ -12,9 +12,16 @@ int main(int argc, char **argv) {
   for (int i = 0; i < N; i++)
     want[i] = 2.0f * in[i];
 
+  // Only logical node zero has the input. A task-only delivery must
+  // leave the caller's local copy untouched, including on node one.
+  float local[N];
+  for (int i = 0; i < N; ++i) {
+    in[i] += 100 * rank;
+    local[i] = in[i];
+  }
   task_block_args(MR1(in, N), MR1(out, N));
 
-  int bad = 0;
+  int bad = dh_compare(in, local, N, 0.0f, 0.0f);
   if (rank == 0)
     bad += dh_compare(out, want, N, 0.0f, 0.0f);
   return dh_finish(rank, bad);

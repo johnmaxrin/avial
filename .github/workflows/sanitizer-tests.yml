@@ -81,7 +81,13 @@ jobs:
             -DDHIR_SANITIZERS="address;undefined" \
             -DLLVM_DIR="/usr/lib/llvm-${LLVM_VER}/lib/cmake/llvm" \
             -DMLIR_DIR="/usr/lib/llvm-${LLVM_VER}/lib/cmake/mlir"
-          ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu
+          ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu \
+            dhir-analysis-tests dhir-scatter-tests dhir-demand-tests dhir-workshare-tests
+
+      - name: CPU analysis proofs
+        env:
+          ASAN_OPTIONS: allow_user_poisoning=0
+        run: ctest --test-dir "$DHIR_BUILD_DIR" --no-tests=error --output-on-failure
 
       # allow_user_poisoning=0: LLVM's allocators poison memory in instrumented code (dhir-opt) that LLVM's own,
       # uninstrumented code then hands out. -j2: compile_time_chain.test has a time limit, and dhir-opt is slower here.

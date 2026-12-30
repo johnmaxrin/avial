@@ -9,7 +9,7 @@
 // CHECK: error: std-to-dhir cannot convert 'scalar', which returns values
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
 func.func @scalar(%x: f32) -> f32 {
-  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
     "dhir.yield"() : () -> ()
   }) : () -> !dhir.taskref
   return %x : f32
@@ -20,7 +20,7 @@ func.func @scalar(%x: f32) -> f32 {
 // CHECK: error: std-to-dhir cannot convert 'buffer', which returns values
 #node0 = #dlti.target_device_spec<"type" = "node", "arch" = "x86_64", "cost" = 1.0 : f32, "node_id" = "node0", "gpu_count" = 0 : i32, "gpu_arch" = [], "gpu_id" = []>
 func.func @buffer(%x: memref<4xf32>) -> memref<4xf32> {
-  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
     "dhir.yield"() : () -> ()
   }) : () -> !dhir.taskref
   return %x : memref<4xf32>

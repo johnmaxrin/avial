@@ -10,7 +10,7 @@
 
 // expected-error @below {{std-to-dhir cannot convert 'two_blocks', which has 2 blocks}}
 func.func @two_blocks(%a: memref<4xf32>) {
-  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
     "dhir.yield"() : () -> ()
   }) : () -> !dhir.taskref
   %c0 = arith.constant 0 : index

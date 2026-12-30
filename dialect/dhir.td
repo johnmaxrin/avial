@@ -54,6 +54,39 @@ class VerifiedAttr<Attr attr> : Attr<attr.predicate, attr.summary> {
   let convertFromStorage = "$_self";
 }
 
+// Intentionally effectful. Each evaluation is a collective, including when
+// all local spans are empty or its SSA result is unused.
+def AllDisjointOp : Op<DhirDialect, "all_disjoint"> {
+  let summary = "Collective byte-span disjointness predicate";
+  let description = [{
+    Consecutive operands are pairs of host descriptors. The result is true
+    on every rank exactly when every pair passes the checked span predicate
+    of dhir.if_disjoint on every rank of MPI_COMM_WORLD. This operation may
+    appear in uniform control flow inside a collective entry. A branch on
+    its result establishes the indicated facts only in the true arm and
+    only for the live descriptors supplied to the check.
+  }];
+  let arguments = (ins Variadic<AnyMemRef>:$buffers);
+  let results = (outs I1:$agreed);
+  let hasVerifier = 1;
+}
+
+def DisjointOp : Op<DhirDialect, "if_disjoint",
+    [AffineScope, SingleBlockImplicitTerminator<"YieldOp">]> {
+  let summary = "All ranks have disjoint byte spans for each argument pair";
+  let description = [{
+    Consecutive pairs of ranked host buffers must all be disjoint. Empty
+    spans are disjoint. Invalid layouts and overflow vote false. Lowering
+    takes the minimum of all local votes on MPI_COMM_WORLD. Only the
+    distributed region may contain tasks. The ordered fallback executes
+    the original loops on each rank. Each region preserves the function's
+    affine scope for symbols such as a trip count loaded from memory.
+  }];
+  let arguments = (ins Variadic<AnyMemRef>:$buffers);
+  let regions = (region SizedRegion<1>:$distributed, SizedRegion<1>:$ordered);
+  let hasVerifier = 1;
+}
+
 def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImplicitTerminator<"YieldOp">]>
 {
   let summary = "Work that runs on one device of the cluster";
@@ -64,7 +97,16 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
     nodes receive the region `outRanges` = [start, end) of them, one range
     that all the outputs share: rows of dimension 0 of the buffer, unless the
     output is a memref.subview, which is then the region. `actualBuffer` lists
-    the memrefs the outputs are views of; the lowering does not read them.
+    the memrefs the outputs are views of. Direct tasks transfer the
+    outputs themselves.
+
+    For an advanced shard, outputPartitionDims identifies each output axis.
+    The corresponding actualBuffer is the logical destination for assembly
+    or reduction. Moving a transfer needs a fresh proof on the scheduled
+    tasks. The obsolete deferSync property is accepted only for old
+    checkpoints and has no scheduling effect.
+    A pair of index operands gives runtime [start, end) in the base buffer.
+    With that pair, outRanges must be [0, 0] and is only a placeholder.
 
     The body may have no arguments, using the values defined above it, or one
     argument per input and output, in that order and of the same types, which
@@ -77,9 +119,8 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
       output is in both.
     - `broadcastOutputs`: outputs that every node needs whatever
       `needBroadcast` says, each once, as indices into `outputs`.
-    - `localOutputs`: the outputs that are not communicated, whatever
-      `needBroadcast` says, each once, as indices into `outputs`: nothing reads
-      them after the task, or each node reads only what it wrote itself.
+    - `localOutputs`: indices into `outputs` with no immediate publication
+      requirement. Actual reads and observable exits still require delivery.
     - `partitioned`: false if the other nodes receive all of each output, and
       `outRanges` is not read; true, the default, if they receive only the
       region `outRanges` gives.
@@ -87,14 +128,27 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
       and reads none first, each once, as indices into `outputs`. On a GPU,
       their contents are not copied to the device before the task.
     The discardable attribute `repId`, a signless integer, numbers the
-    replication the task came from: tasks that share it run in parallel.
+    replication the task came from. Direct tasks require independent memory
+    accesses to run in parallel, regardless of their IDs. Advanced tasks use
+    the ID to propose a group whose intervals and owners are checked.
   }];
   let arguments = (
-                   ins AnyAttr : $target,  
+                   ins AnyAttr : $target,
                    Variadic<AnyType>: $inputs,
                    Variadic<AnyType>: $outputs,
                    DenseI64ArrayAttr:$outRanges,
                    Variadic<AnyType>: $actualBuffer,
+                   Variadic<Index>: $rangeOperands,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$outputPartitionDims,
+                   OptionalAttr<VerifiedAttr<I64Attr>>:$shardGroup,
+                   OptionalAttr<VerifiedAttr<DenseI64ArrayAttr>>:$partialReduce,
+                   OptionalAttr<VerifiedAttr<ArrayAttr>>:$partialReduceKinds,
+                   OptionalAttr<VerifiedAttr<UnitAttr>>:$stencil,
+                   OptionalAttr<VerifiedAttr<I64Attr>>:$stencilPartitionDim,
+                   OptionalAttr<VerifiedAttr<I64Attr>>:$haloLeft,
+                   OptionalAttr<VerifiedAttr<I64Attr>>:$haloRight,
+                   // Preserve the positional bytecode slot for old tasks.
+                   OptionalAttr<VerifiedAttr<UnitAttr>>:$deferSync,
                    OptionalAttr<VerifiedAttr<StrAttr>>:$name,
                    OptionalAttr<VerifiedAttr<BoolAttr>>:$needBroadcast,
                    OptionalAttr<VerifiedAttr<BoolAttr>>:$partitioned,
@@ -108,7 +162,7 @@ def TaskOp : Op<DhirDialect, "task", [AttrSizedOperandSegments, SingleBlockImpli
   let regions = (region SizedRegion<1> : $body);
 
   let builders = [
-    OpBuilder<(ins "TaskRefType":$taskref, "mlir::Attribute":$target, "ValueRange":$inputs, "ValueRange":$outputs, "mlir::DenseI64ArrayAttr":$outRanges, "ValueRange": $actualBuffer,
+    OpBuilder<(ins "TaskRefType":$taskref, "mlir::Attribute":$target, "ValueRange":$inputs, "ValueRange":$outputs, "mlir::DenseI64ArrayAttr":$outRanges, "ValueRange": $actualBuffer, "ValueRange":$rangeOperands,
       CArg<"function_ref<void(OpBuilder &, Location, ValueRange)>",
            "nullptr">)>
   ];
@@ -130,6 +184,20 @@ def ScheduleOp : Op<DhirDialect, "schedule", [AutomaticAllocationScope,
     attributes `attrs` (a dictionary, such as {llvm.noalias}). `funcAttrs`
     holds the function's other attributes, such as its `sym_visibility` and
     `llvm.emit_c_interface`.
+    All ranks of MPI_COMM_WORLD collectively enter the schedule with the
+    same integer and index arguments and logical memref extents. Addresses,
+    descriptor offsets and strides, and alias relationships are local. A
+    load by itself does not prove agreement, including at schedule entry.
+    Distributed reads of entry memrefs use the contents of logical node
+    zero. A ranked memref argument with the unit attribute dhir.replicated
+    in its attrs dictionary promises identical initialized logical elements
+    at entry. A possible write through any alias invalidates that promise.
+    Serial reads continue to use local storage.
+    A task may directly capture f32 and f64 arguments. Before remote
+    execution, the lowering distributes those inputs from logical node
+    zero. Supported scalar loads captured by tasks are delivered at their
+    original load sites. Scalar delivery applies only to task uses and
+    cannot justify collective participation or transfer sizes.
     convert-dhir-to-mpi turns it back into a function of that name, with
     those attributes, so the name must not be that of another symbol of the
     module.
@@ -156,10 +224,18 @@ def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, Single
     device, by the devices' costs. `reads` and `writes` are the buffers the
     loop reads and writes, in the order it first accesses them.
 
-    The loop's iterations must be independent, and each may write only the row
-    of a buffer that the loop's index picks: a store's first subscript is that
-    index alone, and the buffer has that row in every iteration, whether or not
-    the iteration writes it. Each device then sends the rows of its own
+    A unit `dhir.partition_axes` selects per-output partition axes and floor
+    rounding for runtime cuts. The legacy unit `dhir.cpu_shard` has the same
+    interpretation. Each output needs an independently checked store axis or
+    a verified private reduction. The unit `dhir.node_zero` restricts a row
+    partition to logical node zero. These three markers are mutually exclusive.
+    A unit `dhir.infer_delivery` waives immediate root publication. In all
+    cases `forceBroadcast` requires publication on every node.
+
+    For row partitions the loop's iterations must be independent. Each may
+    write only the row its loop index picks. The first subscript must be that
+    index alone, and the buffer must have the corresponding row on every
+    iteration, whether or not that iteration writes it. Each device then sends the rows of its own
     iterations. dhir-lower-replicate rejects a loop that surely breaks these
     rules, but it cannot always tell that iterations are independent.
 
@@ -169,8 +245,8 @@ def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, Single
     limited to those the buffer has, so the loop may run past its ends if a
     condition keeps the body off the buffer there.
 
-    `replicateID` tells the replicates of a schedule apart: tasks with the same
-    ID run in parallel. One without it is given a new one.
+    `replicateID` identifies the source replication in a schedule. One
+    without it is given a new ID.
   }];
   let arguments = (ins
                    Variadic<AnyType>: $reads,
@@ -181,10 +257,16 @@ def ReplicateOp : Op<DhirDialect, "replicate", [AttrSizedOperandSegments, Single
 
 def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBlockImplicitTerminator<"YieldOp">]>
 {
-  let summary = "Stages whose final results every node needs";
+  let summary = "Stages with per-destination exit requirements";
   let description = [{
-    dhir-lower-converge marks the tasks of the last replication in its body
-    (the highest `repId`) to broadcast their outputs, then inlines the body.
+    dhir-lower-converge inlines the body. A unit `dhir.observe_exit` requires
+    all ranks to see the reaching writes to every destination at exit. A
+    boolean array specifies that same requirement per write operand. False
+    leaves delivery to actual readers, caller visibility and explicit task
+    requirements. Inlining preserves the selected deadlines with dhir.observe.
+    Legacy regions without the marker retain their highest-repId direct-task
+    broadcast convention. The ownership plan determines delivery for axis
+    partitions inside loops.
     `reads` and `writes` are as in `dhir.replicate`.
   }];
   let arguments = (ins
@@ -192,12 +274,26 @@ def ConvergeOp : Op<DhirDialect, "converge", [AttrSizedOperandSegments, SingleBl
                    Variadic<AnyType>: $writes
                     );
 
+  let hasVerifier = 1;
   let regions = (region SizedRegion<1> : $body); 
 }
 
 
+// Intentionally effectful. A result-free memory read alone could be deleted
+// by canonicalization before the planner imported its observation deadline.
+def ObserveOp : Op<DhirDialect, "observe"> {
+  let summary = "Require all ranks to see the reaching writes at this point";
+  let description = [{
+    Each operand imposes a serial read on every rank at this location. The
+    schedule planner satisfies the observation and consumes the marker. It
+    never implies a load of an unwritten element or a new write to storage.
+  }];
+  let arguments = (ins Variadic<AnyMemRef>:$buffers);
+  let hasVerifier = 1;
+}
+
 def YieldOp : Op<DhirDialect, "yield", [Pure, ReturnLike, Terminator,
-    ParentOneOf<["TaskOp", "ScheduleOp", "ReplicateOp", "ConvergeOp"]>]>
+    ParentOneOf<["TaskOp", "ScheduleOp", "ReplicateOp", "ConvergeOp", "DisjointOp"]>]>
 {
   let summary = "Terminates the body of a DHIR op";
 }

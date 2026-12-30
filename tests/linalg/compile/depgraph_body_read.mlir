@@ -12,7 +12,10 @@
 // CHECK: math.sqrt
 // CHECK: call @dhir_comm_allgather(
 // CHECK: math.absf
-// CHECK: call @dhir_comm_gather(
+// The index input has no byte-span vote. Both tasks must finish and the
+// remote contribution must reach node zero before the scratch is reused.
+// CHECK: math.absf
+// CHECK: mpi.send
 // CHECK: math.floor
 func.func @body_read(%a: memref<4xf32>, %idx: memref<4xindex>, %out: memref<4xf32>) {
   %t = memref.alloc() : memref<4xf32>

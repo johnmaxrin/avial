@@ -121,35 +121,82 @@ target_include_directories(MPIToLLVMConversion
     ${LLVM_BUILD_DIR}/tools/mlir/include             # generated MLIR headers
 )
 
-
+# The compiler and proof tests share one implementation of access queries.
+add_library(dhir_access STATIC
+  analysis/accessProof.cc
+  analysis/integerScatterAnalysis.cc
+  analysis/localWorkshareAnalysis.cc
+  analysis/localExecutionPolicy.cc
+  analysis/placementDemand.cc
+  analysis/regionTransfer.cc
+  analysis/accessDependence.cc
+  analysis/shardPartition.cc
+  analysis/sccDistribution.cc
+)
+llvm_update_compile_flags(dhir_access)
+target_link_libraries(dhir_access
+  PUBLIC
+    MLIRAnalysis
+    MLIRIR
+  PRIVATE
+    MLIRAffineAnalysis
+    MLIRAffineDialect
+    MLIRArithDialect
+    MLIRArithValueBoundsOpInterfaceImpl
+    MLIRDialectUtils
+    MLIRMemRefDialect
+    MLIRSCFDialect
+    MLIRValueBoundsOpInterface
+)
 
 # Add executable and link it with the parser library
 add_llvm_executable(dhir-opt
   main.cc
   analysis/arrayPartitionAnalysis.cc
   analysis/bodyWrites.cc
-  analysis/broadcastAnalysis.cc
+  analysis/costModel.cc
   analysis/depGraph.cc
-  analysis/insoutAnalysis.cc
-  analysis/linalgPartition.cc
+  analysis/kernelDescription.cc
+  analysis/localExecution.cc
+  analysis/kernelPlacement.cc
+  analysis/projectedLoop.cc
+  analysis/window.cc
   analysis/polyhedralAnalysis.cc
+  analysis/shardRegion.cc
+  analysis/collectiveControl.cc
+  analysis/ownership.cc
+  analysis/devicePlan.cc
+  analysis/reductionCompletion.cc
+  analysis/scheduleObservations.cc
+  analysis/loopResidency.cc
+  analysis/bufferAvailability.cc
   conversions/affineToDhir.cc
+  conversions/projectedLoop.cc
+  conversions/entryGuard.cc
+  conversions/cpuLoops.cc
   conversions/checkDeviceAccess.cc
   conversions/deallocateBuffers.cc
   conversions/dhirToMPI.cc
+  conversions/emitSchedule.cc
   conversions/foldConstantTransposes.cc
   conversions/fuseElementwise.cc
   conversions/gpuStaging.cc
   conversions/gpuTarget.cc
   conversions/linalgToDhir.cc
+  conversions/localWorkshare.cc
+  conversions/localHistogram.cc
   conversions/lowerConvergeOp.cc
   conversions/lowerMPIDialect.cc
   conversions/lowerReplicateOp.cc
+  conversions/shardLowering.cc
   conversions/mapGpuTasks.cc
   conversions/mathToLibm.cc
+  conversions/ompCostModelPass.cc
+  analysis/opCost.cc
   conversions/parallelizeTasks.cc
   conversions/stdToDhir.cc
   conversions/topology.cc
+  conversions/upliftWhileToFor.cc
   conversions/wrapAsserts.cc
   libs/clusterConfig.cc
   libs/dhirDialect.cc
@@ -173,6 +220,11 @@ add_llvm_executable(dhir-opt
 target_link_libraries(dhir-opt
   PRIVATE
     MPIToLLVMConversion
+    dhir_access
+    MLIRValueBoundsOpInterface
+    MLIRAffineTransforms
+    MLIRAffineAnalysis
+    MLIRAffineUtils
     ${extension_libs}
     MLIRRegisterAllDialects
     MLIRRegisterAllPasses
@@ -197,3 +249,46 @@ add_custom_target(check-dhir
 add_dependencies(check-dhir
   dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu
 )
+
+include(CTest)
+if(BUILD_TESTING)
+  add_llvm_executable(dhir-analysis-tests tests/legality/access_proofs.cc)
+  target_link_libraries(dhir-analysis-tests PRIVATE
+    dhir_access MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect
+    MLIRAffineAnalysis MLIRAffineUtils)
+  add_test(NAME dhir-access-proofs COMMAND dhir-analysis-tests)
+  add_llvm_executable(dhir-scatter-tests tests/legality/scatter_proofs.cc)
+  target_link_libraries(dhir-scatter-tests PRIVATE
+    dhir_access MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect
+    MLIRAffineAnalysis)
+  add_test(NAME dhir-scatter-proofs COMMAND dhir-scatter-tests)
+  add_llvm_executable(dhir-demand-tests tests/legality/buffer_demand.cc)
+  target_link_libraries(dhir-demand-tests PRIVATE
+    MLIRParser MLIRFuncDialect MLIRArithDialect MLIRSCFDialect MLIRAnalysis)
+  add_test(NAME dhir-buffer-demand COMMAND dhir-demand-tests)
+  add_llvm_executable(dhir-workshare-tests tests/legality/workshare_proofs.cc)
+  target_link_libraries(dhir-workshare-tests PRIVATE
+    dhir_access MLIRParser MLIRFuncDialect MLIRMemRefDialect MLIRSCFDialect)
+  add_test(NAME dhir-workshare-proofs COMMAND dhir-workshare-tests)
+endif()
+
+# Calibration probes are independent of the default compiler build.
+add_executable(discovery_floor EXCLUDE_FROM_ALL
+  calibration/compute/drivers/discovery_floor_main.cc)
+target_link_libraries(discovery_floor PRIVATE PkgConfig::HWLOC)
+set_target_properties(discovery_floor PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# Use the kernel toolchain's libomp even if CMake builds dhir-opt with GCC.
+set(DHIR_OMP_PROBE_CXX "${LLVM_TOOLS_BINARY_DIR}/clang++" CACHE FILEPATH
+  "Clang++ from the LLVM installation used for the kernels")
+add_custom_command(
+  OUTPUT "${CMAKE_BINARY_DIR}/bin/omp_entry"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${DHIR_OMP_PROBE_CXX}" -O2 -fopenmp=libomp
+          "${CMAKE_CURRENT_SOURCE_DIR}/calibration/compute/drivers/omp_entry_main.cc"
+          -o "${CMAKE_BINARY_DIR}/bin/omp_entry"
+  DEPENDS calibration/compute/drivers/omp_entry_main.cc "${DHIR_OMP_PROBE_CXX}"
+  VERBATIM
+)
+add_custom_target(omp_entry DEPENDS "${CMAKE_BINARY_DIR}/bin/omp_entry")

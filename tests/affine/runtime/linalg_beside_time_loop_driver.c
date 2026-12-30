@@ -26,5 +26,19 @@ int main(int argc, char **argv) {
   // Node 0 has the results.
   int bad = rank == 0 && (dh_compare(b, want_b, N, 0.0f, 0.0f) != 0 ||
                           dh_compare(c, want_c, N, 0.0f, 0.0f) != 0);
+  // Exact alias forces the whole sequence, including the linalg producer
+  // and consumer, to execute in source order on every rank.
+  float ref[N];
+  for (int i = 0; i < N; ++i)
+    ref[i] = a[i] * 2;
+  for (int t = 0; t < 3; ++t) {
+    for (int i = 0; i < N; ++i)
+      want_c[i] = ref[N - 1 - i] + ref[i];
+    memcpy(ref, want_c, sizeof ref);
+  }
+  for (int i = 0; i < N; ++i)
+    want_c[i] *= ref[N - 1 - i];
+  linalg_beside_time_loop(MR1(a, N), MR1(a, N), MR1(c, N));
+  bad |= dh_compare(a, ref, N, 0, 0) || dh_compare(c, want_c, N, 0, 0);
   return dh_finish(rank, bad);
 }

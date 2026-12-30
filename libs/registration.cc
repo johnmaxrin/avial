@@ -56,6 +56,8 @@
 using namespace mlir;
 
 void dhir::registerDialectsAndExtensions(DialectRegistry &registry) {
+  // LLVM 23 registers the Arith, Affine, MemRef and SCF ValueBounds models
+  // here, including those used by the CPU access proofs.
   registerAllDialects(registry);
   registry.insert<DhirDialect>();
 

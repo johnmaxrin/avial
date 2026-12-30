@@ -15,12 +15,15 @@ memref.global "private" @other : memref<8xf32> = dense<0.0>
 // The second op's tasks run in a level of their own, after the broadcast of
 // what the first's wrote.
 // TASKS-LABEL: func.func @same(
-// TASKS-COUNT-2: needBroadcast = true
-// TASKS-COUNT-2: needBroadcast = false
+// TASKS-COUNT-4: localOutputs = array<i64: 0>,{{.*}} needBroadcast = false
 // CHECK-LABEL: func.func @same(
 // CHECK:         arith.addf
 // CHECK-NOT:     memref.load {{.*}} : memref<8xf32>
-// CHECK:         memref.extract_aligned_pointer_as_index %{{.*}} : memref<8xf32
+// The private global never escapes. Finish both writers, then deliver
+// their joint value before the first reverse-indexed read.
+// CHECK-NOT:     call @dhir_comm_
+// CHECK:         arith.addf
+// CHECK-NOT:     memref.load {{.*}} : memref<8xf32>
 // CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.load {{.*}} : memref<8xf32>
 // CHECK:         mpi.barrier
@@ -41,6 +44,10 @@ func.func @same(%x: memref<8xf32>, %out: memref<8xf32>) {
   return
 }
 
+// Use distinct globals for all four buffers. Two function arguments could
+// alias and would impose a separate ordering obligation between the tasks.
+memref.global "private" @input : memref<8xf32> = dense<1.0>
+memref.global "private" @output : memref<8xf32> = dense<0.0>
 // Another global is another buffer: one level, no broadcast.
 // TASKS-LABEL: func.func @different(
 // TASKS-NOT:     needBroadcast = true
@@ -49,7 +56,9 @@ func.func @same(%x: memref<8xf32>, %out: memref<8xf32>) {
 // CHECK-NOT:     {{mpi\.|call}}
 // CHECK:         memref.load {{.*}} : memref<8xf32>
 // CHECK:         mpi.barrier
-func.func @different(%x: memref<8xf32>, %out: memref<8xf32>) {
+func.func @different() {
+  %x = memref.get_global @input : memref<8xf32>
+  %out = memref.get_global @output : memref<8xf32>
   %c7 = arith.constant 7 : index
   %w = memref.get_global @state : memref<8xf32>
   linalg.add ins(%x, %x : memref<8xf32>, memref<8xf32>) outs(%w : memref<8xf32>)

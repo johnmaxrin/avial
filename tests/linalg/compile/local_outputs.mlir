@@ -8,7 +8,7 @@
 // CHECK-LABEL: func.func @chain(
 // CHECK-COUNT-12: scf.if
 // CHECK:         call @dhir_comm_gather(
-func.func @chain(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
+func.func @chain(%a: memref<8x4xf32> {dhir.replicated}, %out: memref<8x4xf32> {dhir.replicated}) {
   %t = memref.alloc() : memref<8x4xf32>
   %u = memref.alloc() : memref<8x4xf32>
   linalg.add ins(%a, %a : memref<8x4xf32>, memref<8x4xf32>) outs(%t : memref<8x4xf32>)
@@ -22,7 +22,7 @@ func.func @chain(%a: memref<8x4xf32>, %out: memref<8x4xf32>) {
 // The same through a view that merges dimensions, and in place.
 // CHECK-LABEL: func.func @reshaped(
 // CHECK:         call @dhir_comm_gather(
-func.func @reshaped(%a: memref<8x4x3xf32>, %out: memref<8x12xf32>) {
+func.func @reshaped(%a: memref<8x4x3xf32> {dhir.replicated}, %out: memref<8x12xf32> {dhir.replicated}) {
   %t = memref.alloc() : memref<8x4x3xf32>
   linalg.add ins(%a, %a : memref<8x4x3xf32>, memref<8x4x3xf32>) outs(%t : memref<8x4x3xf32>)
   linalg.mul ins(%t, %a : memref<8x4x3xf32>, memref<8x4x3xf32>) outs(%t : memref<8x4x3xf32>)
@@ -35,7 +35,7 @@ func.func @reshaped(%a: memref<8x4x3xf32>, %out: memref<8x12xf32>) {
 // The sum of all elements is one task on node 0, which needs all rows.
 // CHECK-LABEL: func.func @unsplit_reader(
 // CHECK:         call @dhir_comm_gather(
-func.func @unsplit_reader(%a: memref<8xf32>, %sum: memref<f32>) {
+func.func @unsplit_reader(%a: memref<8xf32> {dhir.replicated}, %sum: memref<f32>) {
   %t = memref.alloc() : memref<8xf32>
   linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
   linalg.reduce { arith.addf } ins(%t : memref<8xf32>) outs(%sum : memref<f32>) dimensions = [0]
@@ -47,7 +47,7 @@ func.func @unsplit_reader(%a: memref<8xf32>, %sum: memref<f32>) {
 // CHECK-LABEL: func.func @host_reader(
 // CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.load
-func.func @host_reader(%a: memref<8xf32>, %first: memref<1xf32>) {
+func.func @host_reader(%a: memref<8xf32> {dhir.replicated}, %first: memref<1xf32>) {
   %c0 = arith.constant 0 : index
   %c7 = arith.constant 7 : index
   %t = memref.alloc() : memref<8xf32>
@@ -62,11 +62,13 @@ func.func @host_reader(%a: memref<8xf32>, %first: memref<1xf32>) {
 // CHECK-LABEL: func.func @in_loop(
 // CHECK:         scf.for
 // CHECK:         memref.dealloc
-func.func @in_loop(%a: memref<8x4xf32>) {
+func.func @in_loop(%a: memref<8x4xf32> {dhir.replicated}) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index
   %t = memref.alloc() : memref<8x4xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%t : memref<8x4xf32>)
   scf.for %i = %c0 to %c3 step %c1 {
     linalg.mul ins(%t, %a : memref<8x4xf32>, memref<8x4xf32>) outs(%t : memref<8x4xf32>)
   }
@@ -79,12 +81,15 @@ func.func @in_loop(%a: memref<8x4xf32>) {
 // CHECK:         scf.for
 // CHECK:         call @dhir_comm_allgather(
 // CHECK:         memref.dealloc
-func.func @next_iteration_reads_all(%m: memref<8x8xf32>, %b: memref<8x4xf32>) {
+func.func @next_iteration_reads_all(%m: memref<8x8xf32> {dhir.replicated}, %b: memref<8x4xf32> {dhir.replicated}) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %c3 = arith.constant 3 : index
   %t = memref.alloc() : memref<8x4xf32>
   %u = memref.alloc() : memref<8x4xf32>
+  %zero = arith.constant 0.0 : f32
+  linalg.fill ins(%zero : f32) outs(%t : memref<8x4xf32>)
+  linalg.fill ins(%zero : f32) outs(%u : memref<8x4xf32>)
   scf.for %i = %c0 to %c3 step %c1 {
     linalg.matmul ins(%m, %t : memref<8x8xf32>, memref<8x4xf32>) outs(%u : memref<8x4xf32>)
     linalg.add ins(%u, %b : memref<8x4xf32>, memref<8x4xf32>) outs(%t : memref<8x4xf32>)
@@ -98,7 +103,7 @@ func.func @next_iteration_reads_all(%m: memref<8x8xf32>, %b: memref<8x4xf32>) {
 // CHECK-LABEL: func.func @other_rows(
 // CHECK:         call @dhir_comm_allgather(
 // CHECK:         call @dhir_comm_gather(
-func.func @other_rows(%a: memref<8x4xf32>, %b: memref<5x4xf32>, %out: memref<5x4xf32>) {
+func.func @other_rows(%a: memref<8x4xf32> {dhir.replicated}, %b: memref<5x4xf32> {dhir.replicated}, %out: memref<5x4xf32> {dhir.replicated}) {
   %t = memref.alloc() : memref<8x4xf32>
   linalg.add ins(%a, %a : memref<8x4xf32>, memref<8x4xf32>) outs(%t : memref<8x4xf32>)
   %v = memref.subview %t[3, 0] [5, 4] [1, 1] : memref<8x4xf32> to memref<5x4xf32, strided<[4, 1], offset: 12>>
@@ -112,7 +117,7 @@ func.func @other_rows(%a: memref<8x4xf32>, %b: memref<5x4xf32>, %out: memref<5x4
 // CHECK:         call @dhir_comm_allgather(
 // CHECK:         call @use(
 func.func private @use(memref<8xf32>)
-func.func @passed_to_call(%a: memref<8xf32>) {
+func.func @passed_to_call(%a: memref<8xf32> {dhir.replicated}) {
   %t = memref.alloc() : memref<8xf32>
   linalg.add ins(%a, %a : memref<8xf32>, memref<8xf32>) outs(%t : memref<8xf32>)
   func.call @use(%t) : (memref<8xf32>) -> ()
@@ -129,7 +134,7 @@ func.func @passed_to_call(%a: memref<8xf32>) {
 // CHECK:         memref.extract_aligned_pointer_as_index %{{.*}} : memref<8x4xf32
 // CHECK:         call @dhir_comm_allgather(
 // CHECK:         call @dhir_comm_gather(
-func.func @mixed(%a: memref<8x4xf32>, %m: memref<8x8xf32>, %twice: memref<8x4xf32>, %out: memref<8x4xf32>) {
+func.func @mixed(%a: memref<8x4xf32> {dhir.replicated}, %m: memref<8x8xf32> {dhir.replicated}, %twice: memref<8x4xf32>, %out: memref<8x4xf32> {dhir.replicated}) {
   %t = memref.alloc() : memref<8x4xf32>
   linalg.generic {indexing_maps = [#in, #in, #in], iterator_types = ["parallel", "parallel"]}
       ins(%a : memref<8x4xf32>) outs(%twice, %t : memref<8x4xf32>, memref<8x4xf32>) {

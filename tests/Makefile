@@ -3,7 +3,7 @@
 .PHONY: all test test-verbose test-single clean help
 
 SHELL := /bin/bash
-BUILD_DIR := ../build
+BUILD_DIR := $(or $(DHIR_BUILD_DIR),../build)
 TEST_SCRIPT := ./run_tests.sh
 PER_PASS_SCRIPT := ./test_per_pass.sh
 
@@ -62,7 +62,7 @@ endif
 # Clean test outputs
 clean:
 	@echo "Cleaning test outputs..."
-	@rm -rf $(BUILD_DIR)/test_output
+	@rm -rf "$(BUILD_DIR)/test_output"
 	@echo "Done."
 
 # Show help

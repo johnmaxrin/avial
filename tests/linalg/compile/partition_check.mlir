@@ -136,7 +136,7 @@ func.func @zero_input_read_init(%out: memref<5x4xf32>) {
 }
 
 // CHECK-LABEL: func.func @bcast_rhs
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: localOutputs = array<i64: 0>,{{.*}} needBroadcast = false
 // CHECK-COUNT-4: needBroadcast = false
 // CHECK-NOT: "dhir.task"
 func.func @bcast_rhs(%a: memref<5x3xf32>, %b: memref<3x4xf32>, %t: memref<5x4xf32>,
@@ -197,7 +197,7 @@ func.func @math_exp(%in: memref<5x4xf32>, %out: memref<5x4xf32>) {
 }
 
 // CHECK-LABEL: func.func @iter_arg_bcast
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: localOutputs = array<i64: 0>,{{.*}} needBroadcast = false
 // CHECK-NOT: "dhir.task"
 func.func @iter_arg_bcast(%a: memref<5x4xf32>, %t: memref<5x4xf32>, %out: memref<5x4xf32>) {
   linalg.add ins(%a, %a : memref<5x4xf32>, memref<5x4xf32>) outs(%t : memref<5x4xf32>)
@@ -216,7 +216,7 @@ func.func @iter_arg_bcast(%a: memref<5x4xf32>, %t: memref<5x4xf32>, %out: memref
 
 // A generic body that loads the producer's buffer is not pure-init, and the producer broadcasts.
 // CHECK-LABEL: func.func @captured_read_bcast
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: localOutputs = array<i64: 0>,{{.*}} needBroadcast = false
 // CHECK-NOT: needBroadcast = true
 // CHECK: memref.load %arg1
 func.func @captured_read_bcast(%a: memref<5x4xf32>, %t: memref<5x4xf32>, %r: memref<5x4xf32>,
@@ -239,7 +239,7 @@ func.func @captured_read_bcast(%a: memref<5x4xf32>, %t: memref<5x4xf32>, %r: mem
 // In a loop, the consumer of %t comes first and reads the previous iteration's %t.
 // CHECK-LABEL: func.func @loop_carried_bcast
 // CHECK-COUNT-4: needBroadcast = false
-// CHECK-COUNT-4: needBroadcast = true
+// CHECK-COUNT-4: localOutputs = array<i64: 0>,{{.*}} needBroadcast = false
 // CHECK-NOT: "dhir.task"
 func.func @loop_carried_bcast(%a: memref<5x3xf32>, %b: memref<3x4xf32>, %t: memref<5x4xf32>,
                               %x: memref<5x5xf32>, %y: memref<5x4xf32>) {

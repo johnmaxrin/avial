@@ -10,6 +10,22 @@
 # bytes), but not for the whole buffers of 48 bytes, or not for all of them.
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: %cc %S/gpu_memory_random.c %dhir_build/libdhir_gpu.a -o %t/random
+# A carried packed result must fit with the next task's inputs and outputs,
+# even if a larger block is in the pool or placement retries with subranges.
+# RUN: env DHIR_GPU_RESIDENCY=all %t/random --handoff 2>&1 | FileCheck %s --check-prefix=HANDOFF
+# RUN: env DHIR_GPU_RESIDENCY=weights %t/random --handoff 2>&1 | FileCheck %s --check-prefix=HANDOFF
+# RUN: env DHIR_GPU_RESIDENCY=none %t/random --handoff | FileCheck %s --check-prefix=HANDOFF
+# HANDOFF: linked launches fit in 64 bytes
+# HANDOFF: linked dense, constant and empty tiles
+# HANDOFF-NEXT: at exit: 0 bytes of device memory, 0 streams, 0 waiting
+
+# A missing predecessor is an error even when the operand could be cached.
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random --bad-link 2>&1 | FileCheck %s --check-prefix=LINK
+# RUN: not --crash env DHIR_GPU_RESIDENCY=none %t/random --bad-link 2>&1 | FileCheck %s --check-prefix=LINK
+# RUN: not --crash env DHIR_GPU_RESIDENCY=all %t/random --bad-size 2>&1 | FileCheck %s --check-prefix=LINK
+# RUN: not --crash env DHIR_GPU_RESIDENCY=none %t/random --bad-size 2>&1 | FileCheck %s --check-prefix=LINK
+# LINK: dhir_gpu: previous operand 0 has no retained 48-byte tile
+
 # RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 1 0 | FileCheck %s --check-prefixes=CHECK,ALL
 # RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 2 400 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,ALL
 # RUN: env DHIR_GPU_RESIDENCY=all %t/random 40000 3 250 2>&1 | FileCheck %s --check-prefixes=FULL,CHECK,ALL

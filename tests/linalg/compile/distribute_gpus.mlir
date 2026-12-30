@@ -45,3 +45,28 @@ func.func @large(%a: memref<256x256xf32>, %b: memref<256x256xf32>, %out: memref<
   linalg.matmul ins(%a, %b : memref<256x256xf32>, memref<256x256xf32>) outs(%out : memref<256x256xf32>)
   return
 }
+
+// Both products have initialized outputs and 36,864 work units, above the
+// CPU entry-snapshot threshold. Switching either one alone leaves a transfer
+// of the 16 KiB intermediate. Switching both saves it and leaves only the
+// small result to publish. The forced run must still use both logical GPUs.
+// RUN: %dhir_opt %s %configs/system_config_1_node_2_gpus.json --linalg-to-dhir --distribute-min-work=0 | FileCheck %s --check-prefix=FORCED
+// CHECK-LABEL: func.func @joint_move(
+// CPUS0-COUNT-2: partitioned = false
+// GPUS-COUNT-2: partitioned = false
+// FORCED-LABEL: func.func @joint_move(
+// FORCED-COUNT-4: partitioned = true
+// CHECK: return
+func.func @joint_move(%a: memref<64x3xf32>, %b: memref<3x64xf32>, %c: memref<3x64xf32>, %out: memref<3x64xf32>) {
+  %zero = arith.constant 0.0 : f32
+  %t = memref.alloc() : memref<64x64xf32>
+  %u = memref.alloc() : memref<3x64xf32>
+  linalg.fill ins(%zero : f32) outs(%t : memref<64x64xf32>)
+  linalg.matmul ins(%a, %b : memref<64x3xf32>, memref<3x64xf32>) outs(%t : memref<64x64xf32>)
+  linalg.fill ins(%zero : f32) outs(%u : memref<3x64xf32>)
+  linalg.matmul ins(%c, %t : memref<3x64xf32>, memref<64x64xf32>) outs(%u : memref<3x64xf32>)
+  memref.copy %u, %out : memref<3x64xf32> to memref<3x64xf32>
+  memref.dealloc %t : memref<64x64xf32>
+  memref.dealloc %u : memref<3x64xf32>
+  return
+}

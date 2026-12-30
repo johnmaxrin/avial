@@ -8,7 +8,7 @@
 // it is newer than the host's.
 //
 // The environment variable DHIR_GPU_RESIDENCY selects what stays on the device:
-//   none     nothing: each task copies its inputs in and its outputs back
+//   none     only compiler-proved links between consecutive launches
 //            (default)
 //   weights  constants, which are copied once per process
 //   all      constants, and the other buffers until the end of the call
@@ -27,8 +27,8 @@
 // The functions are for the one thread that runs the schedule. A task is
 // announced by dhir_gpu_task_uses for each of its buffers, then gets their
 // device copies from dhir_gpu_acquire, and ends with dhir_gpu_task_done.
-// Between the first and the last of these, the only other call allowed is
-// dhir_gpu_host_access with DHIR_GPU_READ, before the first dhir_gpu_acquire.
+// Between the first and the last of these, dhir_gpu_task_link and read-only
+// host accesses are allowed before the first dhir_gpu_acquire.
 #ifndef DHIR_GPU_MEMORY_H
 #define DHIR_GPU_MEMORY_H
 
@@ -65,6 +65,14 @@ extern "C" {
 // part of the buffer [base, base + baseBytes).
 void dhir_gpu_task_uses(void *base, int64_t baseBytes, void *host,
                         int64_t bytes, int32_t access);
+
+// Optional lifetime of the preceding operand. The compiler has verified the
+// same physical tile in consecutive launches in one rank arm. previous is
+// the preceding launch's acquisition index (-1 for a fresh binding). For a
+// nonempty tile it must name a retained slot of the same size. A discharged
+// private result need never reach host memory. Cached constants and, in all
+// mode, dense buffers can satisfy a link even after eviction.
+void dhir_gpu_task_link(int32_t previous, int32_t retain, int32_t discharge);
 
 // The device copy of what the task's dhir_gpu_task_uses number `index`, from 0,
 // named; current if the task reads it. The pointer is valid until

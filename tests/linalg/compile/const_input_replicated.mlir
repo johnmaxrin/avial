@@ -61,7 +61,7 @@ memref.global "private" @w_mutable : memref<4x6xf32> = dense<1.0>
 // COMM-NEXT:  func.func @arg_weight(
 // COMM-NEXT:    addressof @__dhir_node_counts_8_8_4_4 :
 // COMM-NEXT:    call @dhir_comm_allgather(
-func.func @const_weight(%x: memref<8x6xf32>, %out: memref<8x4xf32>) {
+func.func @const_weight(%x: memref<8x6xf32> {dhir.replicated}, %out: memref<8x4xf32> {dhir.replicated}) {
   %w = memref.get_global @w : memref<4x6xf32>
   %wt = memref.alloc() : memref<6x4xf32>
   linalg.transpose ins(%w : memref<4x6xf32>) outs(%wt : memref<6x4xf32>) permutation = [1, 0]
@@ -70,7 +70,7 @@ func.func @const_weight(%x: memref<8x6xf32>, %out: memref<8x4xf32>) {
   return
 }
 
-func.func @const_weight_view(%x: memref<8x6xf32>, %out: memref<8x4xf32>) {
+func.func @const_weight_view(%x: memref<8x6xf32> {dhir.replicated}, %out: memref<8x4xf32> {dhir.replicated}) {
   %w = memref.get_global @w : memref<4x6xf32>
   %flat = memref.collapse_shape %w [[0, 1]] : memref<4x6xf32> into memref<24xf32>
   %w2 = memref.alloc() : memref<24xf32>
@@ -81,7 +81,7 @@ func.func @const_weight_view(%x: memref<8x6xf32>, %out: memref<8x4xf32>) {
   return
 }
 
-func.func @mutable_weight(%x: memref<8x6xf32>, %out: memref<8x4xf32>) {
+func.func @mutable_weight(%x: memref<8x6xf32> {dhir.replicated}, %out: memref<8x4xf32> {dhir.replicated}) {
   %w = memref.get_global @w_mutable : memref<4x6xf32>
   %wt = memref.alloc() : memref<6x4xf32>
   linalg.transpose ins(%w : memref<4x6xf32>) outs(%wt : memref<6x4xf32>) permutation = [1, 0]
@@ -90,7 +90,7 @@ func.func @mutable_weight(%x: memref<8x6xf32>, %out: memref<8x4xf32>) {
   return
 }
 
-func.func @arg_weight(%w: memref<4x6xf32>, %x: memref<8x6xf32>, %out: memref<8x4xf32>) {
+func.func @arg_weight(%w: memref<4x6xf32> {dhir.replicated}, %x: memref<8x6xf32> {dhir.replicated}, %out: memref<8x4xf32> {dhir.replicated}) {
   %wt = memref.alloc() : memref<6x4xf32>
   linalg.transpose ins(%w : memref<4x6xf32>) outs(%wt : memref<6x4xf32>) permutation = [1, 0]
   linalg.matmul ins(%x, %wt : memref<8x6xf32>, memref<6x4xf32>) outs(%out : memref<8x4xf32>)

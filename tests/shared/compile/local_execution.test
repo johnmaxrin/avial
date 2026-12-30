@@ -1,0 +1,32 @@
+# REQUIRES: tier0
+# A checked axis group uses the same worker threshold as ordinary rows.
+# RUN: %dhir_opt %S/../../affine/compile/partition_checkpoint.mlir %configs/system_config_2_cpu.json --lower-replicate --task-parallel-min-work=4 | FileCheck %s --check-prefix=SERIAL --implicit-check-not=scf.parallel
+# RUN: %dhir_opt %S/../../affine/compile/partition_checkpoint.mlir %configs/system_config_2_cpu.json --lower-replicate --task-parallel-min-work=3 | FileCheck %s --check-prefix=PARTIAL
+# RUN: %dhir_opt %S/../../affine/compile/partition_checkpoint.mlir %configs/system_config_2_cpu.json --lower-replicate --task-parallel-min-work=0 | FileCheck %s --check-prefix=PARALLEL
+# SERIAL-COUNT-2: scf.for
+# PARTIAL: scf.parallel
+# PARTIAL-NOT: scf.parallel
+# PARTIAL: scf.for
+# PARALLEL-COUNT-2: scf.parallel
+
+# The integer update may use only independent, bounded scratch storage.
+# RUN: %dhir_opt %S/../../legality/weighted_histogram.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate -o %t.hist
+# RUN: FileCheck %s --check-prefix=HIST --input-file=%t.hist
+# RUN: %dhir_opt %t.hist %configs/system_config_2_cpu.json --dhir-to-mpi -o %t.mid
+# RUN: FileCheck %s --check-prefix=FOLD --input-file=%t.mid
+# RUN: %dhir_opt %S/../../legality/weighted_histogram.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --local-histogram=false | FileCheck %s --check-prefix=OFF --implicit-check-not=dhir.local_histogram
+# RUN: %dhir_opt %S/../../legality/weighted_histogram.mlir %configs/system_config_2_cpu.json --affine-to-dhir --std-to-dhir --lower-replicate --task-parallel-loops=false | FileCheck %s --check-prefix=OFF --implicit-check-not=dhir.local_histogram --implicit-check-not=scf.parallel
+# HIST: arith.mului_extended
+# HIST: arith.cmpi ule
+# HIST: dhir.local_histogram_private
+# HIST: scf.parallel
+# HIST: dhir.local_histogram_guard
+# HIST: dhir.local_histogram_private
+# HIST: scf.parallel
+# HIST: dhir.local_histogram_guard
+# FOLD: func.func @weighted_histogram(
+# FOLD: mpi.recv(
+# FOLD: arith.addi
+# FOLD-NOT: mpi.recv(
+# FOLD: mpi.barrier
+# OFF-COUNT-2: partialReduceKinds = ["addi"]

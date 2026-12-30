@@ -42,10 +42,13 @@ func.func @one_mutable(%c: i1, %out: memref<6x4xf32>) {
 
 // The indices go to %p or %q, which only deallocs use afterwards.
 // CHECK-LABEL: func.func @dead(
-// CHECK-COUNT-4: localOutputs = array<i64: 1>
+// CHECK-COUNT-4: localOutputs = array<i64: 0, 1>
 func.func @dead(%x: memref<6x8xf32>, %vals: memref<6xf32>, %c: i1) {
   %p = memref.alloc() : memref<6xi64>
   %q = memref.alloc() : memref<6xi64>
+  %zero = arith.constant 0 : i64
+  linalg.fill ins(%zero : i64) outs(%p : memref<6xi64>)
+  linalg.fill ins(%zero : i64) outs(%q : memref<6xi64>)
   %idx = scf.if %c -> memref<6xi64> {
     scf.yield %p : memref<6xi64>
   } else {
@@ -68,11 +71,14 @@ func.func @dead(%x: memref<6x8xf32>, %vals: memref<6xf32>, %c: i1) {
 
 // %q, which the indices may have gone to, is read through another select.
 // CHECK-LABEL: func.func @read_through_select(
-// CHECK-NOT:     localOutputs
+// CHECK-NOT:     needBroadcast = true
 // CHECK:         return
 func.func @read_through_select(%x: memref<6x8xf32>, %vals: memref<6xf32>, %out: memref<6xi64>, %c: i1) {
   %p = memref.alloc() : memref<6xi64>
   %q = memref.alloc() : memref<6xi64>
+  %zero = arith.constant 0 : i64
+  linalg.fill ins(%zero : i64) outs(%p : memref<6xi64>)
+  linalg.fill ins(%zero : i64) outs(%q : memref<6xi64>)
   %idx = arith.select %c, %p, %q : memref<6xi64>
   %rest = arith.select %c, %q, %p : memref<6xi64>
   linalg.generic {indexing_maps = [#in, #row, #row], iterator_types = ["parallel", "reduction"]}

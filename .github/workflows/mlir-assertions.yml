@@ -143,7 +143,11 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DLLVM_DIR="$LLVM_PREFIX/lib/cmake/llvm" \
             -DMLIR_DIR="$LLVM_PREFIX/lib/cmake/mlir"
-          ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu
+          ninja -C "$DHIR_BUILD_DIR" dhir-opt dhir_runtime dhir_profile dhir_gpu dhir_mock_gpu \
+            dhir-analysis-tests dhir-scatter-tests dhir-demand-tests dhir-workshare-tests
+
+      - name: CPU analysis proofs
+        run: ctest --test-dir "$DHIR_BUILD_DIR" --no-tests=error --output-on-failure
 
       - name: lit tiers 0,1
         run: lit -sv tests -Dtiers=0,1 --timeout=300

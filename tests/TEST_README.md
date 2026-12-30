@@ -6,7 +6,7 @@ A comprehensive testing framework for the DHIR compiler pipeline.
 
 ```bash
 # From the project root
-cd test
+cd tests
 
 # Run all tests
 make test
@@ -143,12 +143,12 @@ Python script that analyzes test outputs and generates reports.
 ## Directory Structure
 
 ```
-test/
+tests/
 ├── run_tests.sh          # Main test runner
 ├── test_per_pass.sh      # Per-pass test runner
 ├── analyze_tests.py      # Analysis tool
 ├── Makefile              # Convenience targets
-└── README.md             # This file
+└── TEST_README.md        # This file
 
 build/
 └── test_output/          # Generated test outputs
@@ -159,7 +159,8 @@ build/
     └── ...
 
 tests/
-└── polybench/            # Test input files
+├── polybench/            # Small lit cases with C drivers
+└── bench/polybench/      # Standard benchmark inputs
     ├── jacobi.mlir
     ├── seidel.mlir
     └── ...
@@ -247,20 +248,39 @@ cat analysis.txt
 
 ## Adding New Tests
 
-1. Add your `.mlir` file to `tests/polybench/`. lit runs this directory too, so the file needs RUN lines and a driver
-   that checks its results: see the other kernels and `polybench.h`.
-2. Run the test:
-   ```bash
-   make test-single TEST=your_test_name
-   ```
-3. If it passes, it will automatically be included in `make test`
+Use `tests/polybench/` for small lit cases with RUN lines and a C driver.
+The separate `tests/bench/polybench/` tree holds the standard benchmark
+inputs. Changes to that suite also need a driver in `tests/bench/drivers/`,
+a size definition in `tests/bench/kernels.py` and a reviewed entry in
+`tests/bench/corpus.json`.
+
+From the repository root, run the following checks with a matching MPI
+launcher, compiler wrappers and runtime. Set `DHIR_BUILD_DIR` for a build
+outside `build/`.
+
+```bash
+python3 tests/bench/kernels.py --check-corpus
+python3 tests/bench/check_lowering.py --output build/translation
+python3 tests/bench/check_lowering.py --native --output build/native
+```
+
+Both sweeps cover 54 kernels at 1, 2 and 4 ranks. The native sweep needs
+the original Rodinia and Parboil datasets under `vendor/`. Clear driver
+overrides before running it. The CSV files distinguish the two BFS kernels
+by suite. A synthetic Parboil fallback fails the standard run.
 
 ## Continuous Integration
 
-For CI systems, use:
+The lit suite and `make test` use the small inputs in `tests/polybench/`.
+The backend workflow uses the same 14×9 MVT and 13×7×11 GEMM dimensions
+for native checks. It also compiles the standard corpus and checks static
+cost reports without executing the benchmark workloads. Benchmark commands
+without size overrides use the original feature-branch sizes.
+
+To compile the small PolyBench cases locally, run
 
 ```bash
-cd test
+cd tests
 make test
 ```
 

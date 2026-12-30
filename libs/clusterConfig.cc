@@ -3,6 +3,7 @@
 
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/MemoryBuffer.h"
 
 #include <cfloat>
@@ -12,12 +13,52 @@
 
 using namespace mlir;
 
+// Measured rates never contribute to device identity or the runtime node ABI.
+static DictionaryAttr profileAttr(OpBuilder &builder, const Profile &profile,
+                                  const Profile &network = {}) {
+  NamedAttrList attrs;
+  for (const auto &[name, value] : profile) {
+    if (auto *rate = std::get_if<double>(&value))
+      attrs.set(name, builder.getF64FloatAttr(*rate));
+    else if (auto *count = std::get_if<int64_t>(&value))
+      attrs.set(name, builder.getI64IntegerAttr(*count));
+    else
+      attrs.set(name, builder.getBoolAttr(std::get<bool>(value)));
+  }
+  if (!network.empty())
+    attrs.set("network", profileAttr(builder, network));
+  return attrs.getDictionary(builder.getContext());
+}
+
+static void attachProfiles(ModuleOp module, const SystemTopology &topology,
+                           OpBuilder &builder) {
+  // A second topology attachment must not reuse data from a former target.
+  for (StringRef key : {"dhir.machine", "dhir.network", "dhir.node_profiles"})
+    module->removeAttr(key);
+  if (!topology.machine.empty())
+    module->setAttr("dhir.machine", profileAttr(builder, topology.machine));
+  if (!topology.network.empty())
+    module->setAttr("dhir.network", profileAttr(builder, topology.network));
+  SmallVector<Attribute> profiles;
+  bool any = false;
+  for (const std::string &id : topology.cluster.node_ids) {
+    const NodeInfo &node = topology.nodes.at(id);
+    any |= !node.profile.empty() || !node.network.empty();
+    // Keep profiles in logical device order when GPUs share one node.
+    profiles.append(std::max<size_t>(node.gpus.size(), 1),
+                    profileAttr(builder, node.profile, node.network));
+  }
+  if (any)
+    module->setAttr("dhir.node_profiles", builder.getArrayAttr(profiles));
+}
+
 void attachDLTISpec(ModuleOp module, const SystemTopology &topology) {
-  Builder builder(module.getContext());
+  OpBuilder builder(module.getContext());
   auto entry = [&](StringRef key, Attribute value) -> DataLayoutEntryInterface {
     return DataLayoutEntryAttr::get(builder.getStringAttr(key), value);
   };
 
+  attachProfiles(module, topology, builder);
   SmallVector<Attribute> deviceAttrs;
   for (const std::string &nodeID : topology.cluster.node_ids) {
     const NodeInfo &node = topology.nodes.at(nodeID);
@@ -315,12 +356,122 @@ std::optional<std::string> decodeGPU(const json &gpu, GPUInfo &out) {
   return std::nullopt;
 }
 
+// Normalize the two calibration writers to the same keys as the report.
+// Store only supplied fields, including zero latencies. A missing field can
+// then inherit a machine default without losing a measured zero.
+using Error = std::optional<std::string>;
+
+Error decodeNetwork(const json &object, Profile &profile) {
+  if (!object.is_object())
+    return "'network' must be an object";
+  for (const auto &[name, value] : object.items()) {
+    if (name == "is_root") {
+      if (!value.is_boolean())
+        return "'network.is_root' must be a boolean";
+      profile[name] = value.get<bool>();
+      continue;
+    }
+    if (name != "alpha_seconds" && name != "beta_seconds_per_byte" &&
+        name != "barrier_seconds" && name != "bandwidth_byte_per_second")
+      return "unknown key '" + name + "' in 'network'";
+    // A zero fitted slope has no finite reciprocal. The writer uses null.
+    if (name == "bandwidth_byte_per_second" && value.is_null())
+      continue;
+    if (!value.is_number() || !std::isfinite(value.get<double>()) ||
+        value.get<double>() < 0)
+      return "'network." + name + "' must be a finite non-negative number";
+    profile[name] = value.get<double>();
+  }
+  return std::nullopt;
+}
+
+StringRef profileKey(StringRef key, bool node) {
+  if (node)
+    return llvm::StringSwitch<StringRef>(key)
+        .Case("bandwidth", "bandwidth")
+        .Case("compute_rate_strided", "R_strided")
+        .Cases({"compute_rate_dram_serial", "compute_rate_strided_serial"},
+               "R_strided_serial")
+        .Case("compute_rate_contiguous", "R_contiguous")
+        .Case("compute_rate_contiguous_serial", "R_contiguous_serial")
+        .Cases({"compute_rate_scalar", "compute_rate_l1"}, "R_l1")
+        .Case("compute_rate_l1_serial", "R_l1_serial")
+        .Case("compute_rate_llc", "R_llc")
+        .Case("compute_rate_llc_serial", "R_llc_serial")
+        .Case("omp_entry_latency", "h_parallel_entry")
+        .Case("omp_first_entry_latency", "h_first_parallel_entry")
+        .Default("");
+  return llvm::StringSwitch<StringRef>(key)
+      .Cases({"R_strided", "R_flop_per_second"}, "R_strided")
+      .Cases({"R_dram_serial", "R_strided_serial"}, "R_strided_serial")
+      .Cases({"R_contiguous", "R_contiguous_flop_per_second"}, "R_contiguous")
+      .Case("R_contiguous_serial", "R_contiguous_serial")
+      .Cases({"R_l1", "R_scalar", "R_scalar_flop_per_second"}, "R_l1")
+      .Case("R_l1_serial", "R_l1_serial")
+      .Case("R_llc", "R_llc")
+      .Case("R_llc_serial", "R_llc_serial")
+      .Cases({"h_parallel_entry", "h_parallel_entry_seconds"},
+             "h_parallel_entry")
+      .Cases({"h_first_parallel_entry", "h_first_parallel_entry_seconds"},
+             "h_first_parallel_entry")
+      .Case("B_byte_per_second", "memory_bandwidth")
+      .Case("c_seconds", "overhead")
+      .Default("");
+}
+
+Error decodeProfile(const json &object, Profile &out, bool node) {
+  if (!object.is_object())
+    return "'machine' must be an object";
+  for (const auto &[name, value] : object.items()) {
+    if (node && (name == "cpu_arch" || name == "gpus" || name == "cost" ||
+                 name == "network"))
+      continue;
+    if (name == "calibrated") {
+      if (!value.is_boolean())
+        return "'calibrated' must be a boolean";
+      out[name] = value.get<bool>();
+      continue;
+    }
+    if (name == "threads" || name == "memory_bytes" || name == "l1_bytes" ||
+        name == "llc_bytes") {
+      if (!value.is_number_integer() || value.get<int64_t>() <= 0 ||
+          (name == "threads" && value.get<int64_t>() > INT32_MAX))
+        return "'" + name + "' must be a positive integer in range";
+      out[name] = value.get<int64_t>();
+      continue;
+    }
+    StringRef key =
+        llvm::StringSwitch<StringRef>(name)
+            .Cases({"r_l1_ratio", "R_l1_ratio"}, "R_l1_ratio")
+            .Cases({"r_llc_ratio", "R_llc_ratio"}, "R_llc_ratio")
+            .Cases({"r_contiguous_ratio", "R_contiguous_ratio"},
+                   "R_contiguous_ratio")
+            .Cases({"memory_bandwidth", "overhead", "strided_flop_threshold"},
+                   name)
+            .Default(profileKey(name, node));
+    if (key.empty())
+      return "unknown key '" + name + "'";
+    if (!value.is_number() || !std::isfinite(value.get<double>()) ||
+        value.get<double>() < 0)
+      return "'" + name + "' must be a finite non-negative number";
+    double number = value.get<double>();
+    if (key == "strided_flop_threshold" && number > 1)
+      return "'strided_flop_threshold' must be between 0 and 1";
+    auto [it, inserted] = out.emplace(key.str(), number);
+    if (!inserted && std::get<double>(it->second) != number)
+      return "conflicting values for '" + key.str() + "'";
+  }
+  return std::nullopt;
+}
+
 std::optional<std::string> decodeNode(const json &node, NodeInfo &out) {
   if (!node.is_object())
     return std::string("must be an object");
-  if (std::optional<std::string> key =
-          findUnknownKey(node, {"cpu_arch", "gpus", "cost"}))
-    return "unknown key '" + *key + "'";
+  if (auto error = decodeProfile(node, out.profile, /*node=*/true))
+    return error;
+  if (auto network = node.find("network"); network != node.end())
+    if (auto error = decodeNetwork(*network, out.network))
+      return error;
 
   auto cpuArch = node.find("cpu_arch");
   if (cpuArch == node.end() || !isNonEmptyString(*cpuArch))
@@ -393,6 +544,16 @@ std::optional<std::string> decodeConfig(const json &config,
            "(" +
            std::to_string(seen.size()) +
            "): it counts nodes, not MPI ranks or GPUs";
+
+  if (auto machine = config.find("machine"); machine != config.end())
+    if (auto error = decodeProfile(*machine, out.machine, /*node=*/false))
+      return "machine: " + *error;
+  if (auto network = config.find("network"); network != config.end())
+    if (auto error = decodeNetwork(*network, out.network))
+      return error;
+  if (auto flag = config.find("calibrated");
+      flag != config.end() && !flag->is_boolean())
+    return "'calibrated' must be a boolean";
 
   for (auto node = nodes->begin(); node != nodes->end(); ++node) {
     std::string where = "node '" + node.key() + "': ";

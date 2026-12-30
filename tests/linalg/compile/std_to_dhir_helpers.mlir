@@ -34,7 +34,7 @@ func.func @helper(%a: memref<4xf32>) {
 }
 
 func.func @main(%a: memref<4xf32>) {
-  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
+  %task = "dhir.task"() <{operandSegmentSizes = array<i32: 0, 0, 0, 0>, outRanges = array<i64: 0, 0>, target = #node0}> ({
     "dhir.yield"() : () -> ()
   }) : () -> !dhir.taskref
   %f = func.constant @helper : (memref<4xf32>) -> ()

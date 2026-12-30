@@ -126,6 +126,10 @@ static void discoverNode(DiscoveredNode *node, std::vector<std::string> *gpus) {
 
   hwloc_topology_t topology;
   checkHwloc(hwloc_topology_init(&topology), "hwloc_topology_init");
+  // PCI discovery does not need the GL plugin to open an X display.
+  checkHwloc(hwloc_topology_set_components(
+                 topology, HWLOC_TOPOLOGY_COMPONENTS_FLAG_BLACKLIST, "gl"),
+             "hwloc_topology_set_components");
   checkHwloc(hwloc_topology_set_io_types_filter(
                  topology, HWLOC_TYPE_FILTER_KEEP_IMPORTANT),
              "hwloc_topology_set_io_types_filter");

@@ -3,18 +3,24 @@
 // library, constant tables and pointers.
 #pragma once
 
+#include "analysis/regionTransfer.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 
-/// The region of its output `written` that a task wrote: `written` itself if it
-/// is a subview, which linalg-to-dhir and dhir-lower-replicate make per task,
-/// or has rank 0, otherwise its rows [outRanges[0], outRanges[1]). An error if
-/// it has no such rows.
-mlir::FailureOr<mlir::Value>
-getTaskOutputRegion(mlir::OpBuilder &b, mlir::Location loc, mlir::Value written,
-                    llvm::ArrayRef<int64_t> outRanges);
+/// Check the logical interval before any transfer or shard access. Empty
+/// intervals still require nonnegative endpoints, but consume no storage.
+void checkTransferEndpoints(mlir::OpBuilder &b, mlir::Location loc,
+                            mlir::Value buffer, int64_t axis, mlir::Value first,
+                            mlir::Value last);
+
+/// Project a checked interval onto one axis, taking the full cross-section.
+/// Empty intervals use a zero offset for the zero-count handshake.
+mlir::Value axisSlab(mlir::OpBuilder &b, mlir::Location loc, mlir::Value buffer,
+                     int64_t axis, mlir::OpFoldResult start,
+                     mlir::OpFoldResult size);
 
 /// The declaration of the runtime library's function `name`, made once per
 /// module. An error if another symbol has that name.
@@ -54,21 +60,19 @@ struct ClusterValues {
   int numNodes;
 };
 
-/// A region of one of its outputs that a task wrote.
-struct TaskOutputRegion {
-  mlir::Value buffer;
-  int node;        // Runs the task
-  bool toAllNodes; // Every node needs the region, not only node 0
-};
-
-/// Emits the communication after a level of tasks: gives node 0, or every
-/// node, the regions the level's tasks wrote. Adjacent regions of one buffer
-/// move together, in one collective call (libs/regionExchange.cc). Every rank
-/// runs the same calls in the same order. If there is more than one node,
-/// `beforeExchange` is called first, for each region, also for one that only
-/// node 0 wrote and needs, but not for one that a later task of the level wrote
-/// again.
-mlir::LogicalResult emitRegionExchange(
+/// Emit an already verified exchange using bindings from this control path.
+mlir::LogicalResult emitPlannedExchange(
     mlir::OpBuilder &b, mlir::Location loc, const ClusterValues &cluster,
-    llvm::ArrayRef<TaskOutputRegion> regions,
-    llvm::function_ref<void(const TaskOutputRegion &)> beforeExchange);
+    llvm::ArrayRef<RegionTransfer> transfers, const mlir::IRMapping &mapping);
+
+/// Emit one specified publication of a newly materialized buffer. Merged
+/// exchanges are supplied by the planner through emitPlannedExchange.
+mlir::LogicalResult emitRegionExchange(mlir::OpBuilder &b, mlir::Location loc,
+                                       const ClusterValues &cluster,
+                                       TaskOutputRegion region);
+
+mlir::LogicalResult emitShardAllgather(mlir::OpBuilder &b, mlir::Location loc,
+                                       const ClusterValues &cluster,
+                                       mlir::Value buffer,
+                                       mlir::ValueRange starts,
+                                       mlir::ValueRange sizes);

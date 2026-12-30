@@ -1,3 +1,25 @@
-build
-.vscode
-__pycache__
+# Build and IDE
+build/
+.vscode/
+.idea/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Portable-bundle artifacts
+vendor/
+*.tar.gz
+*.tar.xz
+/scripts/
+
+# OS artifacts
+.DS_Store
+
+tests/rodinia/test_output/
+tests/parboil/test_output/

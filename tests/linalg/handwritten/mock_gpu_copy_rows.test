@@ -35,7 +35,9 @@
 # CHECK-NEXT: mock-gpu rank 1: memcpy h2d [[Q:d[0-9]]]+96 bytes=96 device=1
 # CHECK-NEXT: mock-gpu rank 1: memcpy h2d {{d[0-9]\+0}} bytes=12 device=1
 # CHECK-NEXT: mock-gpu rank 1: launch blur_rows_kernel
-# CHECK-NEXT: mock-gpu rank 1: memcpy d2h [[Q]]+96 bytes=96 device=1
+# Only the owned rows move from the private seed to the caller.
+# CHECK-NEXT: mock-gpu rank 1: memcpy d2d [[OUT:d[0-9]]]+96 <- [[Q]]+96 bytes=96 device=1
+# CHECK-NEXT: mock-gpu rank 1: memcpy d2h [[OUT]]+96 bytes=96 device=1
 # CHECK:      mock-gpu rank 1: launch blur_columns_kernel
 # CHECK-NOT:  launch
 

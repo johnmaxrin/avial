@@ -1,6 +1,6 @@
 #include "conversions/fuseElementwise.h"
 
-#include "analysis/linalgPartition.h"
+#include "analysis/kernelPlacement.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -43,8 +43,8 @@ static bool shouldFuse(OpOperand *operand) {
   if (!read.isPermutation())
     return false;
 
-  int64_t producerDim = chooseParallelDim(producer);
-  int64_t consumerDim = chooseParallelDim(consumer);
+  int64_t producerDim = projectedAxis(describeKernel(producer));
+  int64_t consumerDim = projectedAxis(describeKernel(consumer));
   if (producerDim < 0 || consumerDim < 0)
     return producerDim < 0 && consumerDim < 0;
   std::optional<unsigned> splitDim =

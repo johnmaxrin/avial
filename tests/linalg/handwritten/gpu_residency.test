@@ -95,13 +95,13 @@
 # TWO-NEXT: mock-gpu rank 0: launch views_kernel
 # TWO: mock-gpu rank 1: launch views_kernel
 # TWO-NEXT: mock-gpu rank 1: memcpy d2h [[E:d[0-9]]]+64 bytes=64
-# TWO-NEXT: mock-gpu rank 1: memcpy h2d [[E]]+128 bytes=64
+# The missing rows come from the peer's private snapshot of the root input.
+# TWO-NEXT: mock-gpu rank 1: memcpy h2d {{d[0-9]+}}+128 bytes=64
 # TWO-NEXT: mock-gpu rank 1: launch views_kernel
 
-# Each of the 20 tasks copies its two inputs in (one, if both are the same view)
-# and its output back; the host copies into the zeros. The weights, an input of
-# six tasks, are copied six times or once.
-# NONE: mock-gpu rank 0: summary allocs=[[N:[0-9]+]] frees=[[N]] live=0 live_bytes=0 h2d=39 d2h=20 d2d=0 {{.*}} launches=20
-# WEIGHTS: mock-gpu rank 0: summary allocs=[[N:[0-9]+]] frees=[[N]] live=0 live_bytes=0 h2d=34 d2h=20 d2d=0 {{.*}} launches=20
+# All modes share proved equal reads and adjacent private tiles. Only the
+# weights mode also retains the immutable weights across the three calls.
+# NONE: mock-gpu rank 0: summary allocs=[[N:[0-9]+]] frees=[[N]] live=0 live_bytes=0 h2d=23 d2h=17 d2d=0 {{.*}} launches=20
+# WEIGHTS: mock-gpu rank 0: summary allocs=[[N:[0-9]+]] frees=[[N]] live=0 live_bytes=0 h2d=18 d2h=17 d2d=0 {{.*}} launches=20
 # FULL: dhir_gpu: cannot allocate 256 bytes of GPU memory: freeing data kept on the GPU, which will be copied again when it is needed
 # FULL: mock-gpu rank 0: summary allocs=[[N:[0-9]+]] frees=[[N]] live=0 live_bytes=0 {{.*}} launches={{2[01]}} {{.*}} peak_bytes=768

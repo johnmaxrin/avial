@@ -60,6 +60,28 @@ which the export fails. A model that is a file declares its tolerances in its ma
 the generated tests and `--from-manifest` pass them to the driver, while the export's own checks and `NAME.json` keep the
 defaults.
 
+### Inputs and results across ranks
+
+The generated driver reads the same input files on every rank. If every
+caller of a model guarantees that all logical elements of an input are
+initialized identically on every rank at entry, the frontend can mark that
+argument, for example `%x: tensor<16x16xf32> {dhir.replicated}`.
+[`dhir-bufferize`](../tests/linalg/compile/bufferize_dealloc.mlir) carries
+the unit attribute to the ranked memref. Leave it off when only the root
+has the input or when the argument holds uninitialized result storage.
+
+The compiler can skip a broadcast based on this promise. The runtime never
+compares input values across ranks. The alias guard checks address ranges.
+A write through a potentially overlapping argument can invalidate the
+promise before a later read. See the [schedule contract](../README.md#schedule-inputs-and-results).
+
+`emit_driver.py --compare-on root` (the default) checks complete results
+on the rank mapped to **logical node zero**. The driver queries the runtime
+map after the model call. On homogeneous CPU runs this is MPI rank 0.
+A model without a schedule runs locally and the driver checks rank 0.
+Use `--compare-on all` only when the program makes the full results
+available on every rank. Replicating an input gives no such output guarantee.
+
 ## The registry
 
 Every directory `frontends/<frontend>/` with a `frontend.toml` is a frontend. `conformance.py`, `bench.py`, lit and CI
