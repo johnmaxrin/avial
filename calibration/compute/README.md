@@ -1,6 +1,9 @@
 # Compute Calibration
 
-Profiles CPU compute throughputs across cache/memory tiers, memory bandwidth, and OpenMP runtime overheads for the DHIR cost model.
+The OpenMP cost report uses measured CPU throughput, memory bandwidth and
+runtime overheads to estimate execution time. See the
+[system config reference](../../tests/configs/README.md#optional-calibration)
+for field names and how the report selects a profile.
 
 ## What It Measures
 - **Compute Rates ($R$)**: FLOP/s across memory regimes (`l1`, `llc`, `dram`, and `contiguous`).
@@ -13,18 +16,25 @@ Profiles CPU compute throughputs across cache/memory tiers, memory bandwidth, an
 
 ## 1. Single-Node Calibration (`calibrate.py`)
 
-Profiles the local host and optionally injects calibrated rates into a system configuration.
+The benchmark runs on one rank. Use a single-CPU-node config for measurement.
+`--update-config` edits an existing file in place, setting the `machine`
+defaults and copying the same measurements to every node in that file.
 
 ### Usage
 ```bash
+workdir=$(mktemp -d)
+cp tests/configs/system_config_1_cpu.json "$workdir/system_config.calibrated.json"
 python3 calibration/compute/calibrate.py \
-  --config tests/configs/system_config.json \
-  --update-config system_config.calibrated.json
+  --config tests/configs/system_config_1_cpu.json \
+  --workdir "$workdir" --update-config "$workdir/system_config.calibrated.json"
+build/bin/dhir-opt --dhir-omp-cost-model-report tests/bench/polybench/gemm.mlir \
+  "$workdir/system_config.calibrated.json"
 ```
 
 ### Key Options
-- `--config <file>`: Input system configuration.
-- `--update-config <file>`: Target configuration file updated with calibrated hardware parameters.
+- `--config <file>` supplies the measurement topology.
+- `--update-config <file>` selects the file to edit.
+- `--workdir <dir>` places builds and default profile and CSV outputs in this directory.
 - `--num-threads <int>`: OpenMP thread count to benchmark (defaults to all available cores).
 - `--profile <file>`: Detailed JSON diagnostic fit report (default: `calibration/compute/profiles/machine_profile.json`).
 - `--raw-csv <file>`: CSV timing records output (default: `calibration/compute/profiles/calibration_raw.csv`).
@@ -64,11 +74,14 @@ python3 calibration/compute/run_parallel_calibrate.py \
 ---
 
 ## Outputs
-- **`<config>.calibrated.json`**: System configuration populated with per-node calibration values:
-  - `compute_rate_dram`, `compute_rate_llc`, `compute_rate_l1`, `compute_rate_contiguous` (FLOP/s)
-  - `r_l1_ratio`, `r_llc_ratio`, `r_contiguous_ratio`
-  - `memory_bandwidth` (bytes/s)
-  - `overhead` ($c$ startup floor in seconds)
-  - `omp_entry_latency` ($h$ parallel invocation latency in seconds)
-- **`calibration/compute/profiles/machine_profile.json`**: Complete diagnostic profile with solver regression fits.
-- **`calibration/compute/profiles/calibration_raw.csv`**: Raw benchmark run timings and sample statistics.
+
+Both scripts write node rates as `compute_rate_strided` (DRAM),
+`compute_rate_llc`, `compute_rate_l1` and `compute_rate_contiguous`, with
+`_serial` versions for a single thread. The cluster script updates the
+measured nodes individually and leaves `machine` unchanged. The compiler
+uses only the first logical device's overrides in the OpenMP report.
+
+`machine_profile.json` contains the detailed fit and optional validation
+results. The cluster script and `--only-validate` read `representative_machine`
+from this file. The `raw_csv` field records only the timing file's name.
+Use `--raw-csv` to choose where to write it.

@@ -1,6 +1,9 @@
 # Network Calibration
 
-Profiles inter-node network latency, bandwidth, and collective synchronization costs for the DHIR distributed cost model.
+This benchmark measures inter-node latency, bandwidth and collective
+synchronization costs. The compiler preserves these measurements as
+[system config metadata](../../tests/configs/README.md#optional-calibration).
+Placement and communication decisions currently ignore them.
 
 ## What It Measures
 - **Point-to-Point Latency ($\alpha$) & Bandwidth ($\beta$)**: Per-link latency (seconds) and inverse transfer rate (seconds/byte) between root (rank 0) and worker nodes via asymmetric ping-pong sweeps.
@@ -39,5 +42,8 @@ python3 calibration/network/cluster_calibrate.py \
 - **`<config>.calibrated.json`**: Injects network parameters into the system configuration:
   - `network`: Cluster-wide aggregate metrics (`alpha_seconds`, `beta_seconds_per_byte`, `bandwidth_byte_per_second`, `barrier_seconds`).
   - `nodes.<node_id>.network`: Per-node point-to-point link parameters relative to the root node.
-- **`calibration/network/profiles/cluster_profile.json`**: Linear regression fits ($\alpha, \beta$), $R^2$ scores, and star-model collective prediction errors.
-- **`calibration/network/profiles/cluster_calibration_raw.csv`**: Raw benchmark records for all ping-pong, barrier, and collective iterations.
+- `calibration/network/profiles/cluster_profile.json` contains link fits,
+  $R^2$ scores and collective prediction errors. Its `config` and `raw_csv`
+  fields record only filenames.
+- `calibration/network/profiles/cluster_calibration_raw.csv` contains the
+  raw benchmark records. Use `--profile` and `--raw` to choose the two output paths.

@@ -51,3 +51,53 @@ a matching MPI launcher and `mpicxx`, LLVM tools (`mlir-translate`, `llc`, `clan
 
 Useful compiler diagnostic flags: `--print-affine-band-decisions`,
 `--print-ownership`, and `--print-local-workshare-decisions`.
+
+## CPU backend workflow
+
+[backend-tests.yml](../../.github/workflows/backend-tests.yml) runs on pull
+requests with changes outside Markdown and on manual dispatch. Its Open MPI
+and MPICH jobs build against LLVM 23 and run the four CTest proofs, stages
+1–8, traffic and TPACF checks, default translations and plan checks, bounded
+GEMM, Pathfinder and MRI-Q comparisons, and the OpenMP cost and calibration
+tests. Download `cpu-backend-openmpi` or `cpu-backend-mpich` within seven
+days for the logs, IR and tables.
+
+To reproduce the default plan checks, run both commands from the repository
+root with the same build and MPI implementation. Keep the full corpus and
+the default rank counts of 1, 2 and 4 for the second command.
+
+```sh
+python3 tests/bench/check_lowering.py --output build/translation
+python3 tests/bench/check_cpu_plans.py build/translation
+```
+
+[`check_lowering.py`](../bench/check_lowering.py) writes `translation.csv`
+with the source hash, MPI implementation and translation status.
+[`check_cpu_plans.py`](../bench/check_cpu_plans.py) compares selection,
+task formation, MPI/OpenMP IR and LLVM IR. A broken invariant fails the
+job. Optimization counts and fallback warnings are informational.
+
+### Reading `cpu-plans.csv`
+
+Each successful plan has one row in `translation/cpu-plans.csv`. Counts
+describe static IR sites or compiler log entries. A site in a loop or
+guard can execute many times or never.
+
+| Columns | What to look for |
+|---|---|
+| `suite`, `kernel`, `ranks` | Benchmark suite, source filename stem and configured rank count. |
+| `replicates`, `outputs` | Selected `dhir.replicate` regions and destinations in IR order. Spaces separate regions, commas separate outputs, and `local` denotes a non-argument value. The job summary counts a plan with zero regions as ordered. |
+| `node_zero`, `axis_partitions` | Regions placed on logical node zero alone and regions with explicit partition axes. |
+| `tasks`, `parallel_tasks` | Lowered tasks and the subset containing `scf.parallel`. |
+| `guards` | `dhir.if_disjoint` and `dhir.all_disjoint` operations at the task stage. A single vote can cover several argument pairs. |
+| `private_histograms`, `stencil_tasks` | Private histogram allocations and occurrences of `stencilPartitionDim` on tasks. |
+| `sends`, `gathers`, `broadcasts` | `mpi.send` sites and calls to `dhir_comm_gather` and `dhir_comm_bcast` before LLVM lowering. Allgathers are excluded. |
+| `workshares`, `scc_splits` | Accepted local worksharing rewrites and separations of acyclic work from a cyclic loop. |
+| `fissions`, `interchanges` | Output-owned loop nests split into groups and affine bands permuted. |
+| `retained`, `deferred` | Transfer trace entries keeping data local or deferring delivery until loop exit. |
+| `resident`, `fallback_warnings` | Checked loop residency records and distribution fallback warnings in `mid.log`. |
+
+For a surprising row, open `<suite>_<kernel>_<ranks>/mid.log` beside the CSV
+and compare `selected.mlir`, `task.mlir` and `mid.mlir`. The [checkpoint
+markers](../../README.md#resuming-saved-dhir-tasks) identify generated host
+regions and guarded local rewrites.

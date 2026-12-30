@@ -53,7 +53,7 @@ ninja -C build check-dhir    # the compiler's tests and small programs run under
 The tests need `lit`, `FileCheck`, `not`, `count`, `split-file` and an MPI; `tests/linalg/README.md` describes them, and the larger ones that run whole models.
 
 ## Using `dhir-opt`
-`dhir-opt` is an `mlir-opt` with DHIR's dialect and passes added: every upstream dialect and pass is available, and pipelines can mix them. One difference: MPI is lowered by DHIR's own `dhir-convert-mpi-to-llvm`, so `convert-to-llvm` leaves the `mpi` dialect alone. DHIR's pipeline needs the cluster's topology, which `dhir-attach-topology` reads from a system config (see `tests/configs`):
+`dhir-opt` registers DHIR alongside the upstream MLIR dialects and passes. Pipelines can mix them. DHIR's own `dhir-convert-mpi-to-llvm` lowers MPI, so `convert-to-llvm` leaves the `mpi` dialect alone. Use `dhir-attach-topology` to read the cluster's [system config and optional calibration data](tests/configs/README.md).
 
 ```sh
 dhir-opt model.mlir --pass-pipeline='builtin.module(dhir-bufferize,
@@ -70,9 +70,18 @@ The shared placement search compares the work saved by splitting with the cost o
 
 `linalg-to-dhir` lowers the linalg ops inside each task to parallel loops (`dhir-parallelize-tasks`), which on a CPU node `dhir-to-mpi` turns into OpenMP: the program must then be linked with `-fopenmp` (as `tests/tools/env.sh` does), and `OMP_NUM_THREADS` sets the threads per rank. `task-parallel-loops=false` in `dhir-pipeline{...}` (`--task-parallel-loops=false` in the original interface) keeps sequential loops, one thread per rank, with no OpenMP runtime. The backend applies the same granularity test to mapped loops, rows, axis partitions and private histogram updates. Small bands stay sequential within each owner. A distributed integer reduction combines each private result with the original seed once on logical node zero. The private histogram option requires independent ordinary writes and a checked scratch bound. `task-parallel-min-work=N` (`--task-parallel-min-work=N` in the original interface, `min-work` of `dhir-parallelize-tasks` on its own) sets, at compile time, the least work of a nest that gets threads: its iterations times the ops in its body (0: every nest). The default, 32768, comes from measurements on one 2-core machine with threads that spin while idle; `tests/tools/calibrate_min_work.py` repeats them on another. The long-term goal is to find the threshold on the target machine with such microbenchmarks, as part of tuning the cost model, instead of a fixed default.
 
+DHIR splits a reduction across ranks only for supported exact integer combiners. **Floating-point reduction axes stay local**, even with `--distribute-min-work=0`. For example, ranks can compute different rows of a floating-point matrix product. Each output element still has one owner that folds the full K dimension in order.
+
 A task placed on a GPU node runs as a GPU kernel. `dhir-map-gpu-tasks` maps parallel loops to blocks and threads. Before emission the shared schedule planner checks device bindings, read and overwrite coverage, packing, and the lifetime of each exact tile. Consecutive launches in the same rank arm can share a tile in every residency mode. Host observations, MPI exchanges, incompatible views and uncertain writes constrain reuse. Caller-visible results reach the host before return. The ownership trace shows planned bindings and transfers. The runtime can satisfy a planned read from an already current device copy.
 
 `DHIR_GPU_RESIDENCY` controls additional caching in `libdhir_gpu`. The default `none` keeps only the exact tiles linked by the compiler. With `weights` the runtime also caches immutable constants across calls. With `all` it tracks which bytes of other buffers are current on the device until the call ends. It can perform copies and 32-bit fills there, synchronizing with host and MPI accesses as needed. In every mode a proved row-local copy moves only the owning rank’s rows. With `all` each GPU can allocate a whole buffer even if it uses only part of it. Under memory pressure the runtime first evicts unused constants, then other buffers in least-recently-used order, copying back newer data. A task can fall back to just the regions it uses. Ranks cannot evict each other’s allocations, so `none` is useful when sharing a memory-constrained GPU.
+
+For a nonempty tile linked to a previous launch, the runtime checks that
+the named operand was retained with the same byte count. A missing or
+wrong-sized slot is fatal because the producer may have skipped host
+write-back. A cached slot can still use the cache or reload after eviction.
+The [device planner](analysis/devicePlan.cc) verifies that the two bindings
+refer to the same physical tile and that each retained slot has one consumer.
 
 After outlining, `dhir-check-device-access` checks that host code uses device memory only through the supported runtime operations and kernel launches. Disabling `task-parallel-loops` on a GPU task would put device loads on the host and is diagnosed. See `tools/colab/COLAB.md` for GPU checks and `tests/linalg/GPU_PERFORMANCE.md` for earlier measurements.
 
@@ -84,7 +93,36 @@ A node with several GPUs gets one rank per GPU: `gpus` lists them all (`world_si
 
 A rank on a GPU node then checks that its GPU can run the program's kernels, and stops the job with an error that names both architectures if it cannot. Kernels embedded as PTX (`isa`, and `fatbin`, which has both) run on GPUs of their `arch` and later ones, a cubin (`bin`) only on those of the same major version: one for `sm_61` runs on an `sm_62`, but not on an `sm_75`.
 
-The order of the nodes in the config matters: an op that is neither split nor run by every node runs on the first one, which also has the results at the end. List the fastest node first, for example a GPU node before the CPU nodes.
+### Schedule inputs and results
+
+**Read complete caller-visible results on logical node zero** after the call.
+This is the first configured node (its first GPU if there are several). MPI
+rank 0 owns the results when it matches that node, as in the homogeneous
+CPU configs. If the first node requires a GPU and only rank 1 sees one,
+rank 1 owns the results. Other ranks may have only their own slices.
+The final barrier synchronizes ranks without broadcasting outputs.
+The [frontend driver](frontends/README.md#inputs-and-results-across-ranks)
+shows how to check results on the mapped root.
+
+All ranks enter a schedule collectively with matching integer and index
+arguments and logical buffer sizes. Local addresses, strides, offsets and
+alias relationships may differ. Distributed reads of entry buffers use
+logical node zero's contents. The compiler also broadcasts directly captured
+f32 and f64 arguments for remote tasks and can deliver a scalar load at its
+original site. Serial reads use local storage. These deliveries alone cannot
+establish that ranks follow the same control flow.
+
+Use `%x: memref<64xf32> {dhir.replicated}` only if the caller initializes
+every logical element identically on every rank at entry. The schedule
+verifier checks the unit attribute and ranked memref type. **The runtime
+does not compare contents**. DHIR may omit an input broadcast, so a false
+promise can silently change results. A possible overlapping write, even
+through another argument or view, invalidates the promise for affected
+reads. The compiler must then establish how to supply the new value.
+The attribute promises neither disjoint storage nor delivery of later writes
+to all ranks. See the [alias and entry-buffer tests](tests/shared/compile/entry_buffers.mlir).
+
+### Placement and lowering
 
 `dhir-pipeline` runs the stages it is given in a fixed order (affine-to-dhir, linalg-to-dhir, std-to-dhir, lower-replicate, lower-converge, dhir-to-mpi, lower-to-llvm); the passes behind each stage can also be run on their own (`dhir-opt --help` lists DHIR's own as `convert-*-to-dhir`, `convert-dhir-to-mpi` and `dhir-*`; the stages also use upstream passes, and `--dump-pass-pipeline` shows every pass a `dhir-pipeline{...}` runs).
 
@@ -125,15 +163,9 @@ dhir-opt tests/bench/polybench/atax.mlir tests/configs/system_config_2_cpu.json 
 Use `--mpi-impl=mpich` with an MPICH runtime and launcher. The caller
 initializes MPI before calling the generated function. A guarded CPU entry
 checks argument ranges on every rank and uses a collective vote before
-choosing distributed work or the original ordered loops.
-
-All ranks enter a schedule with matching integer and index arguments and
-logical buffer sizes. Local addresses, strides and offsets may differ. When
-remote tasks directly use floating-point arguments (f32 or f64), the compiler
-broadcasts those inputs from logical node zero. It can also deliver a direct
-scalar load of an entry buffer at the original load site. Serial code retains
-its local inputs. These deliveries do not establish equality of other buffer
-contents or of control flow.
+choosing distributed work or the original ordered loops. The vote includes
+argument pairs needed for loop fission or interchange even when those
+loops stay serial and only an unrelated loop is distributed.
 
 Counted-loop uplift, integer histogram privatization and local worksharing
 are enabled for eligible CPU loops. Disable them individually with
@@ -146,6 +178,62 @@ Use `--print-ownership` for transfer decisions and `--dhir-comm-report`
 for communication sites before LLVM lowering. The [legality tests](tests/legality/README.md)
 include a runtime comparison of stencil traffic. The [benchmark instructions](tests/TEST_README.md#adding-new-tests)
 cover the full-size inputs, which live separately from the small lit cases.
+The [CPU backend workflow and plan columns](tests/legality/README.md#cpu-backend-workflow)
+explain the per-kernel checks in CI.
+
+### Inspecting CPU decisions
+
+To estimate the work of a bufferized kernel without compiling an executable, run
+
+```sh
+dhir-opt tests/bench/polybench/gemm.mlir tests/configs/system_config_2_cpu.json \
+  --dhir-omp-cost-model-report --dhir-omp-threads=8 \
+  --dhir-omp-l1-bytes=32768 --dhir-omp-llc-bytes=31457280 -o /dev/null
+```
+
+`--dhir-omp-cost-model-report` runs loop selection even without
+`--affine-to-dhir`. It reports before affine lowering and schedule formation.
+Look on stderr for `OMPCOSTMODEL_NEST` records and an `OMPCOSTMODEL` summary
+with work, traffic, team entries and `predicted_seconds`. A guarded kernel
+can have separate `arm=then` and `arm=else` reports. `uncalibrated` means
+rates or bandwidth are missing. `status=INVALID` gives the reason the model
+could not analyze the kernel.
+
+The three overrides above apply only to the report. Each setting uses the
+first available value in this order — a positive command-line override,
+the [profile](tests/configs/README.md#optional-calibration) for logical
+node zero, the machine default, then host detection. Zero skips the override.
+Negative values are errors. Set `OMP_NUM_THREADS` separately at run time.
+Use `--print-uplift` with loop selection to see why a counted `scf.while`
+was accepted or refused. It requires uplift to be enabled.
+
+### Standalone passes
+
+Use these with the MLIR pass interface, without a positional config or
+stage flags. For example, this pipeline runs selection and reports the
+selected IR without lowering it further.
+
+```sh
+dhir-opt tests/bench/polybench/gemm.mlir --pass-pipeline='builtin.module(
+  dhir-attach-topology{config=tests/configs/system_config_2_cpu.json},
+  dhir-uplift-while-to-for{print-decisions},
+  convert-affine-to-dhir,
+  dhir-report-omp-cost{threads=8 l1-bytes=32768 llc-bytes=31457280})' -o /dev/null
+```
+
+| Pass or pass option | When to use it |
+|---|---|
+| `dhir-uplift-while-to-for{print-decisions}` | Before selection, raise proved counted timestep loops to `scf.for`. Skips GPU topologies and functions with symbol users, Linalg or DHIR operations. |
+| `convert-affine-to-dhir{include-mapped}` | With topology attached, consider bufferized Linalg indexing maps alongside affine and SCF loops. Off by default. The pipeline enables it when selecting loops together with `linalg-to-dhir`. The standalone pass defaults to `min-work=0`. |
+| `dhir-report-omp-cost` | Inspect the current `func.func` bodies. Run after selection for the same report as the driver. It performs no selection itself. |
+| `dhir-local-workshare{print-decisions}` | Retile eligible host `scf.parallel` bands within a shard. Normally runs after communication planning and GPU outlining, before `convert-scf-to-openmp`. Use `--print-local-workshare-decisions` in the driver. |
+| `dhir-convert-mpi-to-llvm{strided-point-to-point}` | Opt in for hand-written `mpi.send` and `mpi.recv` operations. A layout without proven contiguity then uses `dhir_comm_strided` in `libdhir_runtime`, with a checked ranked host descriptor and 64-bit indices. Contiguous transfers and collectives are unchanged. |
+
+The MPI pass option defaults to false. DHIR's schedule emitter already marks
+its point-to-point transfers with `dhir.strided`. For an [unmarked column
+slice](tests/manual/mpi_noncontig.mlir), try
+`dhir-opt tests/manual/mpi_noncontig.mlir --dhir-convert-mpi-to-llvm=strided-point-to-point`.
+Without the option the statically noncontiguous send is rejected.
 
 ### Resuming saved DHIR tasks
 
@@ -167,3 +255,17 @@ worksharing options at their defaults. Resume with the same topology,
 implementation. Regenerate any older intermediates containing private
 `dhir.bcast` or `dhir.allgatherv` operations from the task checkpoint or
 original source. The compiler now emits calls into the mapped MPI runtime.
+
+The following unit attributes describe generated local code. Preserve them
+when inspecting or round-tripping IR. In particular, explicitly requesting
+`--local-workshare` when stopping at `--lower-replicate` can rewrite the
+loops early for inspection. Save the default checkpoint for resumption.
+
+| Marker | Meaning |
+|---|---|
+| `dhir.local_cpu_region` | A CPU parallel loop or rank branch. Local worksharing also recognizes CPU task bodies and excludes GPU code. |
+| `dhir.local_workshare_general_guard` | An `scf.if` checks memory, bounds and available work. Its fallback keeps the original loop. |
+| `dhir.local_workshare_general`, `dhir.local_column_tile` | The new parallel worker loop and its optional inner column tile. Worksharing skips already guarded or rewritten bands. |
+| `dhir.local_workshare_optimized` | The pass rewrote at least one band in this module. The guard still decides which path runs. |
+| `dhir.local_histogram_guard` | The integer scatter checks bounds and combined scratch space before privatizing. Otherwise it runs the original updates. |
+| `dhir.local_histogram_private` | A scratch allocation with identity-initialized rows for independent updates. A local fold merges the rows into the node's partial result. |

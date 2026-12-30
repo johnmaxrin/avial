@@ -1,6 +1,6 @@
 // REQUIRES: tier0
 // DHIR-CATEGORY: negative-check
-// MPI lowering must reject non-contiguous strided memrefs.
+// An unmarked noncontiguous send requires the standalone pass opt-in.
 // RUN: not %dhir_opt %s %config_4_cpu --mpi-impl=mpich --dhir-to-mpi --lower-to-llvm 2>&1 | FileCheck %s
 
 // RUN: %dhir_opt %S/../../manual/mpi_noncontig.mlir --dhir-convert-mpi-to-llvm="strided-point-to-point" | FileCheck %s --check-prefix=STRIDED
